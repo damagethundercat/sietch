@@ -600,3 +600,37 @@ button.asset-chip:hover { border-color: #ffffff50; }
 .stage-pill { border-radius: 999px; color: #efeff0; }
 @keyframes pending-wire { to { stroke-dashoffset: -18; } }
 .answer summary:focus-visible, details > summary:focus-visible { outline: .5px solid #ffffff48; }
+
+/* Lightbox browse controls: quiet graphite chips over the media stage. */
+.lightbox-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  transform: translateY(-50%);
+  border-radius: 999px;
+  border: 0.5px solid var(--mx-border);
+  background: rgba(24, 24, 27, 0.72);
+  color: var(--mx-text-muted);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 32%);
+  backdrop-filter: blur(8px);
+  opacity: 0.82;
+  transition: background 0.12s, color 0.12s, opacity 0.12s;
+}
+.lightbox-nav:hover { opacity: 1; background: rgba(42, 42, 45, 0.9); color: var(--mx-text); }
+.lightbox-nav:active { background: rgba(50, 50, 54, 0.95); }
+.lightbox-nav:focus-visible { outline: 0.5px solid var(--mx-border-strong); outline-offset: 0; }
+.lightbox-index {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 0.5px solid var(--mx-border);
+  background: rgba(24, 24, 27, 0.72);
+  backdrop-filter: blur(8px);
+  color: var(--mx-text-soft);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}

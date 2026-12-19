@@ -1,29 +1,61 @@
 import { ModalSurface } from "./ModalSurface";
-import { Brush, Check, Copy, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Brush, Check, ChevronLeft, ChevronRight, Copy, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { mediaSrc } from "../api";
 import type { CanvasArtifact } from "../types";
 import { artifactCaption } from "../lib/artifact";
 
 interface Props {
   artifact: CanvasArtifact;
+  /** Ordered browse list (canvas reading order). Arrow navigation is enabled when it holds more than one item. */
+  artifacts?: CanvasArtifact[];
+  onSelect?: (id: string) => void;
   onClose: () => void;
   onOpenMask: (id: string) => void;
 }
 
-export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
+export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, onOpenMask }: Props) {
   const [copied, setCopied] = useState(false);
-  const [dims, setDims] = useState<{ w: number; h: number }>({ w: a.width, h: a.height });
-  const src = mediaSrc(a.filePath);
+  const copiedTimer = useRef<number | undefined>(undefined);
+  // Measured natural size is keyed by artifact id so a stale measurement never leaks into the next item.
+  const [measured, setMeasured] = useState<{ id: string; w: number; h: number } | null>(null);
+  const dims = measured?.id === a.id ? measured : { w: a.width, h: a.height };
+  const src = mediaSrc(a.filePath); // always full resolution, never the canvas thumbnail
   const prompt = a.recipe?.prompt;
+
+  const index = artifacts.findIndex((x) => x.id === a.id);
+  const total = artifacts.length;
+  const canNav = !!onSelect && index >= 0 && total > 1;
+  const go = (delta: number) => {
+    if (!canNav) return;
+    onSelect!(artifacts[(index + delta + total) % total].id);
+  };
+  const goRef = useRef(go);
+  goRef.current = go;
+
+  useEffect(() => {
+    setMeasured(null);
+    setCopied(false);
+    window.clearTimeout(copiedTimer.current);
+  }, [a.id, a.width, a.height]);
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" || (e.key === " " && !(e.target as HTMLElement)?.closest?.("video, button"))) {
+      const target = e.target as HTMLElement | null;
+      if (e.key === "Escape" || (e.key === " " && !target?.closest?.("video, button"))) {
         e.preventDefault();
         e.stopPropagation();
         onClose();
+        return;
       }
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      // Leave native behaviour to text fields and a focused video (seek).
+      if (target?.closest?.("input, textarea, select, video, [contenteditable='true']")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      goRef.current(e.key === "ArrowLeft" ? -1 : 1);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -34,11 +66,30 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
     try {
       await navigator.clipboard.writeText(prompt);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
+      window.clearTimeout(copiedTimer.current);
+      copiedTimer.current = window.setTimeout(() => setCopied(false), 1400);
     } catch {
       /* clipboard unavailable */
     }
   };
+
+  const navBtn = (dir: -1 | 1) => (
+    <button
+      type="button"
+      tabIndex={-1}
+      aria-label={dir < 0 ? "이전 미디어" : "다음 미디어"}
+      title={dir < 0 ? "이전 (←)" : "다음 (→)"}
+      className={`lightbox-nav absolute top-1/2 ${dir < 0 ? "left-3" : "right-3"}`}
+      onMouseDown={(e) => e.preventDefault()}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        go(dir);
+      }}
+    >
+      {dir < 0 ? <ChevronLeft size={18} strokeWidth={1.75} /> : <ChevronRight size={18} strokeWidth={1.75} />}
+    </button>
+  );
 
   const provider = a.recipe?.provider?.toLowerCase();
   const agent = provider === "antigravity" || provider === "agy" ? " · AGY" : provider === "codex" ? " · Codex" : "";
@@ -55,25 +106,36 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
 
   return (
     <ModalSurface aria-label="크게 보기" className="pop-in fixed inset-0 z-[60] flex bg-black/85" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="flex min-w-0 flex-1 items-center justify-center p-8" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="relative flex min-w-0 flex-1 items-center justify-center p-8" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
         {a.mediaKind === "video" ? (
           <video
+            key={a.id}
             src={src}
             controls
             autoPlay
             loop
             playsInline
             className="max-h-full max-w-full rounded-[6px] shadow-[0_24px_80px_rgba(0,0,0,0.6)]"
-            onLoadedMetadata={(e) => setDims({ w: e.currentTarget.videoWidth, h: e.currentTarget.videoHeight })}
+            onLoadedMetadata={(e) => setMeasured({ id: a.id, w: e.currentTarget.videoWidth, h: e.currentTarget.videoHeight })}
           />
         ) : (
           <img
+            key={a.id}
             src={src}
             alt={artifactCaption(a)}
             draggable={false}
             className={`max-h-full max-w-full rounded-[6px] object-contain shadow-[0_24px_80px_rgba(0,0,0,0.6)] ${a.mediaKind === "mask" ? "checker" : ""}`}
-            onLoad={(e) => setDims({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+            onLoad={(e) => setMeasured({ id: a.id, w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
           />
+        )}
+        {canNav && (
+          <>
+            {navBtn(-1)}
+            {navBtn(1)}
+            <div className="lightbox-index pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2" aria-live="polite">
+              {index + 1} <span className="text-fg-faint">/</span> {total}
+            </div>
+          </>
         )}
       </div>
 

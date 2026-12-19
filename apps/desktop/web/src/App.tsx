@@ -497,6 +497,10 @@ export default function App() {
 
   const maskArtifact = maskFor ? board?.artifacts.find((a) => a.id === maskFor) : undefined;
   const lightboxArtifact = lightboxFor ? board?.artifacts.find((a) => a.id === lightboxFor) : undefined;
+  // Lightbox browse order mirrors how lineage reads on the canvas: left→right, then top→bottom, then oldest first.
+  const lightboxArtifacts = lightboxArtifact && board
+    ? [...board.artifacts].sort((p, q) => p.x - q.x || p.y - q.y || p.createdAt.localeCompare(q.createdAt) || p.id.localeCompare(q.id))
+    : [];
   const modalOpen = settingsOpen || !!maskArtifact || !!lightboxArtifact;
   const showCaption = isTauri && !IS_MAC;
 
@@ -866,6 +870,8 @@ export default function App() {
       {lightboxArtifact && (
         <LightboxModal
           artifact={lightboxArtifact}
+          artifacts={lightboxArtifacts}
+          onSelect={setLightboxFor}
           onClose={() => setLightboxFor(null)}
           onOpenMask={(id) => {
             setLightboxFor(null);
