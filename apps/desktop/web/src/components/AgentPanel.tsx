@@ -124,26 +124,27 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
       {/* Transcript */}
       <div
         ref={scrollRef}
-        className="scroll-thin min-h-0 flex-1 space-y-[18px] overflow-y-auto px-[16px] py-[16px] [overflow-wrap:anywhere]"
+        className="scroll-thin min-h-0 flex-1 overflow-y-auto px-[16px] py-[16px] [overflow-wrap:anywhere]"
         onScroll={(e) => {
           const el = e.currentTarget;
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
         }}
       >
-        {session.turns.length === 0 ? (
-          <div className="flex h-full items-center justify-center px-4 text-center text-balance break-keep text-[14px] text-fg-muted">
-            캔버스에서 항목을 선택하고 지시하세요
-          </div>
-        ) : (
-          session.turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} />)
-        )}
+        <div className="mx-auto flex min-h-full w-full max-w-[760px] flex-col gap-[16px]">
+          {session.turns.length === 0 ? (
+            <div className="flex flex-1 items-center justify-center px-4 text-center text-balance break-keep text-[14px] text-fg-muted">
+              캔버스에서 항목을 선택하고 지시하세요
+            </div>
+          ) : (
+            session.turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} />)
+          )}
+        </div>
       </div>
-
       {/* Floating composer */}
-      <div className="shrink-0 px-3 pb-3">
-        <div className="composer">
+      <div className="shrink-0 px-[12px] pb-[12px]">
+        <div className="composer mx-auto w-full max-w-[760px] p-[10px]">
           {chips.length > 0 && (
-            <div className="scroll-thin flex gap-1.5 overflow-x-auto px-2.5 pt-2.5">
+            <div className="scroll-thin flex gap-1.5 overflow-x-auto px-2 pb-1">
               {chips.map((c) => (
                 <button
                   key={c.key}
@@ -179,9 +180,9 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
             }}
             rows={1}
             placeholder={chips.length ? `선택 ${chips.length}개 · 무엇을 할까요? (@1, @2)` : "무엇을 만들어 볼까요?"}
-            className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[14px] pt-[10px] pb-1 text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
+            className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[8px] pt-[4px] pb-[6px] text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
-          <div className="flex items-center gap-px px-2 pt-1 pb-2">
+          <div className="flex items-center gap-[4px] pt-[6px]">
             {settings && <AgentControls settings={settings} update={update} />}
             <div className="ml-auto flex shrink-0 items-center gap-1">
               {session.running && <span className="pulse-dot size-1.5 rounded-full bg-fg-muted" />}
@@ -212,7 +213,12 @@ function Thumb({ a, size }: { a: CanvasArtifact; size: number }) {
       {a.mediaKind === "video" ? (
         <video src={src} muted playsInline preload="metadata" className="h-full w-full object-cover" />
       ) : (
-        <img src={src} alt="" draggable={false} className={`h-full w-full object-cover ${a.mediaKind === "mask" ? "opacity-80" : ""}`} />
+        <img
+          src={src}
+          alt=""
+          draggable={false}
+          className={`h-full w-full object-cover ${a.mediaKind === "mask" ? "opacity-80" : ""}`}
+        />
       )}
       {a.mediaKind === "mask" && <span className="absolute inset-0 bg-danger/25 mix-blend-multiply" />}
     </span>
@@ -289,7 +295,11 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
       const dot = item.running ? "bg-fg-muted pulse-dot" : ok ? "bg-fg" : "bg-danger";
       return (
         <div className="shell-output">
-          <button className="flex h-[32px] w-full items-center gap-2 px-2.5 text-left hover:bg-white/[0.03]" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+          <button
+            className="flex h-[32px] w-full items-center gap-2 px-2.5 text-left hover:bg-white/[0.03]"
+            aria-expanded={open}
+            onClick={() => setOpen((o) => !o)}
+          >
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
             <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg-soft">{item.command}</span>
             {!item.running && !ok && <span className="shrink-0 font-mono text-[12px] text-danger">종료 코드 {item.exitCode}</span>}
@@ -313,7 +323,9 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
         >
           <span className="relative">
             <Thumb a={a} size={40} />
-            {a.mediaKind === "video" && <Play size={12} className="absolute inset-0 m-auto text-white drop-shadow" fill="currentColor" />}
+            {a.mediaKind === "video" && (
+              <Play size={12} className="absolute inset-0 m-auto text-white drop-shadow" fill="currentColor" />
+            )}
           </span>
           <span className="min-w-0 flex-1">
             <span className="block truncate text-[13px] text-fg">{a.label || a.recipe?.prompt || a.filename}</span>

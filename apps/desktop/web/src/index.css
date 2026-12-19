@@ -315,29 +315,19 @@
 }
 .rail-btn {
   position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  height: 44px;
-  color: rgba(233, 233, 233, 0.58);
-  transition: color 0.12s;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  color: var(--mx-text-muted);
+  transition: color 120ms, background 120ms;
 }
-.rail-btn:hover {
-  color: var(--mx-text);
-}
+.rail-btn:hover { background: rgb(255 255 255 / 6%); color: var(--mx-text); }
 .rail-btn.is-active {
+  background: rgb(255 255 255 / 12%);
   color: var(--mx-text);
-}
-.rail-btn.is-active::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 10px;
-  bottom: 10px;
-  width: 2px;
-  border-radius: 0 2px 2px 0;
-  background: var(--mx-text);
+  box-shadow: inset 0 0 0 .5px rgb(255 255 255 / 14%);
 }
 .session-row {
   display: flex;
@@ -370,8 +360,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: 999px;
   background: var(--mx-text);
   color: var(--mx-workspace-sheet);
@@ -442,45 +432,18 @@
   animation: sietch-in 0.14s var(--ease-out-expo);
 }
 
-.dockview-theme-sietch {
-  --dv-group-view-background-color: var(--mx-workspace-sheet);
-  --dv-tabs-and-actions-container-height: var(--strip-height);
-  --dv-tabs-and-actions-container-font-size: 13px;
-  --dv-tabs-and-actions-container-background-color: var(--mx-window-band);
-  --dv-activegroup-visiblepanel-tab-background-color: var(--mx-workspace-sheet);
-  --dv-inactivegroup-visiblepanel-tab-background-color: var(--mx-workspace-sheet);
-  --dv-activegroup-hiddenpanel-tab-background-color: var(--mx-window-band);
-  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--mx-window-band);
-  --dv-activegroup-visiblepanel-tab-color: var(--mx-text);
-  --dv-inactivegroup-visiblepanel-tab-color: var(--mx-text);
-  --dv-activegroup-hiddenpanel-tab-color: var(--mx-text-muted);
-  --dv-inactivegroup-hiddenpanel-tab-color: var(--mx-text-muted);
-  --dv-separator-border: var(--mx-border-muted);
-  --dv-tab-divider-color: transparent;
-  --dv-icon-hover-background-color: var(--mx-hover);
-  --dv-paneview-active-outline-color: var(--mx-accent);
-  --dv-active-sash-color: var(--mx-border-strong);
-  --dv-drag-over-background-color: rgba(91, 176, 255, 0.14);
-  --dv-drag-over-border: 1px solid var(--mx-accent);
-  --dv-drag-over-border-color: var(--mx-accent);
-  background: var(--mx-workspace-sheet);
+.tile {
+  transition-property: left, right, top, bottom, width, height, border-color;
+  transition-duration: 220ms;
+  transition-timing-function: cubic-bezier(.22,1,.36,1);
 }
-.dockview-theme-sietch .dv-tabs-and-actions-container {
-  box-shadow: inset 0 -0.5px var(--mx-border-muted);
+[data-resizing="true"] > .tile { transition: none; }
+.gutter span {
+  border-radius: 999px;
+  transition: background 120ms;
 }
-.dockview-theme-sietch .dv-tab {
-  box-shadow: inset -0.5px 0 var(--mx-border-muted);
-}
-.dockview-theme-sietch .dv-default-tab {
-  gap: 6px;
-  padding-inline: 6px 2px;
-}
-.dockview-theme-sietch .dv-split-view-container.dv-horizontal > .dv-view-container > .dv-view:not(:first-child)::before {
-  width: 0.5px;
-}
-.dockview-theme-sietch .dv-split-view-container.dv-vertical > .dv-view-container > .dv-view:not(:first-child)::before {
-  height: 0.5px;
-}
+.gutter:hover span { background: rgb(255 255 255 / 25%); }
+[data-resizing="true"] .gutter span { background: var(--mx-accent); }
 .composer {
   container-type: inline-size;
 }
@@ -489,16 +452,16 @@
   align-items: center;
   justify-content: center;
   height: 26px;
-  padding: 0 5px;
+  padding: 0 10px;
   gap: 3px;
-  border-radius: 6px;
+  border-radius: 999px;
   color: var(--mx-text-soft);
   font-size: 12px;
   white-space: nowrap;
 }
 .agent-picker:hover,
 .agent-picker:has(+ :popover-open) {
-  background: rgb(255 255 255 / 6%);
+  background: rgb(255 255 255 / 7%);
 }
 .agent-picker svg,
 .send-btn {
@@ -506,26 +469,13 @@
 }
 .composer .agent-picker:first-child {
   min-width: 0;
+  margin-left: -2px;
 }
 .agent-picker span {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-@container (max-width: 335px) {
-  .agent-picker {
-    padding: 0 3px;
-    gap: 1px;
-    font-size: 12px;
-  }
-  .agent-picker:has(.access-label) svg:last-child {
-    display: none;
-  }
-  .send-btn {
-    width: 27px;
-    height: 27px;
-  }
-}
-@container (max-width: 280px) {
+@container (max-width: 365px) {
   .access-label {
     display: none;
   }
@@ -563,13 +513,7 @@
   padding-top: 6px;
   line-height: 19px;
 }
-.dv-default-tab .dv-default-tab-action {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--mx-radius-md);
-}
+
 .icon-btn:disabled { opacity: .45; }
 :is(button, input, select, textarea, [tabindex]):focus-visible {
   outline: 1.5px solid var(--mx-accent);

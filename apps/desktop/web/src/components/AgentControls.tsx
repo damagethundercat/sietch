@@ -25,7 +25,7 @@ export function agentOptions(s: AppSettings) {
   return { model: current?.slug || s.codexModel || undefined, reasoningEffort, accessMode: s.codexAccessMode };
 }
 
-// Native popovers live in the top layer, outside Dockview's clipping boundaries.
+// Native popovers live in the top layer, outside the tile's clipping boundaries.
 export function Menu({ title, trigger, children, below = false }: { title: string; trigger: ReactNode; children: ReactNode; below?: boolean }) {
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
@@ -62,7 +62,7 @@ export function Menu({ title, trigger, children, below = false }: { title: strin
           if (!button.current) return;
           const r = button.current.getBoundingClientRect();
           Object.assign(e.currentTarget.style, {
-            right: Math.max(6, Math.min(innerWidth - 258, innerWidth - r.right)) + "px",
+            left: Math.max(6, Math.min(innerWidth - Math.min(250, innerWidth * .95) - 6, r.left)) + "px",
             top: below ? r.bottom + 3 + "px" : "auto",
             bottom: below ? "auto" : innerHeight - r.top + 5 + "px",
             maxHeight: Math.max(60, (below ? innerHeight - r.bottom : r.top) - 12) + "px",

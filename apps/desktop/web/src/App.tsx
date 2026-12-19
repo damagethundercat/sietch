@@ -602,8 +602,8 @@ export default function App() {
           {popout ? (
             <>
               {popout === "agent" && (
-                <button className="agent-picker" onClick={session.reset}>
-                  <Plus size={14} />새 대화
+                <button className="icon-btn" title="새 대화" onClick={session.reset}>
+                  <Plus size={15} />
                 </button>
               )}
               <button className="agent-picker" onClick={returnPanel}>
@@ -647,7 +647,7 @@ export default function App() {
       <div className="flex min-h-0 flex-1 bg-band">
         {!popout && (
           <>
-            <nav className="flex shrink-0 flex-col items-center pt-1 pb-1.5" style={{ width: RAIL_W }}>
+            <nav className="flex shrink-0 flex-col items-center gap-1.5 pt-1 pb-1.5" style={{ width: RAIL_W }}>
               {drawers.map(([label, Icon], i) => (
                 <button
                   key={label}
@@ -660,7 +660,7 @@ export default function App() {
                   }}
                 >
                   <Icon size={20} />
-                  {i === 2 && session.running && <span className="pulse-dot absolute top-[11px] right-[11px] size-1.5 rounded-full bg-fg" />}
+                  {i === 2 && session.running && <span className="pulse-dot absolute top-1 right-1 size-1.5 rounded-full bg-fg" />}
                 </button>
               ))}
               <button className="rail-btn mt-auto" title="설정" onClick={() => setSettingsOpen(true)}>
@@ -670,7 +670,7 @@ export default function App() {
 
             {/* Spaces sidebar */}
             {sidebarOpen && (
-              <aside className="flex shrink-0 flex-col" style={{ width: SIDEBAR_W }}>
+              <aside className="flex shrink-0 flex-col pr-[8px]" style={{ width: SIDEBAR_W }}>
                 {drawer === 1 ? (
                   board && (
                     <Files
@@ -775,7 +775,7 @@ export default function App() {
             )}
           </>
         )}
-        <main className="relative min-w-0 flex-1 overflow-hidden bg-sheet">
+        <main className="relative min-w-0 flex-1 overflow-hidden bg-band">
           {board ? (
             popout === "agent" ? (
               agent

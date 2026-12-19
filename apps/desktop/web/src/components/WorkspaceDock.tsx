@@ -1,94 +1,98 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowUpRight, LayoutGrid, Plus } from "lucide-react";
-import { DockviewReact } from "dockview-react";
-import type { DockviewApi, IDockviewHeaderActionsProps } from "dockview";
+import { type CSSProperties, type PointerEvent, useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowUpRight, LayoutGrid, Plus, X } from "lucide-react";
 import { api, errorText, isTauri, onPanelWindow } from "../api";
 import { Menu } from "./AgentControls";
 
-const key = "sietch.dockLayout.v1";
+const key = "sietch.tileLayout.v1";
 export const titles = { canvas: "캔버스", agent: "에이전트" };
 export type Panel = keyof typeof titles;
 export function isPanel(id: unknown): id is Panel {
   return id === "canvas" || id === "agent";
 }
 const ids: Panel[] = ["canvas", "agent"];
-const messages = {
-  panelOpened: (title: string) => title + " 패널을 열었습니다",
-  panelClosed: (title: string) => title + " 패널을 닫았습니다",
-  closeTab: (title: string) => title + " 닫기",
-  closeTabPlain: () => "닫기",
-  groupMaximized: (title: string) => title + " 패널을 최대화했습니다",
-  groupRestored: (title: string) => title + " 패널 크기를 복원했습니다",
-  groupDocked: (title: string) => title + " 패널을 배치했습니다",
-};
-const theme = { name: "sietch", className: "dockview-theme-sietch" };
-
-function add(d: DockviewApi, id: Panel, reverse = false) {
-  const existing = d.getPanel(id);
-  if (existing) {
-    existing.api.setActive();
-    return;
-  }
-  const left = (id === "canvas") !== reverse;
-  d.addPanel({
-    id,
-    title: titles[id],
-    component: id,
-    minimumWidth: id === "agent" ? 320 : 180,
-    position: d.panels.length ? { referencePanel: d.panels[0], direction: left ? "left" : "right" } : undefined,
-    initialWidth: d.panels.length ? Math.round(d.width * (id === "agent" ? 0.3 : 0.7)) : undefined,
-  });
+// With two unique panels a normalized tree has at most one split.
+type Tile = { tabs: Panel[]; active: Panel };
+type Split = { axis: "x" | "y"; first: Tile; second: Tile; ratio: number };
+type Tree = Tile | Split | null;
+type Zone = "left" | "right" | "top" | "bottom" | "center";
+const tile = (active: Panel): Tile => ({ tabs: [active], active });
+function preset(reverse = false): Split {
+  return {
+    axis: "x",
+    first: tile(reverse ? "agent" : "canvas"),
+    second: tile(reverse ? "canvas" : "agent"),
+    ratio: reverse ? 0.3 : 0.7,
+  };
 }
-function preset(d: DockviewApi, reverse = false) {
-  d.clear();
-  add(d, "canvas");
-  add(d, "agent", reverse);
-  d.getPanel("canvas")?.api.setActive();
+function leaves(tree: Tree) {
+  return !tree ? [] : "axis" in tree ? [tree.first, tree.second] : [tree];
+}
+function load(): Tree {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null) return preset();
+    const tree: Tree = JSON.parse(raw);
+    if (tree === null) return null;
+    const panels = leaves(tree).flatMap((t) => t.tabs);
+    if (
+      !panels.every(isPanel) ||
+      new Set(panels).size !== panels.length ||
+      !leaves(tree).every((t) => Array.isArray(t.tabs) && t.tabs.includes(t.active))
+    )
+      return preset();
+    if ("axis" in tree && (!["x", "y"].includes(tree.axis) || !Number.isFinite(tree.ratio) || tree.ratio < 0.2 || tree.ratio > 0.8))
+      return preset();
+    return tree;
+  } catch {
+    return preset();
+  }
+}
+function remove(tree: Tree, id: Panel): Tree {
+  const other = leaves(tree)
+    .flatMap((t) => t.tabs)
+    .find((p) => p !== id);
+  return other ? tile(other) : null;
+}
+function activate(tree: Tree, id: Panel): Tree {
+  if (!tree) return tile(id);
+  if ("axis" in tree) return tree;
+  if (!tree.tabs.includes(id)) return preset();
+  return { ...tree, active: id };
+}
+function drop(tree: Tree, id: Panel, target: Tile, zone: Zone): Tree {
+  const other = target.tabs.find((p) => p !== id);
+  if (!other) return null;
+  if (zone === "center") return target.tabs.includes(id) ? null : { tabs: [other, id], active: id };
+  const axis = zone === "left" || zone === "right" ? "x" : "y";
+  const before = zone === "left" || zone === "top";
+  const first = before ? id : other;
+  // Ratios and focus don't change the topology.
+  if (tree && "axis" in tree && tree.axis === axis && tree.first.active === first) return null;
+  return { axis, first: tile(first), second: tile(before ? other : id), ratio: 0.5 };
 }
 
 export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?: "error") => void) {
-  const dock = useRef<DockviewApi | null>(null);
+  const [tree, setTree] = useState<Tree>(load);
+  const [focused, setFocused] = useState<Panel>("canvas");
   const popped = useRef(new Set<Panel>());
-  const [visible, setVisible] = useState<string[]>(ids);
+  const visible = leaves(tree).flatMap((t) => t.tabs);
   const error = (e: unknown) => toast(errorText(e), "error");
-  function ready({ api: d }: { api: DockviewApi }) {
-    dock.current = d;
+  useEffect(() => {
+    if (!spaceDir || popped.current.size) return;
     try {
-      const data = JSON.parse(localStorage.getItem(key) ?? "null");
-      if (
-        data?.popoutGroups?.length ||
-        data?.floatingGroups?.length ||
-        !data?.panels ||
-        !Object.entries(data.panels).every(([id, p]) => isPanel(id) && (p as { contentComponent: string }).contentComponent === id)
-      )
-        throw Error();
-      d.fromJSON(data);
-      if (!d.panels.length) throw Error();
+      localStorage.setItem(key, JSON.stringify(tree));
     } catch {
-      preset(d);
+      /* storage disabled */
     }
-    function save() {
-      if (d !== dock.current) return;
-      const next = d.panels.map((p) => p.id);
-      setVisible((prev) => (prev.join() === next.join() ? prev : next));
-      if (popped.current.size) return;
-      try {
-        localStorage.setItem(key, JSON.stringify(d.toJSON()));
-      } catch {
-        /* storage disabled */
-      }
-    }
-    d.onDidLayoutChange(save);
-    save();
-  }
+  }, [tree, spaceDir]);
   function mark(id: Panel, open: boolean) {
-    const d = dock.current;
-    if (!d) return;
     if (open) {
       popped.current.add(id);
-      const panel = d.getPanel(id);
-      if (panel) d.removePanel(panel);
-    } else if (popped.current.delete(id)) add(d, id);
+      setTree((t) => remove(t, id));
+    } else if (popped.current.delete(id)) {
+      setTree((t) => activate(t, id));
+      setFocused(id);
+    }
   }
   useEffect(() => {
     if (!isTauri || !spaceDir) return;
@@ -115,7 +119,8 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     try {
       if (popped.current.has(id)) await api.closePanelWindow(id);
       popped.current.delete(id);
-      if (dock.current) add(dock.current, id);
+      setTree((t) => activate(t, id));
+      setFocused(id);
     } catch (e) {
       error(e);
     }
@@ -126,14 +131,16 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
         await api.closePanelWindow(id);
         mark(id, false);
       }
-      if (dock.current) preset(dock.current, reverse);
+      setTree(preset(reverse));
+      setFocused("canvas");
     } catch (e) {
       error(e);
     }
   }
   function focus(id: Panel) {
     if (popped.current.has(id)) return false;
-    if (dock.current) add(dock.current, id);
+    setTree((t) => activate(t, id));
+    setFocused(id);
     return true;
   }
   const missing = ids.filter((id) => !visible.includes(id));
@@ -153,57 +160,198 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       </button>
     </Menu>
   );
-  return { ready, detach, restore, reset, focus, menu, empty: !visible.length };
+  return { tree, setTree, focused, setFocused, detach, restore, reset, focus, menu, empty: !visible.length };
 }
 
 type Props = { canvas: ReactNode; agent: ReactNode; newChat: () => void; dock: ReturnType<typeof useDock> };
-const Context = createContext<Props | null>(null);
-const components = {
-  canvas: () => <>{useContext(Context)!.canvas}</>,
-  agent: () => <>{useContext(Context)!.agent}</>,
-};
-function Actions({ activePanel }: IDockviewHeaderActionsProps) {
-  const { dock, newChat } = useContext(Context)!;
-  const id = activePanel?.id;
-  if (!isPanel(id)) return null;
-  return (
-    <div className="flex h-full items-center pr-1">
-      {id === "agent" && (
-        <button className="agent-picker" onClick={newChat}>
-          <Plus size={14} />새 대화
-        </button>
-      )}
-      <button className="icon-btn" title="별도 창으로 분리" onClick={() => void dock.detach(id)}>
-        <ArrowUpRight size={16} />
-      </button>
-    </div>
-  );
+type Drag = { id: Panel; x: number; y: number; preview?: CSSProperties };
+function destination(tree: Tree, id: Panel, x: number, y: number) {
+  const hit = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-tile]");
+  const target = leaves(tree).find((t) => t.active === hit?.dataset.tile);
+  if (!hit || !target) return;
+  const r = hit.getBoundingClientRect();
+  const u = (x - r.left) / r.width,
+    v = (y - r.top) / r.height;
+  const edge = Math.min(u, v, 1 - u, 1 - v);
+  const zone = edge > 0.26 ? "center" : edge === u ? "left" : edge === 1 - u ? "right" : edge === v ? "top" : "bottom";
+  const next = drop(tree, id, target, zone);
+  if (!next) return;
+  const preview = {
+    left: r.left + 6 + (zone === "right" ? r.width / 2 : 0),
+    top: r.top + 6 + (zone === "bottom" ? r.height / 2 : 0),
+    width: r.width / (zone === "left" || zone === "right" ? 2 : 1) - 12,
+    height: r.height / (zone === "top" || zone === "bottom" ? 2 : 1) - 12,
+  };
+  return { next, preview };
 }
+
 export function WorkspaceDock(props: Props) {
-  const { dock } = props;
+  const { dock, newChat } = props;
+  const { tree, setTree, setFocused } = dock;
+  const split = tree && "axis" in tree ? tree : null;
+  const horizontal = split?.axis === "x";
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const [ratio, setRatio] = useState<number | null>(null);
+  const start = useRef<{ x: number; y: number; moving: boolean } | null>(null);
+  const offset = useRef(0);
+  const tiles = leaves(tree);
+  const focused = tiles.some((t) => t.active === dock.focused) ? dock.focused : tiles[0]?.active;
+  const min = (id?: Panel) => (horizontal ? (id === "agent" ? 320 : 180) : 190);
+  const a = min(split?.first.active),
+    b = min(split?.second.active);
+  const size = `clamp(min(${a}px, (100% - 8px) * ${a / (a + b)}), (100% - 8px) * ${ratio ?? split?.ratio ?? 0.5}, max(100% - ${b + 8}px, (100% - 8px) * ${a / (a + b)}))`;
+  function bounds(t: Tile): CSSProperties {
+    if (!split) return { inset: 0 };
+    const first = t === split.first;
+    const near = first ? 0 : `calc(${size} + 8px)`;
+    const far = first ? `calc(100% - ${size})` : 0;
+    return horizontal ? { top: 0, bottom: 0, left: near, right: far } : { left: 0, right: 0, top: near, bottom: far };
+  }
+  function move(e: PointerEvent<HTMLButtonElement>, id: Panel) {
+    const s = start.current;
+    if (!s || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    const x = e.clientX,
+      y = e.clientY;
+    if (!s.moving && Math.hypot(x - s.x, y - s.y) < 6) return;
+    s.moving = true;
+    setDrag({ id, x, y, preview: destination(tree, id, x, y)?.preview });
+  }
+  function cancel() {
+    start.current = null;
+    setDrag(null);
+  }
   return (
-    <Context.Provider value={props}>
-      <DockviewReact
-        components={components}
-        theme={theme}
-        messages={messages}
-        dndStrategy="pointer"
-        disableFloatingGroups
-        onReady={dock.ready}
-        rightHeaderActionsComponent={Actions}
-      />
-      {dock.empty && (
-        <div className="absolute inset-0 flex flex-wrap items-center justify-center gap-2 bg-sheet">
-          {ids.map((id) => (
-            <button key={id} className="btn" onClick={() => void dock.restore(id)}>
-              {titles[id]} 열기
+    <div className="h-full bg-band pr-[8px] pb-[8px]">
+      <div className="relative isolate h-full" data-resizing={ratio !== null}>
+        {/* Stable panel roots keep drafts and canvas transforms alive across merges. */}
+        {ids.map((id) => {
+          const t = tiles.find((t) => t.tabs.includes(id));
+          if (!t) return null;
+          return (
+            <section
+              key={id}
+              data-tile={id}
+              style={bounds(t)}
+              onPointerDownCapture={() => setFocused(id)}
+              onFocusCapture={() => setFocused(id)}
+              className={`tile absolute flex flex-col overflow-hidden rounded-[12px] border-[0.5px] bg-sheet ${focused === id ? "border-white/[0.14]" : "border-line"} ${t.active !== id ? "invisible pointer-events-none" : ""}`}
+              inert={t.active !== id}
+            >
+              <header className="flex h-[38px] shrink-0 items-center gap-1 border-b border-line bg-sheet/80 px-[8px] select-none">
+                <div className="flex min-w-0 flex-1 gap-1">
+                  {t.tabs.map((p) => (
+                    <div
+                      key={p}
+                      className={`group relative flex h-[26px] min-w-0 items-center rounded-[7px] text-[12.5px] transition-colors ${id === p ? "bg-white/[0.09] font-medium text-fg shadow-[inset_0_0_0_0.5px_rgba(255,255,255,0.12)]" : "text-fg-muted hover:bg-white/[0.05] hover:text-fg-soft"}`}
+                    >
+                      <button
+                        className="h-full min-w-0 cursor-grab touch-none truncate rounded-[7px] pr-[32px] pl-[10px] active:cursor-grabbing"
+                        aria-pressed={id === p}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0 || !e.isPrimary) return;
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          start.current = { x: e.clientX, y: e.clientY, moving: false };
+                        }}
+                        onPointerMove={(e) => move(e, p)}
+                        onLostPointerCapture={cancel}
+                        onPointerUp={(e) => {
+                          if (!start.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                          if (start.current.moving) {
+                            const result = destination(tree, p, e.clientX, e.clientY);
+                            if (result) {
+                              setTree(result.next);
+                              setFocused(p);
+                            }
+                          } else dock.focus(p);
+                          cancel();
+                        }}
+                        onClick={(e) => {
+                          if (!e.detail) dock.focus(p);
+                        }}
+                      >
+                        {titles[p]}
+                      </button>
+                      <button
+                        title={titles[p] + " 닫기"}
+                        className="absolute right-1 grid size-[18px] place-items-center rounded-[4px] text-fg-muted opacity-0 transition-opacity group-hover:opacity-100 hover:bg-white/10 hover:text-fg focus-visible:opacity-100"
+                        onClick={() => setTree(remove(tree, p))}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                {id === "agent" && (
+                  <button className="icon-btn" title="새 대화" onClick={newChat}>
+                    <Plus size={15} />
+                  </button>
+                )}
+                <button className="icon-btn" title="별도 창으로 분리" onClick={() => void dock.detach(id)}>
+                  <ArrowUpRight size={15} />
+                </button>
+              </header>
+              <div className="relative min-h-0 flex-1">{props[id]}</div>
+            </section>
+          );
+        })}
+        {split && (
+          <div
+            role="separator"
+            aria-orientation={horizontal ? "vertical" : "horizontal"}
+            className={`tile gutter absolute flex touch-none items-center justify-center ${horizontal ? "inset-y-0 w-[8px] cursor-col-resize" : "inset-x-0 h-[8px] cursor-row-resize"}`}
+            style={horizontal ? { left: size } : { top: size }}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || !e.isPrimary) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              offset.current = horizontal ? e.clientX - rect.left : e.clientY - rect.top;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setRatio(split.ratio);
+            }}
+            onPointerMove={(e) => {
+              if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+              const r = e.currentTarget.parentElement!.getBoundingClientRect();
+              const length = (horizontal ? r.width : r.height) - 8;
+              if (length < a + b) return;
+              const pos = (horizontal ? e.clientX - r.left : e.clientY - r.top) - offset.current;
+              setRatio(Math.max(0.2, Math.min(0.8, Math.max(a, Math.min(length - b, pos)) / length)));
+            }}
+            onPointerUp={() => {
+              if (ratio !== null) setTree({ ...split, ratio });
+              setRatio(null);
+            }}
+            onLostPointerCapture={() => setRatio(null)}
+          >
+            <span className={horizontal ? "h-[32px] w-[2px]" : "h-[2px] w-[32px]"} />
+          </div>
+        )}
+        {drag?.preview && (
+          <div
+            data-preview
+            className="tile pointer-events-none fixed z-50 rounded-[10px] border border-accent/60 bg-accent/12"
+            style={drag.preview}
+          />
+        )}
+        {drag && (
+          <div
+            className="pointer-events-none fixed z-50 rounded-full border border-line-2 bg-base/90 px-3 py-1 text-[12px] shadow-lg"
+            style={{ left: drag.x + 12, top: drag.y + 12 }}
+          >
+            {titles[drag.id]}
+          </div>
+        )}
+        {dock.empty && (
+          <div className="absolute inset-0 flex flex-wrap items-center justify-center gap-2 rounded-xl bg-sheet">
+            {ids.map((id) => (
+              <button key={id} className="btn" onClick={() => void dock.restore(id)}>
+                {titles[id]} 열기
+              </button>
+            ))}
+            <button className="btn btn-ghost" onClick={() => void dock.reset()}>
+              레이아웃 초기화
             </button>
-          ))}
-          <button className="btn btn-ghost" onClick={() => void dock.reset()}>
-            레이아웃 초기화
-          </button>
-        </div>
-      )}
-    </Context.Provider>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
