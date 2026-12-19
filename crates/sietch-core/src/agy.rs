@@ -1,0 +1,331 @@
+use crate::{bridge::Backend, *};
+use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Value};
+use std::{collections::HashMap, process::Stdio};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{ChildStdin, ChildStdout, Command},
+    sync::oneshot,
+};
+
+pub(crate) fn permission(mode: AgentAccessMode, p: &Value) -> Value {
+    use AgentAccessMode::{AcceptEdits, Auto, FullAccess, Plan};
+    let kind = p["toolCall"]["kind"].as_str().unwrap_or_default();
+    let allow = match mode {
+        Auto | FullAccess => true,
+        AcceptEdits => matches!(kind, "edit" | "read" | "search"),
+        AgentAccessMode::Default | Plan => matches!(kind, "read" | "search"),
+    };
+    let options = p["options"].as_array().into_iter().flatten();
+    let target = if allow { "allow_once" } else { "reject_once" };
+    let option = options.clone().find(|o| o["kind"] == target).or_else(|| {
+        options
+            .filter(|o| o["kind"].is_null())
+            .find(|o| o["optionId"] == if allow { "allow" } else { "reject" })
+    });
+    match option.and_then(|o| o["optionId"].as_str()) {
+        Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
+        None => json!({"outcome":{"outcome":"cancelled"}}),
+    }
+}
+
+pub(crate) fn update(
+    run: &str,
+    u: &Value,
+    titles: &mut HashMap<String, String>,
+) -> Option<AgentEvent> {
+    use AgentEvent::*;
+    let run_id = run.to_owned();
+    let text = || u["content"]["text"].as_str().map(str::to_owned);
+    let title = || {
+        u["title"]
+            .as_str()
+            .or_else(|| u["name"].as_str())
+            .map(str::to_owned)
+    };
+    Some(match u["sessionUpdate"].as_str()? {
+        "agent_thought_chunk" => Thinking {
+            run_id,
+            text: text()?,
+        },
+        "agent_message_chunk" => MessageDelta {
+            run_id,
+            text: text()?,
+        },
+        "tool_call" => {
+            let id = u["toolCallId"].as_str()?.to_owned();
+            let command = title().unwrap_or_else(|| id.clone());
+            titles.insert(id.clone(), command.clone());
+            CommandStart {
+                run_id,
+                id,
+                command,
+            }
+        }
+        "tool_call_update" => {
+            let exit_code = match u["status"].as_str()? {
+                "completed" => Some(0),
+                "failed" => Some(1),
+                _ => return None,
+            };
+            let id = u["toolCallId"].as_str()?.to_owned();
+            let command = title().or(titles.remove(&id)).unwrap_or_else(|| id.clone());
+            let output = u.get("rawOutput").filter(|v| !v.is_null()).map(|v| {
+                let s = v
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string());
+                s.chars().take(8192).collect()
+            });
+            CommandEnd {
+                run_id,
+                id,
+                command,
+                exit_code,
+                output,
+            }
+        }
+        _ => return None,
+    })
+}
+
+struct Client<'a> {
+    app: &'a Backend,
+    run: &'a str,
+    mode: AgentAccessMode,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    titles: HashMap<String, String>,
+}
+
+fn check(reply: Value) -> Result<Value> {
+    if let Some(e) = reply.get("error").filter(|v| !v.is_null()) {
+        if e["code"] == -32000 {
+            bail!("Antigravity 로그인이 필요합니다. 터미널에서 'agy login'을 실행하세요.")
+        }
+        bail!(
+            "Antigravity: {}",
+            e["message"].as_str().unwrap_or("ACP request failed")
+        )
+    }
+    reply.get("result").cloned().context("Missing ACP result")
+}
+
+impl Client<'_> {
+    async fn write(&mut self, v: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&v)?;
+        bytes.push(b'\n');
+        self.stdin.write_all(&bytes).await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        while let Some(line) = self.lines.next_line().await? {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let msg: Value = serde_json::from_str(&line.replace(&self.app.token, "[redacted]"))
+                .context("Invalid ACP response")?;
+            let p = &msg["params"];
+            match msg["method"].as_str() {
+                Some("session/update") => {
+                    if let Some(event) = update(self.run, &p["update"], &mut self.titles) {
+                        (self.app.emit)(event);
+                    }
+                }
+                Some("session/request_permission") => {
+                    self.write(json!({
+                        "jsonrpc": "2.0", "id": msg["id"], "result": permission(self.mode, p)
+                    }))
+                    .await?;
+                }
+                Some(_) if !msg["id"].is_null() => {
+                    self.write(json!({
+                        "jsonrpc": "2.0", "id": msg["id"],
+                        "error": {"code": -32601, "message": "Method not found"}
+                    }))
+                    .await?;
+                }
+                None if msg["id"] == id => return Ok(msg),
+                _ => {}
+            }
+        }
+        bail!("Antigravity ACP closed during {method}")
+    }
+
+    async fn session(&mut self, cwd: &str, thread: Option<String>) -> Result<String> {
+        let params = json!({
+            "protocolVersion": 1,
+            "clientInfo": {"name": "sietch", "version": "0.2.0"},
+            "clientCapabilities": {}
+        });
+        check(self.call(1, "initialize", params).await?)?;
+        let mut id = 2;
+        if let Some(sid) = thread {
+            let reply = self
+                .call(
+                    id,
+                    "session/resume",
+                    json!({"sessionId":sid,"cwd":cwd,"mcpServers":[]}),
+                )
+                .await?;
+            if reply["error"].is_null() {
+                return Ok(check(reply)?["sessionId"]
+                    .as_str()
+                    .unwrap_or(&sid)
+                    .to_owned());
+            }
+            id += 1;
+        }
+        let result = check(
+            self.call(id, "session/new", json!({"cwd":cwd,"mcpServers":[]}))
+                .await?,
+        )?;
+        Ok(result["sessionId"]
+            .as_str()
+            .context("Missing ACP sessionId")?
+            .to_owned())
+    }
+}
+
+async fn blocks(input: String, images: Vec<String>) -> Result<Vec<Value>> {
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut blocks = vec![json!({"type":"text","text":input})];
+    for path in images.into_iter().take(4) {
+        let file = tokio::fs::File::open(path).await?;
+        if file.metadata().await?.len() > LIMIT {
+            continue;
+        }
+        let mut bytes = vec![];
+        file.take(LIMIT + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > LIMIT {
+            continue;
+        }
+        let Ok(format) = image::guess_format(&bytes) else {
+            continue;
+        };
+        let mime = format.to_mime_type();
+        if matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) {
+            blocks.push(json!({"type":"image","mimeType":mime,"data":STANDARD.encode(bytes)}));
+        }
+    }
+    Ok(blocks)
+}
+
+pub(crate) async fn execute(
+    app: &Backend,
+    run: &str,
+    b: SpaceBoard,
+    input: String,
+    images: Vec<String>,
+    thread: Option<String>,
+    options: AgentRunOptions,
+    rx: oneshot::Receiver<()>,
+) -> Result<Option<String>> {
+    use AgentAccessMode::{AcceptEdits, Auto, FullAccess, Plan};
+    let cfg = app.settings.config()?;
+    let mode = options.access_mode.unwrap_or(cfg.agy_access_mode);
+    let model = options
+        .model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(&cfg.agy_model)
+        .trim();
+    let effort = options
+        .reasoning_effort
+        .as_deref()
+        .unwrap_or(&cfg.agy_reasoning_effort)
+        .trim();
+    let wire = match mode {
+        AgentAccessMode::Default => "default",
+        Plan => "plan",
+        AcceptEdits => "accept-edits",
+        Auto | FullAccess => "auto",
+    };
+    let mut cmd = Command::new(settings::resolve_agy(&cfg.agy_path));
+    cmd.args(["acp", "--stdio"]);
+    if mode == FullAccess {
+        cmd.arg("--dangerously-skip-permissions");
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .current_dir(&b.space_dir)
+        .env("SIETCH_API_URL", &app.url)
+        .env("SIETCH_API_TOKEN", &app.token)
+        .env("SIETCH_SPACE_DIR", &b.space_dir)
+        .env("SIETCH_SCRATCH_DIR", &b.scratch_dir)
+        .env("SIETCH_RUN_ID", run)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Cannot launch Antigravity CLI (agy)")?;
+    let mut client = Client {
+        app,
+        run,
+        mode,
+        stdin: child.stdin.take().unwrap(),
+        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+        titles: HashMap::new(),
+    };
+    let exchange = async {
+        let sid = client.session(&b.space_dir, thread).await?;
+        (app.emit)(AgentEvent::Thread {
+            run_id: run.into(),
+            thread_id: sid.clone(),
+        });
+        for (id, key, value) in [
+            (4, "mode", wire),
+            (5, "model", model),
+            (6, "thought_level", effort),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            let reply = client
+                .call(
+                    id,
+                    "session/set_config_option",
+                    json!({"sessionId":sid,"configId":key,"value":value}),
+                )
+                .await?;
+            if key != "thought_level"
+                || reply["error"]["code"] == -32000
+                || reply["error"].is_null()
+            {
+                check(reply)?;
+            }
+        }
+        let prompt = blocks(codex::mode_prompt(mode, input), images).await?;
+        check(
+            client
+                .call(
+                    7,
+                    "session/prompt",
+                    json!({"sessionId":sid,"prompt":prompt}),
+                )
+                .await?,
+        )?;
+        Ok(Some(sid))
+    };
+    let result = tokio::select! {
+        _ = rx => Err(anyhow::anyhow!("취소되었습니다")),
+        result = exchange => result,
+    };
+    codex::stop(&mut child).await;
+    result
+}

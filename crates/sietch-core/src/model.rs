@@ -82,6 +82,20 @@ pub struct SpaceSummary {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub agy_path: String,
+    #[serde(default)]
+    pub agy_model: String,
+    #[serde(default = "default_effort")]
+    pub agy_reasoning_effort: String,
+    #[serde(default)]
+    pub agy_access_mode: AgentAccessMode,
+    #[serde(default)]
+    pub agy_models: Vec<CodexModelOption>,
+    #[serde(default)]
+    pub agy_available: bool,
+    #[serde(default)]
+    pub agy_version: Option<String>,
     pub spaces_root: String,
     pub codex_path: String,
     pub codex_model: String,
@@ -101,6 +115,14 @@ pub struct AppSettings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_access_mode: Option<AgentAccessMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spaces_root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,8 +264,17 @@ pub enum AgentAccessMode {
     FullAccess,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentProvider {
+    #[default]
+    Codex,
+    Antigravity,
+}
+
 #[derive(Default)]
 pub struct AgentRunOptions {
+    pub provider: Option<AgentProvider>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub access_mode: Option<AgentAccessMode>,

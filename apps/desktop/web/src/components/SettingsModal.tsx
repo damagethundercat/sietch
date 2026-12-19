@@ -1,11 +1,11 @@
-import { access, Picker } from "./AgentControls";
+import { accessOptions, agentOptions, modelUpdate, Picker } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Bot, ChevronDown, FileJson, Folder, FolderOpen, Images, Info, Keyboard,
   KeyRound, RefreshCw, SlidersHorizontal, Terminal, X,
 } from "lucide-react";
 import { api, errorText, isTauri, pickFolder } from "../api";
-import type { AppSettings, SettingsUpdate } from "../types";
+import type { AgentProvider, AppSettings, SettingsUpdate } from "../types";
 import { ModalSurface } from "./ModalSurface";
 
 interface Props {
@@ -56,8 +56,13 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
   const locked = busy !== null;
   const root = rootDraft ?? settings?.spacesRoot ?? "";
   const path = pathDraft ?? settings?.codexPath ?? "";
-  const connected = settings?.codexAvailable;
-  const status = !settings ? "상태 확인 필요" : connected ? "연결됨" : "미감지";
+  const [agyDraft, setAgyDraft] = useState<string>();
+  const [provider, setProvider] = useState<AgentProvider>("codex");
+  const agyPath = agyDraft ?? settings?.agyPath ?? "";
+  const providers = [
+    { id: "codex", name: "Codex", title: "Codex CLI", available: settings?.codexAvailable, version: settings?.codexVersion },
+    { id: "antigravity", name: "AGY", title: "Antigravity CLI (agy acp)", available: settings?.agyAvailable, version: settings?.agyVersion },
+  ] as const;
 
   useEffect(() => {
     let active = true;
@@ -136,11 +141,13 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
           ))}
           <div className="mt-auto border-t border-line px-2.5 pt-3 text-[11.5px] text-fg-muted max-sm:px-0">
             <div className="mb-1 font-medium text-fg-soft max-sm:hidden">Sietch</div>
-            <div className="flex items-center gap-1.5 max-sm:justify-center" title={`Codex ${status}`}>
-              <Dot active={connected} />
-              <span className="shrink-0 max-sm:sr-only">Codex {status}</span>
-              {connected && <span title={settings.codexVersion ?? ""} className="truncate max-sm:hidden">{settings.codexVersion}</span>}
-            </div>
+            {providers.map(({ name, available, version }) => (
+              <div key={name} className="flex items-center gap-1.5 max-sm:justify-center" title={version ?? name}>
+                <Dot active={available} />
+                <span className="shrink-0 max-sm:sr-only">{name} {available == null ? "확인 중" : available ? "감지됨" : "미감지"}</span>
+                <span className="truncate max-sm:hidden">{version}</span>
+              </div>
+            ))}
           </div>
         </nav>
         <div className="flex min-h-0 min-w-0 flex-col bg-sheet">
@@ -182,26 +189,34 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
             {settings && category === "에이전트" && (
               <>
                 <Card>
-                  <div className={row + " flex-wrap"}>
-                    <div className="flex items-center gap-3">
-                      <span className="grid size-[36px] shrink-0 place-items-center rounded-[8px] bg-layer-1"><Terminal size={19} /></span>
-                      <div>
-                        <div className={label}>Codex CLI</div>
-                        <div role="status" className={muted + " flex items-center gap-1.5"}>
-                          <Dot active={connected} />
-                          {connected ? [status, settings.codexVersion].filter(Boolean).join(" · ") : "미감지 · Codex CLI를 설치하거나 경로를 지정하세요."}
-                        </div>
-                      </div>
-                    </div>
+                  <div className={row}>
+                    <span className={label}>기본값을 설정할 CLI</span>
                     {retry}
                   </div>
+                  <div className="grid gap-2 p-3 sm:grid-cols-2">
+                    {providers.map(({ id, title, available, version }) => (
+                      <button key={id} aria-pressed={provider === id} onClick={() => setProvider(id)}
+                        className="rounded-[9px] border border-line px-3 py-3 text-left hover:bg-white/5 aria-pressed:border-accent aria-pressed:bg-base">
+                        <span className={label + " flex items-center gap-2"}><Terminal size={15} />{title}</span>
+                        <span role="status" className={muted + " mt-1.5 flex items-center gap-1.5"}>
+                          <Dot active={available} />
+                          {available ? ["감지됨", version].filter(Boolean).join(" · ") : "미감지 · 설치 또는 경로 확인"}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 </Card>
-                <Defaults settings={settings} disabled={locked} save={save} />
+                <Defaults provider={provider} settings={settings} disabled={locked} save={save} />
                 <Card title="고급 경로">
                   <PathRow title="Codex 실행 파일 경로" description="비워두면 PATH에서 자동 감지합니다."
                     value={path} disabled={locked} dirty={path.trim() !== settings.codexPath} onChange={setPathDraft}
                     onSave={async () => {
                       if (await save({ codexPath: path.trim() }, "실행 파일 경로를 저장했습니다")) setPathDraft(undefined);
+                    }} />
+                  <PathRow title="Antigravity (agy) 실행 파일 경로" description="비워두면 PATH와 Windows 기본 설치 위치에서 찾습니다."
+                    value={agyPath} disabled={locked} dirty={agyPath.trim() !== settings.agyPath} onChange={setAgyDraft}
+                    onSave={async () => {
+                      if (await save({ agyPath: agyPath.trim() }, "실행 파일 경로를 저장했습니다")) setAgyDraft(undefined);
                     }} />
                 </Card>
               </>
@@ -289,45 +304,34 @@ function PathRow({ title, description, value, dirty, disabled, onChange, onSave,
   );
 }
 
-function Defaults({ settings, disabled, save }: {
-  settings: AppSettings; disabled: boolean; save: (update: SettingsUpdate) => void;
+function Defaults({ provider, settings, disabled, save }: {
+  provider: AgentProvider; settings: AppSettings; disabled: boolean; save: (update: SettingsUpdate) => void;
 }) {
-  const { codexModels, codexModel, codexReasoningEffort, codexAccessMode } = settings;
-  const model = codexModels.find((option) => option.slug === codexModel) ?? codexModels[0];
+  const key = provider === "antigravity" ? "agy" : "codex";
+  const models = settings[`${key}Models`];
+  const { model: slug, reasoningEffort: effort, accessMode } = agentOptions(settings, provider);
+  const model = models.find((option) => option.slug === slug);
   const efforts = model?.reasoningEfforts ?? [];
-  const effort = efforts.includes(codexReasoningEffort) ? codexReasoningEffort : model?.defaultReasoningEffort;
-
-  function changeModel(slug: string) {
-    const next = codexModels.find((option) => option.slug === slug);
-    if (!next) return;
-    const allowed = next.reasoningEfforts;
-    const update: SettingsUpdate = { codexModel: slug };
-    if (!allowed.includes(codexReasoningEffort)) {
-      update.codexReasoningEffort = allowed.includes(next.defaultReasoningEffort)
-        ? next.defaultReasoningEffort : allowed[0] ?? "";
-    }
-    save(update);
-  }
 
   return (
     <Card title="실행 기본값">
-      <Dropdown title="기본 모델" description={model?.slug ?? "Codex 기본값"}
-        disabled={disabled || !model} value={model?.slug ?? ""} onChange={changeModel}
-        options={codexModels.map(({ slug, displayName }) => ({
+      <Dropdown title="기본 모델" description={model?.slug ?? "CLI 기본값"}
+        disabled={disabled || !model} value={model?.slug ?? ""} onChange={(value) => save(modelUpdate(settings, provider, value))}
+        options={models.map(({ slug, displayName }) => ({
           value: slug, label: displayName === slug ? slug : `${displayName} · ${slug}`,
         }))} />
-      <Dropdown title="기본 추론 강도" description="답변에 들이는 추론량입니다."
+      {efforts.length > 0 && <Dropdown title="기본 추론 강도" description="답변에 들이는 추론량입니다."
         disabled={disabled || !efforts.length} value={effort ?? ""}
-        onChange={(codexReasoningEffort) => save({ codexReasoningEffort })}
-        options={efforts.map((value) => ({ value, label: effortNames[value] ?? value }))} />
+        onChange={(value) => save({ [`${key}ReasoningEffort`]: value })}
+        options={efforts.map((value) => ({ value, label: effortNames[value] ?? value }))} />}
       <div className="space-y-2 px-4 py-3.5">
         <div className={label}>기본 실행 모드</div>
         <div role="group" aria-label="기본 실행 모드" className="grid gap-1">
-          {access.map(({ value, label, desc }) => (
-            <button key={value} disabled={disabled} aria-pressed={codexAccessMode === value}
+          {accessOptions(provider).map(({ value, label, desc }) => (
+            <button key={value} disabled={disabled} aria-pressed={accessMode === value}
               className="flex items-center gap-3 rounded-[9px] border-[0.5px] border-transparent px-3 py-2 text-left hover:bg-white/5 aria-pressed:border-line-2 aria-pressed:bg-base"
-              onClick={() => save({ codexAccessMode: value })}>
-              <span className={`size-3 shrink-0 rounded-full ${codexAccessMode === value ? "border-[3px] border-accent" : "border border-white/25"}`} />
+              onClick={() => save({ [`${key}AccessMode`]: value })}>
+              <span className={`size-3 shrink-0 rounded-full ${accessMode === value ? "border-[3px] border-accent" : "border border-white/25"}`} />
               <span className="flex flex-wrap items-baseline gap-x-3">
                 <span className="w-24 text-[13px] text-fg">{label}</span>
                 <span className={muted}>{desc}</span>

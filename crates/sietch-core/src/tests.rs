@@ -187,6 +187,14 @@ async fn settings_and_cli() {
     .unwrap();
     let view = s.get().await.unwrap();
     eprintln!("Codex probe: {:?}", view.codex_version);
+    eprintln!(
+        "AGY probe: {:?}, {} models",
+        view.agy_version,
+        view.agy_models.len()
+    );
+    if view.agy_available {
+        assert!(!view.agy_models.is_empty());
+    }
     assert_eq!(view.gemini_api_key_hint.as_deref(), Some("****1234"));
     assert!(!std::fs::read_to_string(tmp.path().join("settings.json"))
         .unwrap()
@@ -375,6 +383,7 @@ fn codex_exec_and_resume() {
         (AgentAccessMode::FullAccess, "danger-full-access"),
     ] {
         let opts = AgentRunOptions {
+            provider: None,
             model: Some("chosen".into()),
             reasoning_effort: Some("high".into()),
             access_mode: Some(mode),
@@ -396,6 +405,7 @@ fn codex_exec_and_resume() {
         }
     }
     let mut opts = AgentRunOptions {
+        provider: None,
         model: Some(" ".into()),
         reasoning_effort: Some("".into()),
         access_mode: None,
@@ -408,4 +418,103 @@ fn codex_exec_and_resume() {
         .any(|w| w == ["-c", r#"model_reasoning_effort="low""#]));
     opts.reasoning_effort = Some("high\"\nfoo=\"bar".into());
     assert!(codex::exec_args(&cfg, &opts, None, "dir").is_err());
+}
+
+#[test]
+fn agy_models_group_order_and_defaults() {
+    let models=settings::parse_agy_models("gemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-medium\tGemini Neon (Medium)\ngemini-4-neon-xhigh\tGemini Neon (XHigh)\ngemini-4-neon-low\tGemini Neon (Low)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\ninvalid\na-high\tA (High)\na-high\tA (High)\nb-low\tB (Low)");
+    assert_eq!(models.len(), 5);
+    assert_eq!(models[0].slug, "gemini-4-neon");
+    assert_eq!(models[0].display_name, "Gemini Neon");
+    assert_eq!(
+        models[0].reasoning_efforts,
+        ["low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(models[0].default_reasoning_effort, "medium");
+    assert_eq!(models[1].slug, "claude-opus-5-5");
+    assert_eq!(models[1].reasoning_efforts, ["low", "medium", "high"]);
+    assert_eq!(models[2].slug, "gemini-pro-orchestrator-neon");
+    assert_eq!(models[2].display_name, "Orchestrator (Neon)");
+    assert!(
+        models[2].reasoning_efforts.is_empty() && models[2].default_reasoning_effort.is_empty()
+    );
+    assert_eq!(models[3].reasoning_efforts, ["high"]);
+    assert_eq!(models[3].default_reasoning_effort, "high");
+    assert_eq!(models[4].default_reasoning_effort, "low");
+}
+
+#[test]
+fn agy_updates() {
+    use AgentEvent::*;
+    let mut titles = std::collections::HashMap::new();
+    let mut event = |u: Value| agy::update("run", &u, &mut titles);
+    assert!(
+        matches!(event(json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"think"}})),Some(Thinking{run_id,text}) if run_id=="run" && text=="think")
+    );
+    assert!(
+        matches!(event(json!({"sessionUpdate":"agent_message_chunk","content":{"text":"reply"}})),Some(MessageDelta{text,..}) if text=="reply")
+    );
+    for (status, code) in [("completed", 0), ("failed", 1)] {
+        assert!(
+            matches!(event(json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"ls"})),Some(CommandStart{id,command,..}) if id=="t" && command=="ls")
+        );
+        assert!(event(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":"in_progress"})
+        )
+        .is_none());
+        assert!(
+            matches!(event(json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":status,"rawOutput":"log"})),Some(CommandEnd{command,exit_code,output,..}) if command=="ls" && exit_code==Some(code) && output.as_deref()==Some("log"))
+        );
+    }
+}
+
+#[test]
+fn agy_permission_matrix() {
+    use AgentAccessMode::*;
+    for (mode, allowed) in [
+        (Default, 2),
+        (Plan, 2),
+        (AcceptEdits, 3),
+        (Auto, 5),
+        (FullAccess, 5),
+    ] {
+        for (i, kind) in ["read", "search", "edit", "execute", "other"]
+            .iter()
+            .enumerate()
+        {
+            let params = json!({"toolCall":{"kind":kind},"options":[{"kind":"allow_always","optionId":"forever"},{"kind":"reject_once","optionId":"no"},{"kind":"allow_once","optionId":"yes"}]});
+            assert_eq!(
+                agy::permission(mode, &params)["outcome"]["optionId"],
+                if i < allowed { "yes" } else { "no" }
+            );
+        }
+    }
+    let p = json!({"options":[{"optionId":"allow"}]});
+    assert_eq!(agy::permission(Auto, &p)["outcome"]["optionId"], "allow");
+    assert_eq!(agy::permission(Plan, &p)["outcome"]["outcome"], "cancelled");
+}
+
+#[test]
+fn agy_legacy_and_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("settings.json"),r#"{"codexPath":"codex","codexModel":"gpt","codexReasoningEffort":"low","codexAccessMode":"plan"}"#).unwrap();
+    let s = Settings::new(tmp.path().into());
+    let legacy = s.config().unwrap();
+    assert_eq!(legacy.agy_access_mode, AgentAccessMode::Auto);
+    assert_eq!(legacy.agy_reasoning_effort, "medium");
+    s.update(serde_json::from_value(json!({"agyPath":" agy ","agyModel":"gemini-4-neon","agyReasoningEffort":"high","agyAccessMode":"accept-edits"})).unwrap()).unwrap();
+    s.update(SettingsUpdate {
+        codex_model: Some("new".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let c = s.config().unwrap();
+    assert_eq!(c.codex_path, "codex");
+    assert_eq!(c.codex_model, "new");
+    assert_eq!(c.codex_reasoning_effort, "low");
+    assert_eq!(c.codex_access_mode, AgentAccessMode::Plan);
+    assert_eq!(c.agy_path, "agy");
+    assert_eq!(c.agy_model, "gemini-4-neon");
+    assert_eq!(c.agy_reasoning_effort, "high");
+    assert_eq!(c.agy_access_mode, AgentAccessMode::AcceptEdits);
 }

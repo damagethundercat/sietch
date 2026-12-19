@@ -19,7 +19,41 @@ export function pixels(rect: Rect, w: number, h: number) {
   const value = (l: Len, size: number) => (l.pct * size) / 100 + l.px;
   return { x: value(rect.left, w), y: value(rect.top, h), w: value(rect.width, w), h: value(rect.height, h) };
 }
-export function computeLayout(tree: Tree) {
+export const MIN_AGENT_W = 320;
+export const MIN_CANVAS_W = 240;
+const MIN_AGENT_H = 200, MIN_CANVAS_H = 180;
+
+export function minExtent(node: TileNode, axis: Axis): number {
+  if (node.type === "leaf") {
+    const agent = node.id.startsWith("agent");
+    return axis === "x" ? (agent ? MIN_AGENT_W : MIN_CANVAS_W) : (agent ? MIN_AGENT_H : MIN_CANVAS_H);
+  }
+  const a = minExtent(node.a, axis), b = minExtent(node.b, axis);
+  return node.axis === axis ? a + GAP + b : Math.max(a, b);
+}
+
+export function clampSplitRatio(node: Extract<TileNode, { type: "split" }>, hostPx: number): number {
+  const avail = Math.max(1, hostPx - GAP);
+  const a = minExtent(node.a, node.axis), b = minExtent(node.b, node.axis);
+  return a + b > avail ? a / (a + b) : Math.max(a / avail, Math.min(node.ratio, 1 - b / avail));
+}
+
+export function clampRatioAt(tree: TileNode, path: string, rawRatio: number, stageW: number, stageH: number) {
+  let node = tree, w = stageW, h = stageH;
+  for (const key of path) {
+    if (node.type === "leaf") return rawRatio;
+    const horizontal = node.axis === "x";
+    const size = horizontal ? w : h;
+    const ratio = clampSplitRatio(node, size);
+    const childSize = (size - GAP) * (key === "a" ? ratio : 1 - ratio);
+    if (horizontal) w = childSize;
+    else h = childSize;
+    node = key === "a" ? node.a : node.b;
+  }
+  return node.type === "leaf" ? rawRatio : clampSplitRatio({ ...node, ratio: rawRatio }, node.axis === "x" ? w : h);
+}
+
+export function computeLayout(tree: Tree, stageW = 0, stageH = 0) {
   const panes: Pane[] = [],
     dividers: Divider[] = [];
   function visit(node: TileNode, host: Rect, path: string) {
@@ -27,7 +61,9 @@ export function computeLayout(tree: Tree) {
       panes.push({ id: node.id, rect: host });
       return;
     }
-    const { axis, ratio } = node;
+    const { axis } = node;
+    const box = pixels(host, stageW, stageH);
+    const ratio = stageW > 0 && stageH > 0 ? clampSplitRatio(node, axis === "x" ? box.w : box.h) : node.ratio;
     const start = axis === "x" ? "left" : "top",
       size = axis === "x" ? "width" : "height";
     const available = add(host[size], len(0, -GAP));
@@ -68,11 +104,14 @@ function beside(tree: TileNode, id: string, target: string, axis: Axis, before: 
 }
 export function insertDwindle(tree: Tree, focused: string, id: string, w: number, h: number): TileNode {
   if (!tree) return leaf(id);
-  const { panes } = computeLayout(tree);
+  const { panes } = computeLayout(tree, w, h);
   if (panes.some((p) => p.id === id)) return tree;
   const target = panes.find((p) => p.id === focused) ?? panes[0];
   const box = pixels(target.rect, w, h);
-  return beside(tree, id, target.id, box.w >= box.h ? "x" : "y", false);
+  const fits = (axis: Axis, size: number) =>
+    size >= minExtent(leaf(target.id), axis) + GAP + minExtent(leaf(id), axis);
+  const horizontal = box.w >= box.h && (fits("x", box.w) || !fits("y", box.h));
+  return beside(tree, id, target.id, horizontal ? "x" : "y", false);
 }
 function siblings(tree: TileNode, id: string, target: string): Extract<TileNode, { type: "split" }> | undefined {
   if (tree.type === "leaf") return;
@@ -113,6 +152,6 @@ export function neighborInDirection(panes: Pane[], focused: string, dir: Directi
     .sort((a, b) => a.gap - b.gap || b.overlap - a.overlap || a.dist - b.dist)[0]?.id;
 }
 export function movePaneDwindle(tree: TileNode, id: string, dir: Direction, w: number, h: number) {
-  const target = neighborInDirection(computeLayout(tree).panes, id, dir, w, h);
+  const target = neighborInDirection(computeLayout(tree, w, h).panes, id, dir, w, h);
   return target ? moveTileToTarget(tree, id, target, siblings(tree, id, target) ? "center" : dir) : tree;
 }

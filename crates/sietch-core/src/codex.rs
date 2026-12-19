@@ -82,7 +82,11 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
         _ => return None,
     })
 }
-fn context(b: &SpaceBoard, s: &SelectionSnapshot, prompt: &str) -> (String, Vec<String>) {
+pub(crate) fn context(
+    b: &SpaceBoard,
+    s: &SelectionSnapshot,
+    prompt: &str,
+) -> (String, Vec<String>) {
     let mut images = vec![];
     let mut selected = vec![];
     for id in &s.artifact_ids {
@@ -123,7 +127,7 @@ sh: curl -fsS "$SIETCH_API_URL/{endpoint}" -H "Authorization: Bearer $SIETCH_API
     msg.push_str(prompt);
     (msg, images)
 }
-async fn stop(child: &mut Child) {
+pub(crate) async fn stop(child: &mut Child) {
     if let Some(pid) = child.id() {
         #[cfg(windows)]
         {
@@ -234,9 +238,15 @@ impl Backend {
                 run_id: run_id.clone(),
                 thread_id: thread_id.clone(),
             });
-            let outcome = app
-                .execute(&run_id, b, input, images, thread_id, options, rx)
-                .await;
+            let outcome = match options.provider.unwrap_or_default() {
+                AgentProvider::Codex => {
+                    app.execute(&run_id, b, input, images, thread_id, options, rx)
+                        .await
+                }
+                AgentProvider::Antigravity => {
+                    agy::execute(&app, &run_id, b, input, images, thread_id, options, rx).await
+                }
+            };
             app.runs.lock().unwrap().remove(&run_id);
             (app.emit)(match outcome {
                 Ok(thread_id) => Finished { run_id, thread_id },

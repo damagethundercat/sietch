@@ -28,6 +28,10 @@ pub struct Config {
     pub codex_model: String,
     pub codex_reasoning_effort: String,
     pub codex_access_mode: AgentAccessMode,
+    pub agy_path: String,
+    pub agy_model: String,
+    pub agy_reasoning_effort: String,
+    pub agy_access_mode: AgentAccessMode,
     pub recent: Vec<PathBuf>,
 }
 impl Default for Config {
@@ -38,6 +42,10 @@ impl Default for Config {
             codex_model: String::new(),
             codex_reasoning_effort: default_effort(),
             codex_access_mode: AgentAccessMode::default(),
+            agy_path: String::new(),
+            agy_model: String::new(),
+            agy_reasoning_effort: default_effort(),
+            agy_access_mode: AgentAccessMode::Auto,
             recent: vec![],
         }
     }
@@ -51,6 +59,7 @@ struct Secrets {
 pub struct Settings {
     dir: PathBuf,
     lock: Mutex<()>,
+    agy_cache: tokio::sync::Mutex<Option<AgyCache>>,
 }
 impl Settings {
     pub fn home() -> Result<Self> {
@@ -62,6 +71,7 @@ impl Settings {
         Self {
             dir,
             lock: Mutex::new(()),
+            agy_cache: Default::default(),
         }
     }
     fn load<T: serde::de::DeserializeOwned + Default>(&self, name: &str) -> Result<T> {
@@ -122,6 +132,23 @@ impl Settings {
         if let Some(mode) = u.codex_access_mode {
             c.codex_access_mode = mode;
         }
+        if let Some(path) = u.agy_path {
+            c.agy_path = path.trim().into();
+        }
+        if let Some(model) = u.agy_model {
+            c.agy_model = model.trim().into();
+        }
+        if let Some(effort) = u.agy_reasoning_effort {
+            let effort = effort.trim();
+            anyhow::ensure!(
+                effort.is_empty() || EFFORTS.contains(&effort),
+                "Invalid AGY reasoning effort"
+            );
+            c.agy_reasoning_effort = effort.into();
+        }
+        if let Some(mode) = u.agy_access_mode {
+            c.agy_access_mode = mode;
+        }
         if u.gemini_api_key.is_some() || u.openai_api_key.is_some() {
             let mut s: Secrets = self.load("secrets.json")?;
             if let Some(k) = u.gemini_api_key {
@@ -149,8 +176,16 @@ impl Settings {
         let c = self.config()?;
         let g = self.key(true)?;
         let o = self.key(false)?;
-        let version = probe(&c.codex_path).await;
+        let (version, (agy_version, agy_models)) =
+            tokio::join!(probe(&c.codex_path), self.discover_agy(&c.agy_path));
         Ok(AppSettings {
+            agy_path: c.agy_path,
+            agy_model: c.agy_model,
+            agy_reasoning_effort: c.agy_reasoning_effort,
+            agy_access_mode: c.agy_access_mode,
+            agy_available: agy_version.is_some(),
+            agy_version,
+            agy_models,
             spaces_root: c.spaces_root,
             codex_path: c.codex_path,
             codex_model: c.codex_model,
@@ -326,6 +361,152 @@ pub(crate) fn model_options(home: Option<&Path>) -> Vec<CodexModelOption> {
                 reasoning_efforts: ["low", "medium", "high", "xhigh"].map(String::from).into(),
             });
         }
+    }
+    models
+}
+
+struct AgyCache {
+    path: PathBuf,
+    version: String,
+    models: Vec<CodexModelOption>,
+    at: std::time::Instant,
+}
+
+pub(crate) fn resolve_agy(custom: &str) -> PathBuf {
+    if !custom.trim().is_empty() {
+        return custom.trim().into();
+    }
+    let name = if cfg!(windows) { "agy.exe" } else { "agy" };
+    for dir in
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute())
+    {
+        let path = dir.join(name);
+        if path.is_file() {
+            return path;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(dir) = env::var_os("LOCALAPPDATA") {
+        let path = PathBuf::from(dir).join("agy/bin/agy.exe");
+        if path.is_file() {
+            return path;
+        }
+    }
+    name.into()
+}
+
+async fn agy_output(path: &Path, arg: &str, seconds: u64) -> Option<String> {
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let out = tokio::time::timeout(
+        Duration::from_secs(seconds),
+        cmd.arg(arg)
+            .kill_on_drop(true)
+            .stderr(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .and_then(clean)
+}
+
+impl Settings {
+    async fn discover_agy(&self, custom: &str) -> (Option<String>, Vec<CodexModelOption>) {
+        let path = resolve_agy(custom);
+        let mut cache = self.agy_cache.lock().await;
+        if let Some(c) = cache.as_ref().filter(|c| {
+            c.path == path && c.at.elapsed() < Duration::from_secs(300) && path.is_file()
+        }) {
+            return (Some(c.version.clone()), c.models.clone());
+        }
+        *cache = None;
+        let Some(version) = agy_output(&path, "--version", 4).await else {
+            return (None, vec![]);
+        };
+        let mut models =
+            parse_agy_models(&agy_output(&path, "models", 6).await.unwrap_or_default());
+        if models.is_empty() {
+            for (slug, name) in [
+                ("gemini-4-neon", "Gemini Neon"),
+                ("gemini-4-carbon", "Gemini Carbon"),
+                ("claude-opus-5-5", "Claude Opus 5.5"),
+                ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            ] {
+                models.push(CodexModelOption {
+                    slug: slug.into(),
+                    display_name: name.into(),
+                    default_reasoning_effort: default_effort(),
+                    reasoning_efforts: EFFORTS[..if slug == "gemini-4-neon" { 4 } else { 3 }]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                });
+            }
+        }
+        *cache = Some(AgyCache {
+            path,
+            version: version.clone(),
+            models: models.clone(),
+            at: std::time::Instant::now(),
+        });
+        (Some(version), models)
+    }
+}
+
+const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+pub(crate) fn parse_agy_models(text: &str) -> Vec<CodexModelOption> {
+    let mut models: Vec<CodexModelOption> = vec![];
+    for line in text.lines() {
+        let Some((id, label)) = line.split_once('\t') else {
+            continue;
+        };
+        let (id, label) = (id.trim(), label.trim());
+        if id.is_empty() || label.is_empty() {
+            continue;
+        }
+        let (slug, effort) = id
+            .rsplit_once('-')
+            .filter(|(_, e)| EFFORTS.contains(e))
+            .unwrap_or((id, ""));
+        let name = label
+            .rsplit_once(" (")
+            .filter(|(_, suffix)| {
+                !effort.is_empty()
+                    && suffix
+                        .strip_suffix(')')
+                        .is_some_and(|s| s.eq_ignore_ascii_case(effort))
+            })
+            .map_or(label, |(name, _)| name);
+        let model = match models.iter_mut().find(|m| m.slug == slug) {
+            Some(m) => m,
+            None => {
+                models.push(CodexModelOption {
+                    slug: slug.into(),
+                    display_name: name.into(),
+                    reasoning_efforts: vec![],
+                    default_reasoning_effort: String::new(),
+                });
+                models.last_mut().unwrap()
+            }
+        };
+        if !effort.is_empty() {
+            model.reasoning_efforts.push(effort.into());
+        }
+    }
+    for m in &mut models {
+        let levels = &mut m.reasoning_efforts;
+        levels.sort_by_key(|s| EFFORTS.iter().position(|&e| e == s));
+        levels.dedup();
+        m.default_reasoning_effort = ["medium", "high", "low", "xhigh"]
+            .into_iter()
+            .find(|e| levels.iter().any(|s| s == e))
+            .unwrap_or_default()
+            .into();
     }
     models
 }

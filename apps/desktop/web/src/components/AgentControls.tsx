@@ -1,6 +1,6 @@
 import { Check, ChevronDown, Shield } from "lucide-react";
 import { useId, useRef, type ReactNode } from "react";
-import type { AgentAccessMode, AppSettings, SettingsUpdate } from "../types";
+import type { AgentAccessMode, AgentOptions, AgentProvider, AppSettings, SettingsUpdate } from "../types";
 
 const effortLabels: Record<string, string> = {
   minimal: "최소",
@@ -20,11 +20,31 @@ export const access = [
   { value: "full-access", label: "Full Access", desc: "작업 공간 밖 파일·명령까지 전체 허용" },
 ] satisfies { value: AgentAccessMode; label: string; desc: string }[];
 
-export function agentOptions(s: AppSettings) {
-  const current = s.codexModels.find((m) => m.slug === s.codexModel) ?? s.codexModels[0];
+export function accessOptions(provider: AgentProvider) {
+  if (provider === "codex") return access;
+  return access.map((option) => {
+    if (option.value === "auto") return { ...option, desc: "모든 도구 권한 요청을 한 번씩 자동 승인" };
+    if (option.value === "accept-edits") return { ...option, desc: "읽기·검색·편집 요청만 자동 승인" };
+    return option;
+  });
+}
+
+export function agentOptions(s: AppSettings, provider: AgentProvider = "codex"): AgentOptions {
+  const key = provider === "antigravity" ? "agy" : "codex";
+  const models = s[`${key}Models`];
+  const saved = s[`${key}Model`];
+  const current = models.find((m) => m.slug === saved) ?? models[0];
   const efforts = current?.reasoningEfforts ?? [];
-  const reasoningEffort = [s.codexReasoningEffort, current?.defaultReasoningEffort].find((v) => v && efforts.includes(v)) ?? efforts[0];
-  return { model: current?.slug || s.codexModel || undefined, reasoningEffort, accessMode: s.codexAccessMode };
+  const reasoningEffort = [s[`${key}ReasoningEffort`], current?.defaultReasoningEffort]
+    .find((v) => v && efforts.includes(v)) ?? efforts[0] ?? (current ? "" : undefined);
+  return { provider, model: current?.slug || saved || undefined, reasoningEffort, accessMode: s[`${key}AccessMode`] };
+}
+
+export function modelUpdate(settings: AppSettings, provider: AgentProvider, slug: string): SettingsUpdate {
+  const key = provider === "antigravity" ? "agy" : "codex";
+  const patch = { [`${key}Model`]: slug };
+  const { reasoningEffort } = agentOptions({ ...settings, ...patch }, provider);
+  return { ...patch, [`${key}ReasoningEffort`]: reasoningEffort };
 }
 
 // Native popovers live in the top layer, outside the tile's clipping boundaries.
@@ -116,30 +136,36 @@ export function Picker({
   );
 }
 
-export function AgentControls({ settings, update }: { settings: AppSettings; update: (u: SettingsUpdate) => void }) {
-  const { model, reasoningEffort, accessMode } = agentOptions(settings);
-  const current = settings.codexModels.find((m) => m.slug === model);
+export function AgentControls({ settings, update, provider = "codex", onProviderChange }: {
+  settings: AppSettings;
+  update: (u: SettingsUpdate) => void;
+  provider?: AgentProvider;
+  onProviderChange?: (p: AgentProvider) => void;
+}) {
+  const key = provider === "antigravity" ? "agy" : "codex";
+  const { model, reasoningEffort, accessMode } = agentOptions(settings, provider);
+  const models = settings[`${key}Models`];
+  const efforts = models.find((m) => m.slug === model)?.reasoningEfforts ?? [];
   return (
     <>
-      <Picker
-        title="모델 선택"
-        value={model}
-        options={settings.codexModels.map((m) => ({ value: m.slug, label: m.displayName }))}
-        change={(codexModel) => update({ codexModel, codexReasoningEffort: agentOptions({ ...settings, codexModel }).reasoningEffort })}
-      />
-      <Picker
-        title="추론 강도"
-        value={reasoningEffort}
-        options={(current?.reasoningEfforts ?? []).map((value) => ({ value, label: effortLabels[value] ?? value }))}
-        change={(codexReasoningEffort) => update({ codexReasoningEffort })}
-      />
-      <Picker
-        shield
-        title="실행 모드"
-        value={accessMode}
-        options={access}
-        change={(value) => update({ codexAccessMode: value as AgentAccessMode })}
-      />
+      {onProviderChange && (
+        <Picker title="에이전트 제공자" value={provider}
+          options={[
+            { value: "codex", label: "Codex", desc: settings.codexAvailable ? "CLI 감지됨" : "CLI 미감지" },
+            { value: "antigravity", label: "AGY", desc: settings.agyAvailable ? "Antigravity CLI 감지됨" : "Antigravity CLI 미감지" },
+          ]}
+          change={(value) => onProviderChange(value as AgentProvider)} />
+      )}
+      <Picker title="모델 선택" value={model}
+        options={models.map((m) => ({ value: m.slug, label: m.displayName }))}
+        change={(slug) => update(modelUpdate(settings, provider, slug))} />
+      {efforts.length > 0 && (
+        <Picker title="추론 강도" value={reasoningEffort}
+          options={efforts.map((value) => ({ value, label: effortLabels[value] ?? value }))}
+          change={(value) => update({ [`${key}ReasoningEffort`]: value })} />
+      )}
+      <Picker shield title="실행 모드" value={accessMode} options={accessOptions(provider)}
+        change={(value) => update({ [`${key}AccessMode`]: value })} />
     </>
   );
 }

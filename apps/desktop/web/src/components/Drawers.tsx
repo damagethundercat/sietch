@@ -87,6 +87,7 @@ export function Runs({ session, focus }: { session: AgentSession; focus: (id: st
       {session.sessions.map(chat => (
         <button key={chat.id} className="session-row w-full" onClick={() => focus(chat.id)}>
           {chat.title}
+          <span className="text-[11px] text-fg-muted">{chat.provider === "antigravity" ? "AGY" : "Codex"}</span>
         </button>
       ))}
       {!turns.length && <p className="px-1">아직 실행한 작업이 없습니다</p>}

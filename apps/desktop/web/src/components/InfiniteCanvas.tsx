@@ -14,7 +14,7 @@ import {
 import { api, errorText } from "../api";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import type { AppSettings, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
-import { ArtifactCard } from "./canvas/ArtifactCard";
+import { ArtifactCard, type ResizeCorner } from "./canvas/ArtifactCard";
 import { NoteCard } from "./canvas/NoteCard";
 import { QuickPopover, type QuickGenerateRequest } from "./canvas/QuickPopover";
 
@@ -62,7 +62,21 @@ type Drag =
       wasSelected: boolean;
     }
   | { kind: "marquee"; wx: number; wy: number; base: SelectionSnapshot }
+  | { kind: "resize-artifact"; id: string; corner: ResizeCorner; sx: number; sy: number;
+      x0: number; y0: number; w0: number; h0: number; aspect: number }
   | { kind: "resize"; id: string; sx: number; sy: number; w0: number; h0: number };
+
+function artifactRect(d: Extract<Drag, { kind: "resize-artifact" }>, e: PointerEvent, z: number) {
+  const west = d.corner.includes("w"), north = d.corner.includes("n");
+  const dx = (e.clientX - d.sx) * (west ? -1 : 1) / z;
+  const dy = (e.clientY - d.sy) * (north ? -1 : 1) / z;
+  // Project onto the aspect diagonal so either pointer axis drives the grip.
+  const slope = 1 / d.aspect;
+  const width = d.w0 + (dx + dy * slope) / (1 + slope * slope);
+  const w = Math.min(1600, 1600 * d.aspect, Math.max(120, 80 * d.aspect, width));
+  const h = w / d.aspect;
+  return { id: d.id, x: west ? d.x0 + d.w0 - w : d.x0, y: north ? d.y0 + d.h0 - h : d.y0, w, h };
+}
 
 const GENERATION_WIDTH = 280;
 
@@ -115,6 +129,7 @@ export function InfiniteCanvas({
   const dragRef = useRef<Drag | null>(null);
   const [moveDelta, setMoveDelta] = useState<{ dx: number; dy: number; aIds: Set<string>; nIds: Set<string> } | null>(null);
   const [marquee, setMarquee] = useState<Rect | null>(null);
+  const [artifactResize, setArtifactResize] = useState<ReturnType<typeof artifactRect> | null>(null);
   const [resize, setResize] = useState<{ id: string; w: number; h: number } | null>(null);
   const [hoverId, setHoverId] = useState<string | null>(null);
   const hoverRef = useRef<string | null>(null);
@@ -402,6 +417,8 @@ export function InfiniteCanvas({
         artifactIds: [...d.base.artifactIds, ...hitA.filter((id) => !d.base.artifactIds.includes(id))],
         noteIds: [...d.base.noteIds, ...hitN.filter((id) => !d.base.noteIds.includes(id))],
       });
+    } else if (d.kind === "resize-artifact") {
+      setArtifactResize(artifactRect(d, e, viewRef.current.z));
     } else if (d.kind === "resize") {
       const z = viewRef.current.z;
       setResize({
@@ -436,6 +453,12 @@ export function InfiniteCanvas({
       }
     } else if (d.kind === "marquee") {
       setMarquee(null);
+    } else if (d.kind === "resize-artifact") {
+      setArtifactResize(null);
+      if (e.type === "pointerup" && (e.clientX !== d.sx || e.clientY !== d.sy)) {
+        const r = artifactRect(d, e, viewRef.current.z);
+        void applyMoves([{ id: r.id, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) }], []);
+      }
     } else if (d.kind === "resize") {
       setResize((r) => {
         if (r) {
@@ -518,6 +541,18 @@ export function InfiniteCanvas({
 
   const onArtifactPointerDown = useCallback((e: RPointerEvent<HTMLDivElement>, id: string) => onItemPointerDown(e, id, "a"), [onItemPointerDown]);
   const onNotePointerDown = useCallback((e: RPointerEvent<HTMLDivElement>, id: string) => onItemPointerDown(e, id, "n"), [onItemPointerDown]);
+
+  const onDeleteArtifact = useCallback((id: string) => void deleteItems([id], []), [deleteItems]);
+
+  const onArtifactResizeStart = useCallback((e: RPointerEvent<HTMLDivElement>, id: string, corner: ResizeCorner) => {
+    const a = boardRef.current.artifacts.find((item) => item.id === id);
+    if (!a || e.button !== 0 || !e.isPrimary) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    beginDrag({ kind: "resize-artifact", id, corner, sx: e.clientX, sy: e.clientY,
+      x0: a.x, y0: a.y, w0: a.w, h0: a.h,
+      aspect: a.width > 0 && a.height > 0 ? a.width / a.height : a.w / a.h });
+  }, []);
 
   const onNoteResizeStart = useCallback(
     (e: RPointerEvent<HTMLDivElement>, id: string) => {
@@ -711,10 +746,14 @@ export function InfiniteCanvas({
   const selIndex = useMemo(() => new Map(selection.artifactIds.map((id, i) => [id, i])), [selection.artifactIds]);
   const selNotes = useMemo(() => new Set(selection.noteIds), [selection.noteIds]);
 
+  const artifacts = useMemo(() => artifactResize
+    ? board.artifacts.map((a) => a.id === artifactResize.id ? { ...a, ...artifactResize } : a)
+    : board.artifacts, [board.artifacts, artifactResize]);
+
   const wires = useMemo(() => {
-    const byId = new Map(board.artifacts.map((a) => [a.id, a]));
+    const byId = new Map(artifacts.map((a) => [a.id, a]));
     const out: { key: string; d: string; hot: boolean; mask: boolean; pending?: boolean; x2: number; y2: number }[] = [];
-    for (const child of board.artifacts) {
+    for (const child of artifacts) {
       for (const pid of lineageParents(child)) {
         const parent = byId.get(pid);
         if (!parent) continue;
@@ -741,7 +780,7 @@ export function InfiniteCanvas({
     }
     out.sort((a, b) => Number(a.hot) - Number(b.hot));
     return out;
-  }, [board.artifacts, pos, hoverId, selIndex, pending]);
+  }, [artifacts, pos, hoverId, selIndex, pending]);
 
   const selCount = selection.artifactIds.length + selection.noteIds.length;
   const singleImage =
@@ -812,12 +851,15 @@ export function InfiniteCanvas({
           );
         })}
 
-        {board.artifacts.map((a) => {
+        {artifacts.map((a) => {
           const p = pos("a", a);
           return (
             <ArtifactCard
               key={a.id}
               artifact={a}
+              w={a.w}
+              h={a.h}
+              onResizeStart={onArtifactResizeStart}
               x={p.x}
               y={p.y}
               selectionIndex={selIndex.get(a.id) ?? -1}
@@ -828,7 +870,7 @@ export function InfiniteCanvas({
               onGenerateFromRef={generateFromRef}
               onOpenMask={onOpenMask}
               onOpenLightbox={onOpenLightbox}
-              onDelete={(id) => void deleteItems([id], [])}
+              onDelete={onDeleteArtifact}
             />
           );
         })}

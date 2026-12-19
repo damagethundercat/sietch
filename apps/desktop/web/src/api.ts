@@ -90,7 +90,7 @@ const tauriApi: SietchApi = {
   broadcastActiveSpace: (spaceDir) => invoke("broadcast_active_space", { spaceDir }),
   broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { spaceDir, artifactId }),
   generateImage: (args) => invoke("generate_image", { ...args }),
-  runAgent: (spaceDir, prompt, threadId, selection, options) => invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options }),
+  runAgent: (spaceDir, prompt, threadId, selection, options) => invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options, provider: options?.provider }),
   cancelAgent: (runId) => invoke("cancel_agent", { runId }),
 };
 
@@ -233,6 +233,20 @@ class MockBackend {
   private listeners = new Map<string, Set<Listener>>();
   private settings: AppSettings = {
     spacesRoot: "D:\\Projects\\Spaces",
+    agyPath: "",
+    agyModel: "gemini-4-neon",
+    agyReasoningEffort: "medium",
+    agyAccessMode: "auto",
+    agyAvailable: true,
+    agyVersion: "1.6.1 (preview)",
+    agyModels: [
+      ["gemini-4-neon", "Gemini 4 Neon"],
+      ["claude-opus-5-5", "Claude Opus 5.5"],
+      ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
+    ].map(([slug, displayName], i) => ({
+      slug, displayName, defaultReasoningEffort: "medium",
+      reasoningEfforts: i ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"],
+    })),
     codexPath: "",
     codexModel: "",
     codexReasoningEffort: "medium",
@@ -345,6 +359,10 @@ class MockBackend {
     getSettings: async () => ({ ...this.settings }),
     updateSettings: async (u) => {
       const s = this.settings;
+      s.agyPath = u.agyPath ?? s.agyPath;
+      s.agyModel = u.agyModel ?? s.agyModel;
+      s.agyReasoningEffort = u.agyReasoningEffort ?? s.agyReasoningEffort;
+      s.agyAccessMode = u.agyAccessMode ?? s.agyAccessMode;
       s.codexReasoningEffort = u.codexReasoningEffort ?? s.codexReasoningEffort;
       s.codexAccessMode = u.codexAccessMode ?? s.codexAccessMode;
       if (u.spacesRoot !== undefined) s.spacesRoot = u.spacesRoot;

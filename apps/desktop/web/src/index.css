@@ -446,6 +446,17 @@
 [data-resizing="true"] .gutter span { background: var(--mx-accent); }
 .composer {
   container-type: inline-size;
+  min-width: 0;
+  overflow: hidden;
+}
+@container (max-width: 310px) {
+  .composer-footer {
+    gap: 2px;
+  }
+  .composer-footer .agent-picker {
+    max-width: 100%;
+    padding-inline: 3px;
+  }
 }
 .agent-picker {
   display: inline-flex;

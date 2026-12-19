@@ -572,7 +572,7 @@ export default function App() {
       <header className="topbar relative z-50" data-tauri-drag-region="deep">
         {popout ? (
           <div className="truncate px-3 text-fg-soft">
-            {board?.title ?? "Space"} · {panelTitle(popout)}
+            {board?.title ?? "Space"} · {panelTitle(popout, session.get(popout)?.provider)}
           </div>
         ) : (
           <div

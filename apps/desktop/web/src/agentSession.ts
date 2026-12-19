@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { api, errorText } from "./api";
-import type { AgentOptions, AgentEvent, CanvasArtifact, SelectionSnapshot } from "./types";
+import type { AgentOptions, AgentProvider, AgentEvent, CanvasArtifact, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
   index: number; // 1-based display index for artifacts, 0 for notes
@@ -21,6 +21,7 @@ export type Turn =
   | { id: string; role: "assistant"; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error" };
 
 export interface Chat {
+  provider: AgentProvider;
   id: string;
   title: string;
   turns: Turn[];
@@ -30,7 +31,8 @@ export interface Chat {
 }
 type State = { sessions: Chat[]; activeSessionId: string };
 type Action =
-  | { kind: "ensure" | "create"; id: string }
+  | { kind: "ensure" | "create"; id: string; provider?: AgentProvider }
+  | { kind: "provider"; id: string; provider: AgentProvider }
   | { kind: "request" }
   | { kind: "select" | "close" | "cancel"; id: string }
   | { kind: "send"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
@@ -140,7 +142,8 @@ export const isAgentId = (id: unknown): id is string =>
 const nid = () => crypto.randomUUID();
 function createSpaceSessions(dir: string, detached: boolean) {
   let count = 1;
-  const create = (id: string): Chat => ({
+  const create = (id: string, provider: AgentProvider = "codex"): Chat => ({
+    provider,
     id, title: agentTitle(id), turns: [], runId: null, running: false,
   });
   const first = create("agent-1");
@@ -180,12 +183,15 @@ function createSpaceSessions(dir: string, detached: boolean) {
     if (action.kind === "create" || action.kind === "ensure") {
       if (current) return;
       count = Math.max(count, Number(action.id.slice(6)));
-      const chat = create(action.id);
+      const chat = create(action.id, action.provider);
       return publish({ sessions: [...state.sessions, chat], activeSessionId: action.kind === "create" ? chat.id : state.activeSessionId });
     }
     if (!current) return;
     const { id, runId } = current;
     switch (action.kind) {
+      case "provider":
+        if (current.running || current.provider === action.provider) return;
+        return update({ ...current, provider: action.provider, threadId: undefined });
       case "select":
         return publish({ ...state, activeSessionId: id });
       case "close": {
@@ -215,7 +221,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         }
         return;
       case "send": {
-        if (current.running) return;
+        if (current.running || (action.options.provider && action.options.provider !== current.provider)) return;
         const { prompt, selection, refs, options } = action;
         const user = { id: nid(), role: "user" as const, text: prompt, refs };
         const reply: Assistant = { id: nid(), role: "assistant", items: [], status: "running", runId: null };
@@ -223,7 +229,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         pending++;
         update({ ...current, running: true, turns: [...turns, reply] });
         try {
-          const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, options);
+          const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, { ...options, provider: current.provider });
           if (find(id)?.turns.at(-1)?.id !== reply.id) {
             void api.cancelAgent(runId).catch(() => {});
             return;
@@ -251,9 +257,9 @@ function createSpaceSessions(dir: string, detached: boolean) {
     ensure(id: string) {
       if (!find(id)) void dispatch({ kind: "ensure", id });
     },
-    async create() {
+    async create(provider: AgentProvider = "codex"): Promise<string> {
       const id = "agent-" + ++count;
-      await dispatch({ kind: "create", id });
+      await dispatch({ kind: "create", id, provider });
       return id;
     },
     subscribe(fn: () => void) {
@@ -299,6 +305,7 @@ export function useAgentSession(spaceDir = "", detached = false) {
     get: store.get,
     ensure: store.ensure,
     create: store.create,
+    setProvider: (id: string, provider: AgentProvider) => store.dispatch({ kind: "provider", id, provider }),
     cancelFor: (id: string) => store.dispatch({ kind: "cancel", id }),
     sendFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "send", id, prompt, selection, refs, options }),

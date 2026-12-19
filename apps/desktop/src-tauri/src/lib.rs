@@ -408,9 +408,11 @@ async fn run_agent(
     selection: SelectionSnapshot,
     model: Option<String>,
     reasoning_effort: Option<String>,
+    provider: Option<AgentProvider>,
     access_mode: Option<AgentAccessMode>,
 ) -> Result<serde_json::Value, String> {
     let options = AgentRunOptions {
+        provider,
         model,
         reasoning_effort,
         access_mode,

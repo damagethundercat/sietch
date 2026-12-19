@@ -8,6 +8,7 @@ All JSON field names use `camelCase`.
 ```ts
 export type MediaKind = "image" | "video" | "mask";
 
+export type AgentProvider = "codex" | "antigravity"; // Defaults to Codex when omitted
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
 export interface CodexModelOption {
@@ -88,6 +89,13 @@ export interface SpaceSummary {
 
 export interface AppSettings {
   spacesRoot: string;        // Default: D:\Projects\Spaces (win) or ~/Projects/Spaces (mac/linux)
+  agyPath: string;           // Empty resolves PATH, then %LOCALAPPDATA%/agy/bin on Windows
+  agyModel: string;          // Base slug from agy models
+  agyReasoningEffort: string; // Default "medium", empty for models without thought levels
+  agyAccessMode: AgentAccessMode; // Default "auto"
+  agyModels: CodexModelOption[]; // Grouped by base slug, empty efforts hide the picker
+  agyAvailable: boolean;     // CLI probe only, does not indicate login
+  agyVersion: string | null;
   codexPath: string;         // Default "" (auto-detect `codex` on PATH)
   codexModel: string;        // Default "" (use Codex config default or first discovered model)
   codexReasoningEffort: string; // Default "medium" (or "" for Codex default)
@@ -103,6 +111,10 @@ export interface AppSettings {
 
 export interface SettingsUpdate {
   spacesRoot?: string;
+  agyPath?: string;
+  agyModel?: string;
+  agyReasoningEffort?: string;
+  agyAccessMode?: AgentAccessMode;
   codexPath?: string;
   codexModel?: string;
   codexReasoningEffort?: string;
@@ -169,7 +181,8 @@ export type AgentEvent =
 16. **`get_selection`** `({ spaceDir: string })` -> `SelectionSnapshot`
 17. **`list_workspace_files`** `({ spaceDir: string })` -> `WorkspaceFileEntry[]`
 18. **`generate_image`** `({ spaceDir: string, modelId: "gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst", prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number })` -> `CanvasArtifact`
-19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode })` -> `{ runId: string }`
+19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode })` -> `{ runId: string }`
+    - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Auto approves one-time requests, Full Access additionally bypasses CLI permission checks.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
 21. **`open_panel_window`** `({ panelId: string, title: string, spaceDir: string, width?: number, height?: number })` -> `{ windowLabel: string }`
 22. **`close_panel_window`** `({ panelId: string })` -> `void`

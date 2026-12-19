@@ -3,7 +3,12 @@ import { memo, type MouseEvent, type PointerEvent } from "react";
 import { mediaSrc } from "../../api";
 import type { CanvasArtifact } from "../../types";
 
+export type ResizeCorner = "nw" | "ne" | "sw" | "se";
+
 interface Props {
+  w?: number;
+  h?: number;
+  onResizeStart?: (e: PointerEvent<HTMLDivElement>, id: string, corner: ResizeCorner) => void;
   artifact: CanvasArtifact;
   x: number;
   y: number;
@@ -24,6 +29,9 @@ function caption(a: CanvasArtifact) {
 
 export const ArtifactCard = memo(function ArtifactCard({
   artifact: a,
+  w = a.w,
+  h = a.h,
+  onResizeStart,
   x,
   y,
   selectionIndex,
@@ -47,7 +55,7 @@ export const ArtifactCard = memo(function ArtifactCard({
     <div
       data-item="artifact"
       className="group absolute"
-      style={{ left: x, top: y, width: a.w, height: a.h }}
+      style={{ left: x, top: y, width: w, height: h }}
       onPointerDown={(e) => onPointerDown(e, a.id)}
       onContextMenu={(e) => onContextMenu(e, a.id)}
       onDoubleClick={(e) => {
@@ -130,9 +138,29 @@ export const ArtifactCard = memo(function ArtifactCard({
         </div>
       </div>
 
+      {onResizeStart && (["nw", "ne", "sw", "se"] as const).map((corner) => (
+        <div
+          key={corner}
+          data-corner={corner}
+          className="absolute z-20 grid size-[14px] touch-none place-items-center"
+          style={{
+            [corner.includes("n") ? "top" : "bottom"]: -7,
+            [corner.includes("w") ? "left" : "right"]: -7,
+            cursor: corner === "nw" || corner === "se" ? "nwse-resize" : "nesw-resize",
+          }}
+          onDoubleClick={stop}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onResizeStart(e, a.id, corner);
+          }}
+        >
+          <span className={`size-[7px] rounded-full border border-base bg-fg-soft shadow-sm ${selected ? "" : "opacity-0 group-hover:opacity-100"}`} />
+        </div>
+      ))}
+
       {/* Ordered selection badge */}
       {selected && (
-        <div className="pointer-events-none absolute -top-2 -left-2 flex h-[20px] min-w-[20px] items-center justify-center rounded-full bg-accent px-1.5 text-[12px] font-semibold text-deep tabular-nums shadow-[0_2px_6px_rgba(0,0,0,0.4)]">
+        <div className="pointer-events-none absolute -top-2 left-3 flex h-[20px] min-w-[20px] items-center justify-center rounded-full bg-accent px-1.5 text-[12px] font-semibold text-deep tabular-nums shadow-[0_2px_6px_rgba(0,0,0,0.4)]">
           {selectionIndex + 1}
         </div>
       )}

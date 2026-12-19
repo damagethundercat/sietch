@@ -31,7 +31,7 @@ interface Chip {
 
 export function AgentPanel({ ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, update }: Props) {
   const id = sessionId ?? session.id;
-  const { turns = [], running = false } = session.get(id) ?? {};
+  const { turns = [], running = false, provider = "codex" } = session.get(id) ?? {};
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const input = drafts[id] ?? "";
   const setInput = (text: string) => setDrafts(prev => ({ ...prev, [id]: text }));
@@ -111,17 +111,17 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
     const refs: TurnRef[] = chips.map((c) => ({ index: c.index, kind: c.kind, artifactId: c.artifact?.id, noteId: c.note?.id }));
     setInput("");
     stickRef.current = true;
-    void session.sendFor(id, text, selection, refs, settings ? agentOptions(settings) : {});
+    void session.sendFor(id, text, selection, refs, settings ? agentOptions(settings, provider) : { provider });
   };
 
-  const codexOk = !!settings?.codexAvailable;
+  const available = provider === "codex" ? settings?.codexAvailable : settings?.agyAvailable;
   const canSend = !!input.trim() && !!board;
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-sheet">
-      {!codexOk && (
+      {!available && (
         <div className="flex items-center gap-2 border-b border-line px-3 py-1 text-[12px] text-fg-muted">
-          <TriangleAlert size={14} /> Codex를 찾지 못했습니다
+          <TriangleAlert size={14} /> {provider === "codex" ? "Codex를 찾지 못했습니다" : "Antigravity (agy)를 찾지 못했습니다"}
           <button className="btn btn-ghost ml-auto" onClick={onOpenSettings}>
             설정 열기
           </button>
@@ -188,8 +188,9 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
             placeholder={chips.length ? `선택 ${chips.length}개 · 무엇을 할까요? (@1, @2)` : "무엇을 만들어 볼까요?"}
             className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[8px] pt-[4px] pb-[6px] text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
-          <div className="flex items-center gap-[4px] pt-[6px]">
-            {settings && <AgentControls settings={settings} update={update} />}
+          <div className="composer-footer flex min-w-0 flex-wrap items-center gap-[4px] pt-[6px]">
+            {settings && <AgentControls settings={settings} update={update} provider={provider}
+              onProviderChange={(p) => void session.setProvider(id, p)} />}
             <div className="ml-auto flex shrink-0 items-center gap-1">
               {running && <span className="pulse-dot size-1.5 rounded-full bg-fg-muted" />}
               {running ? (

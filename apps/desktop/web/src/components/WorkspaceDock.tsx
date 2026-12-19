@@ -1,9 +1,11 @@
-import { type PointerEvent, useEffect, useRef, useState, type ReactNode } from "react";
+import { type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { LayoutGrid, Plus, X } from "lucide-react";
 import { api, errorText, isTauri, onPanelWindow } from "../api";
 import { agentTitle, isAgentId, type AgentSession } from "../agentSession";
+import type { AgentProvider } from "../types";
 import { Menu } from "./AgentControls";
 import {
+  clampRatioAt,
   computeLayout,
   full,
   GAP,
@@ -25,7 +27,8 @@ import {
 } from "../lib/tileTree";
 
 const key = "sietch.tileLayout.v2";
-export const panelTitle = (id: string) => (id === "canvas" ? "캔버스" : agentTitle(id));
+export const panelTitle = (id: string, provider?: AgentProvider) =>
+  id === "canvas" ? "캔버스" : agentTitle(id) + (provider ? provider === "codex" ? " · Codex" : " · AGY" : "");
 export const isPanel = (id: unknown): id is string => id === "canvas" || isAgentId(id);
 function load(): Tree {
   try {
@@ -42,8 +45,8 @@ function load(): Tree {
         node.type === "split" &&
         (node.axis === "x" || node.axis === "y") &&
         Number.isFinite(node.ratio) &&
-        node.ratio >= 0.09 &&
-        node.ratio <= 0.91 &&
+        node.ratio > 0 &&
+        node.ratio < 1 &&
         valid(node.a) &&
         valid(node.b)
       );
@@ -59,6 +62,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   const [selected, setSelected] = useState("canvas");
   const [zoom, setZoom] = useState<string | null>(null);
   const stage = useRef<HTMLDivElement>(null);
+  const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
   const popped = useRef(new Set<string>());
   const visible = computeLayout(tree).panes.map((p) => p.id);
   const focused = visible.includes(selected) ? selected : visible[0];
@@ -81,8 +85,8 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   }
   function open(id: string, target = focused) {
     if (isAgentId(id)) session.ensure(id);
-    const w = stage.current?.clientWidth ?? innerWidth,
-      h = stage.current?.clientHeight ?? innerHeight;
+    const w = stageSize.w || stage.current?.clientWidth || innerWidth,
+      h = stageSize.h || stage.current?.clientHeight || innerHeight;
     setTree((t) => insertDwindle(t, target, id, w, h));
     select(id);
   }
@@ -142,19 +146,20 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     setTree(preset());
     select("canvas");
   }
-  async function add(target = focused) {
-    const id = await session.create();
+  async function add(target = focused, provider = session.get(target)?.provider) {
+    const id = await session.create(provider);
     open(id, target);
   }
+  const spawn = (["codex", "antigravity"] as const).map((provider) => (
+    <button key={provider} className="menu-item" onClick={() => void add(focused, provider)}>
+      <Plus size={14} />새 {provider === "codex" ? "Codex" : "Antigravity"} 타일
+    </button>
+  ));
   const menu = (
     <>
-      <button className="icon-btn" title="새 에이전트 타일 추가" onClick={() => void add()}>
-        <Plus size={16} />
-      </button>
+      <Menu below title="새 에이전트 타일 추가" trigger={<Plus size={16} />}>{spawn}</Menu>
       <Menu below title="레이아웃" trigger={<LayoutGrid size={16} />}>
-        <button className="menu-item" onClick={() => void add()}>
-          <Plus size={14} />새 에이전트 타일 추가
-        </button>
+        {spawn}
         {["canvas", ...session.sessions.map((s) => s.id)]
           .filter((id) => !visible.includes(id))
           .map((id) => (
@@ -183,7 +188,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       </Menu>
     </>
   );
-  return { tree, setTree, stage, visible, focused, select, focus, add, detach, hide, restore, menu, zoom, setZoom };
+  return { tree, setTree, stage, stageSize, setStageSize, visible, focused, select, focus, add, detach, hide, restore, menu, zoom, setZoom };
 }
 
 const css = (v: Len) => `calc(${v.pct}% + ${v.px}px)`;
@@ -211,7 +216,16 @@ export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) 
   const gutter = useRef<{ start: number; length: number; live: TileNode } | null>(null);
   const [liveTree, setLiveTree] = useState<Tree>(null);
   const [pill, setPill] = useState<{ x: number; y: number } | null>(null);
-  const { panes, dividers } = computeLayout(liveTree ?? tree);
+  const { stageSize, setStageSize } = dock;
+  useLayoutEffect(() => {
+    const el = stage.current!;
+    const measure = () => setStageSize({ w: el.clientWidth, h: el.clientHeight });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [stage, setStageSize]);
+  const { panes, dividers } = computeLayout(liveTree ?? tree, stageSize.w, stageSize.h);
   function cancel() {
     drag.current = null;
     gutter.current = null;
@@ -283,7 +297,7 @@ export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) 
     setPill(null);
     if (zoom || performance.now() < s.until || Math.hypot(x - s.x, y - s.y) < 6) return;
     // Hit-test settled geometry so animated edges cannot chase a stationary cursor.
-    for (const pane of computeLayout(s.live).panes) {
+    for (const pane of computeLayout(s.live, host.width, host.height).panes) {
       const box = pixels(pane.rect, host.width, host.height);
       const u = x - host.left - box.x,
         v = y - host.top - box.y;
@@ -355,7 +369,7 @@ export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) 
                       </button>
                     )}
                   </div>
-                  <span className="text-[12.5px] font-medium text-fg-soft">{panelTitle(id)}</span>
+                  <span className="text-[12.5px] font-medium text-fg-soft">{panelTitle(id, session.get(id)?.provider)}</span>
                   <div className="flex min-w-0 justify-end">
                     {id !== "canvas" && (
                       <button className="icon-btn" title="새 에이전트 타일 분할" onClick={() => void dock.add(id)}>
@@ -398,8 +412,7 @@ export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) 
                   const g = gutter.current;
                   if (!tree || !g || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
                   const next = ((horizontal ? e.clientX : e.clientY) - g.start) / g.length;
-                  const min = Math.min(0.45, Math.max(0.1, (horizontal ? 180 : 140) / g.length));
-                  g.live = resize(tree, path, Math.max(min, Math.min(1 - min, next)));
+                  g.live = resize(tree, path, clampRatioAt(tree, path, next, stageSize.w, stageSize.h));
                   setLiveTree(g.live);
                 }}
                 onPointerUp={() => {

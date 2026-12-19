@@ -2,6 +2,8 @@
 
 export type MediaKind = "image" | "video" | "mask";
 
+export type AgentProvider = "codex" | "antigravity";
+
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
 export interface CodexModelOption {
@@ -93,6 +95,13 @@ export interface AppSettings {
   openaiApiKeyHint: string | null;
   codexAvailable: boolean;
   codexVersion: string | null;
+  agyPath: string;
+  agyModel: string;
+  agyReasoningEffort: string;
+  agyAccessMode: AgentAccessMode;
+  agyModels: CodexModelOption[];
+  agyAvailable: boolean;
+  agyVersion: string | null;
 }
 
 export interface SettingsUpdate {
@@ -101,6 +110,10 @@ export interface SettingsUpdate {
   codexModel?: string;
   codexReasoningEffort?: string;
   codexAccessMode?: AgentAccessMode;
+  agyPath?: string;
+  agyModel?: string;
+  agyReasoningEffort?: string;
+  agyAccessMode?: AgentAccessMode;
   geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
 }
@@ -143,6 +156,7 @@ export type AgentEvent =
   | { kind: "error"; runId: string; message: string };
 
 export interface AgentOptions {
+  provider?: AgentProvider;
   model?: string;
   reasoningEffort?: string;
   accessMode?: AgentAccessMode;
