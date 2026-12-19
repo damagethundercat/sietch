@@ -253,6 +253,18 @@ async fn get_run_log(space_dir: String, run_id: String) -> Result<RunLogEntry, S
     runs::get(&space_dir, &run_id).map_err(|e| e.to_string())
 }
 #[tauri::command]
+async fn get_sessions(space_dir: String) -> Result<Option<serde_json::Value>, String> {
+    runs::read_sessions(&space_dir).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn save_sessions(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    data: serde_json::Value,
+) -> Result<(), String> {
+    runs::write_sessions(&space_dir, &data, &app.token).map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn list_workspace_files(
     app: State<'_, Arc<Backend>>,
     space_dir: String,
@@ -493,6 +505,8 @@ pub fn run() {
             get_selection,
             list_run_logs,
             get_run_log,
+            get_sessions,
+            save_sessions,
             list_workspace_files,
             open_panel_window,
             close_panel_window,

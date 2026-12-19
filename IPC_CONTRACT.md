@@ -235,6 +235,8 @@ export type AgentEvent =
 24. **`broadcast_focus_artifact`** `({ spaceDir: string, artifactId: string })` -> `void`
 25. **`list_run_logs`** `({ spaceDir: string })` -> `RunLogEntry[]` (newest first, up to 50)
 26. **`get_run_log`** `({ spaceDir: string, runId: string })` -> `RunLogEntry`
+27. **`get_sessions`** `({ spaceDir: string })` -> `unknown | null` (persisted `<spaceDir>/sessions.json` chat sessions)
+28. **`save_sessions`** `({ spaceDir: string, data: unknown })` -> `void` (atomic write to `<spaceDir>/sessions.json`)
 
 ## Tauri Events (`listen`)
 

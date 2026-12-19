@@ -54,6 +54,24 @@ pub fn list(space_dir: &str) -> Result<Vec<RunLogEntry>> {
     logs.truncate(50);
     Ok(logs)
 }
+pub fn read_sessions(space_dir: &str) -> Result<Option<serde_json::Value>> {
+    let dir = Path::new(space_dir);
+    ensure!(dir.is_dir(), "Space directory does not exist");
+    let path = dir.join("sessions.json");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    ensure!(path.symlink_metadata()?.is_file(), "Invalid sessions file");
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    Ok(Some(v))
+}
+pub fn write_sessions(space_dir: &str, data: &serde_json::Value, token: &str) -> Result<()> {
+    let dir = Path::new(space_dir);
+    ensure!(dir.is_dir(), "Space directory does not exist");
+    let raw = serde_json::to_string_pretty(data)?.replace(token, "[redacted]");
+    ensure!(raw.len() <= 20 * 1024 * 1024, "Sessions payload too large");
+    store::atomic(&dir.join("sessions.json"), raw.as_bytes())
+}
 impl Backend {
     pub(crate) fn pending_run(&self, dir: &str, pid: &str) -> Option<String> {
         self.runs

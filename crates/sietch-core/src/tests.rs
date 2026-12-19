@@ -693,3 +693,25 @@ async fn logs_and_pending_cleanup() {
         assert!(runs::get(d, id).is_err())
     }
 }
+
+#[test]
+fn sessions_roundtrip_and_redaction() {
+    let (_tmp, _store, b, _) = fixture();
+    let d = &b.space_dir;
+    assert!(runs::read_sessions(d).unwrap().is_none());
+    let payload = json!({
+        "activeSessionId": "agent-1",
+        "sessions": [{
+            "id": "agent-1",
+            "provider": "antigravity",
+            "title": "에이전트",
+            "threadId": "thr-1",
+            "turns": [{"id": "t1", "role": "user", "text": "secret-token-123", "refs": []}]
+        }]
+    });
+    runs::write_sessions(d, &payload, "secret-token-123").unwrap();
+    let loaded = runs::read_sessions(d).unwrap().unwrap();
+    assert_eq!(loaded["activeSessionId"], "agent-1");
+    assert_eq!(loaded["sessions"][0]["threadId"], "thr-1");
+    assert_eq!(loaded["sessions"][0]["turns"][0]["text"], "[redacted]");
+}

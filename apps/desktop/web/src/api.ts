@@ -66,6 +66,8 @@ export interface SietchApi {
   ): Promise<{ runId: string }>;
   listRunLogs(spaceDir: string): Promise<RunLogEntry[]>;
   getRunLog(spaceDir: string, runId: string): Promise<RunLogEntry>;
+  getSessions(spaceDir: string): Promise<unknown | null>;
+  saveSessions(spaceDir: string, data: unknown): Promise<void>;
   cancelAgent(runId: string): Promise<void>;
 }
 
@@ -95,6 +97,8 @@ const tauriApi: SietchApi = {
   runAgent: (spaceDir, prompt, threadId, selection, options) => invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options, provider: options?.provider }),
   listRunLogs: (spaceDir) => invoke("list_run_logs", { spaceDir }),
   getRunLog: (spaceDir, runId) => invoke("get_run_log", { spaceDir, runId }),
+  getSessions: (spaceDir) => invoke("get_sessions", { spaceDir }),
+  saveSessions: (spaceDir, data) => invoke("save_sessions", { spaceDir, data }),
   cancelAgent: (runId) => invoke("cancel_agent", { runId }),
 };
 
@@ -561,6 +565,21 @@ class MockBackend {
       const log = this.logs.get(id);
       if (!log || log.spaceDir !== dir) throw new Error("실행 기록을 찾을 수 없습니다");
       return structuredClone(log);
+    },
+    getSessions: async (dir) => {
+      try {
+        const raw = localStorage.getItem("sietch.mockSessions." + dir);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    },
+    saveSessions: async (dir, data) => {
+      try {
+        localStorage.setItem("sietch.mockSessions." + dir, JSON.stringify(data));
+      } catch {
+        /* ignore quota errors in preview */
+      }
     },
     runAgent: async (spaceDir, prompt, threadId, selection, options) => {
       const runId = uid("run");

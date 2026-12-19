@@ -180,6 +180,12 @@ export function Runs({ session, focus, board, onFocusArtifact }: {
               <summary className="mb-2 cursor-pointer">응답 보기</summary>
               <MarkdownView text={log.responseText} board={board} onFocusArtifact={onFocusArtifact} />
             </details>}
+            <button
+              className="btn w-full justify-center text-[12px]"
+              onClick={() => focus(session.openFromLog(log, board))}
+            >
+              {log.threadId ? "이어서 대화" : "채팅에서 열기"}
+            </button>
           </div>}
         </div>;
       })}
