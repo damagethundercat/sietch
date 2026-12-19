@@ -4,3 +4,10 @@
 .DS_Store
 Thumbs.db
 *.log
+.agent/
+.agents/
+.claude/
+.cursor/
+.dsh/
+.gemini/
+.opencode/
