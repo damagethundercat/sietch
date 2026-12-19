@@ -42,6 +42,7 @@
   --mx-radius-sheet: 16px;
   --mx-radius-pill: 999px;
 
+  --strip-height: 34px;
   --titlebar-height: 35px;
   --mx-font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --mx-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -63,7 +64,7 @@
   --color-fg: #e9e9e9;
   --color-fg-soft: rgba(233, 233, 233, 0.85);
   --color-fg-muted: #a8a8a8;
-  --color-fg-faint: #78787c;
+  --color-fg-faint: #98989e;
 
   --color-line: rgba(255, 255, 255, 0.08);
   --color-line-2: rgba(255, 255, 255, 0.125);
@@ -117,6 +118,7 @@
     scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
   }
   .dot-grid {
+    container-type: inline-size;
     background-color: var(--mx-workspace-sheet);
     background-image: radial-gradient(circle, rgba(255, 255, 255, 0.07) 1px, transparent 1.2px);
   }
@@ -151,7 +153,7 @@
     border-color: rgba(91, 176, 255, 0.7);
   }
   .field::placeholder {
-    color: #6c6c70;
+    color: var(--color-fg-faint);
   }
   .btn {
     display: inline-flex;
@@ -202,11 +204,11 @@
       background 0.12s,
       color 0.12s;
   }
-  .icon-btn:hover {
+  .icon-btn:enabled:hover {
     background: var(--mx-hover);
     color: var(--mx-text);
   }
-  .icon-btn:active {
+  .icon-btn:enabled:active {
     background: var(--mx-pressed);
   }
   .icon-btn.is-active {
@@ -239,7 +241,7 @@
   }
   .menu-item .kbd {
     margin-left: auto;
-    color: #78787c;
+    color: #98989e;
     font-size: 12px;
   }
   .menu-sep {
@@ -316,7 +318,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 47px;
+  width: 100%;
   height: 44px;
   color: rgba(233, 233, 233, 0.58);
   transition: color 0.12s;
@@ -344,7 +346,7 @@
   height: 32px;
   width: 100%;
   border-radius: var(--mx-radius-md);
-  padding: 0 8px;
+  padding: 0 4px 0 8px;
   font-size: 13.5px;
   color: var(--mx-text-soft);
   text-align: left;
@@ -387,7 +389,7 @@
 }
 .shell-output {
   overflow: hidden;
-  border: 1px solid var(--mx-border-muted);
+  border: var(--mx-popup-border);
   border-radius: var(--mx-radius-lg);
   background: var(--mx-window-band);
 }
@@ -442,7 +444,7 @@
 
 .dockview-theme-sietch {
   --dv-group-view-background-color: var(--mx-workspace-sheet);
-  --dv-tabs-and-actions-container-height: 34px;
+  --dv-tabs-and-actions-container-height: var(--strip-height);
   --dv-tabs-and-actions-container-font-size: 13px;
   --dv-tabs-and-actions-container-background-color: var(--mx-window-band);
   --dv-activegroup-visiblepanel-tab-background-color: var(--mx-workspace-sheet);
@@ -467,10 +469,11 @@
   box-shadow: inset 0 -0.5px var(--mx-border-muted);
 }
 .dockview-theme-sietch .dv-tab {
-  border-right: 0.5px solid var(--mx-border-muted);
+  box-shadow: inset -0.5px 0 var(--mx-border-muted);
 }
 .dockview-theme-sietch .dv-default-tab {
-  gap: 5px;
+  gap: 6px;
+  padding-inline: 6px 2px;
 }
 .dockview-theme-sietch .dv-split-view-container.dv-horizontal > .dv-view-container > .dv-view:not(:first-child)::before {
   width: 0.5px;
@@ -538,8 +541,79 @@
 .picker-menu .menu-item {
   min-height: 30px;
   height: auto;
-  padding-block: 5px;
+  padding: 6px 10px;
 }
 .picker-menu small {
-  font-size: 11.5px;
+  font-size: 12px;
+  line-height: 18px;
+  word-break: keep-all;
+}
+
+.drawer-heading {
+  display: flex;
+  align-items: center;
+  height: var(--strip-height);
+  flex: none;
+  padding-inline: 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--mx-text-soft);
+}
+.drawer-heading + p {
+  padding-top: 6px;
+  line-height: 19px;
+}
+.dv-default-tab .dv-default-tab-action {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--mx-radius-md);
+}
+.icon-btn:disabled { opacity: .45; }
+:is(button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 1.5px solid var(--mx-accent);
+  outline-offset: -2px;
+}
+.composer:has(textarea:focus-visible) {
+  box-shadow: inset 0 0 0 1px var(--mx-accent), var(--mx-composer-lift);
+}
+.composer textarea:focus-visible { outline: none; }
+:is(.menu-item, .session-row, .pill-btn, .agent-picker):focus-visible,
+.menu-item[aria-pressed="true"] { background: var(--mx-hover); }
+:is(.menu-item, .pill-btn, .agent-picker, .btn-ghost):enabled:active { background: var(--mx-pressed); }
+.menu-item > span { overflow-wrap: anywhere; }
+.composer .agent-picker:not(:first-child) { flex-shrink: 0; }
+.user-bubble { overflow-wrap: anywhere; }
+.dot-grid .menu {
+  max-width: calc(100% - 16px);
+  min-width: min(200px, 100% - 16px);
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  word-break: keep-all;
+}
+.floating-pill { white-space: nowrap; }
+@container (max-width: 540px) {
+  .selection-bar { bottom: 52px; }
+}
+@container (max-width: 390px) {
+  .selection-bar .pill-btn { padding-inline: 6px; }
+  .selection-bar .pill-btn span { display: none; }
+  .selection-bar .pill-btn { min-width: 26px; justify-content: center; }
+}
+.modal-surface {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: inherit;
+}
+.modal-surface::backdrop { background: transparent; }
+@media (prefers-reduced-motion: reduce) {
+  .pop-in, .shimmer, .pulse-dot { animation: none; }
+  .shimmer { background: var(--mx-bg-base); }
 }

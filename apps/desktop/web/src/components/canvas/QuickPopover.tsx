@@ -57,6 +57,8 @@ export function QuickPopover({ left, top, settings, referenceCount, onGenerate, 
 
   return (
     <div
+      role="group"
+      aria-label="캔버스 작업"
       className="menu pop-in absolute z-40 w-[320px] p-2!"
       style={{ left, top }}
       onPointerDown={(e) => e.stopPropagation()}
@@ -75,6 +77,7 @@ export function QuickPopover({ left, top, settings, referenceCount, onGenerate, 
           </div>
           <textarea
             ref={taRef}
+            aria-label="이미지 생성 프롬프트"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
@@ -89,21 +92,21 @@ export function QuickPopover({ left, top, settings, referenceCount, onGenerate, 
             className="scroll-thin w-full resize-none bg-transparent text-[13.5px] leading-[21px] text-fg outline-none placeholder:text-fg-faint"
           />
           <div className="mt-1.5 flex items-center gap-1">
-            <select value={modelId} onChange={(e) => setModelId(e.target.value as ImageModelId)} className="field h-[26px]! min-w-0 flex-1 px-1.5! text-[12px]!">
+            <select aria-label="이미지 모델" value={modelId} onChange={(e) => setModelId(e.target.value as ImageModelId)} className="field h-[26px]! min-w-0 flex-1 px-1.5! text-[12px]!">
               {available.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}
                 </option>
               ))}
             </select>
-            <select value={ratio} onChange={(e) => setRatio(e.target.value)} className="field h-[26px]! w-[64px]! px-1.5! text-[12px]!">
+            <select aria-label="화면 비율" value={ratio} onChange={(e) => setRatio(e.target.value)} className="field h-[26px]! w-[64px]! px-1.5! text-[12px]!">
               {ASPECT_RATIOS.map((r) => (
                 <option key={r} value={r}>
                   {r === "auto" ? "Auto" : r}
                 </option>
               ))}
             </select>
-            <select value={size} onChange={(e) => setSize(e.target.value as ImageSize)} className="field h-[26px]! w-[52px]! px-1.5! text-[12px]!">
+            <select aria-label="이미지 크기" value={size} onChange={(e) => setSize(e.target.value as ImageSize)} className="field h-[26px]! w-[52px]! px-1.5! text-[12px]!">
               {(["1K", "2K", "4K"] as const).map((s) => (
                 <option key={s}>{s}</option>
               ))}
@@ -114,7 +117,7 @@ export function QuickPopover({ left, top, settings, referenceCount, onGenerate, 
           </div>
         </div>
       ) : null}
-      <button className="menu-item" onClick={onAskAgent}>
+      <button autoFocus={!canGenerate} className="menu-item" onClick={onAskAgent}>
         <MessageSquare size={15} className="text-fg-muted" /> 에이전트에게 지시하기
       </button>
       <button className="menu-item" onClick={onAddNote}>

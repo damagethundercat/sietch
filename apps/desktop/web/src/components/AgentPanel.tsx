@@ -78,9 +78,20 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
   useLayoutEffect(() => {
     const ta = taRef.current;
     if (!ta) return;
-    ta.style.height = "0px";
-    ta.style.height = `${Math.min(ta.scrollHeight, 220)}px`;
-  }, [input]);
+    const resize = () => {
+      ta.style.height = "0px";
+      ta.style.height = `${Math.min(ta.scrollHeight, 220)}px`;
+    };
+    resize();
+    let width = ta.offsetWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === ta.offsetWidth) return;
+      width = ta.offsetWidth;
+      resize();
+    });
+    observer.observe(ta);
+    return () => observer.disconnect();
+  }, [input, chips.length]);
 
   // Stick to bottom while streaming unless the user scrolled up.
   useEffect(() => {
@@ -113,14 +124,14 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
       {/* Transcript */}
       <div
         ref={scrollRef}
-        className="scroll-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4"
+        className="scroll-thin min-h-0 flex-1 space-y-[18px] overflow-y-auto px-[16px] py-[16px] [overflow-wrap:anywhere]"
         onScroll={(e) => {
           const el = e.currentTarget;
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
         }}
       >
         {session.turns.length === 0 ? (
-          <div className="flex h-full items-center justify-center px-6 text-center text-[14px] text-fg-muted">
+          <div className="flex h-full items-center justify-center px-4 text-center text-balance break-keep text-[14px] text-fg-muted">
             캔버스에서 항목을 선택하고 지시하세요
           </div>
         ) : (
@@ -136,7 +147,7 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
               {chips.map((c) => (
                 <button
                   key={c.key}
-                  className="flex h-7 shrink-0 items-center gap-1.5 rounded-[6px] bg-white/[0.06] pr-2 pl-1 text-[12px] text-fg-soft transition-colors hover:bg-white/[0.1]"
+                  className="flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] bg-white/[0.06] pr-2 pl-1 text-[12px] text-fg-soft transition-colors hover:bg-white/[0.1]"
                   onClick={() => (c.index ? insertAtCursor(`@${c.index}`) : c.artifact ? onFocusArtifact(c.artifact.id) : undefined)}
                   title={c.index ? `@${c.index} 입력` : "메모"}
                 >
@@ -156,6 +167,7 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
           )}
           <textarea
             ref={taRef}
+            aria-label="에이전트 메시지"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -166,7 +178,7 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
               }
             }}
             rows={1}
-            placeholder={chips.length ? `선택한 ${chips.length}개로 무엇을 할까요? (@1, @2로 지칭)` : "무엇을 만들어 볼까요?"}
+            placeholder={chips.length ? `선택 ${chips.length}개 · 무엇을 할까요? (@1, @2)` : "무엇을 만들어 볼까요?"}
             className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[14px] pt-[10px] pb-1 text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
           <div className="flex items-center gap-px px-2 pt-1 pb-2">
@@ -236,7 +248,7 @@ function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBo
     );
   }
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-[10px]">
       {turn.items.map((it, i) => (
         <AssistantItemView key={i} item={it} onFocusArtifact={onFocusArtifact} />
       ))}
@@ -254,14 +266,14 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
   switch (item.type) {
     case "text":
       return (
-        <div className="text-[14.5px] leading-[23px] whitespace-pre-wrap text-fg select-text">
+        <div className="max-w-[72ch] text-[14px] leading-[23px] whitespace-pre-wrap text-fg select-text">
           {item.text}
           {item.streaming && <span className="pulse-dot ml-0.5 inline-block h-[15px] w-[2px] translate-y-[3px] bg-fg-muted" />}
         </div>
       );
     case "thinking":
       return (
-        <button className="block w-full text-left" onClick={() => setOpen((o) => !o)}>
+        <button className="block w-full text-left" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
           <div className="flex items-center gap-1 text-[13px] text-fg-muted hover:text-fg">
             <ChevronRight size={14} className={`transition-transform ${open ? "rotate-90" : ""}`} /> 생각
           </div>
@@ -277,7 +289,7 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
       const dot = item.running ? "bg-fg-muted pulse-dot" : ok ? "bg-fg" : "bg-danger";
       return (
         <div className="shell-output">
-          <button className="flex h-8 w-full items-center gap-2 px-2.5 text-left hover:bg-white/[0.03]" onClick={() => setOpen((o) => !o)}>
+          <button className="flex h-[32px] w-full items-center gap-2 px-2.5 text-left hover:bg-white/[0.03]" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
             <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg-soft">{item.command}</span>
             {!item.running && !ok && <span className="shrink-0 font-mono text-[12px] text-danger">종료 코드 {item.exitCode}</span>}
@@ -295,7 +307,7 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
       const a = item.artifact;
       return (
         <button
-          className="group flex w-full items-center gap-2.5 rounded-[10px] border-[0.5px] border-line-2 bg-band p-1.5 text-left transition-colors hover:bg-base"
+          className="group flex w-full items-center gap-2.5 rounded-[10px] border-[0.5px] border-line-2 bg-band p-2 text-left transition-colors hover:bg-base"
           onClick={() => onFocusArtifact(a.id)}
           title="캔버스에서 보기"
         >

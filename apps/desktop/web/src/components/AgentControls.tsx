@@ -37,6 +37,24 @@ export function Menu({ title, trigger, children, below = false }: { title: strin
       </button>
       <div
         popover="auto"
+        role="group"
+        aria-label={title}
+        onToggle={(e) => {
+          if (e.newState === "open") {
+            const el = e.currentTarget;
+            (el.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? el.querySelector("button"))?.focus();
+          }
+        }}
+        onKeyDown={(e) => {
+          if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+          const items = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+          if (!items.length) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const i = items.indexOf(document.activeElement as HTMLButtonElement);
+          const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : i + (e.key === "ArrowDown" ? 1 : -1);
+          items[(next + items.length) % items.length].focus();
+        }}
         id={id}
         className="menu picker-menu scroll-thin"
         onClick={(e) => e.currentTarget.hidePopover()}
@@ -73,7 +91,7 @@ function Picker({
   const selected = options.find((o) => o.value === value);
   return (
     <Menu
-      title={title}
+      title={selected ? `${title} · ${selected.label}` : title}
       trigger={
         <>
           {shield && <Shield size={13} />}
@@ -83,7 +101,7 @@ function Picker({
     >
       <div className="px-2 py-1 text-[12px] text-fg-muted">{title}</div>
       {options.map((o) => (
-        <button key={o.value} className="menu-item" onClick={() => change(o.value)}>
+        <button key={o.value} aria-pressed={value === o.value} className="menu-item" onClick={() => change(o.value)}>
           <span>
             {o.label}
             {o.desc && <small className="block text-fg-muted">{o.desc}</small>}

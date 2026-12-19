@@ -1,3 +1,4 @@
+import { ModalSurface } from "./ModalSurface";
 import { Brush, Eraser, Loader2, Trash, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 import { api, blobToBase64, errorText, mediaSrc } from "../api";
@@ -166,19 +167,20 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
   };
 
   return (
-    <div className="pop-in fixed inset-0 z-[60] flex flex-col bg-black/85">
+    <ModalSurface aria-label="브러시 마스크" className="pop-in fixed inset-0 z-[60] flex flex-col bg-black/85">
       {/* Toolbar */}
-      <div className="flex h-[48px] shrink-0 items-center gap-3 border-b border-line bg-band px-4">
+      <div className="flex h-[48px] shrink-0 whitespace-nowrap items-center gap-3 border-b border-line bg-band px-4">
         <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
           <Brush size={16} className="text-fg-muted" /> 브러시 마스크
         </div>
-        <span className="max-w-[260px] truncate text-[12px] text-fg-faint">{artifact.label || artifact.recipe?.prompt || artifact.filename}</span>
+        <span className="min-w-0 max-w-[260px] truncate text-[12px] text-fg-faint">{artifact.label || artifact.recipe?.prompt || artifact.filename}</span>
 
         <div className="mx-auto flex items-center gap-2">
           <div className="flex rounded-[8px] border-[0.5px] border-line-2 bg-sheet p-0.5">
             <button
               className={`flex items-center gap-1.5 h-[26px] rounded-[6px] px-3 text-[13px] ${!erase ? "bg-pressed text-fg" : "text-fg-muted hover:text-fg"}`}
               onClick={() => setErase(false)}
+              aria-pressed={!erase}
               title="브러시 (B)"
             >
               <Brush size={15} /> 브러시
@@ -186,6 +188,7 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
             <button
               className={`flex items-center gap-1.5 h-[26px] rounded-[6px] px-3 text-[13px] ${erase ? "bg-pressed text-fg" : "text-fg-muted hover:text-fg"}`}
               onClick={() => setErase(true)}
+              aria-pressed={erase}
               title="지우개 (E)"
             >
               <Eraser size={15} /> 지우개
@@ -193,7 +196,7 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
           </div>
           <div className="flex h-[30px] items-center gap-2 rounded-[8px] border-[0.5px] border-line-2 bg-sheet px-3">
             <span className="text-[12px] text-fg-muted">크기</span>
-            <input type="range" min={8} max={96} value={brush} onChange={(e) => setBrush(Number(e.target.value))} className="w-28 accent-[#5bb0ff]" />
+            <input type="range" aria-label="브러시 크기" min={8} max={96} value={brush} onChange={(e) => setBrush(Number(e.target.value))} className="w-28 accent-[#5bb0ff]" />
             <span className="w-6 text-right font-mono text-[12px] text-fg">{brush}</span>
           </div>
           <button className="btn" onClick={undo} disabled={!strokes.length} title="실행 취소 (Ctrl+Z)">
@@ -247,6 +250,6 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
         {!natural && <Loader2 className="absolute animate-spin text-fg-muted" size={22} />}
       </div>
       <div className="pb-4 text-center text-[12px] text-fg-muted">칠한 영역이 흰색, 나머지는 검은색인 원본 해상도 PNG로 저장됩니다 · [ ] 크기 · B/E 전환 · Ctrl+Z</div>
-    </div>
+    </ModalSurface>
   );
 }

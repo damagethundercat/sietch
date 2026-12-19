@@ -24,15 +24,15 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
     };
   }, [board.spaceDir, board.seq, refresh]);
   return (
-    <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted">
+    <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
       {error}
       {(["scratch", "assets"] as const).map((scope) => {
         const rows = files.filter((f) => f.scope === scope);
         return (
           <section key={scope}>
-            <div className="flex h-[44px] items-center px-1 text-[13px] font-medium">
+            <div className="drawer-heading">
               {scope === "scratch" ? "작업실" : "캔버스 에셋"}
-              <span className="ml-2 text-[11px] text-fg-faint">{scope}/</span>
+              <span className="ml-2 text-[12px] text-fg-faint">{scope}/</span>
               {scope === "scratch" && (
                 <button className="icon-btn ml-auto" title="새로고침" onClick={() => setRefresh((x) => x + 1)}>
                   <RefreshCw size={14} />
@@ -52,13 +52,13 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
                 >
                   {f.isMedia &&
                     (f.mimeType.startsWith("video/") ? (
-                      <video muted preload="metadata" className="size-10 rounded object-cover" src={mediaSrc(f.filePath)} />
+                      <video muted preload="metadata" className="size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2" src={mediaSrc(f.filePath)} />
                     ) : (
-                      <img loading="lazy" alt="" className="size-10 rounded object-cover" src={mediaSrc(f.filePath)} />
+                      <img loading="lazy" alt="" className="size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2" src={mediaSrc(f.filePath)} />
                     ))}
                   <span className="flex-1 truncate text-fg-soft">{f.name}</span>
-                  <span className={canAdd ? "group-hover:hidden group-focus:hidden" : ""}>{size(f.sizeBytes)}</span>
-                  {canAdd && <span className="hidden text-fg group-hover:block group-focus:block">+ 캔버스</span>}
+                  <span className={canAdd ? "w-[54px] text-right group-hover:hidden group-focus:hidden" : ""}>{size(f.sizeBytes)}</span>
+                  {canAdd && <span className="hidden w-[54px] text-right text-fg group-hover:block group-focus:block">+ 캔버스</span>}
                 </button>
               );
             })}
@@ -72,8 +72,8 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
 export function Runs({ session, focus }: { session: AgentSession; focus: () => void }) {
   const turns = session.turns;
   return (
-    <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted">
-      <h2 className="flex h-[44px] items-center px-1 text-[13px] font-medium">실행 이력</h2>
+    <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
+      <h2 className="drawer-heading">실행 이력</h2>
       {!turns.length && <p className="px-1">아직 실행한 작업이 없습니다</p>}
       {turns
         .map((t, i) => {
@@ -83,7 +83,7 @@ export function Runs({ session, focus }: { session: AgentSession; focus: () => v
           return (
             <div key={t.id} className="flex items-center rounded-[6px] px-1 hover:bg-hover">
               <button className="min-w-0 flex-1 py-2 text-left" onClick={focus}>
-                <div className="truncate text-fg-soft">
+                <div className="mb-0.5 truncate text-[13px] text-fg-soft">
                   <span
                     className={
                       "mr-2 inline-block size-1.5 rounded-full " + (running ? "pulse-dot bg-fg" : t.status === "error" ? "bg-danger" : "bg-fg-muted")

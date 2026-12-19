@@ -68,7 +68,7 @@ export const NoteCard = memo(function NoteCard({
       onMouseLeave={() => onHover(null)}
     >
       <div
-        className={`flex h-full w-full flex-col overflow-hidden rounded-[10px] border bg-[#1c1c20] transition-[box-shadow,border-color] duration-100 ${
+        className={`flex h-full w-full flex-col overflow-hidden rounded-[10px] border bg-base transition-[box-shadow,border-color] duration-100 ${
           selected
             ? "border-accent shadow-[0_0_0_0.5px_#5bb0ff,0_8px_24px_rgba(0,0,0,0.35)]"
             : "border-white/[0.10] shadow-[0_4px_16px_rgba(0,0,0,0.28)] group-hover:border-white/[0.18]"
@@ -81,6 +81,7 @@ export const NoteCard = memo(function NoteCard({
           <textarea
             ref={taRef}
             value={draft}
+            aria-label="메모"
             placeholder="메모를 입력하세요"
             onChange={(e) => onDraft(e.target.value)}
             onBlur={onCommit}
@@ -93,7 +94,7 @@ export const NoteCard = memo(function NoteCard({
                 taRef.current?.blur();
               }
             }}
-            className="scroll-thin flex-1 resize-none bg-transparent px-3 pb-3 text-[13.5px] leading-[21px] text-fg outline-none placeholder:text-fg-faint"
+            className="scroll-thin min-h-0 flex-1 resize-none bg-transparent px-3 pb-3 text-[13.5px] leading-[21px] text-fg outline-none placeholder:text-fg-faint"
           />
         ) : (
           <div className="scroll-thin flex-1 overflow-hidden px-3 pb-3 text-[13.5px] leading-[21px] whitespace-pre-wrap break-words text-fg">

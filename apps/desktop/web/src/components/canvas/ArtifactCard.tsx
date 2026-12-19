@@ -85,39 +85,39 @@ export const ArtifactCard = memo(function ArtifactCard({
         {isMask && <div className="pointer-events-none absolute inset-0 bg-danger/25 mix-blend-multiply" />}
 
         {/* Kind badges */}
-        <div className="pointer-events-none absolute right-2 bottom-2 flex gap-1">
+        <div className="pointer-events-none absolute right-2 bottom-1 z-10 flex gap-1">
           {isVideo && (
-            <span className="flex h-[20px] items-center gap-1 rounded-[4px] bg-black/60 px-1.5 text-[11px] text-fg">
+            <span className="flex h-[20px] items-center gap-1 rounded-[4px] bg-black/60 px-1.5 text-[12px] text-fg">
               <Play size={10} fill="currentColor" /> 영상
             </span>
           )}
           {isMask && (
-            <span className="flex h-[20px] items-center rounded-[4px] bg-black/60 px-1.5 text-[11px] text-fg">
+            <span className="flex h-[20px] items-center rounded-[4px] bg-black/60 px-1.5 text-[12px] text-fg">
               마스크
             </span>
           )}
         </div>
 
         {/* Hover caption */}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/55 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
           <div className="truncate pr-16 text-[12px] text-fg">{caption(a)}</div>
         </div>
 
         {/* Hover micro-actions */}
         <div
-          className="absolute top-1.5 right-1.5 flex gap-0.5 rounded-[8px] border-[0.5px] border-line-2 bg-base p-0.5 opacity-0 shadow-[0_4px_12px_rgba(0,0,0,0.3)] transition-opacity duration-100 group-hover:opacity-100"
+          className="absolute top-1.5 right-1.5 flex gap-0.5 rounded-[8px] border-[0.5px] border-line-2 bg-base p-0.5 opacity-0 shadow-[0_4px_12px_rgba(0,0,0,0.3)] transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100"
           onPointerDown={stop}
           onDoubleClick={stop}
         >
           {a.mediaKind === "image" && (
-            <button title="브러시 마스크" className="icon-btn h-6! w-6!" onClick={() => onOpenMask(a.id)}>
+            <button title="브러시 마스크" className="icon-btn h-[24px]! w-[24px]!" onClick={() => onOpenMask(a.id)}>
               <Brush size={15} />
             </button>
           )}
-          <button title="크게 보기" className="icon-btn h-6! w-6!" onClick={() => onOpenLightbox(a.id)}>
+          <button title="크게 보기" className="icon-btn h-[24px]! w-[24px]!" onClick={() => onOpenLightbox(a.id)}>
             <Maximize2 size={15} />
           </button>
-          <button title="삭제" className="icon-btn h-6! w-6! hover:text-danger!" onClick={() => onDelete(a.id)}>
+          <button title="삭제" className="icon-btn h-[24px]! w-[24px]! hover:text-danger!" onClick={() => onDelete(a.id)}>
             <Trash2 size={15} />
           </button>
         </div>

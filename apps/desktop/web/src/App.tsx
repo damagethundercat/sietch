@@ -652,6 +652,7 @@ export default function App() {
                 <button
                   key={label}
                   title={label}
+                  aria-pressed={sidebarOpen && drawer === i}
                   className={"rail-btn " + (sidebarOpen && drawer === i ? "is-active" : "")}
                   onClick={() => {
                     setDrawer(i);
@@ -671,13 +672,21 @@ export default function App() {
             {sidebarOpen && (
               <aside className="flex shrink-0 flex-col" style={{ width: SIDEBAR_W }}>
                 {drawer === 1 ? (
-                  board && <Files key={board.spaceDir} board={board} promote={importPaths} />
+                  board && (
+                    <Files
+                      key={board.spaceDir}
+                      board={board}
+                      promote={(paths) =>
+                        importPaths(paths, !board.artifacts.length && !board.notes.length ? canvasRef.current?.viewportCenter() : undefined)
+                      }
+                    />
+                  )
                 ) : drawer === 2 ? (
                   <Runs session={session} focus={focusAgent} />
                 ) : (
                   <>
-                    <div className="flex h-[44px] shrink-0 items-center pr-2 pl-3">
-                      <span className="text-[13px] font-medium text-fg-muted">Space 목록</span>
+                    <div className="drawer-heading mx-2">
+                      <span className="text-[13px] font-medium">Space 목록</span>
                       <div className="ml-auto flex items-center gap-0.5">
                         <button className="icon-btn h-[26px]! w-[26px]!" title="새 Space" onClick={() => setCreatingSpace(true)}>
                           <Plus size={15} />
@@ -695,7 +704,7 @@ export default function App() {
                         </button>
                       </div>
                     </div>
-                    <div className="scroll-thin min-h-0 flex-1 space-y-px overflow-y-auto px-2 pb-2">
+                    <div className="scroll-thin min-h-0 flex-1 space-y-px overflow-y-auto px-2 pt-1.5 pb-2">
                       {spaces.map((s) => {
                         const active = s.spaceDir === board?.spaceDir;
                         if (renamingDir === s.spaceDir) {
@@ -715,17 +724,21 @@ export default function App() {
                         return (
                           <div
                             key={s.spaceDir}
-                            role="button"
-                            className={`session-row group ${active ? "is-active" : ""}`}
-                            title={s.spaceDir}
-                            onClick={() => {
-                              if (!active) void openSpace(s.spaceDir);
-                            }}
-                            onDoubleClick={() => setRenamingDir(s.spaceDir)}
+                            className={`session-row relative group ${active ? "is-active" : ""}`}
                           >
-                            <span className="min-w-0 flex-1 truncate">{s.title}</span>
                             <button
-                              className="hidden h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-fg-muted group-hover:flex hover:bg-hover hover:text-fg"
+                              className="h-full min-w-0 flex-1 truncate text-left"
+                              aria-current={active ? "page" : undefined}
+                              title={s.spaceDir}
+                              onClick={() => {
+                                if (!active) void openSpace(s.spaceDir);
+                              }}
+                              onDoubleClick={() => setRenamingDir(s.spaceDir)}
+                            >
+                              {s.title}
+                            </button>
+                            <button
+                              className="absolute right-1 flex size-[24px] items-center justify-center rounded-[4px] text-fg-muted opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-hover hover:text-fg"
                               title="이름 변경"
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -734,7 +747,7 @@ export default function App() {
                             >
                               <Pencil size={12} />
                             </button>
-                            <span className="shrink-0 text-[12px] text-fg-muted tabular-nums group-hover:hidden">{s.artifactCount}</span>
+                            <span className="min-w-[24px] shrink-0 text-center text-[12px] text-fg-muted tabular-nums group-hover:opacity-0 group-focus-within:opacity-0">{s.artifactCount}</span>
                           </div>
                         );
                       })}

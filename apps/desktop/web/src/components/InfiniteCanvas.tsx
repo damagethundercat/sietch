@@ -118,6 +118,9 @@ export function InfiniteCanvas({
   const [draft, setDraft] = useState("");
   const [popover, setPopover] = useState<{ left: number; top: number; wx: number; wy: number } | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
+  useEffect(() => {
+    if (menu) containerRef.current?.querySelector<HTMLButtonElement>(".menu button")?.focus();
+  }, [menu]);
   const [pending, setPending] = useState<Pending[]>([]);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceRef = useRef({ held: false, used: false });
@@ -768,7 +771,7 @@ export function InfiniteCanvas({
       {/* Empty state */}
       {isEmpty && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          <div className="text-center">
+          <div className="px-4 text-center text-balance break-keep">
             <div className="mb-1.5 text-[14px] font-medium text-fg-soft">빈 캔버스</div>
             <div className="text-[13px] leading-[21px] text-fg-muted">
               이미지·영상을 끌어다 놓거나 <span className="text-fg-soft">Ctrl+V</span>로 붙여넣으세요
@@ -816,6 +819,11 @@ export function InfiniteCanvas({
         <div
           data-overlay
           className="menu pop-in absolute z-40"
+          role="group"
+          aria-label="캔버스 메뉴"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setMenu(null);
+          }}
           style={{ left: menu.left, top: menu.top }}
           onPointerDown={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
@@ -870,7 +878,7 @@ export function InfiniteCanvas({
       {selCount > 0 && (
         <div
           data-overlay
-          className="floating-pill pop-in absolute bottom-4 left-1/2 z-30 -translate-x-1/2 gap-0.5 pr-[3px] pl-3"
+          className="floating-pill selection-bar pop-in absolute bottom-4 left-1/2 z-30 -translate-x-1/2 gap-0.5 pr-[3px] pl-3"
           onPointerDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
         >
@@ -880,22 +888,23 @@ export function InfiniteCanvas({
           <button
             className="pill-btn"
             onClick={onFocusAgent}
+            aria-label="에이전트에 첨부됨"
             title="에이전트 입력창으로 이동"
           >
-            <MessageSquare size={14} /> 에이전트에 첨부됨
+            <MessageSquare size={14} /> <span>에이전트에 첨부됨</span>
           </button>
           {selCount >= 2 && (
-            <button className="pill-btn" onClick={arrangeGrid}>
-              <LayoutGrid size={14} /> 그리드 정렬
+            <button className="pill-btn" aria-label="그리드 정렬" title="그리드 정렬" onClick={arrangeGrid}>
+              <LayoutGrid size={14} /> <span>그리드 정렬</span>
             </button>
           )}
           {singleImage && (
-            <button className="pill-btn" onClick={() => onOpenMask(singleImage.id)}>
-              <Brush size={14} /> 마스크
+            <button className="pill-btn" aria-label="마스크" title="마스크" onClick={() => onOpenMask(singleImage.id)}>
+              <Brush size={14} /> <span>마스크</span>
             </button>
           )}
-          <button className="pill-btn hover:text-danger!" onClick={deleteSelected}>
-            <Trash2 size={14} /> 삭제
+          <button className="pill-btn hover:text-danger!" aria-label="삭제" title="삭제" onClick={deleteSelected}>
+            <Trash2 size={14} /> <span>삭제</span>
           </button>
         </div>
       )}

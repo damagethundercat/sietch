@@ -1,3 +1,4 @@
+import { ModalSurface } from "./ModalSurface";
 import { AgentControls } from "./AgentControls";
 import { CheckCircle2, FolderOpen, KeyRound, Loader2, TriangleAlert, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
@@ -29,12 +30,6 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector(".picker-menu:popover-open") && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const save = async (key: string, update: SettingsUpdate, okMsg?: string) => {
     setBusy(key);
     try {
@@ -53,14 +48,16 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
   const dirty = settings && (codexPath !== settings.codexPath || spacesRoot !== settings.spacesRoot);
 
   return (
-    <div
+    <ModalSurface
+      aria-label="설정"
+      onCancel={onClose}
       className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50"
       onPointerDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div className="pop-in flex max-h-[86vh] w-[560px] flex-col overflow-hidden rounded-[12px] border-[0.5px] border-line-2 bg-band shadow-[0_12px_28px_rgb(0_0_0/38%),0_2px_6px_rgb(0_0_0/24%)]">
         <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line pr-2 pl-5">
           <span className="text-[14px] font-medium text-fg">설정</span>
-          <button className="icon-btn" onClick={onClose}>
+          <button className="icon-btn" title="닫기 (Esc)" onClick={onClose}>
             <X size={16} />
           </button>
         </div>
@@ -99,7 +96,7 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
 
           <Section title="Space 기본 폴더" desc="새 Space가 만들어지는 위치입니다.">
             <div className="flex gap-2">
-              <input className="field font-mono text-[12px]" value={spacesRoot} onChange={(e) => setSpacesRoot(e.target.value)} />
+              <input className="field font-mono text-[12px]" aria-label="Space 기본 폴더" value={spacesRoot} onChange={(e) => setSpacesRoot(e.target.value)} />
               <button
                 className="btn shrink-0"
                 disabled={!isTauri}
@@ -149,7 +146,7 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
           </Section>
         </div>
       </div>
-    </div>
+    </ModalSurface>
   );
 }
 
@@ -200,6 +197,7 @@ function KeyRow(props: {
       <div className="flex gap-2">
         <input
           type="password"
+          aria-label={props.name + " 키"}
           className="field font-mono text-[12px]"
           value={value}
           placeholder={props.configured ? "새 키로 교체" : props.placeholder}
