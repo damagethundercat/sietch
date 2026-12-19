@@ -1,3 +1,4 @@
+import { AgentControls } from "./AgentControls";
 import { CheckCircle2, FolderOpen, KeyRound, Loader2, TriangleAlert, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, errorText, isTauri, pickFolder } from "../api";
@@ -12,7 +13,6 @@ interface Props {
 
 export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
   const [codexPath, setCodexPath] = useState(settings?.codexPath ?? "");
-  const [codexModel, setCodexModel] = useState(settings?.codexModel ?? "");
   const [spacesRoot, setSpacesRoot] = useState(settings?.spacesRoot ?? "");
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -22,7 +22,6 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
       (s) => {
         onChange(s);
         setCodexPath(s.codexPath);
-        setCodexModel(s.codexModel);
         setSpacesRoot(s.spacesRoot);
       },
       () => {},
@@ -31,7 +30,7 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
   }, []);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector(".picker-menu:popover-open") && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
@@ -51,10 +50,13 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
     }
   };
 
-  const dirty = settings && (codexPath !== settings.codexPath || codexModel !== settings.codexModel || spacesRoot !== settings.spacesRoot);
+  const dirty = settings && (codexPath !== settings.codexPath || spacesRoot !== settings.spacesRoot);
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50"
+      onPointerDown={(e) => e.target === e.currentTarget && onClose()}
+    >
       <div className="pop-in flex max-h-[86vh] w-[560px] flex-col overflow-hidden rounded-[12px] border-[0.5px] border-line-2 bg-band shadow-[0_12px_28px_rgb(0_0_0/38%),0_2px_6px_rgb(0_0_0/24%)]">
         <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line pr-2 pl-5">
           <span className="text-[14px] font-medium text-fg">설정</span>
@@ -64,38 +66,45 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
         </div>
 
         <div className="scroll-thin flex-1 space-y-6 overflow-y-auto px-5 py-5">
-          <Section title="OAuth GPT (Codex CLI)" desc="Creative Agent는 로그인된 Codex CLI를 통해 GPT를 사용합니다.">
+          <Section title="Codex CLI" desc="에이전트는 로그인된 Codex 계정으로 실행됩니다.">
             <div className="mb-3 flex items-center gap-2 rounded-[8px] border border-line bg-sheet px-3 py-2.5 text-[13px]">
               {settings?.codexAvailable ? (
                 <>
-                  <CheckCircle2 size={16} className="text-success" />
+                  <CheckCircle2 size={16} className="text-fg" />
                   <span className="text-fg">연결됨</span>
                   {settings.codexVersion && <span className="font-mono text-[12px] text-fg-muted">({settings.codexVersion})</span>}
                 </>
               ) : (
                 <>
-                  <TriangleAlert size={16} className="text-warning" />
+                  <TriangleAlert size={16} className="text-fg-muted" />
                   <span className="text-fg">Codex CLI를 찾지 못했습니다</span>
                   <span className="text-[12px] text-fg-muted">· 설치 후 `codex login` 하거나 경로를 지정하세요</span>
                 </>
               )}
             </div>
             <Field label="Codex 실행 파일 경로">
-              <input className="field font-mono text-[12px]" value={codexPath} onChange={(e) => setCodexPath(e.target.value)} placeholder="비워두면 PATH에서 자동 감지" />
+              <input
+                className="field font-mono text-[12px]"
+                value={codexPath}
+                onChange={(e) => setCodexPath(e.target.value)}
+                placeholder="비워두면 PATH에서 자동 감지"
+              />
             </Field>
-            <Field label="모델 (선택)">
-              <input className="field font-mono text-[12px]" value={codexModel} onChange={(e) => setCodexModel(e.target.value)} placeholder="비워두면 Codex 기본 모델" />
-            </Field>
+            {settings && (
+              <div className="flex items-center gap-1">
+                <AgentControls settings={settings} update={(u) => void save("agent", u)} />
+              </div>
+            )}
           </Section>
 
-          <Section title="Spaces 기본 폴더" desc="새 Space가 만들어지는 위치입니다.">
+          <Section title="Space 기본 폴더" desc="새 Space가 만들어지는 위치입니다.">
             <div className="flex gap-2">
               <input className="field font-mono text-[12px]" value={spacesRoot} onChange={(e) => setSpacesRoot(e.target.value)} />
               <button
                 className="btn shrink-0"
                 disabled={!isTauri}
                 onClick={async () => {
-                  const dir = await pickFolder("Spaces 기본 폴더");
+                  const dir = await pickFolder("Space 기본 폴더");
                   if (dir) setSpacesRoot(dir);
                 }}
               >
@@ -106,7 +115,11 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
 
           {dirty && (
             <div className="flex justify-end">
-              <button className="btn btn-primary" disabled={busy === "general"} onClick={() => void save("general", { codexPath, codexModel, spacesRoot }, "설정을 저장했습니다")}>
+              <button
+                className="btn btn-primary"
+                disabled={busy === "general"}
+                onClick={() => void save("general", { codexPath, spacesRoot }, "설정을 저장했습니다")}
+              >
                 {busy === "general" && <Loader2 size={13} className="animate-spin" />} 변경사항 저장
               </button>
             </div>
@@ -177,7 +190,11 @@ function KeyRow(props: {
         <span className="text-[13px] font-medium text-fg">{props.name}</span>
         <span className="text-[12px] text-fg-muted">· {props.model}</span>
         <span className="ml-auto text-[12px]">
-          {props.configured ? <span className="font-mono text-fg-soft">{props.hint ?? "등록됨"}</span> : <span className="text-fg-faint">미등록</span>}
+          {props.configured ? (
+            <span className="font-mono text-fg-soft">{props.hint ?? "등록됨"}</span>
+          ) : (
+            <span className="text-fg-faint">미등록</span>
+          )}
         </span>
       </div>
       <div className="flex gap-2">

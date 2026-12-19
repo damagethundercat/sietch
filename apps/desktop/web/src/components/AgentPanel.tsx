@@ -1,4 +1,5 @@
-import { ArrowUp, ChevronRight, Loader2, Play, Plus, Square, StickyNote, TriangleAlert, X } from "lucide-react";
+import { AgentControls, agentOptions } from "./AgentControls";
+import { ArrowUp, ChevronRight, Loader2, Play, Square, StickyNote, TriangleAlert } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { mediaSrc } from "../api";
 import type { AgentSession, AssistantItem, Turn, TurnRef } from "../agentSession";
@@ -16,7 +17,7 @@ interface Props {
   selection: SelectionSnapshot;
   onOpenSettings: () => void;
   onFocusArtifact: (id: string) => void;
-  onClose?: () => void;
+  update: (u: import("../types").SettingsUpdate) => void;
 }
 
 interface Chip {
@@ -27,7 +28,7 @@ interface Chip {
   note?: CanvasNote;
 }
 
-export function AgentPanel({ ref, session, settings, board, selection, onOpenSettings, onFocusArtifact, onClose }: Props) {
+export function AgentPanel({ ref, session, settings, board, selection, onOpenSettings, onFocusArtifact, update }: Props) {
   const [input, setInput] = useState("");
   const taRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -93,7 +94,7 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
     const refs: TurnRef[] = chips.map((c) => ({ index: c.index, kind: c.kind, artifactId: c.artifact?.id, noteId: c.note?.id }));
     setInput("");
     stickRef.current = true;
-    void session.send(board.spaceDir, text, selection, refs);
+    void session.send(board.spaceDir, text, selection, refs, settings ? agentOptions(settings) : {});
   };
 
   const codexOk = !!settings?.codexAvailable;
@@ -101,31 +102,14 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-sheet">
-      {/* Dock header */}
-      <div className="flex h-[38px] shrink-0 items-center gap-2 border-b border-line pr-2 pl-[14px]">
-        <span className="text-[13px] font-medium text-fg">Agent</span>
-        {settings && (
-          <button
-            className="flex items-center gap-1.5 rounded-[4px] px-1 text-[12px] text-fg-muted hover:text-fg"
-            onClick={codexOk ? undefined : onOpenSettings}
-            title={codexOk ? (settings.codexVersion ?? "Codex CLI 연결됨") : "Codex CLI를 찾지 못했습니다 — 설정 열기"}
-          >
-            <span className={`h-1.5 w-1.5 rounded-full ${codexOk ? "bg-success" : "bg-warning"}`} />
-            {codexOk ? "OAuth GPT" : "Codex 미감지"}
+      {!codexOk && (
+        <div className="flex items-center gap-2 border-b border-line px-3 py-1 text-[12px] text-fg-muted">
+          <TriangleAlert size={14} /> Codex를 찾지 못했습니다
+          <button className="btn btn-ghost ml-auto" onClick={onOpenSettings}>
+            설정 열기
           </button>
-        )}
-        <div className="ml-auto flex items-center gap-0.5">
-          <button className="icon-btn" onClick={session.reset} title="새 대화">
-            <Plus size={16} />
-          </button>
-          {onClose && (
-            <button className="icon-btn" onClick={onClose} title="도크 닫기">
-              <X size={16} />
-            </button>
-          )}
         </div>
-      </div>
-
+      )}
       {/* Transcript */}
       <div
         ref={scrollRef}
@@ -136,7 +120,9 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
         }}
       >
         {session.turns.length === 0 ? (
-          <div className="flex h-full items-center justify-center px-6 text-center text-[14px] text-fg-muted">캔버스에서 항목을 선택하고 지시하세요</div>
+          <div className="flex h-full items-center justify-center px-6 text-center text-[14px] text-fg-muted">
+            캔버스에서 항목을 선택하고 지시하세요
+          </div>
         ) : (
           session.turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} />)
         )}
@@ -156,7 +142,7 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
                 >
                   {c.artifact && <Thumb a={c.artifact} size={20} />}
                   {c.index > 0 && <span className="font-medium tabular-nums">{c.index}</span>}
-                  {c.kind === "mask" && <span className="text-fg-muted">MASK</span>}
+                  {c.kind === "mask" && <span className="text-fg-muted">마스크</span>}
                   {c.kind === "video" && <span className="text-fg-muted">영상</span>}
                   {c.note && (
                     <span className="flex max-w-[120px] items-center gap-1">
@@ -183,29 +169,20 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
             placeholder={chips.length ? `선택한 ${chips.length}개로 무엇을 할까요? (@1, @2로 지칭)` : "무엇을 만들어 볼까요?"}
             className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[14px] pt-[10px] pb-1 text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
-          <div className="flex items-center justify-between pt-1 pr-2 pb-2 pl-3">
-            <span className="text-[12px] text-fg-muted">
+          <div className="flex items-center gap-px px-2 pt-1 pb-2">
+            {settings && <AgentControls settings={settings} update={update} />}
+            <div className="ml-auto flex shrink-0 items-center gap-1">
+              {session.running && <span className="pulse-dot size-1.5 rounded-full bg-fg-muted" />}
               {session.running ? (
-                <span className="flex items-center gap-1.5">
-                  <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-fg-muted" /> 작업 중…
-                </span>
-              ) : chips.length ? (
-                `${chips.length}개 첨부됨`
-              ) : codexOk ? (
-                "OAuth GPT"
+                <button className="send-btn" onClick={() => void session.cancel()} title="중단">
+                  <Square size={12} fill="currentColor" />
+                </button>
               ) : (
-                "Shift+Enter 줄바꿈"
+                <button className="send-btn" disabled={!canSend} onClick={send} title="전송 (Enter)">
+                  <ArrowUp size={16} />
+                </button>
               )}
-            </span>
-            {session.running ? (
-              <button className="send-btn" onClick={() => void session.cancel()} title="중단">
-                <Square size={12} fill="currentColor" />
-              </button>
-            ) : (
-              <button className="send-btn" disabled={!canSend} onClick={send} title="전송 (Enter)">
-                <ArrowUp size={16} />
-              </button>
-            )}
+            </div>
           </div>
         </div>
       </div>
@@ -216,7 +193,10 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
 function Thumb({ a, size }: { a: CanvasArtifact; size: number }) {
   const src = mediaSrc(a.filePath);
   return (
-    <span className={`relative block shrink-0 overflow-hidden rounded-[4px] ${a.mediaKind === "mask" ? "checker" : "bg-layer-1"}`} style={{ width: size, height: size }}>
+    <span
+      className={`relative block shrink-0 overflow-hidden rounded-[4px] ${a.mediaKind === "mask" ? "checker" : "bg-layer-1"}`}
+      style={{ width: size, height: size }}
+    >
       {a.mediaKind === "video" ? (
         <video src={src} muted playsInline preload="metadata" className="h-full w-full object-cover" />
       ) : (
@@ -244,7 +224,7 @@ function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBo
                   >
                     {a ? <Thumb a={a} size={16} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
                     {r.kind === "note" ? "메모" : `@${r.index}`}
-                    {r.kind === "mask" && <span className="text-fg-muted">MASK</span>}
+                    {r.kind === "mask" && <span className="text-fg-muted">마스크</span>}
                   </button>
                 );
               })}
@@ -285,18 +265,22 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
           <div className="flex items-center gap-1 text-[13px] text-fg-muted hover:text-fg">
             <ChevronRight size={14} className={`transition-transform ${open ? "rotate-90" : ""}`} /> 생각
           </div>
-          {open && <div className="mt-1 border-l border-line-2 pl-3 text-[13px] leading-[20px] whitespace-pre-wrap text-fg-muted select-text">{item.text}</div>}
+          {open && (
+            <div className="mt-1 border-l border-line-2 pl-3 text-[13px] leading-[20px] whitespace-pre-wrap text-fg-muted select-text">
+              {item.text}
+            </div>
+          )}
         </button>
       );
     case "command": {
       const ok = item.exitCode === undefined || item.exitCode === 0;
-      const dot = item.running ? "bg-fg-muted pulse-dot" : ok ? "bg-success" : "bg-danger";
+      const dot = item.running ? "bg-fg-muted pulse-dot" : ok ? "bg-fg" : "bg-danger";
       return (
         <div className="shell-output">
           <button className="flex h-8 w-full items-center gap-2 px-2.5 text-left hover:bg-white/[0.03]" onClick={() => setOpen((o) => !o)}>
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
             <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg-soft">{item.command}</span>
-            {!item.running && !ok && <span className="shrink-0 font-mono text-[12px] text-danger">exit {item.exitCode}</span>}
+            {!item.running && !ok && <span className="shrink-0 font-mono text-[12px] text-danger">종료 코드 {item.exitCode}</span>}
             <ChevronRight size={14} className={`shrink-0 text-fg-muted transition-transform ${open ? "rotate-90" : ""}`} />
           </button>
           {open && (

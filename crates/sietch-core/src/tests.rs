@@ -208,3 +208,172 @@ fn concurrent_edits_keep_every_note() {
     assert_eq!(store.board(&b.space_dir).unwrap().notes.len(), 12);
     assert_eq!(*changes.lock().unwrap(), (0..=12).collect::<Vec<_>>());
 }
+
+#[test]
+fn model_cache_and_legacy_config() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let models = || settings::model_options(Some(home));
+    assert!(!models().is_empty());
+    let path = home.join("models_cache.json");
+    fs::write(&path, b"invalid").unwrap();
+    assert!(!models().is_empty());
+    fs::write(
+        path,
+        json!({"models":[
+            {"slug":"hidden","visibility":"hide"},
+            {"slug":"a","visibility":"list","display_name":"Alpha","default_reasoning_level":"high",
+            "supported_reasoning_levels":[{"effort":"high"},"low","high",null,"bad!"]},
+            {"slug":"a","visibility":"list"},
+            {"slug":"b","visibility":"list"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let list = models();
+    assert_eq!(list.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&list[0]).unwrap(),
+        json!({"slug":"a","displayName":"Alpha","defaultReasoningEffort":"high","reasoningEfforts":["high","low"]})
+    );
+    assert_eq!(list[1].default_reasoning_effort, "medium");
+    fs::write(home.join("config.json"), r#"{"codexModel":"saved"}"#).unwrap();
+    let settings = Settings::new(home.into());
+    let cfg = settings.config().unwrap();
+    assert_eq!(cfg.codex_model, "saved");
+    assert_eq!(cfg.codex_reasoning_effort, "medium");
+    assert_eq!(cfg.codex_access_mode, AgentAccessMode::WorkspaceWrite);
+    settings
+        .update(
+            serde_json::from_value(
+                json!({"codexReasoningEffort":"high","codexAccessMode":"read-only"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let cfg = settings.config().unwrap();
+    assert_eq!(cfg.codex_reasoning_effort, "high");
+    assert_eq!(cfg.codex_access_mode, AgentAccessMode::ReadOnly);
+    assert_eq!(cfg.codex_model, "saved");
+}
+
+#[test]
+fn workspace_files() {
+    use std::{
+        fs,
+        time::{Duration, UNIX_EPOCH},
+    };
+    let (_tmp, store, b, _) = fixture();
+    let scratch = Path::new(&b.scratch_dir);
+    let assets = Path::new(&b.assets_dir);
+    fs::create_dir_all(scratch.join("sub/deep")).unwrap();
+    fs::create_dir_all(assets.join("skip")).unwrap();
+    for path in [
+        scratch.join("sub/code.py"),
+        scratch.join("sub/deep/skip.txt"),
+        scratch.join(".hidden"),
+        scratch.join("a.tmp"),
+        assets.join("clip.MOV"),
+        assets.join("skip/a.png"),
+    ] {
+        fs::write(path, b"abc").unwrap();
+    }
+    for (path, secs) in [
+        (assets.join("clip.MOV"), 200),
+        (scratch.join("sub/code.py"), 100),
+    ] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+    let files = store.list_workspace_files(&b.space_dir).unwrap();
+    assert_eq!(files.len(), 3);
+    assert!(files
+        .windows(2)
+        .all(|w| w[0].modified_at > w[1].modified_at));
+    assert!(files[0].is_media && files[0].mime_type == "image/png");
+    assert!(files[1].is_media && files[1].mime_type == "video/quicktime");
+    assert_eq!(files[1].scope, "assets");
+    assert_eq!(files[1].relative_path, "clip.MOV");
+    assert_eq!(files[2].scope, "scratch");
+    assert_eq!(files[2].relative_path, "sub/code.py");
+    assert_eq!(files[2].size_bytes, 3);
+    assert!(!files[2].is_media && files[2].mime_type == "text/plain");
+    assert!(Path::new(&files[2].file_path).is_absolute());
+}
+
+#[test]
+fn selection_roundtrip() {
+    let (tmp, store, b, _) = fixture();
+    assert!(store
+        .selection(&b.space_dir)
+        .unwrap()
+        .artifact_ids
+        .is_empty());
+    let selection = SelectionSnapshot {
+        artifact_ids: vec!["b".into(), "a".into()],
+        note_ids: vec!["n".into()],
+    };
+    store.select(&b.space_dir, selection).unwrap();
+    let actual = store.selection(&format!("{}/.", b.space_dir)).unwrap();
+    assert_eq!(actual.artifact_ids, ["b", "a"]);
+    assert_eq!(actual.note_ids, ["n"]);
+    assert!(store
+        .selection(tmp.path().to_str().unwrap())
+        .unwrap()
+        .note_ids
+        .is_empty());
+}
+
+#[test]
+fn codex_exec_and_resume() {
+    let cfg = settings::Config {
+        codex_model: "saved".into(),
+        codex_reasoning_effort: "low".into(),
+        codex_access_mode: AgentAccessMode::ReadOnly,
+        ..Default::default()
+    };
+    for (mode, sandbox) in [
+        (AgentAccessMode::ReadOnly, "read-only"),
+        (AgentAccessMode::WorkspaceWrite, "workspace-write"),
+        (AgentAccessMode::FullAccess, "danger-full-access"),
+    ] {
+        let opts = AgentRunOptions {
+            model: Some("chosen".into()),
+            reasoning_effort: Some("high".into()),
+            access_mode: Some(mode),
+        };
+        for thread in [None, Some("thread")] {
+            let args = codex::exec_args(&cfg, &opts, thread, "dir").unwrap();
+            let pair = |flag: &str, value: &str| args.windows(2).any(|w| w == [flag, value]);
+            assert_eq!(args[0], "exec");
+            assert!(pair("-m", "chosen") && pair("-c", r#"model_reasoning_effort="high""#));
+            if thread.is_some() {
+                assert!(
+                    pair("resume", "thread") && pair("-c", &format!("sandbox_mode=\"{sandbox}\""))
+                );
+                assert!(!args.iter().any(|a| a == "-s" || a == "-C"));
+            } else {
+                assert!(pair("-s", sandbox) && pair("-C", "dir"));
+                assert!(!args.iter().any(|a| a.starts_with("sandbox_mode=")));
+            }
+        }
+    }
+    let mut opts = AgentRunOptions {
+        model: Some(" ".into()),
+        reasoning_effort: Some("".into()),
+        access_mode: None,
+    };
+    let args = codex::exec_args(&cfg, &opts, None, "dir").unwrap();
+    assert!(args.windows(2).any(|w| w == ["-m", "saved"]));
+    assert!(args.windows(2).any(|w| w == ["-s", "read-only"]));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["-c", r#"model_reasoning_effort="low""#]));
+    opts.reasoning_effort = Some("high\"\nfoo=\"bar".into());
+    assert!(codex::exec_args(&cfg, &opts, None, "dir").is_err());
+}

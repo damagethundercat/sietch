@@ -1,6 +1,6 @@
-import { useCallback, useRef, useState } from "react";
-import { api, errorText } from "./api";
-import type { AgentEvent, CanvasArtifact, SelectionSnapshot } from "./types";
+import { useEffect, useCallback, useRef, useState } from "react";
+import { api, errorText, isTauri } from "./api";
+import type { AgentOptions, AgentEvent, CanvasArtifact, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
   index: number; // 1-based display index for artifacts, 0 for notes
@@ -25,7 +25,7 @@ export interface AgentSession {
   threadId: string | undefined;
   runId: string | null;
   running: boolean;
-  send(spaceDir: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[]): Promise<void>;
+  send(spaceDir: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions): Promise<void>;
   cancel(): Promise<void>;
   reset(): void;
   handleEvent(e: AgentEvent): void;
@@ -34,7 +34,14 @@ export interface AgentSession {
 let seq = 0;
 const nid = () => `t${Date.now().toString(36)}${(seq++).toString(36)}`;
 
-export function useAgentSession(): AgentSession {
+type ChatMessage =
+  | { kind: "request" }
+  | { kind: "snapshot"; turns: Turn[]; threadId?: string; runId: string | null; running: boolean }
+  | { kind: "prompt"; turn: Extract<Turn, { role: "user" }> }
+  | { kind: "reset" };
+
+export function useAgentSession(spaceDir?: string, detached = false): AgentSession {
+  const channel = useRef<BroadcastChannel | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [threadId, setThreadId] = useState<string | undefined>(undefined);
   const [runId, setRunId] = useState<string | null>(null);
@@ -56,33 +63,41 @@ export function useAgentSession(): AgentSession {
   };
 
   /** Applies `fn` to the assistant turn owning `rid` (or the pending turn if run id not yet bound). */
-  const patchAssistant = useCallback((rid: string, fn: (items: AssistantItem[], t: Extract<Turn, { role: "assistant" }>) => Partial<Extract<Turn, { role: "assistant" }>>) => {
-    setTurns((prev) => {
-      let idx = -1;
-      for (let i = prev.length - 1; i >= 0; i--) {
-        const t = prev[i];
-        if (t.role !== "assistant") continue;
-        if (t.runId === rid || (t.runId === null && t.status === "running")) {
-          idx = i;
-          break;
+  const patchAssistant = useCallback(
+    (rid: string, fn: (items: AssistantItem[], t: Extract<Turn, { role: "assistant" }>) => Partial<Extract<Turn, { role: "assistant" }>>) => {
+      setTurns((prev) => {
+        let idx = -1;
+        for (let i = prev.length - 1; i >= 0; i--) {
+          const t = prev[i];
+          if (t.role !== "assistant") continue;
+          if (t.runId === rid || (t.runId === null && t.status === "running")) {
+            idx = i;
+            break;
+          }
         }
-      }
-      if (idx < 0) return prev;
-      const t = prev[idx] as Extract<Turn, { role: "assistant" }>;
-      const items = t.items.slice();
-      const patch = fn(items, t);
-      const next = prev.slice();
-      next[idx] = { ...t, runId: t.runId ?? rid, items, ...patch };
-      return next;
-    });
-  }, []);
+        if (idx < 0) return prev;
+        const t = prev[idx] as Extract<Turn, { role: "assistant" }>;
+        const items = t.items.slice();
+        const patch = fn(items, t);
+        const next = prev.slice();
+        next[idx] = { ...t, runId: t.runId ?? rid, items, ...patch };
+        return next;
+      });
+    },
+    [],
+  );
 
   const handleEvent = useCallback(
     (e: AgentEvent) => {
       // Ignore events from runs we don't know about (e.g. a stale run after reset).
       if (runIdRef.current && e.runId !== runIdRef.current) return;
       if (!runIdRef.current) {
-        if (!pendingRef.current) return;
+        if (!pendingRef.current) {
+          if (e.kind !== "started") return;
+          pendingRef.current = true;
+          setRunning(true);
+          setTurns((prev) => [...prev, { id: nid(), role: "assistant", runId: e.runId, items: [], status: "running" }]);
+        }
         runIdRef.current = e.runId;
         setRunId(e.runId);
       }
@@ -168,18 +183,16 @@ export function useAgentSession(): AgentSession {
     [patchAssistant],
   );
 
-  const send = useCallback(async (spaceDir: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[]) => {
+  const send = useCallback(async (spaceDir: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) => {
     if (pendingRef.current) return;
     pendingRef.current = true;
     runIdRef.current = null;
     setRunning(true);
-    setTurns((prev) => [
-      ...prev,
-      { id: nid(), role: "user", text: prompt, refs },
-      { id: nid(), role: "assistant", runId: null, items: [], status: "running" },
-    ]);
+    const turn = { id: nid(), role: "user" as const, text: prompt, refs };
+    channel.current?.postMessage({ kind: "prompt", turn } satisfies ChatMessage);
+    setTurns((prev) => [...prev, turn, { id: nid(), role: "assistant", runId: null, items: [], status: "running" }]);
     try {
-      const res = await api.runAgent(spaceDir, prompt, threadRef.current, selection);
+      const res = await api.runAgent(spaceDir, prompt, threadRef.current, selection, options);
       if (pendingRef.current && !runIdRef.current) {
         runIdRef.current = res.runId;
         setRunId(res.runId);
@@ -219,7 +232,51 @@ export function useAgentSession(): AgentSession {
     }
   }, [patchAssistant]);
 
+  // IPC streams output but omits prompts and prior turns. Keep those in memory
+  // across the two webviews, without persisting chat or duplicating stream events.
+  const latest = useRef({ turns, threadId, runId, running });
+  latest.current = { turns, threadId, runId, running };
+  useEffect(() => {
+    if (!isTauri || !spaceDir || typeof BroadcastChannel === "undefined") return;
+    const bus = new BroadcastChannel("sietch.agent." + spaceDir);
+    channel.current = bus;
+    bus.onmessage = ({ data }: MessageEvent<ChatMessage>) => {
+      switch (data.kind) {
+        case "request":
+          if (!detached) bus.postMessage({ kind: "snapshot", ...latest.current } satisfies ChatMessage);
+          break;
+        case "snapshot":
+          if (!detached) return;
+          setTurns(data.turns);
+          setThread(data.threadId);
+          runIdRef.current = data.runId;
+          pendingRef.current = data.running;
+          setRunId(data.runId);
+          setRunning(data.running);
+          break;
+        case "prompt":
+          setTurns((prev) => {
+            const last = prev.at(-1);
+            // started can arrive before its prompt via the other transport.
+            if (last?.role === "assistant" && last.status === "running") return [...prev.slice(0, -1), data.turn, last];
+            return [...prev, data.turn];
+          });
+          break;
+        case "reset":
+          finishRun();
+          setThread(undefined);
+          setTurns([]);
+      }
+    };
+    if (detached) bus.postMessage({ kind: "request" } satisfies ChatMessage);
+    return () => {
+      bus.close();
+      channel.current = null;
+    };
+  }, [spaceDir, detached]);
+
   const reset = useCallback(() => {
+    channel.current?.postMessage({ kind: "reset" } satisfies ChatMessage);
     const rid = runIdRef.current;
     if (rid) void api.cancelAgent(rid).catch(() => {});
     finishRun();

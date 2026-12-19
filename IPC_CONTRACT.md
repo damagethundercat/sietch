@@ -1,4 +1,4 @@
-# Sietch Desktop IPC Contract (v0.1)
+# Sietch Desktop IPC Contract (v0.2)
 
 Exact contract between `apps/desktop/src-tauri` (Rust) and `apps/desktop/web` (TypeScript).
 All JSON field names use `camelCase`.
@@ -7,6 +7,26 @@ All JSON field names use `camelCase`.
 
 ```ts
 export type MediaKind = "image" | "video" | "mask";
+
+export type AgentAccessMode = "read-only" | "workspace-write" | "full-access";
+
+export interface CodexModelOption {
+  slug: string;
+  displayName: string;
+  defaultReasoningEffort: string;
+  reasoningEfforts: string[]; // e.g. ["low", "medium", "high", "xhigh", "max"]
+}
+
+export interface WorkspaceFileEntry {
+  name: string;
+  relativePath: string;   // relative to scratchDir or assetsDir
+  filePath: string;       // absolute path on disk
+  scope: "scratch" | "assets";
+  mimeType: string;
+  isMedia: boolean;       // true for supported image/video files
+  sizeBytes: number;
+  modifiedAt: string;     // ISO-8601
+}
 
 export interface ArtifactRecipe {
   model?: string;
@@ -69,7 +89,10 @@ export interface SpaceSummary {
 export interface AppSettings {
   spacesRoot: string;        // Default: D:\Projects\Spaces (win) or ~/Projects/Spaces (mac/linux)
   codexPath: string;         // Default "" (auto-detect `codex` on PATH)
-  codexModel: string;        // Default "" (use Codex default OAuth model)
+  codexModel: string;        // Default "" (use Codex config default or first discovered model)
+  codexReasoningEffort: string; // Default "medium" (or "" for Codex default)
+  codexAccessMode: AgentAccessMode; // Default "workspace-write"
+  codexModels: CodexModelOption[];  // Discovered from $CODEX_HOME/models_cache.json (visibility === "list") with fallback
   geminiApiKeyConfigured: boolean;
   geminiApiKeyHint: string | null;
   openaiApiKeyConfigured: boolean;
@@ -82,6 +105,8 @@ export interface SettingsUpdate {
   spacesRoot?: string;
   codexPath?: string;
   codexModel?: string;
+  codexReasoningEffort?: string;
+  codexAccessMode?: AgentAccessMode;
   geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
 }
@@ -89,6 +114,26 @@ export interface SettingsUpdate {
 export interface SelectionSnapshot {
   artifactIds: string[];     // Ordered selection (1, 2, 3...)
   noteIds: string[];
+}
+
+export interface SelectionChangedEvent {
+  spaceDir: string;
+  selection: SelectionSnapshot;
+}
+
+export interface PanelWindowEvent {
+  panelId: string;           // e.g. "canvas" | "agent"
+  windowLabel: string;       // e.g. "panel-canvas"
+  open: boolean;
+}
+
+export interface SpaceChangedEvent {
+  spaceDir: string;
+}
+
+export interface FocusArtifactEvent {
+  spaceDir: string;
+  artifactId: string;
 }
 
 export type AgentEvent =
@@ -120,27 +165,33 @@ export type AgentEvent =
 12. **`upsert_note`** `({ spaceDir: string, id?: string, text: string, x: number, y: number, w?: number, h?: number })` -> `CanvasNote`
 13. **`move_notes`** `({ spaceDir: string, moves: { id: string; x: number; y: number; w?: number; h?: number }[] })` -> `SpaceBoard`
 14. **`delete_notes`** `({ spaceDir: string, ids: string[] })` -> `SpaceBoard`
-15. **`sync_selection`** `({ spaceDir: string, selection: SelectionSnapshot })` -> `void`
-16. **`generate_image`** `({ spaceDir: string, modelId: "gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst", prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number })` -> `CanvasArtifact`
-17. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot })` -> `{ runId: string }`
-18. **`cancel_agent`** `({ runId: string })` -> `void`
+15. **`sync_selection`** `({ spaceDir: string, selection: SelectionSnapshot })` -> `void` (also emits `sietch:selection-changed` to all windows)
+16. **`get_selection`** `({ spaceDir: string })` -> `SelectionSnapshot`
+17. **`list_workspace_files`** `({ spaceDir: string })` -> `WorkspaceFileEntry[]`
+18. **`generate_image`** `({ spaceDir: string, modelId: "gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst", prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number })` -> `CanvasArtifact`
+19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode })` -> `{ runId: string }`
+20. **`cancel_agent`** `({ runId: string })` -> `void`
+21. **`open_panel_window`** `({ panelId: string, title: string, spaceDir: string, width?: number, height?: number })` -> `{ windowLabel: string }`
+22. **`close_panel_window`** `({ panelId: string })` -> `void`
+23. **`broadcast_active_space`** `({ spaceDir: string })` -> `void`
+24. **`broadcast_focus_artifact`** `({ spaceDir: string, artifactId: string })` -> `void`
 
 ## Tauri Events (`listen`)
 
-- **`sietch:board-changed`**: payload `SpaceBoard` (emitted whenever board mutates via UI OR via the agent's local HTTP bridge `/commit`, `/note`, `/generate`!)
-- **`sietch:agent-event`**: payload `AgentEvent` (streamed live during `run_agent`)
+- **`sietch:board-changed`**: payload `SpaceBoard` (broadcast to all windows on any UI or HTTP bridge mutation)
+- **`sietch:selection-changed`**: payload `SelectionChangedEvent` (broadcast to all windows on `sync_selection`)
+- **`sietch:agent-event`**: payload `AgentEvent` (streamed live to all windows during `run_agent`)
+- **`sietch:panel-window`**: payload `PanelWindowEvent` (emitted when a popped-out panel window opens or closes/destroys)
+- **`sietch:space-changed`**: payload `SpaceChangedEvent` (emitted on `broadcast_active_space`)
+- **`sietch:focus-artifact`**: payload `FocusArtifactEvent` (emitted on `broadcast_focus_artifact`)
+
+## Pop-out Window URL Convention
+
+Popped-out native windows created via `open_panel_window` load:
+`index.html?popout=<panelId>&space=<urlEncodedSpaceDir>`
+with window label `panel-<sanitizedPanelId>`, `decorations: false`, `shadow: true`, `backgroundColor: "#18181b"`.
+Capabilities in `apps/desktop/src-tauri/capabilities/default.json` cover `["main", "panel-*"]`.
 
 ## Local HTTP Bridge (for Agent / Codex shell tools)
 
-Started automatically on `127.0.0.1:0` (ephemeral port) inside `sietch-core` with a random per-launch Bearer token (`Authorization: Bearer <token>`).
-Passed into Codex via environment variables:
-- `SIETCH_API_URL` (e.g. `http://127.0.0.1:54321`)
-- `SIETCH_API_TOKEN`
-- `SIETCH_SPACE_DIR`
-- `SIETCH_SCRATCH_DIR`
-
-Endpoints:
-- `GET /context` -> `{ boardTitle, spaceDir, scratchDir, selectedArtifacts, selectedNotes, allArtifacts, allNotes }` (local paths, zero base64)
-- `POST /commit` -> `{ path, parentIds?, mediaKind?, maskForId?, label?, prompt?, model?, command? }` -> copies file into `<space>/assets/`, places beside parent(s), updates `board.json`, triggers board-changed callback, returns `CanvasArtifact`
-- `POST /note` -> `{ text, x?, y? }` -> creates note on board, triggers board-changed callback, returns `CanvasNote`
-- `POST /generate` -> `{ modelId?, prompt, aspectRatio?, imageSize?, parentIds? }` -> calls configured cloud image API, commits directly to `assets/` beside parent(s), triggers board-changed callback, returns `CanvasArtifact`
+Unchanged from v0.1 (`GET /context`, `POST /commit`, `POST /note`, `POST /generate` on `127.0.0.1:0` with Bearer token).

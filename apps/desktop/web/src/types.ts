@@ -1,6 +1,26 @@
-// Mirrors IPC_CONTRACT.md (v0.1) exactly. All JSON fields are camelCase.
+// IPC_CONTRACT.md v0.2
 
 export type MediaKind = "image" | "video" | "mask";
+
+export type AgentAccessMode = "read-only" | "workspace-write" | "full-access";
+
+export interface CodexModelOption {
+  slug: string;
+  displayName: string;
+  defaultReasoningEffort: string;
+  reasoningEfforts: string[]; // e.g. ["low", "medium", "high", "xhigh", "max"]
+}
+
+export interface WorkspaceFileEntry {
+  name: string;
+  relativePath: string;   // relative to scratchDir or assetsDir
+  filePath: string;       // absolute path on disk
+  scope: "scratch" | "assets";
+  mimeType: string;
+  isMedia: boolean;       // true for supported image/video files
+  sizeBytes: number;
+  modifiedAt: string;     // ISO-8601
+}
 
 export interface ArtifactRecipe {
   model?: string;
@@ -15,20 +35,20 @@ export interface ArtifactRecipe {
 export interface CanvasArtifact {
   id: string;
   filename: string;
-  filePath: string;
+  filePath: string;          // Absolute path on disk (for Tauri convertFileSrc & agent)
   mimeType: string;
   mediaKind: MediaKind;
-  width: number;
+  width: number;             // Natural width if known, else card default
   height: number;
   x: number;
   y: number;
-  w: number;
-  h: number;
-  parentIds: string[];
-  maskForId?: string;
+  w: number;                 // Canvas card width (default 280)
+  h: number;                 // Canvas card height (clamped 140..480)
+  parentIds: string[];       // Ordered lineage / reference IDs
+  maskForId?: string;        // When mediaKind === "mask", which artifact it masks
   label?: string;
   recipe?: ArtifactRecipe;
-  createdAt: string;
+  createdAt: string;         // ISO-8601
 }
 
 export interface CanvasNote {
@@ -44,9 +64,9 @@ export interface CanvasNote {
 export interface SpaceBoard {
   id: string;
   title: string;
-  spaceDir: string;
-  scratchDir: string;
-  assetsDir: string;
+  spaceDir: string;          // Absolute path to space folder
+  scratchDir: string;        // <spaceDir>/scratch
+  assetsDir: string;         // <spaceDir>/assets
   seq: number;
   artifacts: CanvasArtifact[];
   notes: CanvasNote[];
@@ -61,9 +81,12 @@ export interface SpaceSummary {
 }
 
 export interface AppSettings {
-  spacesRoot: string;
-  codexPath: string;
-  codexModel: string;
+  spacesRoot: string;        // Default: D:\Projects\Spaces (win) or ~/Projects/Spaces (mac/linux)
+  codexPath: string;         // Default "" (auto-detect `codex` on PATH)
+  codexModel: string;        // Default "" (use Codex config default or first discovered model)
+  codexReasoningEffort: string; // Default "medium" (or "" for Codex default)
+  codexAccessMode: AgentAccessMode; // Default "workspace-write"
+  codexModels: CodexModelOption[];  // Discovered from $CODEX_HOME/models_cache.json (visibility === "list") with fallback
   geminiApiKeyConfigured: boolean;
   geminiApiKeyHint: string | null;
   openaiApiKeyConfigured: boolean;
@@ -76,13 +99,35 @@ export interface SettingsUpdate {
   spacesRoot?: string;
   codexPath?: string;
   codexModel?: string;
-  geminiApiKey?: string;
+  codexReasoningEffort?: string;
+  codexAccessMode?: AgentAccessMode;
+  geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
 }
 
 export interface SelectionSnapshot {
-  artifactIds: string[];
+  artifactIds: string[];     // Ordered selection (1, 2, 3...)
   noteIds: string[];
+}
+
+export interface SelectionChangedEvent {
+  spaceDir: string;
+  selection: SelectionSnapshot;
+}
+
+export interface PanelWindowEvent {
+  panelId: string;           // e.g. "canvas" | "agent"
+  windowLabel: string;       // e.g. "panel-canvas"
+  open: boolean;
+}
+
+export interface SpaceChangedEvent {
+  spaceDir: string;
+}
+
+export interface FocusArtifactEvent {
+  spaceDir: string;
+  artifactId: string;
 }
 
 export type AgentEvent =
@@ -96,6 +141,20 @@ export type AgentEvent =
   | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact }
   | { kind: "finished"; runId: string; threadId?: string }
   | { kind: "error"; runId: string; message: string };
+
+export interface AgentOptions {
+  model?: string;
+  reasoningEffort?: string;
+  accessMode?: AgentAccessMode;
+}
+
+export interface PanelWindowArgs {
+  panelId: string;
+  title: string;
+  spaceDir: string;
+  width?: number;
+  height?: number;
+}
 
 export type ImageModelId = "gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst";
 export type ImageSize = "1K" | "2K" | "4K";

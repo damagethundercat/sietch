@@ -218,13 +218,149 @@ async fn upsert_note(
 }
 #[tauri::command]
 async fn sync_selection(
+    handle: tauri::AppHandle,
     app: State<'_, Arc<Backend>>,
     space_dir: String,
     selection: SelectionSnapshot,
 ) -> Result<(), String> {
-    async { app.store.select(&space_dir, selection) }
-        .await
-        .map_err(|e: anyhow::Error| e.to_string())
+    app.store
+        .select(&space_dir, selection.clone())
+        .map_err(|e| e.to_string())?;
+    handle
+        .emit(
+            "sietch:selection-changed",
+            SelectionChangedEvent {
+                space_dir,
+                selection,
+            },
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_selection(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+) -> Result<SelectionSnapshot, String> {
+    app.store.selection(&space_dir).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn list_workspace_files(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+) -> Result<Vec<WorkspaceFileEntry>, String> {
+    app.store
+        .list_workspace_files(&space_dir)
+        .map_err(|e| e.to_string())
+}
+
+fn panel_label(id: &str) -> Result<String, String> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err("Invalid panel ID".into());
+    }
+    Ok(format!("panel-{id}"))
+}
+
+fn encode_space(dir: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for b in dir.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            write!(out, "%{b:02X}").unwrap();
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn open_panel_window(
+    handle: tauri::AppHandle,
+    panel_id: String,
+    title: String,
+    space_dir: String,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<serde_json::Value, String> {
+    let label = panel_label(&panel_id)?;
+    let event = PanelWindowEvent {
+        panel_id,
+        window_label: label.clone(),
+        open: true,
+    };
+    if let Some(win) = handle.get_webview_window(&label) {
+        win.unminimize().map_err(|e| e.to_string())?;
+        win.set_focus().map_err(|e| e.to_string())?;
+    } else {
+        let path = format!(
+            "index.html?popout={}&space={}",
+            event.panel_id,
+            encode_space(&space_dir)
+        );
+        let win = tauri::WebviewWindowBuilder::new(
+            &handle,
+            &label,
+            tauri::WebviewUrl::App(PathBuf::from(path)),
+        )
+        .title(&title)
+        .inner_size(width.unwrap_or(960.0), height.unwrap_or(720.0))
+        .min_inner_size(360.0, 320.0)
+        .decorations(false)
+        .shadow(true)
+        .background_color(tauri::window::Color(0x18, 0x18, 0x1b, 0xff))
+        .build()
+        .map_err(|e| e.to_string())?;
+        let closed = PanelWindowEvent {
+            open: false,
+            ..event.clone()
+        };
+        let app = handle.clone();
+        win.on_window_event(move |e| {
+            if matches!(e, tauri::WindowEvent::Destroyed) {
+                let _ = app.emit("sietch:panel-window", &closed);
+            }
+        });
+    }
+    handle
+        .emit("sietch:panel-window", event)
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({"windowLabel": label}))
+}
+
+#[tauri::command]
+async fn close_panel_window(handle: tauri::AppHandle, panel_id: String) -> Result<(), String> {
+    if let Some(win) = handle.get_webview_window(&panel_label(&panel_id)?) {
+        win.close().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn broadcast_active_space(handle: tauri::AppHandle, space_dir: String) -> Result<(), String> {
+    handle
+        .emit("sietch:space-changed", SpaceChangedEvent { space_dir })
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn broadcast_focus_artifact(
+    handle: tauri::AppHandle,
+    space_dir: String,
+    artifact_id: String,
+) -> Result<(), String> {
+    handle
+        .emit(
+            "sietch:focus-artifact",
+            FocusArtifactEvent {
+                space_dir,
+                artifact_id,
+            },
+        )
+        .map_err(|e| e.to_string())
 }
 #[tauri::command]
 async fn generate_image(
@@ -264,12 +400,20 @@ async fn run_agent(
     prompt: String,
     thread_id: Option<String>,
     selection: SelectionSnapshot,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    access_mode: Option<AgentAccessMode>,
 ) -> Result<serde_json::Value, String> {
-    async {
-        Ok(serde_json::json!({"runId":app.inner().run(space_dir,prompt,thread_id,selection)?}))
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
+    let options = AgentRunOptions {
+        model,
+        reasoning_effort,
+        access_mode,
+    };
+    let id = app
+        .inner()
+        .run(space_dir, prompt, thread_id, selection, options)
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({"runId": id}))
 }
 #[tauri::command]
 async fn cancel_agent(app: State<'_, Arc<Backend>>, run_id: String) -> Result<(), String> {
@@ -298,6 +442,18 @@ pub fn run() {
                 }),
             ))?;
             app.manage(backend);
+            if let Some(main) = app.get_webview_window("main") {
+                let handle = app.handle().clone();
+                main.on_window_event(move |e| {
+                    if matches!(e, tauri::WindowEvent::CloseRequested { .. }) {
+                        for (label, win) in handle.webview_windows() {
+                            if label.starts_with("panel-") {
+                                let _ = win.close();
+                            }
+                        }
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -316,6 +472,12 @@ pub fn run() {
             delete_notes,
             upsert_note,
             sync_selection,
+            get_selection,
+            list_workspace_files,
+            open_panel_window,
+            close_panel_window,
+            broadcast_active_space,
+            broadcast_focus_artifact,
             generate_image,
             run_agent,
             cancel_agent
@@ -327,4 +489,16 @@ pub fn run() {
                 app.state::<Arc<Backend>>().cancel_all()
             }
         });
+}
+
+#[test]
+fn panel_identifiers_and_paths() {
+    assert_eq!(panel_label("a-B_2").unwrap(), "panel-a-B_2");
+    for bad in ["", "a&b", "a/b", "a.b", "a?"] {
+        assert!(panel_label(bad).is_err());
+    }
+    assert_eq!(
+        encode_space(r"D:\A b&+#%/한~"),
+        "D%3A%5CA%20b%26%2B%23%25%2F%ED%95%9C~"
+    );
 }

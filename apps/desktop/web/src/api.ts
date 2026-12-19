@@ -3,6 +3,13 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AgentEvent,
+  AgentOptions,
+  PanelWindowArgs,
+  WorkspaceFileEntry,
+  SelectionChangedEvent,
+  PanelWindowEvent,
+  SpaceChangedEvent,
+  FocusArtifactEvent,
   AppSettings,
   CanvasArtifact,
   CanvasNote,
@@ -43,8 +50,20 @@ export interface SietchApi {
   moveNotes(spaceDir: string, moves: MoveSpec[]): Promise<SpaceBoard>;
   deleteNotes(spaceDir: string, ids: string[]): Promise<SpaceBoard>;
   syncSelection(spaceDir: string, selection: SelectionSnapshot): Promise<void>;
+  getSelection(spaceDir: string): Promise<SelectionSnapshot>;
+  listWorkspaceFiles(spaceDir: string): Promise<WorkspaceFileEntry[]>;
+  openPanelWindow(args: PanelWindowArgs): Promise<{ windowLabel: string }>;
+  closePanelWindow(panelId: string): Promise<void>;
+  broadcastActiveSpace(spaceDir: string): Promise<void>;
+  broadcastFocusArtifact(spaceDir: string, artifactId: string): Promise<void>;
   generateImage(args: GenerateImageArgs): Promise<CanvasArtifact>;
-  runAgent(spaceDir: string, prompt: string, threadId: string | undefined, selection: SelectionSnapshot): Promise<{ runId: string }>;
+  runAgent(
+    spaceDir: string,
+    prompt: string,
+    threadId: string | undefined,
+    selection: SelectionSnapshot,
+    options?: AgentOptions,
+  ): Promise<{ runId: string }>;
   cancelAgent(runId: string): Promise<void>;
 }
 
@@ -64,20 +83,27 @@ const tauriApi: SietchApi = {
   moveNotes: (spaceDir, moves) => invoke("move_notes", { spaceDir, moves }),
   deleteNotes: (spaceDir, ids) => invoke("delete_notes", { spaceDir, ids }),
   syncSelection: (spaceDir, selection) => invoke("sync_selection", { spaceDir, selection }),
+  getSelection: (spaceDir) => invoke("get_selection", { spaceDir }),
+  listWorkspaceFiles: (spaceDir) => invoke("list_workspace_files", { spaceDir }),
+  openPanelWindow: (args) => invoke("open_panel_window", { ...args }),
+  closePanelWindow: (panelId) => invoke("close_panel_window", { panelId }),
+  broadcastActiveSpace: (spaceDir) => invoke("broadcast_active_space", { spaceDir }),
+  broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { spaceDir, artifactId }),
   generateImage: (args) => invoke("generate_image", { ...args }),
-  runAgent: (spaceDir, prompt, threadId, selection) => invoke("run_agent", { spaceDir, prompt, threadId, selection }),
+  runAgent: (spaceDir, prompt, threadId, selection, options) => invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options }),
   cancelAgent: (runId) => invoke("cancel_agent", { runId }),
 };
 
-export function onBoardChanged(cb: (board: SpaceBoard) => void): Promise<UnlistenFn> {
-  if (isTauri) return listen<SpaceBoard>(BOARD_CHANGED_EVENT, (e) => cb(e.payload));
-  return Promise.resolve(mock.subscribe(BOARD_CHANGED_EVENT, cb as (p: unknown) => void));
+function subscribe<T>(event: string) {
+  return (cb: (payload: T) => void): Promise<UnlistenFn> =>
+    isTauri ? listen<T>(event, (e) => cb(e.payload)) : Promise.resolve(mock.subscribe(event, cb as Listener));
 }
-
-export function onAgentEvent(cb: (event: AgentEvent) => void): Promise<UnlistenFn> {
-  if (isTauri) return listen<AgentEvent>(AGENT_EVENT, (e) => cb(e.payload));
-  return Promise.resolve(mock.subscribe(AGENT_EVENT, cb as (p: unknown) => void));
-}
+export const onBoardChanged = subscribe<SpaceBoard>(BOARD_CHANGED_EVENT);
+export const onAgentEvent = subscribe<AgentEvent>(AGENT_EVENT);
+export const onSelectionChanged = subscribe<SelectionChangedEvent>("sietch:selection-changed");
+export const onPanelWindow = subscribe<PanelWindowEvent>("sietch:panel-window");
+export const onSpaceChanged = subscribe<SpaceChangedEvent>("sietch:space-changed");
+export const onFocusArtifact = subscribe<FocusArtifactEvent>("sietch:focus-artifact");
 
 /** Native folder picker. Returns null when cancelled or unavailable (browser preview). */
 export async function pickFolder(title = "폴더 선택"): Promise<string | null> {
@@ -201,6 +227,7 @@ function placeholderSvg(prompt: string, ratio: string): { url: string; width: nu
 
 class MockBackend {
   media = new Map<string, string>();
+  private selections = new Map<string, SelectionSnapshot>();
   private boards = new Map<string, SpaceBoard>();
   private updatedAt = new Map<string, string>();
   private listeners = new Map<string, Set<Listener>>();
@@ -208,11 +235,19 @@ class MockBackend {
     spacesRoot: "D:\\Projects\\Spaces",
     codexPath: "",
     codexModel: "",
+    codexReasoningEffort: "medium",
+    codexAccessMode: "workspace-write",
+    codexModels: ["GPT-6.3-Astra", "GPT-6.2-Sol", "GPT-6.1 Terra"].map((displayName, i) => ({
+      displayName,
+      slug: displayName.toLowerCase().replace(" ", "-"),
+      defaultReasoningEffort: "medium",
+      reasoningEfforts: ["low", "medium", "high", "xhigh", "max"].slice(0, 5 - i),
+    })),
     geminiApiKeyConfigured: false,
     geminiApiKeyHint: null,
     openaiApiKeyConfigured: false,
     openaiApiKeyHint: null,
-    codexAvailable: false,
+    codexAvailable: true,
     codexVersion: null,
   };
   private cancelled = new Set<string>();
@@ -239,6 +274,7 @@ class MockBackend {
   }
 
   private touch(b: SpaceBoard) {
+    b.seq++;
     this.updatedAt.set(b.spaceDir, new Date().toISOString());
     this.emit(BOARD_CHANGED_EVENT, this.snapshot(b));
   }
@@ -265,7 +301,16 @@ class MockBackend {
     filename: string,
     mimeType: string,
     mediaKind: MediaKind,
-    opts: { x?: number; y?: number; parentIds?: string[]; maskForId?: string; label?: string; recipe?: CanvasArtifact["recipe"]; width?: number; height?: number },
+    opts: {
+      x?: number;
+      y?: number;
+      parentIds?: string[];
+      maskForId?: string;
+      label?: string;
+      recipe?: CanvasArtifact["recipe"];
+      width?: number;
+      height?: number;
+    },
   ): Promise<CanvasArtifact> {
     const dims = opts.width && opts.height ? { width: opts.width, height: opts.height } : await measureMedia(url, mediaKind);
     const { w, h } = cardSize(dims.width, dims.height);
@@ -292,7 +337,6 @@ class MockBackend {
       createdAt: new Date().toISOString(),
     };
     b.artifacts.push(art);
-    b.seq += 1;
     this.touch(b);
     return structuredClone(art);
   }
@@ -301,6 +345,8 @@ class MockBackend {
     getSettings: async () => ({ ...this.settings }),
     updateSettings: async (u) => {
       const s = this.settings;
+      s.codexReasoningEffort = u.codexReasoningEffort ?? s.codexReasoningEffort;
+      s.codexAccessMode = u.codexAccessMode ?? s.codexAccessMode;
       if (u.spacesRoot !== undefined) s.spacesRoot = u.spacesRoot;
       if (u.codexPath !== undefined) s.codexPath = u.codexPath;
       if (u.codexModel !== undefined) s.codexModel = u.codexModel;
@@ -327,7 +373,16 @@ class MockBackend {
     createSpace: async (title, customDir) => {
       const id = uid("space");
       const spaceDir = customDir ?? `${this.settings.spacesRoot}\\${title.replace(/[\\/:*?"<>|]/g, "_")}-${id.slice(-4)}`;
-      const b: SpaceBoard = { id, title, spaceDir, scratchDir: `${spaceDir}\\scratch`, assetsDir: `${spaceDir}\\assets`, seq: 0, artifacts: [], notes: [] };
+      const b: SpaceBoard = {
+        id,
+        title,
+        spaceDir,
+        scratchDir: `${spaceDir}\\scratch`,
+        assetsDir: `${spaceDir}\\assets`,
+        seq: 0,
+        artifacts: [],
+        notes: [],
+      };
       this.boards.set(spaceDir, b);
       this.updatedAt.set(spaceDir, new Date().toISOString());
       return this.snapshot(b);
@@ -343,9 +398,52 @@ class MockBackend {
       return this.snapshot(b);
     },
     getBoard: async (spaceDir) => this.snapshot(this.board(spaceDir)),
-    importFiles: async () => {
-      throw new Error("브라우저 미리보기에서는 경로 가져오기를 지원하지 않습니다");
+    listWorkspaceFiles: async (dir) => {
+      const b = this.board(dir);
+      const modifiedAt = new Date().toISOString();
+      const sample = b.scratchDir + "/sample.svg";
+      this.media.set(sample, placeholderSvg("미리보기", "1:1").url);
+      return [
+        {
+          scope: "scratch",
+          filePath: sample,
+          name: "sample.svg",
+          relativePath: "sample.svg",
+          modifiedAt,
+          isMedia: true,
+          mimeType: "image/svg+xml",
+          sizeBytes: 1024,
+        },
+        {
+          scope: "scratch",
+          filePath: b.scratchDir + "/run.json",
+          name: "run.json",
+          relativePath: "run.json",
+          modifiedAt,
+          isMedia: false,
+          mimeType: "application/json",
+          sizeBytes: 240,
+        },
+        ...b.artifacts.map((a) => ({
+          scope: "assets" as const,
+          filePath: a.filePath,
+          name: a.filename,
+          relativePath: a.filename,
+          modifiedAt: a.createdAt,
+          isMedia: true,
+          mimeType: a.mimeType,
+          sizeBytes: this.media.get(a.filePath)?.length ?? 0,
+        })),
+      ];
     },
+    importFiles: async (dir, paths, x, y) =>
+      Promise.all(
+        paths.map((path) => {
+          const url = this.media.get(path);
+          if (!url) throw new Error("파일을 찾을 수 없습니다");
+          return this.addArtifact(this.board(dir), url, "sample.svg", "image/svg+xml", "image", { x, y });
+        }),
+      ),
     importBytes: async (a) => {
       const b = this.board(a.spaceDir);
       const url = `data:${a.mimeType};base64,${a.bytesBase64}`;
@@ -410,7 +508,17 @@ class MockBackend {
       this.touch(b);
       return this.snapshot(b);
     },
-    syncSelection: async () => {},
+    syncSelection: async (spaceDir, selection) => {
+      this.selections.set(spaceDir, selection);
+      this.emit("sietch:selection-changed", { spaceDir, selection });
+    },
+    getSelection: async (dir) => this.selections.get(dir) ?? { artifactIds: [], noteIds: [] },
+    openPanelWindow: async () => {
+      throw new Error("별도 창 분리는 데스크톱 앱에서 지원됩니다");
+    },
+    closePanelWindow: async () => {},
+    broadcastActiveSpace: async (spaceDir) => this.emit("sietch:space-changed", { spaceDir }),
+    broadcastFocusArtifact: async (spaceDir, artifactId) => this.emit("sietch:focus-artifact", { spaceDir, artifactId }),
     generateImage: async (a) => {
       await new Promise((r) => setTimeout(r, 1400));
       const b = this.board(a.spaceDir);
@@ -446,7 +554,7 @@ class MockBackend {
           exitCode: 0,
           output: JSON.stringify({ boardTitle: b?.title, selectedArtifacts: selection.artifactIds, selectedNotes: selection.noteIds }, null, 2),
         } satisfies AgentEvent);
-        const reply = `브라우저 미리보기 모드입니다. 실제 앱에서는 Codex(OAuth GPT)가 선택한 ${selection.artifactIds.length}개 이미지와 ${selection.noteIds.length}개 메모를 보고 작업합니다.\n\n요청: “${prompt.slice(0, 120)}”`;
+        const reply = `브라우저 미리보기 모드입니다. 실제 앱에서는 Codex가 선택한 ${selection.artifactIds.length}개 이미지와 ${selection.noteIds.length}개 메모를 보고 작업합니다.\n\n요청: “${prompt.slice(0, 120)}”`;
         let acc = "";
         for (const ch of reply.match(/.{1,6}/gs) ?? []) {
           if (!live()) return;

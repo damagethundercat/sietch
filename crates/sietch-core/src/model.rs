@@ -85,6 +85,12 @@ pub struct AppSettings {
     pub spaces_root: String,
     pub codex_path: String,
     pub codex_model: String,
+    #[serde(default = "default_effort")]
+    pub codex_reasoning_effort: String,
+    #[serde(default)]
+    pub codex_access_mode: AgentAccessMode,
+    #[serde(default)]
+    pub codex_models: Vec<CodexModelOption>,
     pub gemini_api_key_configured: bool,
     pub gemini_api_key_hint: Option<String>,
     pub openai_api_key_configured: bool,
@@ -101,6 +107,10 @@ pub struct SettingsUpdate {
     pub codex_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_access_mode: Option<AgentAccessMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gemini_api_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,4 +223,74 @@ pub enum AgentEvent {
         run_id: String,
         message: String,
     },
+}
+
+pub(crate) fn default_effort() -> String {
+    "medium".into()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentAccessMode {
+    ReadOnly,
+    #[default]
+    WorkspaceWrite,
+    FullAccess,
+}
+
+#[derive(Default)]
+pub struct AgentRunOptions {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub access_mode: Option<AgentAccessMode>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexModelOption {
+    pub slug: String,
+    pub display_name: String,
+    pub default_reasoning_effort: String,
+    pub reasoning_efforts: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileEntry {
+    pub name: String,
+    pub relative_path: String,
+    pub file_path: String,
+    pub scope: String,
+    pub mime_type: String,
+    pub is_media: bool,
+    pub size_bytes: u64,
+    pub modified_at: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionChangedEvent {
+    pub space_dir: String,
+    pub selection: SelectionSnapshot,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelWindowEvent {
+    pub panel_id: String,
+    pub window_label: String,
+    pub open: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceChangedEvent {
+    pub space_dir: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusArtifactEvent {
+    pub space_dir: String,
+    pub artifact_id: String,
 }

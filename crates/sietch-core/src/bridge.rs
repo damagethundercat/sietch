@@ -100,7 +100,7 @@ impl Target {
 }
 async fn context(State(app): State<App>, Query(t): Query<Target>) -> Reply<Value> {
     let b = app.store.board(&t.dir(&app)).map_err(bad)?;
-    let s = app.store.selection(&b.space_dir);
+    let s = app.store.selection(&b.space_dir).map_err(bad)?;
     let arts: Vec<_> = s
         .artifact_ids
         .iter()

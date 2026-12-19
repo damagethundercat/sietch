@@ -147,6 +147,52 @@ async fn stop(child: &mut Child) {
         let _ = child.kill().await;
     }
 }
+
+pub(crate) fn exec_args(
+    cfg: &settings::Config,
+    options: &AgentRunOptions,
+    thread: Option<&str>,
+    dir: &str,
+) -> Result<Vec<String>> {
+    let model = options
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(cfg.codex_model.trim());
+    let effort = options
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(cfg.codex_reasoning_effort.trim());
+    let sandbox = match options.access_mode.unwrap_or(cfg.codex_access_mode) {
+        AgentAccessMode::ReadOnly => "read-only",
+        AgentAccessMode::WorkspaceWrite => "workspace-write",
+        AgentAccessMode::FullAccess => "danger-full-access",
+    };
+    let mut args = vec!["exec".to_owned()];
+    if let Some(t) = thread {
+        anyhow::ensure!(!t.starts_with('-') && !t.is_empty(), "Invalid thread");
+        args.extend(["resume".into(), t.into()]);
+    }
+    args.extend(["--json".into(), "--skip-git-repo-check".into()]);
+    if thread.is_some() {
+        args.extend(["-c".into(), format!("sandbox_mode=\"{sandbox}\"")]);
+    } else {
+        args.extend(["-s".into(), sandbox.into(), "-C".into(), dir.into()]);
+    }
+    if !model.is_empty() {
+        anyhow::ensure!(!model.starts_with('-'), "Invalid model");
+        args.extend(["-m".into(), model.into()]);
+    }
+    if !effort.is_empty() {
+        anyhow::ensure!(settings::valid_effort(effort), "Invalid reasoning effort");
+        args.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
+    }
+    Ok(args)
+}
+
 impl Backend {
     pub fn cancel(&self, id: &str) {
         if let Some((_, tx)) = self.runs.lock().unwrap().remove(id) {
@@ -162,6 +208,7 @@ impl Backend {
         prompt: String,
         thread_id: Option<String>,
         s: SelectionSnapshot,
+        options: AgentRunOptions,
     ) -> Result<String> {
         let b = self.store.board(&dir)?;
         self.store.select(&dir, s.clone())?;
@@ -179,7 +226,9 @@ impl Backend {
                 run_id: run_id.clone(),
                 thread_id: thread_id.clone(),
             });
-            let outcome = app.execute(&run_id, b, input, images, thread_id, rx).await;
+            let outcome = app
+                .execute(&run_id, b, input, images, thread_id, options, rx)
+                .await;
             app.runs.lock().unwrap().remove(&run_id);
             (app.emit)(match outcome {
                 Ok(thread_id) => Finished { run_id, thread_id },
@@ -198,27 +247,17 @@ impl Backend {
         input: String,
         images: Vec<String>,
         mut thread: Option<String>,
+        options: AgentRunOptions,
         cancel: oneshot::Receiver<()>,
     ) -> Result<Option<String>> {
         let cfg = self.settings.config()?;
         let mut cmd = settings::command(&cfg.codex_path);
-        cmd.current_dir(&b.space_dir).arg("exec");
-        if let Some(t) = &thread {
-            anyhow::ensure!(!t.starts_with('-'), "Invalid thread");
-            cmd.args(["resume", t, "--json", "--skip-git-repo-check"]);
-        } else {
-            cmd.args([
-                "--json",
-                "--skip-git-repo-check",
-                "-s",
-                "workspace-write",
-                "-C",
-                &b.space_dir,
-            ]);
-        }
-        if !cfg.codex_model.is_empty() {
-            cmd.arg("-m").arg(cfg.codex_model);
-        }
+        cmd.current_dir(&b.space_dir).args(exec_args(
+            &cfg,
+            &options,
+            thread.as_deref(),
+            &b.space_dir,
+        )?);
         for path in images {
             cmd.arg("-i").arg(path);
         }

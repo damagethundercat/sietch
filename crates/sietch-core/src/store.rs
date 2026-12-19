@@ -89,8 +89,25 @@ impl Store {
         *self.active.lock().unwrap() = d;
         Ok(())
     }
-    pub fn selection(&self, d: &str) -> SelectionSnapshot {
-        self.session(d).lock().unwrap().selection.clone()
+    pub fn selection(&self, d: &str) -> Result<SelectionSnapshot> {
+        let d = absolute(Path::new(d))?;
+        Ok(self.session(&d).lock().unwrap().selection.clone())
+    }
+    pub fn list_workspace_files(&self, dir: &str) -> Result<Vec<WorkspaceFileEntry>> {
+        let base = PathBuf::from(absolute(Path::new(dir))?);
+        let mut files = Vec::new();
+        for (scope, depth) in [("scratch", 2), ("assets", 1)] {
+            let root = base.join(scope);
+            if root.try_exists()? && fs::symlink_metadata(&root)?.is_dir() {
+                scan_files(&root, &root, scope, depth, &mut files)?;
+            }
+        }
+        files.sort_by(|a, b| {
+            b.modified_at
+                .cmp(&a.modified_at)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+        });
+        Ok(files)
     }
     pub fn open(&self, path: &Path, title: Option<String>) -> Result<SpaceBoard> {
         if title.is_some() {
@@ -371,4 +388,68 @@ pub fn list_spaces(root: &Path, mut paths: Vec<PathBuf>) -> Result<Vec<SpaceSumm
     let mut out: Vec<_> = result.into_values().collect();
     out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     Ok(out)
+}
+
+fn scan_files(
+    root: &Path,
+    dir: &Path,
+    scope: &str,
+    depth: usize,
+    out: &mut Vec<WorkspaceFileEntry>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.ends_with('~') || name.starts_with("~$") {
+            continue;
+        }
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "tmp" | "temp" | "part" | "swp" | "crdownload") {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if meta.is_dir() && depth > 1 {
+            scan_files(root, &path, scope, depth - 1, out)?;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "svg" => "image/svg+xml",
+            "mp4" | "m4v" => "video/mp4",
+            "mov" => "video/quicktime",
+            "webm" => "video/webm",
+            "txt" | "md" | "json" | "jsonl" | "py" | "sh" | "ps1" | "bat" | "csv" | "toml"
+            | "yaml" | "yml" | "js" | "ts" | "html" | "css" | "rs" | "log" => "text/plain",
+            _ => "application/octet-stream",
+        };
+        let modified: chrono::DateTime<Utc> = meta.modified()?.into();
+        out.push(WorkspaceFileEntry {
+            name,
+            relative_path: path
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/"),
+            file_path: path.to_string_lossy().into_owned(),
+            scope: scope.into(),
+            mime_type: mime.into(),
+            is_media: mime.starts_with("image/") || mime.starts_with("video/"),
+            size_bytes: meta.len(),
+            modified_at: modified.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        });
+    }
+    Ok(())
 }

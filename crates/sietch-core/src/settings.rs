@@ -26,6 +26,8 @@ pub struct Config {
     pub spaces_root: String,
     pub codex_path: String,
     pub codex_model: String,
+    pub codex_reasoning_effort: String,
+    pub codex_access_mode: AgentAccessMode,
     pub recent: Vec<PathBuf>,
 }
 impl Default for Config {
@@ -34,6 +36,8 @@ impl Default for Config {
             spaces_root: root(),
             codex_path: String::new(),
             codex_model: String::new(),
+            codex_reasoning_effort: default_effort(),
+            codex_access_mode: AgentAccessMode::default(),
             recent: vec![],
         }
     }
@@ -67,8 +71,17 @@ impl Settings {
         }
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
+    fn config_name(&self) -> Result<&'static str> {
+        if self.dir.join("settings.json").try_exists()? {
+            Ok("settings.json")
+        } else if self.dir.join("config.json").try_exists()? {
+            Ok("config.json")
+        } else {
+            Ok("settings.json")
+        }
+    }
     pub fn config(&self) -> Result<Config> {
-        self.load("settings.json")
+        self.load(self.config_name()?)
     }
     pub fn remember(&self, d: &str) -> Result<()> {
         let _guard = self.lock.lock().unwrap();
@@ -76,7 +89,7 @@ impl Settings {
         c.recent.retain(|p| p != Path::new(d));
         c.recent.insert(0, d.into());
         c.recent.truncate(50);
-        self.save("settings.json", &c)
+        self.save(self.config_name()?, &c)
     }
     fn save(&self, name: &str, v: &impl Serialize) -> Result<()> {
         fs::create_dir_all(&self.dir)?;
@@ -98,6 +111,17 @@ impl Settings {
         if let Some(p) = u.codex_model {
             c.codex_model = p.trim().into()
         }
+        if let Some(effort) = u.codex_reasoning_effort {
+            let effort = effort.trim();
+            anyhow::ensure!(
+                effort.is_empty() || valid_effort(effort),
+                "Invalid reasoning effort"
+            );
+            c.codex_reasoning_effort = effort.into();
+        }
+        if let Some(mode) = u.codex_access_mode {
+            c.codex_access_mode = mode;
+        }
         if u.gemini_api_key.is_some() || u.openai_api_key.is_some() {
             let mut s: Secrets = self.load("secrets.json")?;
             if let Some(k) = u.gemini_api_key {
@@ -108,7 +132,7 @@ impl Settings {
             }
             self.save("secrets.json", &s)?
         }
-        self.save("settings.json", &c)
+        self.save(self.config_name()?, &c)
     }
     pub fn key(&self, google: bool) -> Result<Option<String>> {
         let s: Secrets = self.load("secrets.json")?;
@@ -130,6 +154,15 @@ impl Settings {
             spaces_root: c.spaces_root,
             codex_path: c.codex_path,
             codex_model: c.codex_model,
+            codex_reasoning_effort: c.codex_reasoning_effort,
+            codex_access_mode: c.codex_access_mode,
+            codex_models: model_options(
+                env::var_os("CODEX_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| env::home_dir().map(|p| p.join(".codex")))
+                    .as_deref(),
+            ),
             gemini_api_key_configured: g.is_some(),
             gemini_api_key_hint: g.map(hint),
             openai_api_key_configured: o.is_some(),
@@ -215,4 +248,84 @@ async fn probe(path: &str) -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .and_then(clean)
+}
+
+pub(crate) fn valid_effort(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(crate) fn model_options(home: Option<&Path>) -> Vec<CodexModelOption> {
+    use serde_json::Value;
+    let cache = home
+        .and_then(|p| fs::read(p.join("models_cache.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in cache
+        .as_ref()
+        .and_then(|v| v["models"].as_array())
+        .into_iter()
+        .flatten()
+    {
+        if item["visibility"] != "list" {
+            continue;
+        }
+        let slug = item["slug"].as_str().unwrap_or_default().trim();
+        if slug.is_empty() || !seen.insert(slug) {
+            continue;
+        }
+        let default = item["default_reasoning_level"]
+            .as_str()
+            .filter(|e| valid_effort(e))
+            .unwrap_or("medium");
+        let mut efforts = Vec::new();
+        for level in item["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(e) = level
+                .as_str()
+                .or_else(|| level["effort"].as_str())
+                .filter(|e| valid_effort(e))
+            {
+                if !efforts.contains(&e) {
+                    efforts.push(e);
+                }
+                if efforts.len() == 16 {
+                    break;
+                }
+            }
+        }
+        if efforts.is_empty() {
+            efforts.push(default);
+        }
+        models.push(CodexModelOption {
+            slug: slug.into(),
+            display_name: item["display_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slug)
+                .into(),
+            default_reasoning_effort: default.into(),
+            reasoning_efforts: efforts.into_iter().map(String::from).collect(),
+        });
+        if models.len() == 128 {
+            break;
+        }
+    }
+    if models.is_empty() {
+        for slug in ["gpt-5.4", "gpt-5.3-codex"] {
+            models.push(CodexModelOption {
+                slug: slug.into(),
+                display_name: slug.into(),
+                default_reasoning_effort: default_effort(),
+                reasoning_efforts: ["low", "medium", "high", "xhigh"].map(String::from).into(),
+            });
+        }
+    }
+    models
 }

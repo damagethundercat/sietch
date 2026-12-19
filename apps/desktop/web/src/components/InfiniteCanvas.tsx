@@ -556,7 +556,8 @@ export function InfiniteCanvas({
 
   const keyHandlers = useRef({ down: (_e: KeyboardEvent) => {}, up: (_e: KeyboardEvent) => {} });
   keyHandlers.current.down = (e: KeyboardEvent) => {
-    if (!shortcutsEnabled || isEditable(e.target)) return;
+    if (!shortcutsEnabled || isEditable(e.target) || !containerRef.current?.getClientRects().length) return;
+    if (document.querySelector(".picker-menu:popover-open") || (e.target instanceof Element && e.target.closest("button,[role=tab]"))) return;
     if (e.key === " ") {
       e.preventDefault();
       if (!spaceRef.current.held) {
