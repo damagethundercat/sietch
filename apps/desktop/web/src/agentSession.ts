@@ -76,7 +76,7 @@ function applyEvent(chat: Chat, e: AgentEvent) {
           command: e.command,
           running: false,
           exitCode: e.exitCode,
-          output: e.output,
+          output: capOutput(e.output),
         };
         if (i >= 0) items[i] = item;
         else items.push(item);
@@ -141,6 +141,14 @@ export const isAgentId = (id: unknown): id is string =>
 
 const nid = () => crypto.randomUUID();
 
+/** Max stored command output per item, so huge logs never bloat sessions.json. */
+const MAX_COMMAND_OUTPUT = 4096;
+
+function capOutput(output: string | undefined, max = MAX_COMMAND_OUTPUT): string | undefined {
+  if (output === undefined || output.length <= max) return output;
+  return output.slice(0, max) + `\n… (${output.length - max} chars truncated)`;
+}
+
 function sanitizeItem(raw: unknown): AssistantItem | null {
   if (!raw || typeof raw !== "object") return null;
   const it = raw as Record<string, unknown>;
@@ -157,7 +165,7 @@ function sanitizeItem(raw: unknown): AssistantItem | null {
             command: it.command,
             running: false,
             exitCode: typeof it.exitCode === "number" ? it.exitCode : undefined,
-            output: typeof it.output === "string" ? it.output : undefined,
+            output: typeof it.output === "string" ? capOutput(it.output) : undefined,
           }
         : null;
     case "artifact":
@@ -225,7 +233,7 @@ function turnsFromLog(log: RunLogEntry, board: SpaceBoard): Turn[] {
   log.selectedNoteIds.forEach((nidVal) => refs.push({ index: 0, kind: "note", noteId: nidVal }));
   const items: AssistantItem[] = [];
   for (const text of log.thinking) if (text) items.push({ type: "thinking", text });
-  for (const c of log.commands) items.push({ type: "command", id: c.id, command: c.command, running: false, exitCode: c.exitCode, output: c.output });
+  for (const c of log.commands) items.push({ type: "command", id: c.id, command: c.command, running: false, exitCode: c.exitCode, output: capOutput(c.output) });
   for (const aid of log.committedArtifactIds) {
     const artifact = board.artifacts.find((x) => x.id === aid);
     if (artifact) items.push({ type: "artifact", artifact });
@@ -276,7 +284,35 @@ function createSpaceSessions(dir: string, detached: boolean) {
       saveTimer = undefined;
     }
     if (detached || !dir || (!hydrated && !dirty)) return;
-    void api.saveSessions(dir, snapshotPayload()).catch(() => {});
+    save();
+  }
+
+  /** Payload with every command output stripped, used as a last-resort retry. */
+  function trimmedPayload() {
+    const payload = snapshotPayload();
+    return {
+      ...payload,
+      sessions: payload.sessions.map((s) => ({
+        ...s,
+        turns: s.turns.map((t) =>
+          t.role === "assistant"
+            ? { ...t, items: t.items.map((it) => (it.type === "command" ? { ...it, output: capOutput(it.output, 256) } : it)) }
+            : t,
+        ),
+      })),
+    };
+  }
+
+  function save() {
+    const target = dir;
+    void api.saveSessions(target, snapshotPayload()).catch((err) => {
+      const msg = errorText(err);
+      console.warn(`[sietch] failed to save agent sessions for ${target}: ${msg}`);
+      if (!/too large|size|limit|exceed|payload/i.test(msg)) return;
+      void api.saveSessions(target, trimmedPayload()).catch((retryErr) =>
+        console.warn(`[sietch] retry with trimmed command output also failed: ${errorText(retryErr)}`),
+      );
+    });
   }
 
   function scheduleSave(immediate = false) {
@@ -288,7 +324,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
     if (saveTimer !== undefined) return;
     saveTimer = window.setTimeout(() => {
       saveTimer = undefined;
-      void api.saveSessions(dir, snapshotPayload()).catch(() => {});
+      save();
     }, 350);
   }
 

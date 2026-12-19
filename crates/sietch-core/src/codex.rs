@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::{
     process::Stdio,
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -84,6 +85,68 @@ fn clean_image_path(raw: &str) -> String {
     decoded
 }
 
+const OUTPUT_LIMIT: usize = 4096;
+
+fn bounded_output(text: &str) -> String {
+    text.chars().take(OUTPUT_LIMIT).collect()
+}
+
+fn summarize_mcp(value: &Value) -> String {
+    // Stop walking as soon as the preview fills, even for large arrays.
+    fn append(v: &Value, out: &mut String, left: &mut usize) {
+        let mut push = |s: &str| {
+            for c in s.chars().take(*left) {
+                out.push(c);
+                *left -= 1;
+            }
+        };
+        match v {
+            Value::Array(items) => {
+                for item in items {
+                    if *left == 0 {
+                        break;
+                    }
+                    append(item, out, left);
+                }
+            }
+            Value::Object(obj) => {
+                for (key, item) in obj {
+                    if *left == 0 {
+                        break;
+                    }
+                    append(&Value::String(bounded_output(key)), out, left);
+                    if matches!(
+                        key.as_str(),
+                        "data" | "b64_json" | "inlineData" | "inline_data"
+                    ) {
+                        append(&Value::String("[redacted]".into()), out, left);
+                    } else {
+                        append(item, out, left);
+                    }
+                }
+            }
+            Value::String(s) => {
+                if s.split(|c: char| !(c.is_ascii_alphanumeric() || "+/=_-".contains(c)))
+                    .any(|part| part.len() >= 256)
+                {
+                    push("[redacted]");
+                } else {
+                    push(s);
+                }
+                push(" ");
+            }
+            _ => {
+                push(&v.to_string());
+                push(" ");
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut left = OUTPUT_LIMIT;
+    append(value, &mut out, &mut left);
+    out
+}
+
 pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
     let run_id = run.to_string();
@@ -141,7 +204,7 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
                             id,
                             command,
                             exit_code: i["exit_code"].as_i64(),
-                            output: i["aggregated_output"].as_str().map(str::to_owned),
+                            output: i["aggregated_output"].as_str().map(bounded_output),
                         }
                     } else if ty == "item.started" {
                         CommandStart {
@@ -193,15 +256,11 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
                     if done {
                         let failed =
                             i["status"].as_str() == Some("failed") || !i["error"].is_null();
-                        let output =
-                            i["error"]["message"]
-                                .as_str()
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    i.get("result")
-                                        .filter(|v| !v.is_null())
-                                        .map(|v| v.to_string())
-                                });
+                        let output = i["error"]
+                            .get("message")
+                            .filter(|v| v.is_string())
+                            .or_else(|| i.get("result").filter(|v| !v.is_null()))
+                            .map(summarize_mcp);
                         CommandEnd {
                             run_id,
                             id,
@@ -233,28 +292,75 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
 static LOCAL_TOOLS_HINT: OnceLock<String> = OnceLock::new();
 
 pub(crate) fn warm_local_tools() {
-    let _ = local_tools_hint();
+    LOCAL_TOOLS_HINT.get_or_init(detect_local_tools);
 }
 
 pub(crate) fn local_tools_hint() -> &'static str {
-    LOCAL_TOOLS_HINT.get_or_init(detect_local_tools).as_str()
+    LOCAL_TOOLS_HINT
+        .get()
+        .map(String::as_str)
+        .unwrap_or("python=probing; ffmpeg=probing (use available python/ffmpeg)")
 }
 
-fn run_probe(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn run_probe_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    use std::io::Read;
+    let start = Instant::now();
+
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let out = cmd.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read concurrently so a full pipe cannot stall the child or the timeout.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout
+            .by_ref()
+            .take(8192)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let bytes = rx
+                    .recv_timeout(timeout.saturating_sub(start.elapsed()))
+                    .ok()?
+                    .ok()?;
+                return Some(String::from_utf8_lossy(&bytes).trim().to_owned());
+            }
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 fn detect_local_tools() -> String {
+    let start = Instant::now();
+    let run_probe = |program: &str, args: &[&str]| {
+        let remaining = Duration::from_secs(4).checked_sub(start.elapsed())?;
+        run_probe_with_timeout(program, args, remaining.min(Duration::from_millis(1500)))
+    };
     #[cfg(windows)]
     let candidates: &[&[&str]] = &[
         &["python"],

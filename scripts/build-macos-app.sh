@@ -70,13 +70,40 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+if command -v plutil >/dev/null 2>&1; then
+  plutil -lint "$APP_DIR/Contents/Info.plist"
+fi
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - "$APP_DIR"
+  codesign --verify --deep --strict "$APP_DIR"
 fi
 
 echo "Built: $APP_DIR"
 if [ "$INSTALL" -eq 1 ]; then
-  rm -rf "/Applications/$APP_NAME.app"
-  cp -R "$APP_DIR" "/Applications/$APP_NAME.app"
-  echo "Installed: /Applications/$APP_NAME.app"
+  dest="/Applications/$APP_NAME.app"
+  stage="$dest.staging"
+  # Reserve the staging path exclusively. Never overwrite another install.
+  mkdir "$stage"
+  trap 'rm -rf "$stage"' EXIT
+  ditto "$APP_DIR" "$stage"
+  test -x "$stage/Contents/MacOS/sietch-desktop"
+  diff -qr "$APP_DIR" "$stage"
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --verify --deep --strict "$stage"
+  fi
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    test -d "$dest" && test ! -L "$dest" || exit 1
+    # Darwin swaps both names atomically. Failure leaves the old app in place,
+    # success leaves it at the staging path for the EXIT trap.
+    xcrun swift - "$stage" "$dest" <<'SWIFT'
+import Darwin
+if renamex_np(CommandLine.arguments[1], CommandLine.arguments[2], UInt32(RENAME_SWAP)) != 0 {
+    perror("Cannot swap Sietch.app")
+    exit(1)
+}
+SWIFT
+  else
+    mv "$stage" "$dest"
+  fi
+  echo "Installed: $dest"
 fi

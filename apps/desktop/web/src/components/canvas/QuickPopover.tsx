@@ -1,4 +1,4 @@
-import { mediaSrc } from "../../api";
+import { useArtifactSrc } from "../../lib/artifact";
 import { Picker } from "../AgentControls";
 import { ArrowUp, FileUp, MessageSquare, StickyNote, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -124,7 +124,7 @@ export function QuickPopover({ left, top, settings, references, generateOnly, on
                 <div key={a.id} className="flex shrink-0 items-center rounded-[8px] border-[0.5px] border-white/10 bg-base p-1">
                   <button className="flex items-center gap-1.5 text-[12px] text-fg-soft hover:text-fg" title={`@${i + 1} 삽입`}
                     onMouseDown={(e) => e.preventDefault()} onClick={() => insertRef(i)}>
-                    <img src={mediaSrc(a.thumbPath ?? a.filePath)} alt="" draggable={false} className="size-7 rounded-[5px] object-cover" />
+                    <RefThumb a={a} />
                     @{i + 1}
                   </button>
                   <button className="icon-btn size-5!" title={`@${i + 1} 제외`} onClick={() => removeRef(i)}><X size={12} /></button>
@@ -177,4 +177,9 @@ export function QuickPopover({ left, top, settings, references, generateOnly, on
       {!canGenerate && <div className="px-2.5 pt-1.5 pb-1 text-[12px] leading-[18px] text-fg-muted">설정에서 이미지 API 키를 등록하면 여기서 바로 생성할 수 있어요.</div>}
     </div>
   );
+}
+
+function RefThumb({ a }: { a: CanvasArtifact }) {
+  const { src, onError } = useArtifactSrc(a);
+  return <img src={src} onError={onError} alt="" draggable={false} className="size-7 rounded-[5px] object-cover" />;
 }

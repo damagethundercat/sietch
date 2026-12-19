@@ -190,16 +190,24 @@ export function InfiniteCanvas({
       const positions = pendingPosRef.current;
       if (e.kind === "artifact_pending") {
         if (e.spaceDir !== b.spaceDir || agents.has(e.pendingId)) return;
-        const parent = b.artifacts.filter(a => e.parentIds.includes(a.id))
-          .sort((a, b) => b.x + b.w - a.x - a.w)[0];
-        const anchor = parent ?? [...b.artifacts, ...b.notes]
-          .sort((a, b) => (b.x + b.w) - (a.x + a.w))[0];
-        const center = viewportCenter();
+        // Mirror store.rs `place()` so the pending card and the committed artifact never jump.
+        const parents = b.artifacts.filter(a => e.parentIds.includes(a.id));
+        let anchor: { right: number; y: number } | undefined;
+        if (parents.length) {
+          anchor = {
+            right: Math.max(...parents.map(a => a.x + a.w)),
+            y: parents.reduce((sum, a) => sum + a.y, 0) / parents.length,
+          };
+        } else {
+          for (const c of [...b.artifacts, ...b.notes]) {
+            const right = c.x + c.w;
+            if (!anchor || right >= anchor.right) anchor = { right, y: c.y };
+          }
+        }
         const p: Pending = {
           id: e.pendingId, spaceDir: e.spaceDir, runId: e.runId, parentIds: e.parentIds,
           method: e.method, stage: e.stage, prompt: e.label || "에이전트가 생성 중…",
-          w: 330, h: 330, x: anchor ? anchor.x + anchor.w + 64 : center.x - 165,
-          y: anchor ? anchor.y : center.y - 165,
+          w: 330, h: 330, x: anchor ? anchor.right + 64 : 80, y: anchor ? anchor.y : 80,
         };
         const waiting = [...agents.values(), ...jobsRef.current.filter(j => !j.runId)]
           .filter(j => j.spaceDir === b.spaceDir).map(j => ({ ...j, ...positions.get(j.id) }));
@@ -913,7 +921,8 @@ export function InfiniteCanvas({
 
         {artifacts.map((a) => {
           const p = pos("a", a);
-          const preferFullRes = Math.max(a.w, a.h) * view.z > 768;
+          const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+          const preferFullRes = Math.max(a.w, a.h) * view.z * dpr > 768;
           return (
             <ArtifactCard
               key={a.id}

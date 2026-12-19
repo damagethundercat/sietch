@@ -763,6 +763,7 @@ fn parentless_placement_near_rightmost_cluster() {
 
 #[tokio::test]
 async fn bridge_utf8_charset_and_summary_label() {
+    #[cfg_attr(not(windows), allow(unused_variables))]
     let (tmp, store, b, _) = fixture();
     let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
         .await
@@ -916,7 +917,7 @@ fn codex_reasoning_view_image_and_tools_hint() {
 
 #[test]
 fn thumbnails_generation_backfill_and_cleanup() {
-    let (_tmp, store, b, _) = fixture();
+    let (_tmp, store, b, changes) = fixture();
     let d = &b.space_dir;
     let small = store
         .file(
@@ -969,8 +970,12 @@ fn thumbnails_generation_backfill_and_cleanup() {
     // Remove thumb and verify open() backfills it.
     std::fs::remove_file(thumb).unwrap();
     assert!(store.board(d).unwrap().artifacts[1].thumb_path.is_none());
+    let previous = changes.lock().unwrap().len();
     let reopened = store.open(Path::new(d), None).unwrap();
-    assert!(reopened.artifacts[1]
+    assert!(reopened.artifacts[1].thumb_path.is_none());
+    wait_for_backfill(&store, d);
+    assert_eq!(changes.lock().unwrap().len(), previous + 1);
+    assert!(store.board(d).unwrap().artifacts[1]
         .thumb_path
         .as_deref()
         .is_some_and(|p| Path::new(p).is_file()));
@@ -978,4 +983,175 @@ fn thumbnails_generation_backfill_and_cleanup() {
     // Deleting the artifact removes its thumb cache file.
     store.edit(d, false, vec![], vec![big.id]).unwrap();
     assert!(!Path::new(thumb).exists());
+}
+
+fn wait_for_backfill(store: &Store, d: &str) -> usize {
+    let start = std::time::Instant::now();
+    loop {
+        let (running, attempts) = store.backfill_state(d);
+        if !running {
+            return attempts;
+        }
+        assert!(start.elapsed().as_secs() < 15);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn thumbnail_paths_and_failed_edits_preserve_sentinels() {
+    use std::fs;
+    for id in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "a/b",
+        r"a\b",
+        "C:foo",
+        "a.b",
+        &"a".repeat(129),
+    ] {
+        assert!(!store::valid_artifact_id(id));
+    }
+    assert!(store::valid_artifact_id(&"A_0-".repeat(32)));
+    let (_tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let root = Path::new(d);
+    let a = store
+        .file(
+            d,
+            &Path::new(&b.scratch_dir).join("sample.png"),
+            Import::default(),
+        )
+        .unwrap();
+    let thumb = root.join("thumbs").join(format!("{}.jpg", a.id));
+    fs::write(&thumb, b"original").unwrap();
+    store.fail_next_write(d);
+    assert!(store.edit(d, false, vec![], vec![a.id.clone()]).is_err());
+    assert_eq!(fs::read(&thumb).unwrap(), b"original");
+    assert_eq!(store.board(d).unwrap().artifacts[0].id, a.id);
+    let paths = [
+        "sentinel.jpg",
+        "assets/sentinel.png",
+        "escape.jpg",
+        "thumbs/unknown.webp",
+    ];
+    for p in paths {
+        fs::write(root.join(p), b"safe").unwrap();
+    }
+    let ids = ["../sentinel", "../assets/sentinel", "../escape", "unknown"].map(String::from);
+    store
+        .update(d, |b| {
+            for id in &ids[..2] {
+                let mut item = a.clone();
+                item.id = id.clone();
+                b.artifacts.push(item);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.board(d).unwrap().artifacts[1..]
+        .iter()
+        .all(|a| a.thumb_path.is_none()));
+    store.edit(d, false, vec![], ids.to_vec()).unwrap();
+    for p in paths {
+        assert_eq!(fs::read(root.join(p)).unwrap(), b"safe");
+    }
+}
+
+#[test]
+fn linked_thumbs_directory_is_rejected() {
+    use std::fs;
+    let (tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let a = store
+        .file(
+            d,
+            &Path::new(&b.scratch_dir).join("sample.png"),
+            Import::default(),
+        )
+        .unwrap();
+    let link = Path::new(d).join("thumbs");
+    fs::remove_dir(&link).unwrap();
+    let sentinel = tmp.path().join(format!("{}.jpg", a.id));
+    fs::write(&sentinel, b"safe").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(tmp.path(), &link).is_err() {
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert!(store.open(Path::new(d), None).is_err());
+    assert!(store.board(d).unwrap().artifacts[0].thumb_path.is_none());
+    store.edit(d, false, vec![], vec![a.id]).unwrap();
+    assert_eq!(fs::read(sentinel).unwrap(), b"safe");
+    fs::remove_dir(link)
+        .or_else(|_| fs::remove_file(Path::new(d).join("thumbs")))
+        .unwrap();
+}
+
+#[test]
+fn command_outputs_are_bounded_and_mcp_images_redacted() {
+    let output = |item: Value| {
+        let line = json!({"type":"item.completed","item":item}).to_string();
+        let AgentEvent::CommandEnd {
+            output: Some(s), ..
+        } = codex::parse(&line, "r").unwrap()
+        else {
+            panic!()
+        };
+        s
+    };
+    let blob = "YWJj".repeat(100_000);
+    let preview = output(
+        json!({"type":"mcp_tool_call","id":"x","result":{"content":[{"data":blob,"other":blob,"inlineData":{"value":"private"},"text":"ok"}]}}),
+    );
+    assert!(preview.contains("ok") && preview.contains("[redacted]"));
+    assert!(!preview.contains("YWJj") && !preview.contains("private"));
+    assert!(preview.chars().count() <= 4096);
+    for item in [
+        json!({"type":"command_execution","command":"echo","id":"x","aggregated_output":"\u{1f642}".repeat(5000)}),
+        json!({"type":"mcp_tool_call","id":"x","result":"\u{1f642}".repeat(5000)}),
+    ] {
+        assert_eq!(output(item).chars().count(), 4096);
+    }
+}
+
+#[test]
+fn probe_timeout_reaps_sleeping_child() {
+    use std::time::{Duration, Instant};
+    #[cfg(windows)]
+    let (bin, args) = ("ping.exe", vec!["-n", "10", "127.0.0.1"]);
+    #[cfg(unix)]
+    let (bin, args) = ("sleep", vec!["10"]);
+    let start = Instant::now();
+    assert!(codex::run_probe_with_timeout(bin, &args, Duration::from_millis(150)).is_none());
+    assert!((Duration::from_millis(150)..Duration::from_secs(3)).contains(&start.elapsed()));
+}
+
+#[test]
+fn backfill_caches_negative_results_until_asset_changes() {
+    let (_tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let src = Path::new(&b.scratch_dir).join("flat.png");
+    image::RgbImage::new(800, 16).save(&src).unwrap();
+    let a = store.file(d, &src, Import::default()).unwrap();
+    assert!(a.thumb_path.is_none());
+    store.open(Path::new(d), None).unwrap();
+    assert_eq!(wait_for_backfill(&store, d), 0);
+    // A fresh Store sees a legacy asset without any cached outcome.
+    let store = Store::new(Arc::new(|_| {}));
+    for expected in [1, 1, 2] {
+        if expected == 2 {
+            image::RgbImage::new(800, 32).save(&a.file_path).unwrap();
+        }
+        store.open(Path::new(d), None).unwrap();
+        assert_eq!(wait_for_backfill(&store, d), expected);
+    }
 }
