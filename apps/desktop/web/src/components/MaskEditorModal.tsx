@@ -3,6 +3,7 @@ import { Brush, Eraser, Loader2, Trash, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 import { api, blobToBase64, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact } from "../types";
+import { artifactCaption } from "../lib/artifact";
 
 interface Props {
   artifact: CanvasArtifact;
@@ -173,7 +174,7 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
         <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
           <Brush size={16} className="text-fg-muted" /> 브러시 마스크
         </div>
-        <span className="min-w-0 max-w-[260px] truncate text-[12px] text-fg-faint">{artifact.label || artifact.recipe?.prompt || artifact.filename}</span>
+        <span className="min-w-0 max-w-[260px] truncate text-[12px] text-fg-faint">{artifactCaption(artifact)}</span>
 
         <div className="mx-auto flex items-center gap-2">
           <div className="flex rounded-[8px] border-[0.5px] border-line-2 bg-sheet p-0.5">

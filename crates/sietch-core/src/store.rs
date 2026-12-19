@@ -52,12 +52,20 @@ fn read(dir: &str) -> Result<SpaceBoard> {
             .join(&a.filename)
             .to_string_lossy()
             .into();
+        a.thumb_path = find_thumb(dir, &a.id);
     }
     Ok(b)
 }
 #[derive(Default)]
 struct Session {
     selection: SelectionSnapshot,
+    backfilling: bool,
+    updated_assets: Option<HashMap<String, String>>,
+    negative: HashMap<String, (u64, std::time::SystemTime)>,
+    #[cfg(test)]
+    attempts: usize,
+    #[cfg(test)]
+    fail_write: bool,
 }
 pub struct Store {
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
@@ -115,7 +123,7 @@ impl Store {
         }
         let d = absolute(path)?;
         let session = self.session(&d);
-        let _guard = session.lock().unwrap();
+        let mut guard = session.lock().unwrap();
         let file = path.join("board.json");
         let fresh = !file.try_exists()?;
         let b = if fresh {
@@ -136,12 +144,38 @@ impl Store {
         for p in [&b.assets_dir, &b.scratch_dir] {
             fs::create_dir_all(p)?
         }
-        *self.active.lock().unwrap() = d;
+        thumbs_dir(&d, true)?;
+        *self.active.lock().unwrap() = d.clone();
         if fresh {
             atomic(&file, &serde_json::to_vec_pretty(&b)?)?;
             (self.changed)(b.clone())
+        } else if !guard.backfilling && b.artifacts.iter().any(needs_thumb) {
+            guard.backfilling = true;
+            drop(guard);
+            let artifacts = b.artifacts.clone();
+            let changed = self.changed.clone();
+            let worker = session.clone();
+            if std::thread::Builder::new()
+                .name("thumbnail-backfill".into())
+                .spawn(move || {
+                    backfill_thumbs(&d, &worker, artifacts, &*changed);
+                })
+                .is_err()
+            {
+                session.lock().unwrap().backfilling = false;
+            }
         }
         Ok(b)
+    }
+    #[cfg(test)]
+    pub(crate) fn backfill_state(&self, d: &str) -> (bool, usize) {
+        let session = self.session(d);
+        let g = session.lock().unwrap();
+        (g.backfilling, g.attempts)
+    }
+    #[cfg(test)]
+    pub(crate) fn fail_next_write(&self, d: &str) {
+        self.session(d).lock().unwrap().fail_write = true;
     }
     pub fn board(&self, d: &str) -> Result<SpaceBoard> {
         read(&absolute(Path::new(d))?)
@@ -149,14 +183,28 @@ impl Store {
     pub fn update<T>(&self, d: &str, f: impl FnOnce(&mut SpaceBoard) -> Result<T>) -> Result<T> {
         let d = absolute(Path::new(d))?;
         let session = self.session(&d);
-        let _guard = session.lock().unwrap();
+        let mut guard = session.lock().unwrap();
         let mut b = read(&d)?;
         b.seq += 1;
         let result = f(&mut b)?;
-        atomic(
-            &Path::new(&d).join("board.json"),
-            &serde_json::to_vec_pretty(&b)?,
-        )?;
+        let board_path = Path::new(&d).join("board.json");
+        #[cfg(test)]
+        let board_path = if std::mem::take(&mut guard.fail_write) {
+            // A directory cannot be replaced by the temporary board file.
+            Path::new(&d).join("assets")
+        } else {
+            board_path
+        };
+        atomic(&board_path, &serde_json::to_vec_pretty(&b)?)?;
+        if guard.backfilling {
+            guard.updated_assets = Some(
+                b.artifacts
+                    .iter()
+                    .filter(|a| needs_thumb(a))
+                    .map(|a| (a.id.clone(), a.filename.clone()))
+                    .collect(),
+            );
+        }
         (self.changed)(b);
         Ok(result)
     }
@@ -167,7 +215,8 @@ impl Store {
         moves: Vec<Move>,
         ids: Vec<String>,
     ) -> Result<SpaceBoard> {
-        self.update(d, |b| {
+        let mut removed = Vec::new();
+        let board = self.update(d, |b| {
             macro_rules! edit {
                 ($items:expr) => {{
                     $items.retain(|a| !ids.contains(&a.id));
@@ -184,10 +233,25 @@ impl Store {
             if notes {
                 edit!(b.notes)
             } else {
-                edit!(b.artifacts)
+                removed.extend(
+                    b.artifacts
+                        .iter()
+                        .filter(|a| ids.contains(&a.id))
+                        .map(|a| a.id.clone()),
+                );
+                edit!(b.artifacts);
             }
             Ok(b.clone())
-        })
+        })?;
+        for rid in removed {
+            remove_thumb(&board.space_dir, &rid);
+            self.session(&board.space_dir)
+                .lock()
+                .unwrap()
+                .negative
+                .remove(&rid);
+        }
+        Ok(board)
     }
     pub fn note(&self, d: &str, m: Move, text: String) -> Result<CanvasNote> {
         self.update(d, |b| {
@@ -258,17 +322,29 @@ impl Store {
             .take(48)
             .collect::<String>();
         let filename = format!("{}-{}.{}", stem, uid, mime.split('/').last().unwrap());
+        let thumb = build_thumb(&data, mime, width, height, kind);
         let mut written = None;
+        let mut written_thumb = None;
+        let mut negative = None;
         let result = self.update(d, |b| {
             let parents = opt.parent_ids.unwrap_or_default();
             let (x, y) = place(b, &parents, w, h, opt.x, opt.y)?;
             let file_path = path_for(&b.assets_dir, &filename);
             atomic(Path::new(&file_path), &data)?;
             written = Some(file_path.clone());
+            let thumb_path = if let Some((ext, bytes)) = &thumb {
+                let tp = thumb_path(&thumbs_dir(&b.space_dir, true)?, &uid, ext)?;
+                atomic(&tp, bytes)?;
+                written_thumb = Some((b.space_dir.clone(), uid.clone()));
+                Some(tp.to_string_lossy().into())
+            } else {
+                None
+            };
             let a = CanvasArtifact {
                 id: uid,
                 filename,
                 file_path,
+                thumb_path,
                 mime_type: mime.into(),
                 media_kind: kind,
                 width,
@@ -283,12 +359,30 @@ impl Store {
                 recipe: opt.recipe,
                 created_at: Utc::now().to_rfc3339(),
             };
+            if needs_thumb(&a)
+                && (width.max(height) > THUMB_MAX_EDGE || data.len() > THUMB_MIN_BYTES)
+            {
+                if let Ok(modified) = fs::metadata(&a.file_path).and_then(|m| m.modified()) {
+                    negative = Some((self.session(&b.space_dir), a.id.clone(), modified));
+                }
+            }
             b.artifacts.push(a.clone());
             Ok(a)
         });
-        if result.is_err() {
+        if result.is_ok() {
+            if let Some((session, id, modified)) = negative {
+                session
+                    .lock()
+                    .unwrap()
+                    .negative
+                    .insert(id, (data.len() as u64, modified));
+            }
+        } else {
             if let Some(p) = written {
                 let _ = fs::remove_file(p);
+            }
+            if let Some((dir, uid)) = written_thumb {
+                remove_thumb(&dir, &uid);
             }
         }
         result
@@ -315,6 +409,179 @@ fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
     ensure!(w > 0 && h > 0, "Empty image");
     Ok((format.to_mime_type(), w, h))
 }
+const THUMB_MAX_EDGE: u32 = 768;
+const THUMB_MIN_BYTES: usize = 256 * 1024;
+const THUMB_EXTS: [&str; 3] = ["jpg", "webp", "png"];
+
+pub(crate) fn valid_artifact_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn thumbs_dir(dir: &str, create: bool) -> Result<PathBuf> {
+    let path = Path::new(dir).join("thumbs");
+    if create {
+        if let Err(e) = fs::create_dir(&path) {
+            ensure!(e.kind() == std::io::ErrorKind::AlreadyExists, "{e}");
+        }
+    }
+    let meta = fs::symlink_metadata(&path)?;
+    ensure!(meta.is_dir(), "Unsafe thumbnail directory");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "Thumbnail directory is a reparse point"
+        );
+    }
+    Ok(path)
+}
+
+fn thumb_path(thumbs: &Path, id: &str, ext: &str) -> Result<PathBuf> {
+    ensure!(
+        valid_artifact_id(id) && THUMB_EXTS.contains(&ext),
+        "Invalid thumbnail name"
+    );
+    let name = format!("{id}.{ext}");
+    let path = thumbs.join(&name);
+    ensure!(
+        path.parent() == Some(thumbs) && path.file_name() == Some(name.as_ref()),
+        "Invalid thumbnail path"
+    );
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => ensure!(meta.is_file(), "Unsafe thumbnail file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(path)
+}
+
+fn find_thumb(dir: &str, id: &str) -> Option<String> {
+    let thumbs = thumbs_dir(dir, false).ok()?;
+    THUMB_EXTS.iter().find_map(|ext| {
+        let p = thumb_path(&thumbs, id, ext).ok()?;
+        p.is_file().then(|| p.to_string_lossy().into())
+    })
+}
+
+fn remove_thumb(dir: &str, id: &str) {
+    let Ok(thumbs) = thumbs_dir(dir, false) else {
+        return;
+    };
+    for ext in THUMB_EXTS {
+        if let Ok(p) = thumb_path(&thumbs, id, ext) {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn build_thumb(
+    data: &[u8],
+    mime: &str,
+    width: u32,
+    height: u32,
+    kind: MediaKind,
+) -> Option<(&'static str, Vec<u8>)> {
+    if kind == MediaKind::Video || mime == "image/gif" {
+        return None;
+    }
+    if width.max(height) <= THUMB_MAX_EDGE && data.len() <= THUMB_MIN_BYTES {
+        return None;
+    }
+    let img = image::load_from_memory(data).ok()?;
+    let resized = if width.max(height) > THUMB_MAX_EDGE {
+        img.resize(
+            THUMB_MAX_EDGE,
+            THUMB_MAX_EDGE,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let needs_alpha = kind == MediaKind::Mask
+        || (resized.color().has_alpha() && resized.to_rgba8().pixels().any(|p| p.0[3] < 255));
+    let mut buf = Vec::new();
+    let ext = if needs_alpha {
+        resized
+            .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::WebP)
+            .ok()?;
+        "webp"
+    } else {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82);
+        enc.encode_image(&resized.to_rgb8()).ok()?;
+        "jpg"
+    };
+    (buf.len() < data.len()).then_some((ext, buf))
+}
+
+fn needs_thumb(a: &CanvasArtifact) -> bool {
+    a.thumb_path.is_none()
+        && valid_artifact_id(&a.id)
+        && a.media_kind != MediaKind::Video
+        && a.mime_type != "image/gif"
+}
+
+fn backfill_thumbs(
+    dir: &str,
+    session: &Mutex<Session>,
+    artifacts: Vec<CanvasArtifact>,
+    changed: &dyn Fn(SpaceBoard),
+) {
+    let mut created = false;
+    for a in artifacts.iter().filter(|a| needs_thumb(a)) {
+        let Ok(meta) = fs::symlink_metadata(&a.file_path) else {
+            continue;
+        };
+        if !meta.is_file()
+            || (a.width.max(a.height) <= THUMB_MAX_EDGE && meta.len() <= THUMB_MIN_BYTES as u64)
+        {
+            continue;
+        }
+        let stamp = meta.modified().ok().map(|m| (meta.len(), m));
+        if stamp.is_some() && session.lock().unwrap().negative.get(&a.id).copied() == stamp {
+            continue;
+        }
+        let Ok(data) = fs::read(&a.file_path) else {
+            continue;
+        };
+        #[cfg(test)]
+        {
+            session.lock().unwrap().attempts += 1;
+        }
+        let Some((ext, bytes)) = build_thumb(&data, &a.mime_type, a.width, a.height, a.media_kind)
+        else {
+            if let Some(stamp) = stamp {
+                session.lock().unwrap().negative.insert(a.id.clone(), stamp);
+            }
+            continue;
+        };
+        // Serialize publication with edits so deletion during decode wins.
+        let guard = session.lock().unwrap();
+        if guard
+            .updated_assets
+            .as_ref()
+            .is_some_and(|items| items.get(&a.id) != Some(&a.filename))
+        {
+            continue;
+        }
+        let Ok(path) = thumbs_dir(dir, false).and_then(|t| thumb_path(&t, &a.id, ext)) else {
+            continue;
+        };
+        created |= atomic(&path, &bytes).is_ok();
+    }
+    let mut guard = session.lock().unwrap();
+    guard.backfilling = false;
+    guard.updated_assets = None;
+    if created {
+        if let Ok(board) = read(dir) {
+            changed(board);
+        }
+    }
+}
+
 fn place(
     b: &SpaceBoard,
     ids: &[String],
@@ -330,19 +597,22 @@ fn place(
         .map(|a| (a.x, a.y, a.w, a.h))
         .chain(b.notes.iter().map(|a| (a.x, a.y, a.w, a.h)))
         .collect();
-    let right = if parents.is_empty() {
-        cards.iter().map(|a| a.0 + a.2).reduce(f64::max)
-    } else {
-        parents.iter().map(|a| a.x + a.w).reduce(f64::max)
-    };
-    let px = x.unwrap_or(right.map_or(80., |r| r + 64.));
-    let mut py = y.unwrap_or_else(|| {
-        if parents.is_empty() {
-            80.
-        } else {
-            parents.iter().map(|a| a.y).sum::<f64>() / parents.len() as f64
+    let anchor = if parents.is_empty() {
+        let mut best: Option<(f64, f64)> = None;
+        for &(cx, cy, cw, _) in &cards {
+            let right = cx + cw;
+            if best.is_none_or(|(br, _)| right >= br) {
+                best = Some((right, cy));
+            }
         }
-    });
+        best
+    } else {
+        let right = parents.iter().map(|a| a.x + a.w).reduce(f64::max).unwrap();
+        let avg_y = parents.iter().map(|a| a.y).sum::<f64>() / parents.len() as f64;
+        Some((right, avg_y))
+    };
+    let px = x.unwrap_or_else(|| anchor.map_or(80., |(r, _)| r + 64.));
+    let mut py = y.unwrap_or_else(|| anchor.map_or(80., |(_, ay)| ay));
     for _ in 0..=cards.len() {
         if let Some((_, cy, _, ch)) = cards
             .iter()

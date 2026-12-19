@@ -72,6 +72,7 @@ export interface CanvasArtifact {
   id: string;
   filename: string;
   filePath: string;          // Absolute path on disk (for Tauri convertFileSrc & agent)
+  thumbPath?: string;        // Optional lightweight canvas thumbnail (<spaceDir>/thumbs/<id>.*)
   mimeType: string;
   mediaKind: MediaKind;
   width: number;             // Natural width if known, else card default

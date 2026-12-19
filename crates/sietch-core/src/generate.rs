@@ -145,6 +145,7 @@ impl Backend {
                 y: g.target_y,
                 parent_ids: Some(parents),
                 media_kind: Some(MediaKind::Image),
+                label: crate::bridge::label_from_summary(g.summary.as_deref()),
                 recipe: Some(ArtifactRecipe {
                     model: Some(model),
                     provider: Some(if google { "google" } else { "openai" }.into()),

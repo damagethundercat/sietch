@@ -50,7 +50,8 @@ cargo build --release -p sietch-desktop
 
 ### macOS (Apple Silicon)
 ```bash
-cd ~/Projects/sietch/apps/desktop/web && npm install && npm run build
-cd ~/Projects/sietch && cargo test --workspace && cargo build --release -p sietch-desktop
-# 실행 파일: ~/Projects/sietch/target/release/sietch-desktop
+cd ~/Projects/sietch
+./scripts/build-macos-app.sh          # Sietch.app 번들 생성 (target/release/bundle/macos/Sietch.app)
+./scripts/build-macos-app.sh --install # /Applications/Sietch.app 설치까지
+cargo test --workspace
 ```

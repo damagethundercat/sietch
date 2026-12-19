@@ -38,6 +38,8 @@ pub struct CanvasArtifact {
     pub id: String,
     pub filename: String,
     pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_path: Option<String>,
     pub mime_type: String,
     pub media_kind: MediaKind,
     pub width: u32,

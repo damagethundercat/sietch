@@ -77,6 +77,7 @@ export interface CanvasArtifact {
   id: string;
   filename: string;
   filePath: string;          // Absolute path on disk (for Tauri convertFileSrc & agent)
+  thumbPath?: string;        // Optional lightweight canvas thumbnail (<spaceDir>/thumbs/<id>.*)
   mimeType: string;
   mediaKind: MediaKind;
   width: number;             // Natural width if known, else card default
@@ -251,7 +252,7 @@ export type AgentEvent =
 
 Popped-out native windows created via `open_panel_window` load:
 `index.html?popout=<panelId>&space=<urlEncodedSpaceDir>`
-with window label `panel-<sanitizedPanelId>`, `decorations: false`, `shadow: true`, `backgroundColor: "#18181b"`.
+with window label `panel-<sanitizedPanelId>`, `shadow: true`, `backgroundColor: "#18181b"`, and platform chrome (`decorations: false` on Windows/Linux; `decorations: true` + `titleBarStyle: "Overlay"` + `hiddenTitle: true` on macOS).
 Capabilities in `apps/desktop/src-tauri/capabilities/default.json` cover `["main", "panel-*"]`.
 
 ## Local HTTP Bridge (for Agent / Codex shell tools)

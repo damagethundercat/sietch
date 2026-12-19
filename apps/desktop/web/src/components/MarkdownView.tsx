@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { mediaSrc } from "../api";
+import { artifactCaption, useArtifactSrc } from "../lib/artifact";
 import type { CanvasArtifact, SpaceBoard } from "../types";
 
 interface Context {
@@ -9,9 +9,10 @@ interface Context {
 
 export function AssetChip({ a, onFocusArtifact }: Pick<Context, "onFocusArtifact"> & { a: CanvasArtifact }) {
   const Media = a.mediaKind === "video" ? "video" : "img";
+  const { src, onError } = useArtifactSrc(a);
   return <button className="asset-chip" onClick={() => onFocusArtifact(a.id)} title="캔버스에서 보기">
-    <Media className="size-4 shrink-0 rounded object-cover" src={mediaSrc(a.filePath)} />
-    <span className="truncate">{a.filename}</span>
+    <Media className="size-4 shrink-0 rounded object-cover" src={src} onError={onError} />
+    <span className="truncate">{artifactCaption(a)}</span>
   </button>;
 }
 

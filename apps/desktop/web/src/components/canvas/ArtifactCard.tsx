@@ -1,6 +1,6 @@
 import { Brush, Maximize2, Play, Trash2, Wand2 } from "lucide-react";
 import { memo, type MouseEvent, type PointerEvent } from "react";
-import { mediaSrc } from "../../api";
+import { artifactCaption, useArtifactSrc } from "../../lib/artifact";
 import type { CanvasArtifact } from "../../types";
 
 export type ResizeCorner = "nw" | "ne" | "sw" | "se";
@@ -8,6 +8,7 @@ export type ResizeCorner = "nw" | "ne" | "sw" | "se";
 interface Props {
   w?: number;
   h?: number;
+  preferFullRes?: boolean;
   onResizeStart?: (e: PointerEvent<HTMLDivElement>, id: string, corner: ResizeCorner) => void;
   artifact: CanvasArtifact;
   x: number;
@@ -23,14 +24,11 @@ interface Props {
   onDelete: (id: string) => void;
 }
 
-function caption(a: CanvasArtifact) {
-  return a.label || a.recipe?.prompt || a.filename;
-}
-
 export const ArtifactCard = memo(function ArtifactCard({
   artifact: a,
   w = a.w,
   h = a.h,
+  preferFullRes = false,
   onResizeStart,
   x,
   y,
@@ -45,9 +43,9 @@ export const ArtifactCard = memo(function ArtifactCard({
   onDelete,
 }: Props) {
   const selected = selectionIndex >= 0;
-  const src = mediaSrc(a.filePath);
   const isMask = a.mediaKind === "mask";
   const isVideo = a.mediaKind === "video";
+  const { src, onError } = useArtifactSrc(a, preferFullRes);
 
   const stop = (e: PointerEvent | MouseEvent) => e.stopPropagation();
 
@@ -89,7 +87,8 @@ export const ArtifactCard = memo(function ArtifactCard({
         ) : (
           <img
             src={src}
-            alt={caption(a)}
+            alt={artifactCaption(a)}
+            onError={onError}
             draggable={false}
             className={`pointer-events-none h-full w-full object-contain ${isMask ? "opacity-80 mix-blend-screen" : ""}`}
           />
@@ -113,7 +112,7 @@ export const ArtifactCard = memo(function ArtifactCard({
 
         {/* Hover caption */}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
-          <div className="truncate pr-16 text-[12px] text-fg">{caption(a)}</div>
+          <div className="truncate pr-16 text-[12px] text-fg">{artifactCaption(a)}</div>
           {(a.recipe?.method || a.recipe?.model) && <div className="truncate pr-16 text-[11px] text-fg-muted">{a.recipe.method || a.recipe.model}</div>}
         </div>
 

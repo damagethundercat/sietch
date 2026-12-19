@@ -2,7 +2,7 @@ import { MarkdownView } from "./MarkdownView";
 import { AgentControls, agentOptions } from "./AgentControls";
 import { ArrowUp, ChevronRight, Loader2, Play, Square, StickyNote, TriangleAlert } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
-import { mediaSrc } from "../api";
+import { artifactCaption, useArtifactSrc } from "../lib/artifact";
 import type { AgentSession, AssistantItem, Turn, TurnRef } from "../agentSession";
 import type { AppSettings, CanvasArtifact, CanvasNote, SelectionSnapshot, SpaceBoard } from "../types";
 
@@ -212,7 +212,7 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
 }
 
 function Thumb({ a, size }: { a: CanvasArtifact; size: number }) {
-  const src = mediaSrc(a.filePath);
+  const { src, onError } = useArtifactSrc(a);
   return (
     <span
       className={`relative block shrink-0 overflow-hidden rounded-[4px] ${a.mediaKind === "mask" ? "checker" : "bg-layer-1"}`}
@@ -223,6 +223,7 @@ function Thumb({ a, size }: { a: CanvasArtifact; size: number }) {
       ) : (
         <img
           src={src}
+          onError={onError}
           alt=""
           draggable={false}
           className={`h-full w-full object-cover ${a.mediaKind === "mask" ? "opacity-80" : ""}`}
@@ -368,7 +369,7 @@ function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item:
             )}
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-[13px] text-fg">{a.label || a.recipe?.prompt || a.filename}</span>
+            <span className="block truncate text-[13px] text-fg">{artifactCaption(a)}</span>
             <span className="block text-[12px] text-fg-muted">{a.recipe?.stage === "draft" ? <span className="stage-pill">시안</span> : "캔버스에 추가됨"}
               {a.recipe?.method && " · " + a.recipe.method}</span>
           </span>

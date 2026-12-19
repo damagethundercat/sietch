@@ -49,8 +49,10 @@ impl Backend {
             .route("/commit", post(commit))
             .route("/note", post(note))
             .route("/generate", post(generate))
+            .layer(middleware::from_fn(utf8_json))
             .layer(middleware::from_fn_with_state(app.clone(), auth))
             .with_state(app.clone());
+        tokio::task::spawn_blocking(crate::codex::warm_local_tools);
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
@@ -68,6 +70,32 @@ impl Backend {
             }
         }
     }
+}
+async fn utf8_json(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    if res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
+    {
+        res.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+    }
+    res
+}
+pub(crate) fn label_from_summary(summary: Option<&str>) -> Option<String> {
+    let first = summary?.trim().lines().next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let mut label: String = first.chars().take(80).collect();
+    if first.chars().count() > 80 {
+        label.push('…');
+    }
+    Some(label)
 }
 async fn auth(State(app): State<App>, req: Request, next: Next) -> Result<Response, StatusCode> {
     if req
@@ -190,6 +218,15 @@ async fn commit(State(app): State<App>, Json(mut c): Json<Commit>) -> Reply<Canv
             .into()
         })
     });
+    if c.options
+        .label
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        c.options.label = label_from_summary(c.summary.as_deref());
+    }
     c.options.recipe = Some(ArtifactRecipe {
         created_by: "agent".into(),
         model: c.model,

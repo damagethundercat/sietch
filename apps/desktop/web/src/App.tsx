@@ -571,7 +571,10 @@ export default function App() {
           buttons/inputs inside are excluded automatically. */}
       <header className="topbar relative z-50" data-tauri-drag-region="deep">
         {popout ? (
-          <div className="truncate px-3 text-fg-soft">
+          <div
+            className="truncate px-3 text-fg-soft"
+            style={{ paddingLeft: IS_MAC && isTauri ? 78 : undefined }}
+          >
             {board?.title ?? "Space"} · {panelTitle(popout, session.get(popout)?.provider)}
           </div>
         ) : (
