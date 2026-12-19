@@ -1,5 +1,5 @@
 import { Files, Runs } from "./components/Drawers";
-import { WorkspaceDock, useDock, isPanel, titles } from "./components/WorkspaceDock";
+import { WorkspaceDock, SessionTabs, useDock, isPanel, titles } from "./components/WorkspaceDock";
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -141,24 +141,22 @@ export default function App() {
     async (spaceDir: string) => {
       try {
         activate(await api.openSpace(spaceDir));
-        session.reset();
       } catch (err) {
         toast(`Space를 열지 못했습니다: ${errorText(err)}`, "error");
       }
     },
-    [activate, session, toast],
+    [activate, toast],
   );
 
   const createSpace = useCallback(
     async (title: string) => {
       try {
         activate(await api.createSpace(title));
-        session.reset();
       } catch (err) {
         toast(`Space를 만들지 못했습니다: ${errorText(err)}`, "error");
       }
     },
-    [activate, session, toast],
+    [activate, toast],
   );
 
   const renameSpace = useCallback(
@@ -279,7 +277,6 @@ export default function App() {
         try {
           const b = await api.getBoard(e.spaceDir).catch(() => api.openSpace(e.spaceDir));
           if (live && version === current) {
-            session.reset();
             activate(b);
           }
         } catch (err) {
@@ -291,7 +288,7 @@ export default function App() {
       live = false;
       listeners.forEach((p) => void p.then((f) => f()));
     };
-  }, [activate, setSelection, session.reset, toast]);
+  }, [activate, setSelection, toast]);
 
   // ------------------------------------------------------------------ import (dialog / drop / paste)
 
@@ -602,9 +599,12 @@ export default function App() {
           {popout ? (
             <>
               {popout === "agent" && (
-                <button className="icon-btn" title="새 대화" onClick={session.reset}>
-                  <Plus size={15} />
-                </button>
+                <>
+                  <SessionTabs session={session} />
+                  <button className="icon-btn" title="새 대화" onClick={session.create}>
+                    <Plus size={15} />
+                  </button>
+                </>
               )}
               <button className="agent-picker" onClick={returnPanel}>
                 <ArrowDownLeft size={15} />
@@ -660,7 +660,7 @@ export default function App() {
                   }}
                 >
                   <Icon size={20} />
-                  {i === 2 && session.running && <span className="pulse-dot absolute top-1 right-1 size-1.5 rounded-full bg-fg" />}
+                  {i === 2 && session.sessions.some(s => s.running) && <span className="pulse-dot absolute top-1 right-1 size-1.5 rounded-full bg-fg" />}
                 </button>
               ))}
               <button className="rail-btn mt-auto" title="설정" onClick={() => setSettingsOpen(true)}>
@@ -782,7 +782,7 @@ export default function App() {
             ) : popout === "canvas" ? (
               canvas
             ) : (
-              <WorkspaceDock dock={dock} canvas={canvas} agent={agent} newChat={session.reset} />
+              <WorkspaceDock dock={dock} canvas={canvas} agent={agent} session={session} />
             )
           ) : (
             <div className="flex h-full items-center justify-center text-[13px] text-fg-muted">

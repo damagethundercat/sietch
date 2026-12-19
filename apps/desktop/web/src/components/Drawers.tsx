@@ -52,9 +52,19 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
                 >
                   {f.isMedia &&
                     (f.mimeType.startsWith("video/") ? (
-                      <video muted preload="metadata" className="size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2" src={mediaSrc(f.filePath)} />
+                      <video
+                        muted
+                        preload="metadata"
+                        className="size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2"
+                        src={mediaSrc(f.filePath)}
+                      />
                     ) : (
-                      <img loading="lazy" alt="" className="size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2" src={mediaSrc(f.filePath)} />
+                      <img
+                        loading="lazy"
+                        alt=""
+                        className="size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2"
+                        src={mediaSrc(f.filePath)}
+                      />
                     ))}
                   <span className="flex-1 truncate text-fg-soft">{f.name}</span>
                   <span className={canAdd ? "w-[54px] text-right group-hover:hidden group-focus:hidden" : ""}>{size(f.sizeBytes)}</span>
@@ -70,32 +80,38 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
 }
 
 export function Runs({ session, focus }: { session: AgentSession; focus: () => void }) {
-  const turns = session.turns;
+  const turns = session.sessions.flatMap((chat) => chat.turns.map((t, i) => ({ chat, t, prompt: chat.turns[i - 1] })));
   return (
     <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
       <h2 className="drawer-heading">실행 이력</h2>
       {!turns.length && <p className="px-1">아직 실행한 작업이 없습니다</p>}
       {turns
-        .map((t, i) => {
+        .map(({ chat, t, prompt }) => {
           if (t.role !== "assistant") return null;
-          const prompt = turns[i - 1];
           const running = t.status === "running";
           return (
             <div key={t.id} className="flex items-center rounded-[6px] px-1 hover:bg-hover">
-              <button className="min-w-0 flex-1 py-2 text-left" onClick={focus}>
+              <button
+                className="min-w-0 flex-1 py-2 text-left"
+                onClick={() => {
+                  void session.select(chat.id);
+                  focus();
+                }}
+              >
                 <div className="mb-0.5 truncate text-[13px] text-fg-soft">
                   <span
                     className={
-                      "mr-2 inline-block size-1.5 rounded-full " + (running ? "pulse-dot bg-fg" : t.status === "error" ? "bg-danger" : "bg-fg-muted")
+                      "mr-2 inline-block size-1.5 rounded-full " +
+                      (running ? "pulse-dot bg-fg" : t.status === "error" ? "bg-danger" : "bg-fg-muted")
                     }
                   />
                   {prompt?.role === "user" ? prompt.text : "에이전트 작업"}
                 </div>
-                {running ? "실행 중" : t.status === "error" ? "중단 또는 실패" : "완료"} · 명령 {t.items.filter((x) => x.type === "command").length}개
-                · 결과 {t.items.filter((x) => x.type === "artifact").length}개
+                {chat.title} · {running ? "실행 중" : t.status === "error" ? "중단 또는 실패" : "완료"} · 명령{" "}
+                {t.items.filter((x) => x.type === "command").length}개 · 결과 {t.items.filter((x) => x.type === "artifact").length}개
               </button>
               {running && (
-                <button className="icon-btn" title="중단" onClick={() => void session.cancel()}>
+                <button className="icon-btn" title="중단" onClick={() => void session.cancel(chat.id)}>
                   <Square size={12} fill="currentColor" />
                 </button>
               )}

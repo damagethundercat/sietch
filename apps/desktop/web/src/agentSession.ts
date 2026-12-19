@@ -1,5 +1,5 @@
-import { useEffect, useCallback, useRef, useState } from "react";
-import { api, errorText, isTauri } from "./api";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { api, errorText } from "./api";
 import type { AgentOptions, AgentEvent, CanvasArtifact, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
@@ -20,269 +20,266 @@ export type Turn =
   | { id: string; role: "user"; text: string; refs: TurnRef[] }
   | { id: string; role: "assistant"; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error" };
 
-export interface AgentSession {
+interface Chat {
+  id: string;
+  title: string;
   turns: Turn[];
-  threadId: string | undefined;
+  threadId?: string;
   runId: string | null;
   running: boolean;
-  send(spaceDir: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions): Promise<void>;
-  cancel(): Promise<void>;
-  reset(): void;
-  handleEvent(e: AgentEvent): void;
 }
-
-let seq = 0;
-const nid = () => `t${Date.now().toString(36)}${(seq++).toString(36)}`;
-
-type ChatMessage =
+type State = { sessions: Chat[]; activeSessionId: string };
+type Action =
+  | { kind: "create" }
   | { kind: "request" }
-  | { kind: "snapshot"; turns: Turn[]; threadId?: string; runId: string | null; running: boolean }
-  | { kind: "prompt"; turn: Extract<Turn, { role: "user" }> }
-  | { kind: "reset" };
+  | { kind: "select" | "close" | "cancel"; id: string }
+  | { kind: "send"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
 
-export function useAgentSession(spaceDir?: string, detached = false): AgentSession {
-  const channel = useRef<BroadcastChannel | null>(null);
-  const [turns, setTurns] = useState<Turn[]>([]);
-  const [threadId, setThreadId] = useState<string | undefined>(undefined);
-  const [runId, setRunId] = useState<string | null>(null);
-  const runIdRef = useRef<string | null>(null);
-  const pendingRef = useRef(false);
-  const threadRef = useRef<string | undefined>(undefined);
-  const [running, setRunning] = useState(false);
-
-  const setThread = (t: string | undefined) => {
-    threadRef.current = t;
-    setThreadId(t);
+type Assistant = Extract<Turn, { role: "assistant" }>;
+function applyEvent(chat: Chat, e: AgentEvent) {
+  const turn = chat.turns.at(-1);
+  if (turn?.role !== "assistant" || turn.runId !== e.runId) return;
+  const patch = (fn: (items: AssistantItem[]) => Partial<Assistant>) => {
+    const items = turn.items.slice();
+    chat.turns = [...chat.turns.slice(0, -1), { ...turn, items, ...fn(items) }];
   };
-
-  const finishRun = () => {
-    runIdRef.current = null;
-    pendingRef.current = false;
-    setRunId(null);
-    setRunning(false);
-  };
-
-  /** Applies `fn` to the assistant turn owning `rid` (or the pending turn if run id not yet bound). */
-  const patchAssistant = useCallback(
-    (rid: string, fn: (items: AssistantItem[], t: Extract<Turn, { role: "assistant" }>) => Partial<Extract<Turn, { role: "assistant" }>>) => {
-      setTurns((prev) => {
-        let idx = -1;
-        for (let i = prev.length - 1; i >= 0; i--) {
-          const t = prev[i];
-          if (t.role !== "assistant") continue;
-          if (t.runId === rid || (t.runId === null && t.status === "running")) {
-            idx = i;
-            break;
-          }
-        }
-        if (idx < 0) return prev;
-        const t = prev[idx] as Extract<Turn, { role: "assistant" }>;
-        const items = t.items.slice();
-        const patch = fn(items, t);
-        const next = prev.slice();
-        next[idx] = { ...t, runId: t.runId ?? rid, items, ...patch };
-        return next;
-      });
-    },
-    [],
-  );
-
-  const handleEvent = useCallback(
-    (e: AgentEvent) => {
-      // Ignore events from runs we don't know about (e.g. a stale run after reset).
-      if (runIdRef.current && e.runId !== runIdRef.current) return;
-      if (!runIdRef.current) {
-        if (!pendingRef.current) {
-          if (e.kind !== "started") return;
-          pendingRef.current = true;
-          setRunning(true);
-          setTurns((prev) => [...prev, { id: nid(), role: "assistant", runId: e.runId, items: [], status: "running" }]);
-        }
-        runIdRef.current = e.runId;
-        setRunId(e.runId);
-      }
-      switch (e.kind) {
-        case "started":
-          if (e.threadId) setThread(e.threadId);
-          patchAssistant(e.runId, () => ({}));
-          break;
-        case "thread":
-          setThread(e.threadId);
-          break;
-        case "thinking":
-          patchAssistant(e.runId, (items) => {
-            const last = items[items.length - 1];
-            if (last?.type === "thinking") items[items.length - 1] = { ...last, text: `${last.text}${last.text ? "\n" : ""}${e.text}` };
-            else items.push({ type: "thinking", text: e.text });
-            return {};
-          });
-          break;
-        case "command_start":
-          patchAssistant(e.runId, (items) => {
-            items.push({ type: "command", id: e.id, command: e.command, running: true });
-            return {};
-          });
-          break;
-        case "command_end":
-          patchAssistant(e.runId, (items) => {
-            const i = items.findIndex((it) => it.type === "command" && it.id === e.id);
-            const item: AssistantItem = { type: "command", id: e.id, command: e.command, running: false, exitCode: e.exitCode, output: e.output };
-            if (i >= 0) items[i] = item;
-            else items.push(item);
-            return {};
-          });
-          break;
-        case "message_delta":
-          patchAssistant(e.runId, (items) => {
-            const last = items[items.length - 1];
-            if (last?.type === "text" && last.streaming) items[items.length - 1] = { ...last, text: last.text + e.text };
-            else items.push({ type: "text", text: e.text, streaming: true });
-            return {};
-          });
-          break;
-        case "message_done":
-          patchAssistant(e.runId, (items) => {
-            const last = items[items.length - 1];
-            if (last?.type === "text" && last.streaming) items[items.length - 1] = { type: "text", text: e.text || last.text, streaming: false };
-            else if (e.text) items.push({ type: "text", text: e.text, streaming: false });
-            return {};
-          });
-          break;
-        case "artifact_committed":
-          patchAssistant(e.runId, (items) => {
-            items.push({ type: "artifact", artifact: e.artifact });
-            return {};
-          });
-          break;
-        case "finished":
-          if (e.threadId) setThread(e.threadId);
-          patchAssistant(e.runId, (items) => {
-            for (let i = 0; i < items.length; i++) {
-              const it = items[i];
-              if (it.type === "text" && it.streaming) items[i] = { ...it, streaming: false };
-              if (it.type === "command" && it.running) items[i] = { ...it, running: false };
-            }
-            return { status: "done" };
-          });
-          finishRun();
-          break;
-        case "error":
-          patchAssistant(e.runId, (items) => {
-            for (let i = 0; i < items.length; i++) {
-              const it = items[i];
-              if (it.type === "text" && it.streaming) items[i] = { ...it, streaming: false };
-              if (it.type === "command" && it.running) items[i] = { ...it, running: false };
-            }
-            items.push({ type: "error", message: e.message });
-            return { status: "error" };
-          });
-          finishRun();
-          break;
-      }
-    },
-    [patchAssistant],
-  );
-
-  const send = useCallback(async (spaceDir: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) => {
-    if (pendingRef.current) return;
-    pendingRef.current = true;
-    runIdRef.current = null;
-    setRunning(true);
-    const turn = { id: nid(), role: "user" as const, text: prompt, refs };
-    channel.current?.postMessage({ kind: "prompt", turn } satisfies ChatMessage);
-    setTurns((prev) => [...prev, turn, { id: nid(), role: "assistant", runId: null, items: [], status: "running" }]);
-    try {
-      const res = await api.runAgent(spaceDir, prompt, threadRef.current, selection, options);
-      if (pendingRef.current && !runIdRef.current) {
-        runIdRef.current = res.runId;
-        setRunId(res.runId);
-        setTurns((prev) => prev.map((t) => (t.role === "assistant" && t.runId === null && t.status === "running" ? { ...t, runId: res.runId } : t)));
-      }
-    } catch (err) {
-      setTurns((prev) =>
-        prev.map((t) =>
-          t.role === "assistant" && t.status === "running" && (t.runId === null || t.runId === runIdRef.current)
-            ? { ...t, status: "error", items: [...t.items, { type: "error", message: errorText(err) }] }
-            : t,
-        ),
-      );
-      finishRun();
-    }
-  }, []);
-
-  const cancel = useCallback(async () => {
-    const rid = runIdRef.current;
-    if (!rid) return;
-    try {
-      await api.cancelAgent(rid);
-      // Safety net: if the backend never emits finished/error after cancel, unblock the composer.
-      window.setTimeout(() => {
-        if (runIdRef.current !== rid) return;
-        patchAssistant(rid, (items) => {
-          items.push({ type: "error", message: "중단했습니다" });
-          return { status: "error" };
-        });
-        finishRun();
-      }, 4000);
-    } catch (err) {
-      patchAssistant(rid, (items) => {
-        items.push({ type: "error", message: errorText(err) });
+  switch (e.kind) {
+    case "started":
+      if (e.threadId) chat.threadId = e.threadId;
+      patch(() => ({}));
+      break;
+    case "thread":
+      chat.threadId = e.threadId;
+      break;
+    case "thinking":
+      patch((items) => {
+        const last = items[items.length - 1];
+        if (last?.type === "thinking") items[items.length - 1] = { ...last, text: `${last.text}${last.text ? "\n" : ""}${e.text}` };
+        else items.push({ type: "thinking", text: e.text });
         return {};
       });
-    }
-  }, [patchAssistant]);
-
-  // IPC streams output but omits prompts and prior turns. Keep those in memory
-  // across the two webviews, without persisting chat or duplicating stream events.
-  const latest = useRef({ turns, threadId, runId, running });
-  latest.current = { turns, threadId, runId, running };
-  useEffect(() => {
-    if (!isTauri || !spaceDir || typeof BroadcastChannel === "undefined") return;
-    const bus = new BroadcastChannel("sietch.agent." + spaceDir);
-    channel.current = bus;
-    bus.onmessage = ({ data }: MessageEvent<ChatMessage>) => {
-      switch (data.kind) {
-        case "request":
-          if (!detached) bus.postMessage({ kind: "snapshot", ...latest.current } satisfies ChatMessage);
-          break;
-        case "snapshot":
-          if (!detached) return;
-          setTurns(data.turns);
-          setThread(data.threadId);
-          runIdRef.current = data.runId;
-          pendingRef.current = data.running;
-          setRunId(data.runId);
-          setRunning(data.running);
-          break;
-        case "prompt":
-          setTurns((prev) => {
-            const last = prev.at(-1);
-            // started can arrive before its prompt via the other transport.
-            if (last?.role === "assistant" && last.status === "running") return [...prev.slice(0, -1), data.turn, last];
-            return [...prev, data.turn];
-          });
-          break;
-        case "reset":
-          finishRun();
-          setThread(undefined);
-          setTurns([]);
-      }
-    };
-    if (detached) bus.postMessage({ kind: "request" } satisfies ChatMessage);
-    return () => {
-      bus.close();
-      channel.current = null;
-    };
-  }, [spaceDir, detached]);
-
-  const reset = useCallback(() => {
-    channel.current?.postMessage({ kind: "reset" } satisfies ChatMessage);
-    const rid = runIdRef.current;
-    if (rid) void api.cancelAgent(rid).catch(() => {});
-    finishRun();
-    setThread(undefined);
-    setTurns([]);
-  }, []);
-
-  return { turns, threadId, runId, running, send, cancel, reset, handleEvent };
+      break;
+    case "command_start":
+      patch((items) => {
+        items.push({ type: "command", id: e.id, command: e.command, running: true });
+        return {};
+      });
+      break;
+    case "command_end":
+      patch((items) => {
+        const i = items.findIndex((it) => it.type === "command" && it.id === e.id);
+        const item: AssistantItem = {
+          type: "command",
+          id: e.id,
+          command: e.command,
+          running: false,
+          exitCode: e.exitCode,
+          output: e.output,
+        };
+        if (i >= 0) items[i] = item;
+        else items.push(item);
+        return {};
+      });
+      break;
+    case "message_delta":
+      patch((items) => {
+        const last = items[items.length - 1];
+        if (last?.type === "text" && last.streaming) items[items.length - 1] = { ...last, text: last.text + e.text };
+        else items.push({ type: "text", text: e.text, streaming: true });
+        return {};
+      });
+      break;
+    case "message_done":
+      patch((items) => {
+        const last = items[items.length - 1];
+        if (last?.type === "text" && last.streaming)
+          items[items.length - 1] = { type: "text", text: e.text || last.text, streaming: false };
+        else if (e.text) items.push({ type: "text", text: e.text, streaming: false });
+        return {};
+      });
+      break;
+    case "artifact_committed":
+      patch((items) => {
+        items.push({ type: "artifact", artifact: e.artifact });
+        return {};
+      });
+      break;
+    case "finished":
+      if (e.threadId) chat.threadId = e.threadId;
+      patch((items) => {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.type === "text" && it.streaming) items[i] = { ...it, streaming: false };
+          if (it.type === "command" && it.running) items[i] = { ...it, running: false };
+        }
+        return { status: "done" };
+      });
+      chat.running = false;
+      chat.runId = null;
+      break;
+    case "error":
+      patch((items) => {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.type === "text" && it.streaming) items[i] = { ...it, streaming: false };
+          if (it.type === "command" && it.running) items[i] = { ...it, running: false };
+        }
+        items.push({ type: "error", message: e.message });
+        return { status: "error" };
+      });
+      chat.running = false;
+      chat.runId = null;
+      break;
+  }
 }
+
+const nid = () => crypto.randomUUID();
+function createSpaceSessions(dir: string, detached: boolean) {
+  let count = 0;
+  const create = (): Chat => ({ id: nid(), title: "세션 " + ++count, turns: [], runId: null, running: false });
+  const first = create();
+  let state: State = { sessions: [first], activeSessionId: first.id };
+  let bus: BroadcastChannel | undefined;
+  const listeners = new Set<() => void>();
+  const early = new Map<string, AgentEvent[]>();
+  let pending = 0;
+  const find = (id: string) => state.sessions.find((s) => s.id === id);
+  function publish(next: State) {
+    state = next;
+    listeners.forEach((fn) => fn());
+    if (!detached) bus?.postMessage({ kind: "snapshot", state });
+  }
+  function update(chat: Chat) {
+    publish({ ...state, sessions: state.sessions.map((s) => (s.id === chat.id ? chat : s)) });
+  }
+  function handleEvent(e: AgentEvent) {
+    if (detached) return;
+    const owner = state.sessions.find((s) => s.runId === e.runId);
+    if (owner) {
+      const chat = { ...owner };
+      applyEvent(chat, e);
+      update(chat);
+    } else if (pending) {
+      // The IPC event can beat runAgent's response. Never guess which send owns it.
+      const queue = early.get(e.runId) ?? [];
+      queue.push(e);
+      early.set(e.runId, queue);
+    }
+  }
+  async function dispatch(action: Action) {
+    if (detached) return bus?.postMessage(action);
+    if (action.kind === "request") return publish(state);
+    if (action.kind === "create") {
+      const chat = create();
+      return publish({ sessions: [...state.sessions, chat], activeSessionId: chat.id });
+    }
+    const current = find(action.id);
+    if (!current) return;
+    const { id, runId } = current;
+    switch (action.kind) {
+      case "select":
+        return publish({ ...state, activeSessionId: id });
+      case "close": {
+        if (state.sessions.length === 1) return;
+        const index = state.sessions.indexOf(current);
+        const sessions = state.sessions.filter((s) => s.id !== id);
+        publish({ sessions, activeSessionId: state.activeSessionId === id ? sessions[Math.max(0, index - 1)].id : state.activeSessionId });
+        if (runId) void api.cancelAgent(runId).catch(() => {});
+        return;
+      }
+      case "cancel":
+        if (!runId) return;
+        try {
+          await api.cancelAgent(runId);
+          window.setTimeout(() => {
+            if (find(id)?.runId === runId) handleEvent({ kind: "error", runId, message: "중단했습니다" });
+          }, 4000);
+        } catch (err) {
+          const chat = find(id);
+          const last = chat?.turns.at(-1);
+          if (chat?.runId === runId && last?.role === "assistant")
+            update({
+              ...chat,
+              turns: [...chat.turns.slice(0, -1), { ...last, items: [...last.items, { type: "error", message: errorText(err) }] }],
+            });
+        }
+        return;
+      case "send": {
+        if (current.running) return;
+        const { prompt, selection, refs, options } = action;
+        const user = { id: nid(), role: "user" as const, text: prompt, refs };
+        const reply: Assistant = { id: nid(), role: "assistant", items: [], status: "running", runId: null };
+        const turns = [...current.turns, user];
+        pending++;
+        update({ ...current, running: true, turns: [...turns, reply] });
+        try {
+          const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, options);
+          if (!find(id)) {
+            void api.cancelAgent(runId).catch(() => {});
+            return;
+          }
+          const chat: Chat = { ...current, running: true, runId, turns: [...turns, { ...reply, runId }] };
+          for (const event of early.get(runId) ?? []) if (chat.running) applyEvent(chat, event);
+          early.delete(runId);
+          update(chat);
+        } catch (err) {
+          if (find(id))
+            update({ ...current, turns: [...turns, { ...reply, status: "error", items: [{ type: "error", message: errorText(err) }] }] });
+        } finally {
+          pending--;
+          if (pending === 0) early.clear();
+        }
+      }
+    }
+  }
+
+  return {
+    handleEvent,
+    dispatch,
+    read: () => state,
+    subscribe(fn: () => void) {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+    connect() {
+      if (!dir || typeof BroadcastChannel === "undefined") return;
+      // The main window owns IPC and the pop-out sends actions, avoiding duplicate deltas.
+      bus = new BroadcastChannel("sietch.agent." + dir);
+      bus.onmessage = ({ data }: MessageEvent<Action | { kind: "snapshot"; state: State }>) => {
+        if (data.kind === "snapshot") {
+          if (detached) publish(data.state);
+        } else if (!detached) void dispatch(data);
+      };
+      if (detached) bus.postMessage({ kind: "request" });
+      else publish(state);
+      return () => {
+        bus?.close();
+        bus = undefined;
+      };
+    },
+  };
+}
+
+export function useAgentSession(spaceDir = "", detached = false) {
+  const [spaces] = useState(() => new Map<string, ReturnType<typeof createSpaceSessions>>());
+  if (!spaces.has(spaceDir)) spaces.set(spaceDir, createSpaceSessions(spaceDir, detached));
+  const store = spaces.get(spaceDir)!;
+  const [handleEvent] = useState(() => (event: AgentEvent) => spaces.forEach((s) => s.handleEvent(event)));
+  useEffect(store.connect, [store]);
+  const state = useSyncExternalStore(store.subscribe, store.read);
+  const active = state.sessions.find((s) => s.id === state.activeSessionId)!;
+  return {
+    ...state,
+    ...active,
+    handleEvent,
+    create: () => store.dispatch({ kind: "create" }),
+    select: (id: string) => store.dispatch({ kind: "select", id }),
+    close: (id: string) => store.dispatch({ kind: "close", id }),
+    cancel: (id = active.id) => store.dispatch({ kind: "cancel", id }),
+    send: (prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
+      store.dispatch({ kind: "send", id: active.id, prompt, selection, refs, options }),
+  };
+}
+export type AgentSession = ReturnType<typeof useAgentSession>;

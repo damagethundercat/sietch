@@ -29,7 +29,10 @@ interface Chip {
 }
 
 export function AgentPanel({ ref, session, settings, board, selection, onOpenSettings, onFocusArtifact, update }: Props) {
-  const [input, setInput] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const input = drafts[session.id] ?? "";
+  const setInput = (text: string) => setDrafts(prev => ({ ...prev, [session.id]: text }));
+  useEffect(() => { stickRef.current = true; }, [session.id]);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -51,7 +54,7 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
   const insertAtCursor = (text: string) => {
     const ta = taRef.current;
     if (!ta) {
-      setInput((v) => v + text);
+      setInput(input + text);
       return;
     }
     const start = ta.selectionStart ?? input.length;
@@ -105,7 +108,7 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
     const refs: TurnRef[] = chips.map((c) => ({ index: c.index, kind: c.kind, artifactId: c.artifact?.id, noteId: c.note?.id }));
     setInput("");
     stickRef.current = true;
-    void session.send(board.spaceDir, text, selection, refs, settings ? agentOptions(settings) : {});
+    void session.send(text, selection, refs, settings ? agentOptions(settings) : {});
   };
 
   const codexOk = !!settings?.codexAvailable;

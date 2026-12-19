@@ -149,6 +149,8 @@ export interface AgentOptions {
 }
 
 export interface PanelWindowArgs {
+  x?: number;
+  y?: number;
   panelId: string;
   title: string;
   spaceDir: string;

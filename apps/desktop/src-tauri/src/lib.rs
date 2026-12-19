@@ -286,6 +286,8 @@ async fn open_panel_window(
     space_dir: String,
     width: Option<f64>,
     height: Option<f64>,
+    x: Option<f64>,
+    y: Option<f64>,
 ) -> Result<serde_json::Value, String> {
     let label = panel_label(&panel_id)?;
     let event = PanelWindowEvent {
@@ -302,7 +304,7 @@ async fn open_panel_window(
             event.panel_id,
             encode_space(&space_dir)
         );
-        let win = tauri::WebviewWindowBuilder::new(
+        let mut builder = tauri::WebviewWindowBuilder::new(
             &handle,
             &label,
             tauri::WebviewUrl::App(PathBuf::from(path)),
@@ -312,9 +314,13 @@ async fn open_panel_window(
         .min_inner_size(360.0, 320.0)
         .decorations(false)
         .shadow(true)
-        .background_color(tauri::window::Color(0x18, 0x18, 0x1b, 0xff))
-        .build()
-        .map_err(|e| e.to_string())?;
+        .background_color(tauri::window::Color(0x18, 0x18, 0x1b, 0xff));
+        if let (Some(px), Some(py)) = (x, y) {
+            if px.is_finite() && py.is_finite() {
+                builder = builder.position(px, py);
+            }
+        }
+        let win = builder.build().map_err(|e| e.to_string())?;
         let closed = PanelWindowEvent {
             open: false,
             ..event.clone()
