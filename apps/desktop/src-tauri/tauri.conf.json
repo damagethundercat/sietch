@@ -15,7 +15,9 @@
         "height": 920,
         "minWidth": 1040,
         "minHeight": 680,
-        "backgroundColor": "#0B0B0D",
+        "backgroundColor": "#18181b",
+        "decorations": false,
+        "shadow": true,
         "dragDropEnabled": true
       }
     ],

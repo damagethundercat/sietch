@@ -68,14 +68,14 @@ export const NoteCard = memo(function NoteCard({
       onMouseLeave={() => onHover(null)}
     >
       <div
-        className={`flex h-full w-full flex-col overflow-hidden rounded-[10px] border bg-[#1b1812] transition-[box-shadow,border-color] duration-150 ${
+        className={`flex h-full w-full flex-col overflow-hidden rounded-[10px] border bg-[#1c1c20] transition-[box-shadow,border-color] duration-100 ${
           selected
-            ? "border-sand shadow-[0_0_0_1px_#d99b52,0_12px_36px_rgba(217,155,82,0.14)]"
-            : "border-[#3a3124] shadow-[0_6px_22px_rgba(0,0,0,0.35)] group-hover:border-[#4d412f]"
+            ? "border-accent shadow-[0_0_0_0.5px_#5bb0ff,0_8px_24px_rgba(0,0,0,0.35)]"
+            : "border-white/[0.10] shadow-[0_4px_16px_rgba(0,0,0,0.28)] group-hover:border-white/[0.18]"
         }`}
       >
-        <div className="flex items-center gap-1.5 px-3 pt-2.5 pb-1 text-[10.5px] font-medium tracking-wide text-sand/70">
-          <StickyNote size={11} /> 메모
+        <div className="flex items-center gap-1.5 px-3 pt-2.5 pb-1 text-[12px] text-fg-muted">
+          <StickyNote size={13} /> 메모
         </div>
         {editing ? (
           <textarea
@@ -93,11 +93,11 @@ export const NoteCard = memo(function NoteCard({
                 taRef.current?.blur();
               }
             }}
-            className="scroll-thin flex-1 resize-none bg-transparent px-3 pb-3 text-[13px] leading-relaxed text-[#efe2cc] outline-none placeholder:text-[#7a6a52]"
+            className="scroll-thin flex-1 resize-none bg-transparent px-3 pb-3 text-[13.5px] leading-[21px] text-fg outline-none placeholder:text-fg-faint"
           />
         ) : (
-          <div className="scroll-thin flex-1 overflow-hidden px-3 pb-3 text-[13px] leading-relaxed whitespace-pre-wrap break-words text-[#efe2cc]">
-            {note.text || <span className="text-[#7a6a52]">더블클릭해서 메모 작성</span>}
+          <div className="scroll-thin flex-1 overflow-hidden px-3 pb-3 text-[13.5px] leading-[21px] whitespace-pre-wrap break-words text-fg">
+            {note.text || <span className="text-fg-faint">더블클릭해서 메모 작성</span>}
           </div>
         )}
       </div>
@@ -108,7 +108,7 @@ export const NoteCard = memo(function NoteCard({
           onResizeStart(e, note.id);
         }}
       >
-        <svg viewBox="0 0 16 16" className="h-full w-full text-sand/60">
+        <svg viewBox="0 0 16 16" className="h-full w-full text-fg-faint">
           <path d="M14 6 L6 14 M14 10 L10 14" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
         </svg>
       </div>

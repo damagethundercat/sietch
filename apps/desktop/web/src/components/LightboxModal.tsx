@@ -48,7 +48,7 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
   ];
 
   return (
-    <div className="pop-in fixed inset-0 z-[60] flex bg-black/90 backdrop-blur-sm" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="pop-in fixed inset-0 z-[60] flex bg-black/85" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="flex min-w-0 flex-1 items-center justify-center p-8" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
         {a.mediaKind === "video" ? (
           <video
@@ -71,9 +71,9 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
         )}
       </div>
 
-      <aside className="flex w-[320px] shrink-0 flex-col border-l border-hairline bg-basalt/95">
-        <div className="flex h-12 items-center justify-between border-b border-hairline px-4">
-          <span className="truncate text-[13px] font-medium text-ink">{a.label || (a.mediaKind === "video" ? "영상" : a.mediaKind === "mask" ? "마스크" : "이미지")}</span>
+      <aside className="flex w-[320px] shrink-0 flex-col border-l border-line bg-band">
+        <div className="flex h-[44px] items-center justify-between border-b border-line pr-2 pl-4">
+          <span className="truncate text-[13px] font-medium text-fg">{a.label || (a.mediaKind === "video" ? "영상" : a.mediaKind === "mask" ? "마스크" : "이미지")}</span>
           <button className="icon-btn" onClick={onClose} title="닫기 (Esc)">
             <X size={16} />
           </button>
@@ -81,28 +81,28 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
         <div className="scroll-thin flex-1 space-y-5 overflow-y-auto p-4">
           {prompt && (
             <section>
-              <div className="mb-1.5 text-[11px] font-medium tracking-wide text-mute">프롬프트</div>
-              <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-ink/90 select-text">{prompt}</p>
+              <div className="mb-1.5 text-[12px] text-fg-muted">프롬프트</div>
+              <p className="text-[13.5px] leading-[21px] whitespace-pre-wrap text-fg select-text">{prompt}</p>
             </section>
           )}
           <section className="space-y-1.5">
             {meta
               .filter(([, v]) => v)
               .map(([k, v]) => (
-                <div key={k} className="flex gap-3 text-[12px]">
-                  <span className="w-12 shrink-0 text-mute">{k}</span>
-                  <span className={`min-w-0 break-all text-dust select-text ${k === "명령" ? "font-mono text-[11px]" : ""}`}>{v}</span>
+                <div key={k} className="flex gap-3 text-[13px]">
+                  <span className="w-12 shrink-0 text-fg-muted">{k}</span>
+                  <span className={`min-w-0 break-all text-fg-soft select-text ${k === "명령" ? "font-mono text-[12px]" : ""}`}>{v}</span>
                 </div>
               ))}
           </section>
         </div>
-        <div className="flex gap-2 border-t border-hairline p-3">
+        <div className="flex gap-2 border-t border-line p-3">
           <button className="btn flex-1 justify-center" onClick={copy} disabled={!prompt}>
-            {copied ? <Check size={13} className="text-sand" /> : <Copy size={13} />} {copied ? "복사됨" : "프롬프트 복사"}
+            {copied ? <Check size={16} /> : <Copy size={16} />} {copied ? "복사됨" : "프롬프트 복사"}
           </button>
           {a.mediaKind === "image" && (
             <button className="btn flex-1 justify-center" onClick={() => onOpenMask(a.id)}>
-              <Brush size={13} /> 브러시 마스크
+              <Brush size={16} /> 브러시 마스크
             </button>
           )}
         </div>

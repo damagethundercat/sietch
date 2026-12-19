@@ -17,7 +17,7 @@ interface Stroke {
   points: { x: number; y: number }[];
 }
 
-const PREVIEW_COLOR = "#e0524d";
+const PREVIEW_COLOR = "#ff6e69";
 
 function drawStroke(ctx: CanvasRenderingContext2D, s: Stroke, color: string, eraseMode: "cut" | "paint-black") {
   if (!s.points.length) return;
@@ -166,41 +166,41 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
   };
 
   return (
-    <div className="pop-in fixed inset-0 z-[60] flex flex-col bg-black/85 backdrop-blur-sm">
+    <div className="pop-in fixed inset-0 z-[60] flex flex-col bg-black/85">
       {/* Toolbar */}
-      <div className="flex h-14 shrink-0 items-center gap-3 border-b border-hairline bg-basalt/90 px-4">
-        <div className="flex items-center gap-2 text-[13px] font-medium text-ink">
-          <Brush size={15} className="text-sand" /> 브러시 마스크
+      <div className="flex h-[48px] shrink-0 items-center gap-3 border-b border-line bg-band px-4">
+        <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
+          <Brush size={16} className="text-fg-muted" /> 브러시 마스크
         </div>
-        <span className="max-w-[260px] truncate text-[12px] text-mute">{artifact.label || artifact.recipe?.prompt || artifact.filename}</span>
+        <span className="max-w-[260px] truncate text-[12px] text-fg-faint">{artifact.label || artifact.recipe?.prompt || artifact.filename}</span>
 
         <div className="mx-auto flex items-center gap-2">
-          <div className="flex rounded-[9px] border border-hairline-2 bg-obsidian p-0.5">
+          <div className="flex rounded-[8px] border-[0.5px] border-line-2 bg-sheet p-0.5">
             <button
-              className={`flex items-center gap-1.5 rounded-[7px] px-3 py-1.5 text-[12px] ${!erase ? "bg-sand/15 text-sand-2" : "text-dust hover:text-ink"}`}
+              className={`flex items-center gap-1.5 h-[26px] rounded-[6px] px-3 text-[13px] ${!erase ? "bg-pressed text-fg" : "text-fg-muted hover:text-fg"}`}
               onClick={() => setErase(false)}
               title="브러시 (B)"
             >
-              <Brush size={13} /> 브러시
+              <Brush size={15} /> 브러시
             </button>
             <button
-              className={`flex items-center gap-1.5 rounded-[7px] px-3 py-1.5 text-[12px] ${erase ? "bg-sand/15 text-sand-2" : "text-dust hover:text-ink"}`}
+              className={`flex items-center gap-1.5 h-[26px] rounded-[6px] px-3 text-[13px] ${erase ? "bg-pressed text-fg" : "text-fg-muted hover:text-fg"}`}
               onClick={() => setErase(true)}
               title="지우개 (E)"
             >
-              <Eraser size={13} /> 지우개
+              <Eraser size={15} /> 지우개
             </button>
           </div>
-          <div className="flex items-center gap-2 rounded-[9px] border border-hairline-2 bg-obsidian px-3 py-1.5">
-            <span className="text-[11.5px] text-dust">크기</span>
-            <input type="range" min={8} max={96} value={brush} onChange={(e) => setBrush(Number(e.target.value))} className="w-28 accent-[#d99b52]" />
-            <span className="w-6 text-right font-mono text-[11px] text-ink">{brush}</span>
+          <div className="flex h-[30px] items-center gap-2 rounded-[8px] border-[0.5px] border-line-2 bg-sheet px-3">
+            <span className="text-[12px] text-fg-muted">크기</span>
+            <input type="range" min={8} max={96} value={brush} onChange={(e) => setBrush(Number(e.target.value))} className="w-28 accent-[#5bb0ff]" />
+            <span className="w-6 text-right font-mono text-[12px] text-fg">{brush}</span>
           </div>
           <button className="btn" onClick={undo} disabled={!strokes.length} title="실행 취소 (Ctrl+Z)">
-            <Undo2 size={13} /> 되돌리기
+            <Undo2 size={15} /> 되돌리기
           </button>
           <button className="btn" onClick={() => setStrokes([])} disabled={!strokes.length}>
-            <Trash size={13} /> 지우기
+            <Trash size={15} /> 지우기
           </button>
         </div>
 
@@ -239,14 +239,14 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
           )}
           {cursor && (
             <div
-              className={`pointer-events-none absolute rounded-full border ${erase ? "border-white/80 border-dashed" : "border-sand-2"}`}
+              className={`pointer-events-none absolute rounded-full border ${erase ? "border-white/80 border-dashed" : "border-white"}`}
               style={{ left: cursor.x - brush / 2, top: cursor.y - brush / 2, width: brush, height: brush, boxShadow: "0 0 0 1px rgba(0,0,0,0.5)" }}
             />
           )}
         </div>
-        {!natural && <Loader2 className="absolute animate-spin text-sand" size={22} />}
+        {!natural && <Loader2 className="absolute animate-spin text-fg-muted" size={22} />}
       </div>
-      <div className="pb-4 text-center text-[11.5px] text-mute">칠한 영역이 흰색, 나머지는 검은색인 원본 해상도 PNG로 저장됩니다 · [ ] 크기 · B/E 전환 · Ctrl+Z</div>
+      <div className="pb-4 text-center text-[12px] text-fg-muted">칠한 영역이 흰색, 나머지는 검은색인 원본 해상도 PNG로 저장됩니다 · [ ] 크기 · B/E 전환 · Ctrl+Z</div>
     </div>
   );
 }

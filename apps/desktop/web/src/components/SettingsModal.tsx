@@ -54,10 +54,10 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
   const dirty = settings && (codexPath !== settings.codexPath || codexModel !== settings.codexModel || spacesRoot !== settings.spacesRoot);
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 backdrop-blur-[2px]" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="pop-in flex max-h-[86vh] w-[560px] flex-col overflow-hidden rounded-[14px] border border-hairline-2 bg-basalt shadow-[0_30px_90px_rgba(0,0,0,0.6)]">
-        <div className="flex h-12 shrink-0 items-center justify-between border-b border-hairline px-5">
-          <span className="text-[14px] font-semibold text-ink">설정</span>
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="pop-in flex max-h-[86vh] w-[560px] flex-col overflow-hidden rounded-[12px] border-[0.5px] border-line-2 bg-band shadow-[0_12px_28px_rgb(0_0_0/38%),0_2px_6px_rgb(0_0_0/24%)]">
+        <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line pr-2 pl-5">
+          <span className="text-[14px] font-medium text-fg">설정</span>
           <button className="icon-btn" onClick={onClose}>
             <X size={16} />
           </button>
@@ -65,18 +65,18 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
 
         <div className="scroll-thin flex-1 space-y-6 overflow-y-auto px-5 py-5">
           <Section title="OAuth GPT (Codex CLI)" desc="Creative Agent는 로그인된 Codex CLI를 통해 GPT를 사용합니다.">
-            <div className="mb-3 flex items-center gap-2 rounded-[9px] border border-hairline bg-obsidian px-3 py-2.5 text-[12.5px]">
+            <div className="mb-3 flex items-center gap-2 rounded-[8px] border border-line bg-sheet px-3 py-2.5 text-[13px]">
               {settings?.codexAvailable ? (
                 <>
-                  <CheckCircle2 size={15} className="text-sand" />
-                  <span className="text-ink">연결됨</span>
-                  {settings.codexVersion && <span className="font-mono text-[11.5px] text-dust">({settings.codexVersion})</span>}
+                  <CheckCircle2 size={16} className="text-success" />
+                  <span className="text-fg">연결됨</span>
+                  {settings.codexVersion && <span className="font-mono text-[12px] text-fg-muted">({settings.codexVersion})</span>}
                 </>
               ) : (
                 <>
-                  <TriangleAlert size={15} className="text-crimson" />
-                  <span className="text-ink">Codex CLI를 찾지 못했습니다</span>
-                  <span className="text-[11.5px] text-mute">· 설치 후 `codex login` 하거나 경로를 지정하세요</span>
+                  <TriangleAlert size={16} className="text-warning" />
+                  <span className="text-fg">Codex CLI를 찾지 못했습니다</span>
+                  <span className="text-[12px] text-fg-muted">· 설치 후 `codex login` 하거나 경로를 지정하세요</span>
                 </>
               )}
             </div>
@@ -99,7 +99,7 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
                   if (dir) setSpacesRoot(dir);
                 }}
               >
-                <FolderOpen size={13} /> 찾아보기
+                <FolderOpen size={16} /> 찾아보기
               </button>
             </div>
           </Section>
@@ -143,8 +143,8 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
 function Section({ title, desc, children }: { title: string; desc?: string; children: ReactNode }) {
   return (
     <section>
-      <div className="mb-0.5 text-[13px] font-semibold text-ink">{title}</div>
-      {desc && <div className="mb-3 text-[12px] text-mute">{desc}</div>}
+      <div className="mb-0.5 text-[13px] font-semibold text-fg">{title}</div>
+      {desc && <div className="mb-3 text-[12px] text-fg-muted">{desc}</div>}
       {children}
     </section>
   );
@@ -153,7 +153,7 @@ function Section({ title, desc, children }: { title: string; desc?: string; chil
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="mb-2.5 block">
-      <span className="mb-1 block text-[11.5px] text-dust">{label}</span>
+      <span className="mb-1 block text-[12px] text-fg-muted">{label}</span>
       {children}
     </label>
   );
@@ -171,13 +171,13 @@ function KeyRow(props: {
 }) {
   const [value, setValue] = useState("");
   return (
-    <div className="mb-2.5 rounded-[10px] border border-hairline bg-obsidian p-3">
+    <div className="mb-2.5 rounded-[10px] border border-line bg-sheet p-3">
       <div className="mb-2 flex items-center gap-2">
-        <KeyRound size={13} className={props.configured ? "text-sand" : "text-mute"} />
-        <span className="text-[12.5px] font-medium text-ink">{props.name}</span>
-        <span className="text-[11.5px] text-mute">· {props.model}</span>
-        <span className="ml-auto text-[11.5px]">
-          {props.configured ? <span className="font-mono text-sand-2">{props.hint ?? "등록됨"}</span> : <span className="text-mute">미등록</span>}
+        <KeyRound size={15} className={props.configured ? "text-fg" : "text-fg-faint"} />
+        <span className="text-[13px] font-medium text-fg">{props.name}</span>
+        <span className="text-[12px] text-fg-muted">· {props.model}</span>
+        <span className="ml-auto text-[12px]">
+          {props.configured ? <span className="font-mono text-fg-soft">{props.hint ?? "등록됨"}</span> : <span className="text-fg-faint">미등록</span>}
         </span>
       </div>
       <div className="flex gap-2">
@@ -199,7 +199,7 @@ function KeyRow(props: {
           {props.busy ? <Loader2 size={13} className="animate-spin" /> : null} 저장
         </button>
         {props.configured && (
-          <button className="btn shrink-0 hover:text-crimson!" disabled={props.busy} onClick={() => void props.onClear()}>
+          <button className="btn shrink-0 hover:text-danger!" disabled={props.busy} onClick={() => void props.onClear()}>
             삭제
           </button>
         )}

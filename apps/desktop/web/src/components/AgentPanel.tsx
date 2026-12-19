@@ -1,4 +1,4 @@
-import { ArrowUp, ChevronRight, Loader2, MessageSquarePlus, Play, Sparkles, Square, StickyNote, Terminal, TriangleAlert } from "lucide-react";
+import { ArrowUp, ChevronRight, Loader2, Play, Plus, Square, StickyNote, TriangleAlert, X } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { mediaSrc } from "../api";
 import type { AgentSession, AssistantItem, Turn, TurnRef } from "../agentSession";
@@ -16,6 +16,7 @@ interface Props {
   selection: SelectionSnapshot;
   onOpenSettings: () => void;
   onFocusArtifact: (id: string) => void;
+  onClose?: () => void;
 }
 
 interface Chip {
@@ -26,7 +27,7 @@ interface Chip {
   note?: CanvasNote;
 }
 
-export function AgentPanel({ ref, session, settings, board, selection, onOpenSettings, onFocusArtifact }: Props) {
+export function AgentPanel({ ref, session, settings, board, selection, onOpenSettings, onFocusArtifact, onClose }: Props) {
   const [input, setInput] = useState("");
   const taRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -96,77 +97,77 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
   };
 
   const codexOk = !!settings?.codexAvailable;
+  const canSend = !!input.trim() && !!board;
 
   return (
-    <div className="flex h-full min-w-0 flex-col bg-basalt">
-      {/* Header */}
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-hairline px-3.5">
-        <Sparkles size={14} className="text-sand" />
-        <span className="text-[13px] font-semibold text-ink">Creative Agent</span>
-        {settings &&
-          (codexOk ? (
-            <span className="flex items-center gap-1.5 rounded-full border border-hairline px-2 py-0.5 text-[10.5px] text-dust" title={settings.codexVersion ?? undefined}>
-              <span className="h-1.5 w-1.5 rounded-full bg-[#7fb77e] shadow-[0_0_6px_#7fb77e]" /> GPT (OAuth)
-              {settings.codexVersion && <span className="font-mono text-mute">{settings.codexVersion.replace(/^codex-cli\s*/i, "")}</span>}
-            </span>
-          ) : (
-            <button className="flex items-center gap-1.5 rounded-full border border-crimson/40 bg-crimson/10 px-2 py-0.5 text-[10.5px] text-[#f3a29d] hover:bg-crimson/20" onClick={onOpenSettings}>
-              <TriangleAlert size={10} /> Codex CLI 미감지
+    <div className="flex h-full min-w-0 flex-col bg-sheet">
+      {/* Dock header */}
+      <div className="flex h-[38px] shrink-0 items-center gap-2 border-b border-line pr-2 pl-[14px]">
+        <span className="text-[13px] font-medium text-fg">Agent</span>
+        {settings && (
+          <button
+            className="flex items-center gap-1.5 rounded-[4px] px-1 text-[12px] text-fg-muted hover:text-fg"
+            onClick={codexOk ? undefined : onOpenSettings}
+            title={codexOk ? (settings.codexVersion ?? "Codex CLI 연결됨") : "Codex CLI를 찾지 못했습니다 — 설정 열기"}
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${codexOk ? "bg-success" : "bg-warning"}`} />
+            {codexOk ? "OAuth GPT" : "Codex 미감지"}
+          </button>
+        )}
+        <div className="ml-auto flex items-center gap-0.5">
+          <button className="icon-btn" onClick={session.reset} title="새 대화">
+            <Plus size={16} />
+          </button>
+          {onClose && (
+            <button className="icon-btn" onClick={onClose} title="도크 닫기">
+              <X size={16} />
             </button>
-          ))}
-        <button className="btn btn-ghost ml-auto px-2! py-1! text-[11.5px]!" onClick={session.reset} title="새 대화">
-          <MessageSquarePlus size={13} /> 새 대화
-        </button>
+          )}
+        </div>
       </div>
 
-      {/* Timeline */}
+      {/* Transcript */}
       <div
         ref={scrollRef}
-        className="scroll-thin flex-1 space-y-4 overflow-y-auto px-3.5 py-4"
+        className="scroll-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4"
         onScroll={(e) => {
           const el = e.currentTarget;
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
         }}
       >
         {session.turns.length === 0 ? (
-          <EmptyTimeline />
+          <div className="flex h-full items-center justify-center px-6 text-center text-[14px] text-fg-muted">캔버스에서 항목을 선택하고 지시하세요</div>
         ) : (
           session.turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} />)
         )}
       </div>
 
-      {/* Selection context strip */}
-      <div className="shrink-0 border-t border-hairline px-3 pt-2.5">
-        {chips.length ? (
-          <div className="scroll-thin flex gap-1.5 overflow-x-auto pb-2">
-            {chips.map((c) => (
-              <button
-                key={c.key}
-                className="group flex shrink-0 items-center gap-1.5 rounded-[8px] border border-hairline-2 bg-obsidian py-1 pr-2 pl-1 transition-colors hover:border-sand/60"
-                onClick={() => (c.index ? insertAtCursor(`@${c.index}`) : c.artifact ? onFocusArtifact(c.artifact.id) : undefined)}
-                title={c.index ? `@${c.index} 입력` : "메모"}
-              >
-                {c.index > 0 && <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-sand px-1 text-[10px] font-bold text-[#17120b]">{c.index}</span>}
-                {c.artifact && <Thumb a={c.artifact} size={26} />}
-                {c.kind === "mask" && <span className="text-[9.5px] font-semibold tracking-wider text-[#f3a29d]">MASK</span>}
-                {c.kind === "video" && <span className="text-[9.5px] font-semibold tracking-wider text-dust">VIDEO</span>}
-                {c.note && (
-                  <span className="flex max-w-[120px] items-center gap-1 text-[11px] text-[#e6d3b3]">
-                    <StickyNote size={11} className="shrink-0 text-sand/80" />
-                    <span className="truncate">{c.note.text.trim() || "메모"}</span>
-                  </span>
-                )}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <div className="pb-2 text-[11.5px] text-mute">캔버스에서 이미지·마스크·메모를 선택하면 자동으로 첨부됩니다</div>
-        )}
-      </div>
-
-      {/* Composer */}
+      {/* Floating composer */}
       <div className="shrink-0 px-3 pb-3">
-        <div className="rounded-[12px] border border-hairline-2 bg-obsidian transition-colors focus-within:border-sand/60">
+        <div className="composer">
+          {chips.length > 0 && (
+            <div className="scroll-thin flex gap-1.5 overflow-x-auto px-2.5 pt-2.5">
+              {chips.map((c) => (
+                <button
+                  key={c.key}
+                  className="flex h-7 shrink-0 items-center gap-1.5 rounded-[6px] bg-white/[0.06] pr-2 pl-1 text-[12px] text-fg-soft transition-colors hover:bg-white/[0.1]"
+                  onClick={() => (c.index ? insertAtCursor(`@${c.index}`) : c.artifact ? onFocusArtifact(c.artifact.id) : undefined)}
+                  title={c.index ? `@${c.index} 입력` : "메모"}
+                >
+                  {c.artifact && <Thumb a={c.artifact} size={20} />}
+                  {c.index > 0 && <span className="font-medium tabular-nums">{c.index}</span>}
+                  {c.kind === "mask" && <span className="text-fg-muted">MASK</span>}
+                  {c.kind === "video" && <span className="text-fg-muted">영상</span>}
+                  {c.note && (
+                    <span className="flex max-w-[120px] items-center gap-1">
+                      <StickyNote size={13} className="shrink-0 text-fg-muted" />
+                      <span className="truncate">{c.note.text.trim() || "메모"}</span>
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
           <textarea
             ref={taRef}
             value={input}
@@ -180,30 +181,29 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
             }}
             rows={1}
             placeholder={chips.length ? `선택한 ${chips.length}개로 무엇을 할까요? (@1, @2로 지칭)` : "무엇을 만들어 볼까요?"}
-            className="scroll-thin block max-h-[220px] w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-[13px] leading-relaxed text-ink outline-none placeholder:text-mute"
+            className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[14px] pt-[10px] pb-1 text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
-          <div className="flex items-center justify-between px-2 pb-2">
-            <span className="pl-1 text-[10.5px] text-mute">
+          <div className="flex items-center justify-between pt-1 pr-2 pb-2 pl-3">
+            <span className="text-[12px] text-fg-muted">
               {session.running ? (
-                <span className="flex items-center gap-1.5 text-sand-2">
-                  <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-sand" /> 작업 중…
+                <span className="flex items-center gap-1.5">
+                  <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-fg-muted" /> 작업 중…
                 </span>
+              ) : chips.length ? (
+                `${chips.length}개 첨부됨`
+              ) : codexOk ? (
+                "OAuth GPT"
               ) : (
-                "Enter 전송 · Shift+Enter 줄바꿈"
+                "Shift+Enter 줄바꿈"
               )}
             </span>
             {session.running ? (
-              <button className="btn px-2.5! py-1! text-[12px]! hover:text-crimson!" onClick={() => void session.cancel()}>
-                <Square size={11} fill="currentColor" /> 중단
+              <button className="send-btn" onClick={() => void session.cancel()} title="중단">
+                <Square size={12} fill="currentColor" />
               </button>
             ) : (
-              <button
-                className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-sand text-[#17120b] transition-colors hover:bg-sand-2 disabled:bg-ash disabled:text-mute"
-                disabled={!input.trim() || !board}
-                onClick={send}
-                title="전송 (Enter)"
-              >
-                <ArrowUp size={15} strokeWidth={2.4} />
+              <button className="send-btn" disabled={!canSend} onClick={send} title="전송 (Enter)">
+                <ArrowUp size={16} />
               </button>
             )}
           </div>
@@ -213,32 +213,16 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
   );
 }
 
-function EmptyTimeline() {
-  return (
-    <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full border border-sand/30 bg-sand/10">
-        <Sparkles size={17} className="text-sand" />
-      </div>
-      <div className="mb-1.5 text-[13px] font-medium text-ink">무엇이든 지시하세요</div>
-      <div className="text-[12px] leading-relaxed text-mute">
-        캔버스에서 고른 이미지·마스크·메모가 그대로 첨부됩니다.
-        <br />
-        결과물은 계보 선과 함께 캔버스에 바로 놓여요.
-      </div>
-    </div>
-  );
-}
-
 function Thumb({ a, size }: { a: CanvasArtifact; size: number }) {
   const src = mediaSrc(a.filePath);
   return (
-    <span className={`relative block shrink-0 overflow-hidden rounded-[5px] ${a.mediaKind === "mask" ? "checker" : "bg-ash"}`} style={{ width: size, height: size }}>
+    <span className={`relative block shrink-0 overflow-hidden rounded-[4px] ${a.mediaKind === "mask" ? "checker" : "bg-layer-1"}`} style={{ width: size, height: size }}>
       {a.mediaKind === "video" ? (
         <video src={src} muted playsInline preload="metadata" className="h-full w-full object-cover" />
       ) : (
         <img src={src} alt="" draggable={false} className={`h-full w-full object-cover ${a.mediaKind === "mask" ? "opacity-80" : ""}`} />
       )}
-      {a.mediaKind === "mask" && <span className="absolute inset-0 bg-crimson/30 mix-blend-multiply" />}
+      {a.mediaKind === "mask" && <span className="absolute inset-0 bg-danger/25 mix-blend-multiply" />}
     </span>
   );
 }
@@ -247,38 +231,38 @@ function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBo
   if (turn.role === "user") {
     return (
       <div className="flex flex-col items-end gap-1">
-        {turn.refs.length > 0 && (
-          <div className="flex flex-wrap justify-end gap-1">
-            {turn.refs.map((r, i) => {
-              const a = r.artifactId ? board?.artifacts.find((x) => x.id === r.artifactId) : undefined;
-              return (
-                <button
-                  key={i}
-                  className="flex items-center gap-1 rounded-[6px] border border-hairline bg-obsidian py-0.5 pr-1.5 pl-0.5 text-[10px] text-dust hover:border-sand/50"
-                  onClick={() => r.artifactId && onFocusArtifact(r.artifactId)}
-                >
-                  {a ? <Thumb a={a} size={16} /> : r.kind === "note" ? <StickyNote size={10} className="ml-0.5 text-sand/80" /> : null}
-                  {r.kind === "note" ? "메모" : `@${r.index}`}
-                  {r.kind === "mask" && <span className="text-[#f3a29d]">MASK</span>}
-                </button>
-              );
-            })}
-          </div>
-        )}
-        <div className="max-w-[88%] rounded-[12px] rounded-br-[4px] bg-[#2a2219] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap text-[#f2e6d3] select-text">
+        <div className="user-bubble whitespace-pre-wrap select-text">
+          {turn.refs.length > 0 && (
+            <span className="mr-1.5 inline-flex flex-wrap gap-1 align-[1px]">
+              {turn.refs.map((r, i) => {
+                const a = r.artifactId ? board?.artifacts.find((x) => x.id === r.artifactId) : undefined;
+                return (
+                  <button
+                    key={i}
+                    className="inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-white/[0.08] pr-1.5 pl-0.5 text-[12px] leading-none text-fg-soft hover:bg-white/[0.14]"
+                    onClick={() => r.artifactId && onFocusArtifact(r.artifactId)}
+                  >
+                    {a ? <Thumb a={a} size={16} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
+                    {r.kind === "note" ? "메모" : `@${r.index}`}
+                    {r.kind === "mask" && <span className="text-fg-muted">MASK</span>}
+                  </button>
+                );
+              })}
+            </span>
+          )}
           {turn.text}
         </div>
       </div>
     );
   }
   return (
-    <div className="space-y-2">
+    <div className="space-y-2.5">
       {turn.items.map((it, i) => (
         <AssistantItemView key={i} item={it} onFocusArtifact={onFocusArtifact} />
       ))}
       {turn.status === "running" && !turn.items.some((it) => it.type === "text" && it.streaming) && (
-        <div className="flex items-center gap-2 text-[12px] text-mute">
-          <Loader2 size={12} className="animate-spin text-sand" /> 생각 중…
+        <div className="flex items-center gap-2 text-[13px] text-fg-muted">
+          <Loader2 size={13} className="animate-spin" /> 생각 중…
         </div>
       )}
     </div>
@@ -290,42 +274,35 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
   switch (item.type) {
     case "text":
       return (
-        <div className="text-[13px] leading-relaxed whitespace-pre-wrap text-ink/90 select-text">
+        <div className="text-[14.5px] leading-[23px] whitespace-pre-wrap text-fg select-text">
           {item.text}
-          {item.streaming && <span className="pulse-dot ml-0.5 inline-block h-3.5 w-[2px] translate-y-0.5 bg-sand" />}
+          {item.streaming && <span className="pulse-dot ml-0.5 inline-block h-[15px] w-[2px] translate-y-[3px] bg-fg-muted" />}
         </div>
       );
     case "thinking":
       return (
         <button className="block w-full text-left" onClick={() => setOpen((o) => !o)}>
-          <div className="flex items-center gap-1 text-[11.5px] text-mute hover:text-dust">
-            <ChevronRight size={12} className={`transition-transform ${open ? "rotate-90" : ""}`} /> 생각
+          <div className="flex items-center gap-1 text-[13px] text-fg-muted hover:text-fg">
+            <ChevronRight size={14} className={`transition-transform ${open ? "rotate-90" : ""}`} /> 생각
           </div>
-          {open && <div className="mt-1 border-l border-hairline-2 pl-3 text-[12px] leading-relaxed whitespace-pre-wrap text-mute select-text">{item.text}</div>}
+          {open && <div className="mt-1 border-l border-line-2 pl-3 text-[13px] leading-[20px] whitespace-pre-wrap text-fg-muted select-text">{item.text}</div>}
         </button>
       );
     case "command": {
       const ok = item.exitCode === undefined || item.exitCode === 0;
+      const dot = item.running ? "bg-fg-muted pulse-dot" : ok ? "bg-success" : "bg-danger";
       return (
-        <div className="overflow-hidden rounded-[9px] border border-hairline bg-obsidian">
-          <button className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left" onClick={() => setOpen((o) => !o)}>
-            <ChevronRight size={12} className={`shrink-0 text-mute transition-transform ${open ? "rotate-90" : ""}`} />
-            <Terminal size={12} className="shrink-0 text-dust" />
-            <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-dust">{item.command}</span>
-            {item.running ? (
-              <Loader2 size={12} className="shrink-0 animate-spin text-sand" />
-            ) : (
-              <span className={`shrink-0 font-mono text-[10px] ${ok ? "text-[#7fb77e]" : "text-crimson"}`}>{item.exitCode === undefined ? "완료" : `exit ${item.exitCode}`}</span>
-            )}
+        <div className="shell-output">
+          <button className="flex h-8 w-full items-center gap-2 px-2.5 text-left hover:bg-white/[0.03]" onClick={() => setOpen((o) => !o)}>
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
+            <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg-soft">{item.command}</span>
+            {!item.running && !ok && <span className="shrink-0 font-mono text-[12px] text-danger">exit {item.exitCode}</span>}
+            <ChevronRight size={14} className={`shrink-0 text-fg-muted transition-transform ${open ? "rotate-90" : ""}`} />
           </button>
           {open && (
-            <div className="border-t border-hairline">
-              <pre className="scroll-thin max-h-60 overflow-auto px-3 py-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap break-all text-dust select-text">
-                <span className="text-sand-2">$ {item.command}</span>
-                {"\n"}
-                {item.output || (item.running ? "실행 중…" : "(출력 없음)")}
-              </pre>
-            </div>
+            <pre className="scroll-thin max-h-60 overflow-auto border-t border-line px-3 py-2 font-mono text-[12px] leading-[18px] whitespace-pre-wrap break-all text-fg-muted select-text">
+              {item.output || (item.running ? "실행 중…" : "(출력 없음)")}
+            </pre>
           )}
         </div>
       );
@@ -334,26 +311,26 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
       const a = item.artifact;
       return (
         <button
-          className="group flex w-full items-center gap-2.5 rounded-[10px] border border-sand/25 bg-sand/[0.06] p-1.5 text-left transition-colors hover:border-sand/60 hover:bg-sand/10"
+          className="group flex w-full items-center gap-2.5 rounded-[10px] border-[0.5px] border-line-2 bg-band p-1.5 text-left transition-colors hover:bg-base"
           onClick={() => onFocusArtifact(a.id)}
           title="캔버스에서 보기"
         >
           <span className="relative">
-            <Thumb a={a} size={44} />
+            <Thumb a={a} size={40} />
             {a.mediaKind === "video" && <Play size={12} className="absolute inset-0 m-auto text-white drop-shadow" fill="currentColor" />}
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[11px] font-medium text-sand-2">캔버스에 추가됨</span>
-            <span className="block truncate text-[12px] text-dust">{a.label || a.recipe?.prompt || a.filename}</span>
+            <span className="block truncate text-[13px] text-fg">{a.label || a.recipe?.prompt || a.filename}</span>
+            <span className="block text-[12px] text-fg-muted">캔버스에 추가됨</span>
           </span>
-          <ChevronRight size={14} className="mr-1 text-mute group-hover:text-sand" />
+          <ChevronRight size={15} className="mr-1 text-fg-faint group-hover:text-fg-muted" />
         </button>
       );
     }
     case "error":
       return (
-        <div className="flex items-start gap-2 rounded-[9px] border border-crimson/30 bg-crimson/[0.08] px-2.5 py-2 text-[12px] text-[#f3a29d]">
-          <TriangleAlert size={13} className="mt-0.5 shrink-0" /> <span className="select-text">{item.message}</span>
+        <div className="flex items-start gap-2 rounded-[10px] border border-danger/25 bg-danger-bg/60 px-3 py-2 text-[13px] text-fg">
+          <TriangleAlert size={15} className="mt-0.5 shrink-0 text-danger" /> <span className="select-text">{item.message}</span>
         </div>
       );
   }

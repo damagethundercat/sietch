@@ -1,4 +1,4 @@
-import { Brush, FileUp, LayoutGrid, Maximize, Maximize2, Network, Sparkles, StickyNote, Trash2 } from "lucide-react";
+import { Brush, FileUp, LayoutGrid, Maximize, Maximize2, MessageSquare, Network, StickyNote, Trash2 } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -690,13 +690,12 @@ export function InfiniteCanvas({
               <path
                 d={w.d}
                 fill="none"
-                stroke={w.hot ? (w.mask ? "#f0857f" : "#eab676") : w.mask ? "#5a2f2e" : "#34343c"}
-                strokeWidth={w.hot ? 1.8 : 1.3}
+                stroke={w.mask ? (w.hot ? "#ff6e69" : "rgba(255,110,105,0.55)") : w.hot ? "#5bb0ff" : "rgba(255,255,255,0.18)"}
+                strokeWidth={w.hot ? 2 : 1.5}
                 strokeDasharray={w.mask ? "5 4" : undefined}
                 vectorEffect="non-scaling-stroke"
-                style={w.hot ? { filter: `drop-shadow(0 0 4px ${w.mask ? "rgba(224,82,77,0.7)" : "rgba(217,155,82,0.75)"})` } : undefined}
               />
-              <circle cx={w.x2} cy={w.y2} r={2.6} fill={w.hot ? (w.mask ? "#f0857f" : "#eab676") : "#3e3e48"} />
+              <circle cx={w.x2} cy={w.y2} r={2.5} fill={w.mask ? "#ff6e69" : w.hot ? "#5bb0ff" : "rgba(255,255,255,0.3)"} />
             </g>
           ))}
         </svg>
@@ -747,19 +746,19 @@ export function InfiniteCanvas({
         })}
 
         {pending.map((p) => (
-          <div key={p.id} className="shimmer absolute overflow-hidden rounded-[10px] border border-sand/40" style={{ left: p.x, top: p.y, width: p.w, height: p.h }}>
+          <div key={p.id} className="shimmer absolute overflow-hidden rounded-[10px] border border-line-2" style={{ left: p.x, top: p.y, width: p.w, height: p.h }}>
             <div className="absolute inset-x-0 bottom-0 p-2.5">
-              <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-sand-2">
-                <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-sand" /> 생성 중…
+              <div className="mb-1 flex items-center gap-1.5 text-[12px] text-fg-soft">
+                <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-fg-muted" /> 생성 중…
               </div>
-              <div className="line-clamp-2 text-[11px] text-dust">{p.prompt}</div>
+              <div className="line-clamp-2 text-[12px] text-fg-muted">{p.prompt}</div>
             </div>
           </div>
         ))}
 
         {marquee && (
           <div
-            className="pointer-events-none absolute rounded-[3px] border border-sand/70 bg-sand/[0.07]"
+            className="pointer-events-none absolute rounded-[3px] border border-accent/70 bg-accent/[0.08]"
             style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }}
           />
         )}
@@ -769,11 +768,11 @@ export function InfiniteCanvas({
       {isEmpty && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className="text-center">
-            <div className="mb-2 text-[15px] font-medium text-ink/80">빈 캔버스</div>
-            <div className="text-[12.5px] leading-relaxed text-mute">
-              이미지·영상을 끌어다 놓거나 <span className="text-dust">Ctrl+V</span>로 붙여넣으세요
+            <div className="mb-1.5 text-[14px] font-medium text-fg-soft">빈 캔버스</div>
+            <div className="text-[13px] leading-[21px] text-fg-muted">
+              이미지·영상을 끌어다 놓거나 <span className="text-fg-soft">Ctrl+V</span>로 붙여넣으세요
               <br />
-              빈 곳을 <span className="text-dust">더블클릭</span>하면 생성·메모·가져오기를 바로 할 수 있어요
+              빈 곳을 <span className="text-fg-soft">더블클릭</span>하면 생성·메모·가져오기를 바로 할 수 있어요
             </div>
           </div>
         </div>
@@ -822,18 +821,18 @@ export function InfiniteCanvas({
         >
           {menu.kind === "empty" && (
             <>
-              <MenuItem icon={<FileUp size={14} />} label="파일 가져오기..." onClick={() => (setMenu(null), onImport({ x: menu.wx, y: menu.wy }))} />
-              <MenuItem icon={<StickyNote size={14} />} label="텍스트 메모 추가" kbd="T" onClick={() => (setMenu(null), void addNoteAt(menu.wx, menu.wy))} />
+              <MenuItem icon={<FileUp size={15} />} label="파일 가져오기..." onClick={() => (setMenu(null), onImport({ x: menu.wx, y: menu.wy }))} />
+              <MenuItem icon={<StickyNote size={15} />} label="텍스트 메모 추가" kbd="T" onClick={() => (setMenu(null), void addNoteAt(menu.wx, menu.wy))} />
               <div className="menu-sep" />
-              <MenuItem icon={<Maximize size={14} />} label="화면에 맞춤" kbd="F" onClick={() => (setMenu(null), fit())} />
-              <MenuItem icon={<LayoutGrid size={14} />} label="그리드 정렬" onClick={() => (setMenu(null), arrangeGrid())} />
-              <MenuItem icon={<Network size={14} />} label="계보 정렬" onClick={() => (setMenu(null), arrangeLineage())} />
+              <MenuItem icon={<Maximize size={15} />} label="화면에 맞춤" kbd="F" onClick={() => (setMenu(null), fit())} />
+              <MenuItem icon={<LayoutGrid size={15} />} label="그리드 정렬" onClick={() => (setMenu(null), arrangeGrid())} />
+              <MenuItem icon={<Network size={15} />} label="계보 정렬" onClick={() => (setMenu(null), arrangeLineage())} />
             </>
           )}
           {menu.kind === "artifact" && (
             <>
               <MenuItem
-                icon={<Sparkles size={14} className="text-sand" />}
+                icon={<MessageSquare size={15} />}
                 label="에이전트에게 보내기"
                 onClick={() => {
                   setMenu(null);
@@ -841,26 +840,26 @@ export function InfiniteCanvas({
                 }}
               />
               {board.artifacts.find((a) => a.id === menu.id)?.mediaKind === "image" && (
-                <MenuItem icon={<Brush size={14} />} label="브러시 마스크 그리기" onClick={() => (setMenu(null), onOpenMask(menu.id))} />
+                <MenuItem icon={<Brush size={15} />} label="브러시 마스크 그리기" onClick={() => (setMenu(null), onOpenMask(menu.id))} />
               )}
-              <MenuItem icon={<Maximize2 size={14} />} label="크게 보기" kbd="Space" onClick={() => (setMenu(null), onOpenLightbox(menu.id))} />
+              <MenuItem icon={<Maximize2 size={15} />} label="크게 보기" kbd="Space" onClick={() => (setMenu(null), onOpenLightbox(menu.id))} />
               <div className="menu-sep" />
-              <MenuItem icon={<Trash2 size={14} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
+              <MenuItem icon={<Trash2 size={15} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
             </>
           )}
           {menu.kind === "note" && (
             <>
               <MenuItem
-                icon={<Sparkles size={14} className="text-sand" />}
+                icon={<MessageSquare size={15} />}
                 label="에이전트에게 보내기"
                 onClick={() => {
                   setMenu(null);
                   onFocusAgent();
                 }}
               />
-              <MenuItem icon={<StickyNote size={14} />} label="메모 편집" onClick={() => (setMenu(null), startEditNote(menu.id))} />
+              <MenuItem icon={<StickyNote size={15} />} label="메모 편집" onClick={() => (setMenu(null), startEditNote(menu.id))} />
               <div className="menu-sep" />
-              <MenuItem icon={<Trash2 size={14} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
+              <MenuItem icon={<Trash2 size={15} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
             </>
           )}
         </div>
@@ -870,32 +869,32 @@ export function InfiniteCanvas({
       {selCount > 0 && (
         <div
           data-overlay
-          className="pop-in absolute bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-hairline-2 bg-[#141418]/95 py-1 pr-1 pl-3.5 shadow-[0_14px_40px_rgba(0,0,0,0.5)] backdrop-blur"
+          className="floating-pill pop-in absolute bottom-4 left-1/2 z-30 -translate-x-1/2 gap-0.5 pr-[3px] pl-3"
           onPointerDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
         >
-          <span className="mr-1 text-[12px] text-dust">
-            선택 <span className="font-semibold text-ink">{selCount}</span>개
+          <span className="mr-1.5 text-[12.5px] text-fg-muted">
+            선택 <span className="font-medium text-fg tabular-nums">{selCount}</span>개
           </span>
           <button
-            className="flex items-center gap-1.5 rounded-full bg-sand/12 px-3 py-1.5 text-[12px] font-medium text-sand-2 transition-colors hover:bg-sand/22"
+            className="pill-btn"
             onClick={onFocusAgent}
             title="에이전트 입력창으로 이동"
           >
-            <Sparkles size={12} /> 에이전트에 첨부됨
+            <MessageSquare size={14} /> 에이전트에 첨부됨
           </button>
           {selCount >= 2 && (
-            <button className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] text-dust hover:bg-ash hover:text-ink" onClick={arrangeGrid}>
-              <LayoutGrid size={12} /> 그리드 정렬
+            <button className="pill-btn" onClick={arrangeGrid}>
+              <LayoutGrid size={14} /> 그리드 정렬
             </button>
           )}
           {singleImage && (
-            <button className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] text-dust hover:bg-ash hover:text-ink" onClick={() => onOpenMask(singleImage.id)}>
-              <Brush size={12} /> 마스크
+            <button className="pill-btn" onClick={() => onOpenMask(singleImage.id)}>
+              <Brush size={14} /> 마스크
             </button>
           )}
-          <button className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] text-dust hover:bg-crimson/15 hover:text-crimson" onClick={deleteSelected}>
-            <Trash2 size={12} /> 삭제
+          <button className="pill-btn hover:text-danger!" onClick={deleteSelected}>
+            <Trash2 size={14} /> 삭제
           </button>
         </div>
       )}
@@ -903,7 +902,7 @@ export function InfiniteCanvas({
       {/* Zoom pill */}
       <button
         data-overlay
-        className="absolute bottom-4 left-4 z-30 rounded-full border border-hairline bg-[#141418]/90 px-3 py-1 font-mono text-[11px] text-dust backdrop-blur transition-colors hover:border-hairline-2 hover:text-ink"
+        className="floating-pill absolute bottom-4 left-4 z-30 px-3 text-fg-muted tabular-nums transition-colors hover:text-fg"
         onPointerDown={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
         onClick={fit}
@@ -917,8 +916,8 @@ export function InfiniteCanvas({
 
 function MenuItem({ icon, label, kbd, danger, onClick }: { icon: ReactNode; label: string; kbd?: string; danger?: boolean; onClick: () => void }) {
   return (
-    <button className={`menu-item ${danger ? "hover:text-crimson!" : ""}`} onClick={onClick}>
-      <span className="flex w-4 justify-center text-dust">{icon}</span>
+    <button className={`menu-item ${danger ? "hover:text-danger!" : ""}`} onClick={onClick}>
+      <span className="flex w-4 justify-center text-fg-muted">{icon}</span>
       {label}
       {kbd && <span className="kbd">{kbd}</span>}
     </button>

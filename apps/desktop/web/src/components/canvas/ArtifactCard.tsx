@@ -62,14 +62,14 @@ export const ArtifactCard = memo(function ArtifactCard({
       }}
     >
       <div
-        className={`relative h-full w-full overflow-hidden rounded-[10px] border transition-[box-shadow,border-color] duration-150 ${
-          isMask ? "checker" : "bg-slate"
+        className={`relative h-full w-full overflow-hidden rounded-[10px] border transition-[box-shadow,border-color] duration-100 ${
+          isMask ? "checker" : "bg-band"
         } ${
           selected
-            ? "border-sand shadow-[0_0_0_1px_#d99b52,0_12px_40px_rgba(217,155,82,0.16)]"
+            ? "border-accent shadow-[0_0_0_0.5px_#5bb0ff,0_8px_24px_rgba(0,0,0,0.35)]"
             : hovered
-              ? "border-hairline-2 shadow-[0_10px_32px_rgba(0,0,0,0.45)]"
-              : "border-hairline shadow-[0_6px_22px_rgba(0,0,0,0.35)]"
+              ? "border-white/[0.18] shadow-[0_8px_24px_rgba(0,0,0,0.35)]"
+              : "border-line shadow-[0_4px_16px_rgba(0,0,0,0.28)]"
         }`}
       >
         {isVideo ? (
@@ -82,50 +82,50 @@ export const ArtifactCard = memo(function ArtifactCard({
             className={`pointer-events-none h-full w-full object-contain ${isMask ? "opacity-80 mix-blend-screen" : ""}`}
           />
         )}
-        {isMask && <div className="pointer-events-none absolute inset-0 bg-crimson/25 mix-blend-multiply" />}
+        {isMask && <div className="pointer-events-none absolute inset-0 bg-danger/25 mix-blend-multiply" />}
 
         {/* Kind badges */}
         <div className="pointer-events-none absolute right-2 bottom-2 flex gap-1">
           {isVideo && (
-            <span className="flex items-center gap-1 rounded-[5px] bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-ink/90 backdrop-blur">
-              <Play size={9} fill="currentColor" /> VIDEO
+            <span className="flex h-[20px] items-center gap-1 rounded-[4px] bg-black/60 px-1.5 text-[11px] text-fg">
+              <Play size={10} fill="currentColor" /> 영상
             </span>
           )}
           {isMask && (
-            <span className="rounded-[5px] border border-crimson/50 bg-crimson/20 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-[#ffb4ae] backdrop-blur">
-              MASK
+            <span className="flex h-[20px] items-center rounded-[4px] bg-black/60 px-1.5 text-[11px] text-fg">
+              마스크
             </span>
           )}
         </div>
 
         {/* Hover caption */}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2.5 pt-6 pb-2 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-          <div className="truncate pr-16 text-[11.5px] text-ink/90">{caption(a)}</div>
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/55 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+          <div className="truncate pr-16 text-[12px] text-fg">{caption(a)}</div>
         </div>
 
         {/* Hover micro-actions */}
         <div
-          className="absolute top-1.5 right-1.5 flex gap-0.5 rounded-[8px] border border-white/5 bg-black/55 p-0.5 opacity-0 backdrop-blur transition-opacity duration-150 group-hover:opacity-100"
+          className="absolute top-1.5 right-1.5 flex gap-0.5 rounded-[8px] border-[0.5px] border-line-2 bg-base p-0.5 opacity-0 shadow-[0_4px_12px_rgba(0,0,0,0.3)] transition-opacity duration-100 group-hover:opacity-100"
           onPointerDown={stop}
           onDoubleClick={stop}
         >
           {a.mediaKind === "image" && (
             <button title="브러시 마스크" className="icon-btn h-6! w-6!" onClick={() => onOpenMask(a.id)}>
-              <Brush size={13} />
+              <Brush size={15} />
             </button>
           )}
           <button title="크게 보기" className="icon-btn h-6! w-6!" onClick={() => onOpenLightbox(a.id)}>
-            <Maximize2 size={13} />
+            <Maximize2 size={15} />
           </button>
-          <button title="삭제" className="icon-btn h-6! w-6! hover:text-crimson!" onClick={() => onDelete(a.id)}>
-            <Trash2 size={13} />
+          <button title="삭제" className="icon-btn h-6! w-6! hover:text-danger!" onClick={() => onDelete(a.id)}>
+            <Trash2 size={15} />
           </button>
         </div>
       </div>
 
       {/* Ordered selection badge */}
       {selected && (
-        <div className="pointer-events-none absolute -top-2.5 -left-2.5 flex h-[22px] min-w-[22px] items-center justify-center rounded-full bg-sand px-1.5 text-[11.5px] font-bold text-[#17120b] shadow-[0_2px_10px_rgba(217,155,82,0.45)]">
+        <div className="pointer-events-none absolute -top-2 -left-2 flex h-[20px] min-w-[20px] items-center justify-center rounded-full bg-accent px-1.5 text-[12px] font-semibold text-deep tabular-nums shadow-[0_2px_6px_rgba(0,0,0,0.4)]">
           {selectionIndex + 1}
         </div>
       )}

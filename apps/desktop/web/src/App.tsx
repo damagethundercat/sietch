@@ -1,5 +1,6 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Check, ChevronDown, FolderOpen, Loader2, PanelRight, Plus, Settings, Upload } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { FolderOpen, Layers, Loader2, MessageSquare, PanelLeft, PanelRight, Pencil, Plus, Settings } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type PointerEvent as RPointerEvent } from "react";
 import { useAgentSession } from "./agentSession";
 import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, pickFolder, pickMediaFiles } from "./api";
@@ -13,6 +14,10 @@ import type { AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceS
 const LS_LAST_SPACE = "sietch.lastSpaceDir";
 const LS_AGENT_W = "sietch.agentWidth";
 const LS_AGENT_OPEN = "sietch.agentOpen";
+const LS_SIDEBAR_OPEN = "sietch.sidebarOpen";
+const RAIL_W = 48;
+const SIDEBAR_W = 228;
+const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
 const DEFAULT_SPACE_TITLE = "첫 번째 Sietch";
 const EMPTY_SEL: SelectionSnapshot = { artifactIds: [], noteIds: [] };
 
@@ -41,9 +46,10 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [maskFor, setMaskFor] = useState<string | null>(null);
   const [lightboxFor, setLightboxFor] = useState<string | null>(null);
-  const [spaceMenuOpen, setSpaceMenuOpen] = useState(false);
-  const [newSpaceOpen, setNewSpaceOpen] = useState(false);
-  const [renaming, setRenaming] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(() => localStorage.getItem(LS_SIDEBAR_OPEN) !== "0");
+  const [creatingSpace, setCreatingSpace] = useState(false);
+  const [renamingDir, setRenamingDir] = useState<string | null>(null);
+  const [titleEditing, setTitleEditing] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -105,6 +111,26 @@ export default function App() {
       }
     },
     [activate, session, toast],
+  );
+
+  const renameSpace = useCallback(
+    async (dir: string, title: string) => {
+      const t = title.trim();
+      const cur = spaces.find((s) => s.spaceDir === dir)?.title ?? (boardRef.current?.spaceDir === dir ? boardRef.current.title : undefined);
+      if (!t || t === cur) return;
+      const isActive = boardRef.current?.spaceDir === dir;
+      setSpaces((list) => list.map((s) => (s.spaceDir === dir ? { ...s, title: t } : s)));
+      if (isActive) setBoardState((b) => (b && b.spaceDir === dir ? { ...b, title: t } : b));
+      try {
+        const nb = await api.renameSpace(dir, t);
+        if (isActive) setBoardState((b) => (b && b.spaceDir === dir ? { ...b, title: nb.title } : b));
+      } catch (err) {
+        toast(`이름을 바꾸지 못했습니다: ${errorText(err)}`, "error");
+      } finally {
+        refreshSpaces();
+      }
+    },
+    [spaces, refreshSpaces, toast],
   );
 
   // ------------------------------------------------------------------ boot
@@ -315,6 +341,28 @@ export default function App() {
   );
 
   useEffect(() => localStorage.setItem(LS_AGENT_OPEN, agentOpen ? "1" : "0"), [agentOpen]);
+  useEffect(() => localStorage.setItem(LS_SIDEBAR_OPEN, sidebarOpen ? "1" : "0"), [sidebarOpen]);
+
+  // Native window state (frameless Tauri window).
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    if (!isTauri) return;
+    const win = getCurrentWindow();
+    let alive = true;
+    const sync = () => {
+      win.isMaximized().then((m) => alive && setMaximized(m), () => {});
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    return () => {
+      alive = false;
+      window.removeEventListener("resize", sync);
+    };
+  }, []);
+  const winAction = (fn: "minimize" | "toggleMaximize" | "close") => {
+    if (!isTauri) return;
+    void getCurrentWindow()[fn]().catch(() => {});
+  };
 
   // Split-pane resizer.
   const startResize = (e: RPointerEvent) => {
@@ -323,7 +371,8 @@ export default function App() {
     const w0 = agentWidth;
     let latest = w0;
     const move = (ev: PointerEvent) => {
-      latest = Math.round(Math.max(300, Math.min(Math.min(760, window.innerWidth - 420), w0 + (startX - ev.clientX))));
+      const leftChrome = RAIL_W + (sidebarOpen ? SIDEBAR_W : 0);
+      latest = Math.round(Math.max(300, Math.min(Math.min(760, window.innerWidth - leftChrome - 360), w0 + (startX - ev.clientX))));
       setAgentWidth(latest);
     };
     const up = () => {
@@ -339,13 +388,14 @@ export default function App() {
 
   const maskArtifact = maskFor ? board?.artifacts.find((a) => a.id === maskFor) : undefined;
   const lightboxArtifact = lightboxFor ? board?.artifacts.find((a) => a.id === lightboxFor) : undefined;
-  const modalOpen = settingsOpen || !!maskArtifact || !!lightboxArtifact || newSpaceOpen;
+  const modalOpen = settingsOpen || !!maskArtifact || !!lightboxArtifact;
+  const showCaption = isTauri && !IS_MAC;
 
   // ------------------------------------------------------------------ render
 
   return (
     <div
-      className="flex h-full flex-col bg-obsidian"
+      className="flex h-full flex-col bg-band"
       onDragOver={(e) => {
         if (isTauri || !e.dataTransfer.types.includes("Files")) return;
         e.preventDefault();
@@ -365,125 +415,179 @@ export default function App() {
         );
       }}
     >
-      {/* Top bar */}
-      <header className="relative z-50 flex h-11 shrink-0 items-center gap-2 border-b border-hairline bg-basalt px-3">
-        <SietchMark />
-        <div className="mx-1 h-4 w-px bg-hairline-2" />
-
-        <div className="relative">
-          <button
-            className="flex items-center gap-1 rounded-[7px] px-1.5 py-1 text-[11.5px] text-mute transition-colors hover:bg-ash hover:text-dust"
-            onClick={() => {
-              refreshSpaces();
-              setSpaceMenuOpen((o) => !o);
-            }}
-          >
-            Spaces <ChevronDown size={12} />
+      {/* Unified native titlebar. Tauri's drag script handles drag + double-click maximize;
+          buttons/inputs inside are excluded automatically. */}
+      <header className="topbar relative z-50" data-tauri-drag-region="deep">
+        <div
+          className="flex h-full min-w-0 shrink-0 items-center gap-1.5 pl-[10px]"
+          style={{ width: sidebarOpen ? RAIL_W + SIDEBAR_W : undefined, paddingLeft: IS_MAC && isTauri ? 78 : undefined }}
+        >
+          <button className="icon-btn" title={sidebarOpen ? "사이드바 숨기기" : "사이드바 보이기"} onClick={() => setSidebarOpen((o) => !o)}>
+            <PanelLeft size={16} />
           </button>
-          {spaceMenuOpen && (
-            <>
-              <div className="fixed inset-0 z-40" onPointerDown={() => setSpaceMenuOpen(false)} />
-              <div className="menu pop-in absolute top-9 left-0 z-50 w-[300px]">
-                <div className="scroll-thin max-h-[320px] overflow-y-auto">
-                  {spaces.map((s) => (
-                    <button
-                      key={s.spaceDir}
-                      className="menu-item"
-                      onClick={() => {
-                        setSpaceMenuOpen(false);
-                        if (s.spaceDir !== board?.spaceDir) void openSpace(s.spaceDir);
-                      }}
-                      title={s.spaceDir}
-                    >
-                      <span className="flex w-4 justify-center">{s.spaceDir === board?.spaceDir && <Check size={13} className="text-sand" />}</span>
-                      <span className="min-w-0 flex-1 truncate">{s.title}</span>
-                      <span className="kbd">{s.artifactCount}</span>
-                    </button>
-                  ))}
-                  {!spaces.length && <div className="px-3 py-2 text-[12px] text-mute">Space가 없습니다</div>}
-                </div>
-                <div className="menu-sep" />
-                <button
-                  className="menu-item"
-                  onClick={() => {
-                    setSpaceMenuOpen(false);
-                    setNewSpaceOpen(true);
-                  }}
-                >
-                  <span className="flex w-4 justify-center">
-                    <Plus size={13} />
-                  </span>
-                  새 Space 만들기
+          {board &&
+            (titleEditing ? (
+              <InlineEditor
+                initial={board.title}
+                className="h-[24px] w-[200px] text-[13px] font-medium"
+                onDone={(t) => {
+                  setTitleEditing(false);
+                  void renameSpace(board.spaceDir, t);
+                }}
+              />
+            ) : (
+              <span
+                data-tauri-drag-region="false"
+                className="min-w-0 truncate rounded-[6px] px-1.5 py-[3px] text-[13px] font-medium text-fg-soft hover:bg-hover"
+                title="더블클릭해서 이름 변경"
+                onDoubleClick={() => setTitleEditing(true)}
+              >
+                {board.title}
+              </span>
+            ))}
+          {!isTauri && <span className="shrink-0 text-[12px] text-fg-faint">브라우저 미리보기</span>}
+        </div>
+        <div className="h-full min-w-0 flex-1" data-tauri-drag-region />
+        <div className="flex h-full items-center gap-0.5 pr-1.5">
+          <button className={`icon-btn ${agentOpen ? "is-active" : ""}`} title="에이전트 패널" onClick={() => setAgentOpen((o) => !o)}>
+            <PanelRight size={16} />
+          </button>
+          <button className="icon-btn" title="설정" onClick={() => setSettingsOpen(true)}>
+            <Settings size={16} />
+          </button>
+        </div>
+        {showCaption && (
+          <div className="flex h-full items-stretch">
+            <button className="caption-btn" title="최소화" onClick={() => winAction("minimize")}>
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
+                <path d="M0 5.5h10" stroke="currentColor" strokeWidth="1" />
+              </svg>
+            </button>
+            <button className="caption-btn" title={maximized ? "이전 크기로 복원" : "최대화"} onClick={() => winAction("toggleMaximize")}>
+              {maximized ? (
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden fill="none" stroke="currentColor" strokeWidth="1">
+                  <rect x="0.5" y="2.5" width="7" height="7" />
+                  <path d="M2.5 2.5V0.5h7v7h-2" />
+                </svg>
+              ) : (
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden fill="none" stroke="currentColor" strokeWidth="1">
+                  <rect x="0.5" y="0.5" width="9" height="9" />
+                </svg>
+              )}
+            </button>
+            <button className="caption-btn close" title="닫기" onClick={() => winAction("close")}>
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden stroke="currentColor" strokeWidth="1">
+                <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" />
+              </svg>
+            </button>
+          </div>
+        )}
+      </header>
+
+      {/* Desktop body */}
+      <div className="flex min-h-0 flex-1 bg-band">
+        {/* Activity rail */}
+        <nav className="flex shrink-0 flex-col items-center pt-1 pb-1.5" style={{ width: RAIL_W }}>
+          <button className={`rail-btn ${sidebarOpen ? "is-active" : ""}`} title="Spaces" onClick={() => setSidebarOpen((o) => !o)}>
+            <Layers size={20} />
+          </button>
+          <button className={`rail-btn ${agentOpen ? "is-active" : ""}`} title="에이전트" onClick={() => setAgentOpen((o) => !o)}>
+            <MessageSquare size={20} />
+            {session.running && <span className="pulse-dot absolute top-[11px] right-[11px] h-1.5 w-1.5 rounded-full bg-fg" />}
+          </button>
+          <button className="rail-btn mt-auto" title="설정" onClick={() => setSettingsOpen(true)}>
+            <Settings size={20} />
+          </button>
+        </nav>
+
+        {/* Spaces sidebar */}
+        {sidebarOpen && (
+          <aside className="flex shrink-0 flex-col" style={{ width: SIDEBAR_W }}>
+            <div className="flex h-[44px] shrink-0 items-center pr-2 pl-3">
+              <span className="text-[13px] font-medium text-fg-muted">Spaces</span>
+              <div className="ml-auto flex items-center gap-0.5">
+                <button className="icon-btn h-[26px]! w-[26px]!" title="새 Space" onClick={() => setCreatingSpace(true)}>
+                  <Plus size={15} />
                 </button>
                 <button
-                  className="menu-item"
+                  className="icon-btn h-[26px]! w-[26px]!"
+                  title={isTauri ? "폴더 열기" : "데스크톱 앱에서 사용 가능"}
                   disabled={!isTauri}
                   onClick={async () => {
-                    setSpaceMenuOpen(false);
                     const dir = await pickFolder("Space 폴더 열기");
                     if (dir) void openSpace(dir);
                   }}
                 >
-                  <span className="flex w-4 justify-center">
-                    <FolderOpen size={13} />
-                  </span>
-                  폴더 열기...
+                  <FolderOpen size={15} />
                 </button>
               </div>
-            </>
-          )}
-        </div>
-
-        <span className="text-mute">/</span>
-        {board &&
-          (renaming ? (
-            <TitleEditor
-              initial={board.title}
-              onDone={async (title) => {
-                setRenaming(false);
-                const t = title.trim();
-                if (!t || t === board.title) return;
-                setBoard((b) => ({ ...b, title: t }));
-                try {
-                  const nb = await api.renameSpace(board.spaceDir, t);
-                  setBoard((b) => ({ ...b, title: nb.title }));
-                  refreshSpaces();
-                } catch (err) {
-                  toast(`이름을 바꾸지 못했습니다: ${errorText(err)}`, "error");
+            </div>
+            <div className="scroll-thin min-h-0 flex-1 space-y-px overflow-y-auto px-2 pb-2">
+              {spaces.map((s) => {
+                const active = s.spaceDir === board?.spaceDir;
+                if (renamingDir === s.spaceDir) {
+                  return (
+                    <div key={s.spaceDir} className="flex h-8 items-center px-1">
+                      <InlineEditor
+                        initial={s.title}
+                        className="h-[26px] w-full text-[13.5px]"
+                        onDone={(t) => {
+                          setRenamingDir(null);
+                          void renameSpace(s.spaceDir, t);
+                        }}
+                      />
+                    </div>
+                  );
                 }
-              }}
-            />
-          ) : (
-            <button className="truncate rounded-[6px] px-1.5 py-0.5 text-[13px] font-medium text-ink hover:bg-ash" onClick={() => setRenaming(true)} title="클릭해서 이름 변경">
-              {board.title}
-            </button>
-          ))}
+                return (
+                  <div
+                    key={s.spaceDir}
+                    role="button"
+                    className={`session-row group ${active ? "is-active" : ""}`}
+                    title={s.spaceDir}
+                    onClick={() => {
+                      if (!active) void openSpace(s.spaceDir);
+                    }}
+                    onDoubleClick={() => setRenamingDir(s.spaceDir)}
+                  >
+                    <span className="min-w-0 flex-1 truncate">{s.title}</span>
+                    <button
+                      className="hidden h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-fg-muted group-hover:flex hover:bg-hover hover:text-fg"
+                      title="이름 변경"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setRenamingDir(s.spaceDir);
+                      }}
+                    >
+                      <Pencil size={12} />
+                    </button>
+                    <span className="shrink-0 text-[12px] text-fg-muted tabular-nums group-hover:hidden">{s.artifactCount}</span>
+                  </div>
+                );
+              })}
+              {creatingSpace ? (
+                <div className="flex h-8 items-center px-1">
+                  <InlineEditor
+                    initial=""
+                    placeholder="새 Space 이름"
+                    className="h-[26px] w-full text-[13.5px]"
+                    onDone={(t) => {
+                      setCreatingSpace(false);
+                      if (t.trim()) void createSpace(t.trim());
+                    }}
+                  />
+                </div>
+              ) : (
+                <button className="session-row text-fg-muted!" onClick={() => setCreatingSpace(true)}>
+                  <Plus size={15} className="shrink-0" /> 새 Space
+                </button>
+              )}
+            </div>
+          </aside>
+        )}
 
-        {!isTauri && <span className="ml-2 rounded-full border border-hairline-2 px-2 py-0.5 text-[10.5px] text-mute">브라우저 미리보기</span>}
-
-        <div className="ml-auto flex items-center gap-1">
-          <button className="icon-btn" title="파일 가져오기" onClick={() => void importViaPicker()}>
-            <Upload size={15} />
-          </button>
-          <button className="icon-btn" title="설정" onClick={() => setSettingsOpen(true)}>
-            <Settings size={15} />
-          </button>
-          <button
-            className={`ml-1 flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 text-[12px] transition-colors ${
-              agentOpen ? "border-sand/40 bg-sand/10 text-sand-2" : "border-hairline-2 text-dust hover:text-ink"
-            }`}
-            onClick={() => setAgentOpen((o) => !o)}
-            title="에이전트 패널"
-          >
-            <PanelRight size={14} /> 에이전트
-            {session.running && <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-sand" />}
-          </button>
-        </div>
-      </header>
-
-      {/* Body */}
-      <div className="flex min-h-0 flex-1">
-        <main className="relative min-w-0 flex-1">
+        {/* Workspace sheet */}
+        <main className="workspace-sheet relative min-w-0 flex-1 overflow-hidden">
           {board ? (
             <InfiniteCanvas
               ref={canvasRef}
@@ -492,7 +596,7 @@ export default function App() {
               selection={selection}
               setSelection={setSelection}
               settings={settings}
-              shortcutsEnabled={!modalOpen}
+              shortcutsEnabled={!modalOpen && !creatingSpace && !renamingDir && !titleEditing}
               onImport={(at) => void importViaPicker(at)}
               onFocusAgent={focusAgent}
               onOpenMask={(id) => {
@@ -503,16 +607,22 @@ export default function App() {
               onToast={toast}
             />
           ) : (
-            <div className="flex h-full items-center justify-center text-[13px] text-mute">
+            <div className="flex h-full items-center justify-center text-[13px] text-fg-muted">
               {booting ? (
                 <span className="flex items-center gap-2">
-                  <Loader2 size={15} className="animate-spin text-sand" /> Space를 여는 중…
+                  <Loader2 size={15} className="animate-spin" /> Space를 여는 중…
                 </span>
               ) : (
                 <div className="text-center">
-                  <div className="mb-3 text-crimson">{bootError ?? "열린 Space가 없습니다"}</div>
-                  <button className="btn btn-primary" onClick={() => setNewSpaceOpen(true)}>
-                    <Plus size={13} /> 새 Space 만들기
+                  <div className="mb-3 text-danger">{bootError ?? "열린 Space가 없습니다"}</div>
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setSidebarOpen(true);
+                      setCreatingSpace(true);
+                    }}
+                  >
+                    <Plus size={14} /> 새 Space 만들기
                   </button>
                 </div>
               )}
@@ -520,8 +630,8 @@ export default function App() {
           )}
 
           {dropActive && (
-            <div className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-[14px] border-2 border-dashed border-sand/60 bg-sand/[0.05]">
-              <div className="rounded-full bg-black/60 px-4 py-2 text-[13px] text-sand-2 backdrop-blur">여기에 놓아 캔버스에 추가</div>
+            <div className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-[12px] border border-dashed border-line-3 bg-white/[0.02]">
+              <div className="floating-pill px-4">여기에 놓아 캔버스에 추가</div>
             </div>
           )}
 
@@ -530,8 +640,8 @@ export default function App() {
             {toasts.map((t) => (
               <div
                 key={t.id}
-                className={`pop-in max-w-[380px] rounded-[10px] border px-3.5 py-2 text-[12.5px] shadow-[0_12px_32px_rgba(0,0,0,0.5)] backdrop-blur ${
-                  t.kind === "error" ? "border-crimson/40 bg-[#2a1413]/95 text-[#f6b8b3]" : "border-hairline-2 bg-[#16161a]/95 text-ink"
+                className={`pop-in max-w-[380px] rounded-[10px] px-3.5 py-2 text-[13px] shadow-[0_12px_28px_rgba(0,0,0,0.38)] ${
+                  t.kind === "error" ? "border border-danger/30 bg-danger-bg text-fg" : "border-[0.5px] border-line-2 bg-base text-fg"
                 }`}
               >
                 {t.msg}
@@ -540,12 +650,13 @@ export default function App() {
           </div>
         </main>
 
+        {/* Agent dock */}
         {agentOpen && (
           <>
-            <div className="group relative w-px shrink-0 cursor-col-resize bg-hairline" onPointerDown={startResize}>
-              <div className="absolute inset-y-0 -right-1.5 -left-1.5 z-10 transition-colors group-hover:bg-sand/25" />
+            <div className="group relative w-px shrink-0 cursor-col-resize bg-line" onPointerDown={startResize}>
+              <div className="absolute inset-y-0 -right-[2px] -left-[2px] z-10 transition-colors group-hover:bg-white/10" />
             </div>
-            <aside className="min-h-0 shrink-0" style={{ width: agentWidth }}>
+            <aside className="min-h-0 shrink-0 bg-sheet" style={{ width: agentWidth }}>
               <AgentPanel
                 ref={agentRef}
                 session={session}
@@ -554,6 +665,7 @@ export default function App() {
                 selection={selection}
                 onOpenSettings={() => setSettingsOpen(true)}
                 onFocusArtifact={focusArtifact}
+                onClose={() => setAgentOpen(false)}
               />
             </aside>
           </>
@@ -592,32 +704,11 @@ export default function App() {
         />
       )}
       {settingsOpen && <SettingsModal settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(false)} onToast={toast} />}
-      {newSpaceOpen && (
-        <NewSpaceModal
-          onClose={() => setNewSpaceOpen(false)}
-          onCreate={async (title) => {
-            setNewSpaceOpen(false);
-            await createSpace(title);
-          }}
-        />
-      )}
     </div>
   );
 }
 
-function SietchMark() {
-  return (
-    <div className="flex items-center gap-2 pl-0.5">
-      <svg viewBox="0 0 32 32" className="h-[18px] w-[18px]">
-        <path d="M5 23c4.5-6.5 8.5-9.5 11-9.5s6.5 3 11 9.5" fill="none" stroke="#d99b52" strokeWidth="2.6" strokeLinecap="round" />
-        <circle cx="16" cy="8.5" r="2.6" fill="#eab676" />
-      </svg>
-      <span className="text-[13px] font-semibold tracking-[0.02em] text-ink">Sietch</span>
-    </div>
-  );
-}
-
-function TitleEditor({ initial, onDone }: { initial: string; onDone: (title: string) => void }) {
+function InlineEditor({ initial, placeholder, className, onDone }: { initial: string; placeholder?: string; className?: string; onDone: (title: string) => void }) {
   const [value, setValue] = useState(initial);
   const done = useRef(false);
   const finish = (v: string) => {
@@ -629,46 +720,17 @@ function TitleEditor({ initial, onDone }: { initial: string; onDone: (title: str
     <input
       autoFocus
       value={value}
+      placeholder={placeholder}
       onFocus={(e) => e.currentTarget.select()}
       onChange={(e) => setValue(e.target.value)}
       onBlur={() => finish(value)}
       onKeyDown={(e) => {
+        e.stopPropagation();
         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter") finish(value);
         if (e.key === "Escape") finish(initial);
       }}
-      className="field w-[240px] px-2! py-0.5! text-[13px] font-medium"
+      className={`field px-2! ${className ?? ""}`}
     />
-  );
-}
-
-function NewSpaceModal({ onClose, onCreate }: { onClose: () => void; onCreate: (title: string) => void }) {
-  const [title, setTitle] = useState("");
-  return (
-    <div className="fixed inset-0 z-[70] flex items-start justify-center bg-black/55 pt-[18vh] backdrop-blur-[2px]" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="pop-in w-[380px] rounded-[14px] border border-hairline-2 bg-basalt p-4 shadow-[0_30px_90px_rgba(0,0,0,0.6)]">
-        <div className="mb-3 text-[14px] font-semibold text-ink">새 Space</div>
-        <input
-          autoFocus
-          className="field mb-3"
-          placeholder="Space 이름"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.key === "Enter" && title.trim()) onCreate(title.trim());
-            if (e.key === "Escape") onClose();
-          }}
-        />
-        <div className="flex justify-end gap-2">
-          <button className="btn" onClick={onClose}>
-            취소
-          </button>
-          <button className="btn btn-primary" disabled={!title.trim()} onClick={() => onCreate(title.trim())}>
-            만들기
-          </button>
-        </div>
-      </div>
-    </div>
   );
 }

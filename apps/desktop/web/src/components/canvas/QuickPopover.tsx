@@ -1,4 +1,4 @@
-import { FileUp, Sparkles, StickyNote, Wand2 } from "lucide-react";
+import { ArrowUp, FileUp, MessageSquare, StickyNote, Wand2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ASPECT_RATIOS, IMAGE_MODELS, type AppSettings, type ImageModelId, type ImageSize } from "../../types";
 
@@ -68,10 +68,10 @@ export function QuickPopover({ left, top, settings, referenceCount, onGenerate, 
       }}
     >
       {canGenerate ? (
-        <div className="mb-1.5 rounded-[8px] border border-hairline bg-obsidian/70 p-2">
-          <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-sand-2">
-            <Wand2 size={12} /> 바로 생성
-            {referenceCount > 0 && <span className="ml-auto text-[10.5px] font-normal text-dust">선택 {referenceCount}개 참조</span>}
+        <div className="mb-1 rounded-[8px] border-[0.5px] border-line-2 bg-band p-2">
+          <div className="mb-1.5 flex items-center gap-1.5 text-[12px] text-fg-muted">
+            <Wand2 size={14} /> 바로 생성
+            {referenceCount > 0 && <span className="ml-auto text-[12px] text-fg-muted">선택 {referenceCount}개 참조</span>}
           </div>
           <textarea
             ref={taRef}
@@ -86,44 +86,44 @@ export function QuickPopover({ left, top, settings, referenceCount, onGenerate, 
             }}
             rows={3}
             placeholder="무엇을 만들까요?"
-            className="scroll-thin w-full resize-none bg-transparent text-[13px] leading-relaxed text-ink outline-none placeholder:text-mute"
+            className="scroll-thin w-full resize-none bg-transparent text-[13.5px] leading-[21px] text-fg outline-none placeholder:text-fg-faint"
           />
           <div className="mt-1.5 flex items-center gap-1">
-            <select value={modelId} onChange={(e) => setModelId(e.target.value as ImageModelId)} className="field min-w-0 flex-1 px-1.5! py-1! text-[11.5px]">
+            <select value={modelId} onChange={(e) => setModelId(e.target.value as ImageModelId)} className="field h-[26px]! min-w-0 flex-1 px-1.5! text-[12px]!">
               {available.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}
                 </option>
               ))}
             </select>
-            <select value={ratio} onChange={(e) => setRatio(e.target.value)} className="field w-[64px]! px-1.5! py-1! text-[11.5px]">
+            <select value={ratio} onChange={(e) => setRatio(e.target.value)} className="field h-[26px]! w-[64px]! px-1.5! text-[12px]!">
               {ASPECT_RATIOS.map((r) => (
                 <option key={r} value={r}>
                   {r === "auto" ? "Auto" : r}
                 </option>
               ))}
             </select>
-            <select value={size} onChange={(e) => setSize(e.target.value as ImageSize)} className="field w-[52px]! px-1.5! py-1! text-[11.5px]">
+            <select value={size} onChange={(e) => setSize(e.target.value as ImageSize)} className="field h-[26px]! w-[52px]! px-1.5! text-[12px]!">
               {(["1K", "2K", "4K"] as const).map((s) => (
                 <option key={s}>{s}</option>
               ))}
             </select>
-            <button className="btn btn-primary px-2.5! py-1!" disabled={!prompt.trim()} onClick={submit} title="생성 (Enter)">
-              <Sparkles size={13} />
+            <button className="btn btn-primary h-[26px]! px-2!" disabled={!prompt.trim()} onClick={submit} title="생성 (Enter)">
+              <ArrowUp size={15} />
             </button>
           </div>
         </div>
       ) : null}
       <button className="menu-item" onClick={onAskAgent}>
-        <Sparkles size={14} className="text-sand" /> 에이전트에게 지시하기
+        <MessageSquare size={15} className="text-fg-muted" /> 에이전트에게 지시하기
       </button>
       <button className="menu-item" onClick={onAddNote}>
-        <StickyNote size={14} /> 메모 추가 <span className="kbd">T</span>
+        <StickyNote size={15} className="text-fg-muted" /> 메모 추가 <span className="kbd">T</span>
       </button>
       <button className="menu-item" onClick={onImport}>
-        <FileUp size={14} /> 파일 가져오기
+        <FileUp size={15} className="text-fg-muted" /> 파일 가져오기
       </button>
-      {!canGenerate && <div className="px-2.5 pt-1.5 pb-1 text-[10.5px] leading-snug text-mute">설정에서 이미지 API 키를 등록하면 여기서 바로 생성할 수 있어요.</div>}
+      {!canGenerate && <div className="px-2.5 pt-1.5 pb-1 text-[12px] leading-[18px] text-fg-muted">설정에서 이미지 API 키를 등록하면 여기서 바로 생성할 수 있어요.</div>}
     </div>
   );
 }
