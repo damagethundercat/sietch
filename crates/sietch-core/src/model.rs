@@ -1,0 +1,216 @@
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MediaKind {
+    #[default]
+    Image,
+    Video,
+    Mask,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactRecipe {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub created_by: String,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasArtifact {
+    pub id: String,
+    pub filename: String,
+    pub file_path: String,
+    pub mime_type: String,
+    pub media_kind: MediaKind,
+    pub width: u32,
+    pub height: u32,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub parent_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask_for_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<ArtifactRecipe>,
+    pub created_at: String,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasNote {
+    pub id: String,
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub created_at: String,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceBoard {
+    pub id: String,
+    pub title: String,
+    pub space_dir: String,
+    pub scratch_dir: String,
+    pub assets_dir: String,
+    pub seq: u64,
+    pub artifacts: Vec<CanvasArtifact>,
+    pub notes: Vec<CanvasNote>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceSummary {
+    pub id: String,
+    pub title: String,
+    pub space_dir: String,
+    pub artifact_count: usize,
+    pub updated_at: String,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub spaces_root: String,
+    pub codex_path: String,
+    pub codex_model: String,
+    pub gemini_api_key_configured: bool,
+    pub gemini_api_key_hint: Option<String>,
+    pub openai_api_key_configured: bool,
+    pub openai_api_key_hint: Option<String>,
+    pub codex_available: bool,
+    pub codex_version: Option<String>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spaces_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gemini_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openai_api_key: Option<String>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionSnapshot {
+    pub artifact_ids: Vec<String>,
+    pub note_ids: Vec<String>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Move {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h: Option<f64>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Generate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_y: Option<f64>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Import {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<MediaKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask_for_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<ArtifactRecipe>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AgentEvent {
+    Started {
+        run_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+    Thread {
+        run_id: String,
+        thread_id: String,
+    },
+    Thinking {
+        run_id: String,
+        text: String,
+    },
+    CommandStart {
+        run_id: String,
+        id: String,
+        command: String,
+    },
+    CommandEnd {
+        run_id: String,
+        id: String,
+        command: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    MessageDelta {
+        run_id: String,
+        text: String,
+    },
+    MessageDone {
+        run_id: String,
+        text: String,
+    },
+    ArtifactCommitted {
+        run_id: String,
+        artifact: CanvasArtifact,
+    },
+    Finished {
+        run_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+    Error {
+        run_id: String,
+        message: String,
+    },
+}

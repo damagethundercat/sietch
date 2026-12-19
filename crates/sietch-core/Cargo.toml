@@ -1,0 +1,20 @@
+[package]
+name = "sietch-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png","jpeg","webp","gif"] }
+tempfile = "3"
+reqwest = { version = "0.12", features = ["json","multipart"] }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

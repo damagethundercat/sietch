@@ -1,0 +1,142 @@
+use crate::{bridge::Backend, *};
+use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use reqwest::multipart::{Form, Part};
+use serde_json::{json, Value};
+use std::{fs, time::Duration};
+pub const GEMINI: &str = "gemini-nano-banana-3";
+fn size(r: &str, s: &str) -> Result<String> {
+    if r == "auto" {
+        return Ok("auto".into());
+    }
+    let (a, b) = r.split_once(':').context("Invalid aspect ratio")?;
+    let (a, b) = (a.parse::<u32>()? as f64, b.parse::<u32>()? as f64);
+    ensure!(a > 0. && b > 0., "Invalid ratio");
+    let scale = match s {
+        "4K" => 4096.,
+        "2K" => 2048.,
+        _ => 1024.,
+    } / a.max(b);
+    let px = |n: f64| ((n * scale / 16.).round().max(1.) as u32) * 16;
+    Ok(format!("{}x{}", px(a), px(b)))
+}
+impl Backend {
+    pub async fn generate(&self, d: &str, g: Generate, agent: bool) -> Result<CanvasArtifact> {
+        let model = g.model_id.unwrap_or_else(|| GEMINI.into());
+        let google = model == GEMINI;
+        ensure!(
+            google
+                || matches!(
+                    model.as_str(),
+                    "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"
+                ),
+            "Unknown model"
+        );
+        let key = self
+            .settings
+            .key(google)?
+            .context("Configure provider API key")?;
+        let ratio = g.aspect_ratio.unwrap_or_else(|| "auto".into());
+        let res = g.image_size.unwrap_or_else(|| "1K".into());
+        ensure!(
+            matches!(res.as_str(), "1K" | "2K" | "4K"),
+            "Invalid imageSize"
+        );
+        let dims = size(&ratio, &res)?;
+        let board = self.store.board(d)?;
+        let parents = g.parent_ids.unwrap_or_default();
+        let mut refs = vec![];
+        for id in &parents {
+            let a = board
+                .artifacts
+                .iter()
+                .find(|a| a.id == *id)
+                .context("Unknown reference")?;
+            ensure!(
+                a.media_kind != MediaKind::Video,
+                "Image references required"
+            );
+            refs.push((a, fs::read(&a.file_path)?))
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()?;
+        let request = if google {
+            let mut parts = vec![];
+            for (i, (a, data)) in refs.iter().enumerate() {
+                parts.push(json!({"text":format!("[Reference Image {} (@{})]",i+1,i+1)}));
+                parts.push(
+                    json!({"inlineData":{"mimeType":a.mime_type,"data":STANDARD.encode(data)}}),
+                )
+            }
+            parts.push(json!({"text":g.prompt}));
+            let mut config = json!({"imageSize":res});
+            if ratio != "auto" {
+                config["aspectRatio"] = json!(ratio)
+            }
+            client.post(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")).header("x-goog-api-key",&key).json(&json!({"contents":[{"role":"user","parts":parts}],"generationConfig":{"responseModalities":["TEXT","IMAGE"],"imageConfig":config}}))
+        } else if refs.is_empty() {
+            client
+                .post("https://api.openai.com/v1/images/generations")
+                .bearer_auth(&key)
+                .json(&json!({"model":model,"prompt":g.prompt,"size":dims}))
+        } else {
+            let mut form = Form::new().text("model", model.clone()).text("size", dims);
+            let mut prompt = String::new();
+            for (i, (a, data)) in refs.into_iter().enumerate() {
+                prompt.push_str(&format!("@{} = input image {}\n", i + 1, i + 1));
+                form = form.part(
+                    "image[]",
+                    Part::bytes(data)
+                        .file_name(a.filename.clone())
+                        .mime_str(&a.mime_type)?,
+                )
+            }
+            prompt.push_str(&g.prompt);
+            client
+                .post("https://api.openai.com/v1/images/edits")
+                .bearer_auth(&key)
+                .multipart(form.text("prompt", prompt))
+        };
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            bail!("{} returned {}", model, response.status())
+        }
+        let body: Value = response.json().await?;
+        let encoded = if google {
+            body.pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+                .and_then(|p| {
+                    p.iter().find_map(|v| {
+                        v.pointer("/inlineData/data")
+                            .or_else(|| v.pointer("/inline_data/data"))
+                    })
+                })
+        } else {
+            body.pointer("/data/0/b64_json")
+        }
+        .and_then(Value::as_str)
+        .context("Provider returned no image")?;
+        self.store.commit(
+            d,
+            "generated".into(),
+            STANDARD.decode(encoded)?,
+            Import {
+                x: g.target_x,
+                y: g.target_y,
+                parent_ids: Some(parents),
+                media_kind: Some(MediaKind::Image),
+                recipe: Some(ArtifactRecipe {
+                    model: Some(model),
+                    provider: Some(if google { "google" } else { "openai" }.into()),
+                    prompt: Some(g.prompt),
+                    aspect_ratio: Some(ratio),
+                    image_size: Some(res),
+                    created_by: if agent { "agent" } else { "user" }.into(),
+                    command: None,
+                }),
+                ..Default::default()
+            },
+        )
+    }
+}

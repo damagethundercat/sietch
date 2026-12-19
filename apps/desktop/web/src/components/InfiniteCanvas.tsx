@@ -1,0 +1,926 @@
+import { Brush, FileUp, LayoutGrid, Maximize, Maximize2, Network, Sparkles, StickyNote, Trash2 } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as RMouseEvent,
+  type PointerEvent as RPointerEvent,
+  type ReactNode,
+  type Ref,
+} from "react";
+import { api, errorText } from "../api";
+import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
+import type { AppSettings, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
+import { ArtifactCard } from "./canvas/ArtifactCard";
+import { NoteCard } from "./canvas/NoteCard";
+import { QuickPopover, type QuickGenerateRequest } from "./canvas/QuickPopover";
+
+export interface CanvasHandle {
+  screenToWorld(clientX: number, clientY: number): { x: number; y: number };
+  viewportCenter(): { x: number; y: number };
+  centerOn(id: string): void;
+  fit(): void;
+}
+
+interface Props {
+  ref?: Ref<CanvasHandle>;
+  board: SpaceBoard;
+  setBoard: (fn: (b: SpaceBoard) => SpaceBoard) => void;
+  selection: SelectionSnapshot;
+  setSelection: (s: SelectionSnapshot) => void;
+  settings: AppSettings | null;
+  shortcutsEnabled: boolean;
+  onImport: (world?: { x: number; y: number }) => void;
+  onFocusAgent: () => void;
+  onOpenMask: (id: string) => void;
+  onOpenLightbox: (id: string) => void;
+  onToast: (msg: string, kind?: "info" | "error") => void;
+}
+
+interface View {
+  x: number;
+  y: number;
+  z: number;
+}
+
+type Drag =
+  | { kind: "pan"; sx: number; sy: number; ox: number; oy: number; moved: boolean; clearOnClick: boolean }
+  | {
+      kind: "move";
+      sx: number;
+      sy: number;
+      aIds: Set<string>;
+      nIds: Set<string>;
+      moved: boolean;
+      clickId: string;
+      clickKind: "a" | "n";
+      shift: boolean;
+      wasSelected: boolean;
+    }
+  | { kind: "marquee"; wx: number; wy: number; base: SelectionSnapshot }
+  | { kind: "resize"; id: string; sx: number; sy: number; w0: number; h0: number };
+
+interface Pending {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  prompt: string;
+}
+
+type Menu =
+  | { kind: "empty"; left: number; top: number; wx: number; wy: number }
+  | { kind: "artifact"; left: number; top: number; id: string }
+  | { kind: "note"; left: number; top: number; id: string };
+
+const EMPTY_SEL: SelectionSnapshot = { artifactIds: [], noteIds: [] };
+
+function isEditable(t: EventTarget | null) {
+  const el = t as HTMLElement | null;
+  return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+}
+
+export function InfiniteCanvas({
+  ref,
+  board,
+  setBoard,
+  selection,
+  setSelection,
+  settings,
+  shortcutsEnabled,
+  onImport,
+  onFocusAgent,
+  onOpenMask,
+  onOpenLightbox,
+  onToast,
+}: Props) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [view, setView] = useState<View>({ x: 0, y: 0, z: 1 });
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const boardRef = useRef(board);
+  boardRef.current = board;
+  const selRef = useRef(selection);
+  selRef.current = selection;
+
+  const dragRef = useRef<Drag | null>(null);
+  const [moveDelta, setMoveDelta] = useState<{ dx: number; dy: number; aIds: Set<string>; nIds: Set<string> } | null>(null);
+  const [marquee, setMarquee] = useState<Rect | null>(null);
+  const [resize, setResize] = useState<{ id: string; w: number; h: number } | null>(null);
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const hoverRef = useRef<string | null>(null);
+  hoverRef.current = hoverId;
+  const [editingNote, setEditingNote] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [popover, setPopover] = useState<{ left: number; top: number; wx: number; wy: number } | null>(null);
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [pending, setPending] = useState<Pending[]>([]);
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const spaceRef = useRef({ held: false, used: false });
+  const [panning, setPanning] = useState(false);
+
+  const spaceDir = board.spaceDir;
+
+  // ---------------------------------------------------------------- geometry
+
+  const screenToWorld = useCallback((clientX: number, clientY: number) => {
+    const r = containerRef.current?.getBoundingClientRect();
+    const v = viewRef.current;
+    const sx = clientX - (r?.left ?? 0);
+    const sy = clientY - (r?.top ?? 0);
+    return { x: (sx - v.x) / v.z, y: (sy - v.y) / v.z };
+  }, []);
+
+  const viewportCenter = useCallback(() => {
+    const r = containerRef.current?.getBoundingClientRect();
+    if (!r) return { x: 0, y: 0 };
+    return screenToWorld(r.left + r.width / 2, r.top + r.height / 2);
+  }, [screenToWorld]);
+
+  const fit = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const b = boardRef.current;
+    const bounds = boundsOf([...b.artifacts, ...b.notes]);
+    const cw = el.clientWidth;
+    const ch = el.clientHeight;
+    if (!bounds) {
+      setView({ x: cw / 2, y: ch / 2, z: 1 });
+      return;
+    }
+    const pad = 80;
+    const z = clamp(Math.min((cw - pad * 2) / Math.max(bounds.w, 1), (ch - pad * 2) / Math.max(bounds.h, 1), 1.25), ZOOM_MIN, ZOOM_MAX);
+    setView({ x: cw / 2 - (bounds.x + bounds.w / 2) * z, y: ch / 2 - (bounds.y + bounds.h / 2) * z, z });
+  }, []);
+
+  const centerOn = useCallback((id: string) => {
+    const el = containerRef.current;
+    if (!el) return;
+    const b = boardRef.current;
+    const item: Rect | undefined = b.artifacts.find((a) => a.id === id) ?? b.notes.find((n) => n.id === id);
+    if (!item) return;
+    const z = Math.max(viewRef.current.z, 0.6);
+    setView({ x: el.clientWidth / 2 - (item.x + item.w / 2) * z, y: el.clientHeight / 2 - (item.y + item.h / 2) * z, z });
+  }, []);
+
+  useImperativeHandle(ref, () => ({ screenToWorld, viewportCenter, centerOn, fit }), [screenToWorld, viewportCenter, centerOn, fit]);
+
+  // Fit once per space when it is first shown.
+  const fittedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (fittedFor.current === spaceDir) return;
+    fittedFor.current = spaceDir;
+    requestAnimationFrame(fit);
+  }, [spaceDir, fit]);
+
+  // ---------------------------------------------------------------- board ops
+
+  const applyMoves = useCallback(
+    async (aMoves: MoveSpec[], nMoves: MoveSpec[]) => {
+      if (!aMoves.length && !nMoves.length) return;
+      const am = new Map(aMoves.map((m) => [m.id, m]));
+      const nm = new Map(nMoves.map((m) => [m.id, m]));
+      setBoard((b) => ({
+        ...b,
+        artifacts: b.artifacts.map((a) => (am.has(a.id) ? { ...a, ...am.get(a.id)! } : a)),
+        notes: b.notes.map((n) => (nm.has(n.id) ? { ...n, ...nm.get(n.id)! } : n)),
+      }));
+      try {
+        if (aMoves.length) await api.moveArtifacts(spaceDir, aMoves);
+        if (nMoves.length) await api.moveNotes(spaceDir, nMoves);
+      } catch (err) {
+        onToast(`위치를 저장하지 못했습니다: ${errorText(err)}`, "error");
+      }
+    },
+    [setBoard, spaceDir, onToast],
+  );
+
+  const deleteItems = useCallback(
+    async (artifactIds: string[], noteIds: string[]) => {
+      if (!artifactIds.length && !noteIds.length) return;
+      const as = new Set(artifactIds);
+      const ns = new Set(noteIds);
+      setBoard((b) => ({ ...b, artifacts: b.artifacts.filter((a) => !as.has(a.id)), notes: b.notes.filter((n) => !ns.has(n.id)) }));
+      const s = selRef.current;
+      setSelection({ artifactIds: s.artifactIds.filter((id) => !as.has(id)), noteIds: s.noteIds.filter((id) => !ns.has(id)) });
+      try {
+        if (artifactIds.length) await api.deleteArtifacts(spaceDir, artifactIds);
+        if (noteIds.length) await api.deleteNotes(spaceDir, noteIds);
+      } catch (err) {
+        onToast(`삭제하지 못했습니다: ${errorText(err)}`, "error");
+        api.getBoard(spaceDir).then((b) => setBoard(() => b), () => {});
+      }
+    },
+    [setBoard, setSelection, spaceDir, onToast],
+  );
+
+  const deleteSelected = useCallback(() => {
+    const s = selRef.current;
+    void deleteItems(s.artifactIds, s.noteIds);
+  }, [deleteItems]);
+
+  const addNoteAt = useCallback(
+    async (wx: number, wy: number) => {
+      try {
+        const note = await api.upsertNote({ spaceDir, text: "", x: Math.round(wx - 120), y: Math.round(wy - 80), w: 240, h: 160 });
+        setBoard((b) => (b.notes.some((n) => n.id === note.id) ? b : { ...b, notes: [...b.notes, note] }));
+        setSelection({ artifactIds: [], noteIds: [note.id] });
+        setDraft(note.text);
+        setEditingNote(note.id);
+      } catch (err) {
+        onToast(`메모를 만들지 못했습니다: ${errorText(err)}`, "error");
+      }
+    },
+    [spaceDir, setBoard, setSelection, onToast],
+  );
+
+  const commitNote = useCallback(() => {
+    const id = editingNote;
+    if (!id) return;
+    setEditingNote(null);
+    const n = boardRef.current.notes.find((x) => x.id === id);
+    if (!n) return;
+    const text = draft;
+    if (!text.trim() && !n.text.trim()) {
+      void deleteItems([], [id]);
+      return;
+    }
+    if (text === n.text) return;
+    setBoard((b) => ({ ...b, notes: b.notes.map((x) => (x.id === id ? { ...x, text } : x)) }));
+    api.upsertNote({ spaceDir, id, text, x: n.x, y: n.y, w: n.w, h: n.h }).catch((err) => onToast(`메모를 저장하지 못했습니다: ${errorText(err)}`, "error"));
+  }, [editingNote, draft, deleteItems, setBoard, spaceDir, onToast]);
+
+  const startEditNote = useCallback((id: string) => {
+    const n = boardRef.current.notes.find((x) => x.id === id);
+    if (!n) return;
+    setDraft(n.text);
+    setEditingNote(id);
+  }, []);
+
+  const arrangeGrid = useCallback(() => {
+    const b = boardRef.current;
+    const s = selRef.current;
+    const useSel = s.artifactIds.length + s.noteIds.length >= 2;
+    const arts = useSel ? (s.artifactIds.map((id) => b.artifacts.find((a) => a.id === id)).filter(Boolean) as CanvasArtifact[]) : b.artifacts;
+    const notes = useSel ? (s.noteIds.map((id) => b.notes.find((n) => n.id === id)).filter(Boolean) as CanvasNote[]) : b.notes;
+    const sorted = useSel ? arts : [...arts].sort((p, q) => p.y - q.y || p.x - q.x);
+    const m = gridArrange(sorted, notes);
+    void applyMoves(m.artifacts, m.notes);
+  }, [applyMoves]);
+
+  const arrangeLineage = useCallback(() => {
+    void applyMoves(lineageArrange(boardRef.current.artifacts), []);
+  }, [applyMoves]);
+
+  const generate = useCallback(
+    async (req: QuickGenerateRequest, wx: number, wy: number) => {
+      const parentIds = selRef.current.artifactIds.slice();
+      let w = 280,
+        h = 280;
+      if (req.aspectRatio?.includes(":")) {
+        const [rw, rh] = req.aspectRatio.split(":").map(Number);
+        if (rw > 0 && rh > 0) h = clamp(Math.round((280 * rh) / rw), 140, 480);
+      }
+      const x = Math.round(wx - w / 2);
+      const y = Math.round(wy - h / 2);
+      const pid = `pending-${Date.now()}`;
+      setPending((p) => [...p, { id: pid, x, y, w, h, prompt: req.prompt }]);
+      try {
+        const art = await api.generateImage({
+          spaceDir,
+          modelId: req.modelId,
+          prompt: req.prompt,
+          aspectRatio: req.aspectRatio,
+          imageSize: req.imageSize,
+          parentIds: parentIds.length ? parentIds : undefined,
+          targetX: x,
+          targetY: y,
+        });
+        setBoard((b) => (b.artifacts.some((a) => a.id === art.id) ? b : { ...b, artifacts: [...b.artifacts, art] }));
+        setSelection({ artifactIds: [art.id], noteIds: [] });
+      } catch (err) {
+        onToast(`생성 실패: ${errorText(err)}`, "error");
+      } finally {
+        setPending((p) => p.filter((x) => x.id !== pid));
+      }
+    },
+    [spaceDir, setBoard, setSelection, onToast],
+  );
+
+  // ---------------------------------------------------------------- pointer handling
+
+  const handlers = useRef({ move: (_e: PointerEvent) => {}, up: (_e: PointerEvent) => {} });
+
+  const onWinMove = useCallback((e: PointerEvent) => handlers.current.move(e), []);
+  const onWinUp = useCallback(
+    (e: PointerEvent) => {
+      window.removeEventListener("pointermove", onWinMove);
+      window.removeEventListener("pointerup", onWinUp);
+      window.removeEventListener("pointercancel", onWinUp);
+      handlers.current.up(e);
+    },
+    [onWinMove],
+  );
+
+  const beginDrag = (d: Drag) => {
+    dragRef.current = d;
+    window.addEventListener("pointermove", onWinMove);
+    window.addEventListener("pointerup", onWinUp);
+    window.addEventListener("pointercancel", onWinUp);
+  };
+
+  handlers.current.move = (e: PointerEvent) => {
+    const d = dragRef.current;
+    if (!d) return;
+    if (d.kind === "pan") {
+      const dx = e.clientX - d.sx;
+      const dy = e.clientY - d.sy;
+      if (!d.moved && Math.hypot(dx, dy) < 3) return;
+      if (!d.moved) setPanning(true);
+      d.moved = true;
+      if (spaceRef.current.held) spaceRef.current.used = true;
+      setView((v) => ({ ...v, x: d.ox + dx, y: d.oy + dy }));
+    } else if (d.kind === "move") {
+      const z = viewRef.current.z;
+      const dx = (e.clientX - d.sx) / z;
+      const dy = (e.clientY - d.sy) / z;
+      if (!d.moved && Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 3) return;
+      d.moved = true;
+      setMoveDelta({ dx, dy, aIds: d.aIds, nIds: d.nIds });
+    } else if (d.kind === "marquee") {
+      const p = screenToWorld(e.clientX, e.clientY);
+      const rect = { x: Math.min(d.wx, p.x), y: Math.min(d.wy, p.y), w: Math.abs(p.x - d.wx), h: Math.abs(p.y - d.wy) };
+      setMarquee(rect);
+      const b = boardRef.current;
+      const hitA = b.artifacts.filter((a) => intersects(rect, a)).map((a) => a.id);
+      const hitN = b.notes.filter((n) => intersects(rect, n)).map((n) => n.id);
+      setSelection({
+        artifactIds: [...d.base.artifactIds, ...hitA.filter((id) => !d.base.artifactIds.includes(id))],
+        noteIds: [...d.base.noteIds, ...hitN.filter((id) => !d.base.noteIds.includes(id))],
+      });
+    } else if (d.kind === "resize") {
+      const z = viewRef.current.z;
+      setResize({
+        id: d.id,
+        w: Math.round(clamp(d.w0 + (e.clientX - d.sx) / z, 160, 900)),
+        h: Math.round(clamp(d.h0 + (e.clientY - d.sy) / z, 100, 900)),
+      });
+    }
+  };
+
+  handlers.current.up = (e: PointerEvent) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (!d) return;
+    if (d.kind === "pan") {
+      setPanning(false);
+      if (!d.moved && d.clearOnClick) setSelection(EMPTY_SEL);
+    } else if (d.kind === "move") {
+      setMoveDelta(null);
+      if (d.moved) {
+        const z = viewRef.current.z;
+        const dx = Math.round((e.clientX - d.sx) / z);
+        const dy = Math.round((e.clientY - d.sy) / z);
+        const b = boardRef.current;
+        const aMoves = b.artifacts.filter((a) => d.aIds.has(a.id)).map((a) => ({ id: a.id, x: a.x + dx, y: a.y + dy }));
+        const nMoves = b.notes.filter((n) => d.nIds.has(n.id)).map((n) => ({ id: n.id, x: n.x + dx, y: n.y + dy }));
+        void applyMoves(aMoves, nMoves);
+      } else if (!d.shift && d.wasSelected) {
+        // Plain click on an already-selected item collapses selection to it.
+        setSelection(d.clickKind === "a" ? { artifactIds: [d.clickId], noteIds: [] } : { artifactIds: [], noteIds: [d.clickId] });
+      }
+    } else if (d.kind === "marquee") {
+      setMarquee(null);
+    } else if (d.kind === "resize") {
+      setResize((r) => {
+        if (r) {
+          const n = boardRef.current.notes.find((x) => x.id === r.id);
+          if (n) void applyMoves([], [{ id: n.id, x: n.x, y: n.y, w: r.w, h: r.h }]);
+        }
+        return null;
+      });
+    }
+  };
+
+  const startPan = (e: RPointerEvent, clearOnClick: boolean) => {
+    const v = viewRef.current;
+    beginDrag({ kind: "pan", sx: e.clientX, sy: e.clientY, ox: v.x, oy: v.y, moved: false, clearOnClick });
+  };
+
+  const closeOverlays = () => {
+    setPopover(null);
+    setMenu(null);
+  };
+
+  const onCanvasPointerDown = (e: RPointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("[data-overlay]")) return;
+    closeOverlays();
+    if (e.button === 1 || (e.button === 0 && spaceRef.current.held)) {
+      e.preventDefault();
+      startPan(e, false);
+      return;
+    }
+    if (e.button !== 0) return;
+    if (e.shiftKey) {
+      const p = screenToWorld(e.clientX, e.clientY);
+      beginDrag({ kind: "marquee", wx: p.x, wy: p.y, base: selRef.current });
+      return;
+    }
+    startPan(e, true);
+  };
+
+  const onItemPointerDown = useCallback(
+    (e: RPointerEvent<HTMLDivElement>, id: string, kind: "a" | "n") => {
+      e.stopPropagation();
+      setPopover(null);
+      setMenu(null);
+      if (e.button === 1 || (e.button === 0 && spaceRef.current.held)) {
+        e.preventDefault();
+        const v = viewRef.current;
+        beginDrag({ kind: "pan", sx: e.clientX, sy: e.clientY, ox: v.x, oy: v.y, moved: false, clearOnClick: false });
+        return;
+      }
+      if (e.button !== 0) return;
+      const s = selRef.current;
+      const list = kind === "a" ? s.artifactIds : s.noteIds;
+      const wasSelected = list.includes(id);
+      let next = s;
+      if (e.shiftKey) {
+        const toggled = wasSelected ? list.filter((x) => x !== id) : [...list, id];
+        next = kind === "a" ? { ...s, artifactIds: toggled } : { ...s, noteIds: toggled };
+        setSelection(next);
+        if (wasSelected) return;
+      } else if (!wasSelected) {
+        next = kind === "a" ? { artifactIds: [id], noteIds: [] } : { artifactIds: [], noteIds: [id] };
+        setSelection(next);
+      }
+      beginDrag({
+        kind: "move",
+        sx: e.clientX,
+        sy: e.clientY,
+        aIds: new Set(next.artifactIds),
+        nIds: new Set(next.noteIds),
+        moved: false,
+        clickId: id,
+        clickKind: kind,
+        shift: e.shiftKey,
+        wasSelected,
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [setSelection],
+  );
+
+  const onArtifactPointerDown = useCallback((e: RPointerEvent<HTMLDivElement>, id: string) => onItemPointerDown(e, id, "a"), [onItemPointerDown]);
+  const onNotePointerDown = useCallback((e: RPointerEvent<HTMLDivElement>, id: string) => onItemPointerDown(e, id, "n"), [onItemPointerDown]);
+
+  const onNoteResizeStart = useCallback(
+    (e: RPointerEvent<HTMLDivElement>, id: string) => {
+      const n = boardRef.current.notes.find((x) => x.id === id);
+      if (!n || e.button !== 0) return;
+      beginDrag({ kind: "resize", id, sx: e.clientX, sy: e.clientY, w0: n.w, h0: n.h });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const localPoint = (clientX: number, clientY: number, w: number, h: number) => {
+    const r = containerRef.current!.getBoundingClientRect();
+    return {
+      left: clamp(clientX - r.left, 8, Math.max(8, r.width - w - 8)),
+      top: clamp(clientY - r.top, 8, Math.max(8, r.height - h - 8)),
+    };
+  };
+
+  const onCanvasDoubleClick = (e: RMouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("[data-item],[data-overlay]")) return;
+    const w = screenToWorld(e.clientX, e.clientY);
+    const pos = localPoint(e.clientX, e.clientY, 320, 260);
+    setMenu(null);
+    setPopover({ ...pos, wx: w.x, wy: w.y });
+  };
+
+  const onCanvasContextMenu = (e: RMouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if ((e.target as HTMLElement).closest("[data-item],[data-overlay]")) return;
+    const w = screenToWorld(e.clientX, e.clientY);
+    setPopover(null);
+    setMenu({ kind: "empty", ...localPoint(e.clientX, e.clientY, 220, 200), wx: w.x, wy: w.y });
+  };
+
+  const onArtifactContextMenu = useCallback((e: RMouseEvent<HTMLDivElement>, id: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!selRef.current.artifactIds.includes(id)) setSelection({ artifactIds: [id], noteIds: [] });
+    setPopover(null);
+    setMenu({ kind: "artifact", ...localPoint(e.clientX, e.clientY, 220, 170), id });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setSelection]);
+
+  const onNoteContextMenu = useCallback((e: RMouseEvent<HTMLDivElement>, id: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!selRef.current.noteIds.includes(id)) setSelection({ artifactIds: [], noteIds: [id] });
+    setPopover(null);
+    setMenu({ kind: "note", ...localPoint(e.clientX, e.clientY, 220, 120), id });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setSelection]);
+
+  // Wheel zoom (non-passive so we can preventDefault).
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if ((e.target as HTMLElement).closest("[data-overlay]")) return;
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      const mx = e.clientX - r.left;
+      const my = e.clientY - r.top;
+      const unit = e.deltaMode === 1 ? 16 : 1;
+      const factor = Math.exp(-e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.0015));
+      setView((v) => {
+        const z = clamp(v.z * factor, ZOOM_MIN, ZOOM_MAX);
+        const k = z / v.z;
+        return { x: mx - (mx - v.x) * k, y: my - (my - v.y) * k, z };
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // ---------------------------------------------------------------- keyboard
+
+  const keyHandlers = useRef({ down: (_e: KeyboardEvent) => {}, up: (_e: KeyboardEvent) => {} });
+  keyHandlers.current.down = (e: KeyboardEvent) => {
+    if (!shortcutsEnabled || isEditable(e.target)) return;
+    if (e.key === " ") {
+      e.preventDefault();
+      if (!spaceRef.current.held) {
+        spaceRef.current = { held: true, used: false };
+        setSpaceHeld(true);
+      }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        const b = boardRef.current;
+        setSelection({ artifactIds: b.artifacts.map((a) => a.id), noteIds: b.notes.map((n) => n.id) });
+      }
+      return;
+    }
+    switch (e.key) {
+      case "f":
+      case "F":
+        e.preventDefault();
+        fit();
+        break;
+      case "t":
+      case "T": {
+        e.preventDefault();
+        const c = viewportCenter();
+        void addNoteAt(c.x, c.y);
+        break;
+      }
+      case "Delete":
+      case "Backspace":
+        if (selRef.current.artifactIds.length || selRef.current.noteIds.length) {
+          e.preventDefault();
+          deleteSelected();
+        }
+        break;
+      case "Escape":
+        if (popover || menu) closeOverlays();
+        else setSelection(EMPTY_SEL);
+        break;
+    }
+  };
+  keyHandlers.current.up = (e: KeyboardEvent) => {
+    if (e.key !== " ") return;
+    const s = spaceRef.current;
+    const wasHeld = s.held;
+    spaceRef.current = { held: false, used: false };
+    setSpaceHeld(false);
+    if (!wasHeld || s.used || !shortcutsEnabled || isEditable(e.target)) return;
+    const b = boardRef.current;
+    const hov = hoverRef.current;
+    const target = (hov && b.artifacts.some((a) => a.id === hov) ? hov : null) ?? (selRef.current.artifactIds.length === 1 ? selRef.current.artifactIds[0] : null);
+    if (target) onOpenLightbox(target);
+  };
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => keyHandlers.current.down(e);
+    const up = (e: KeyboardEvent) => keyHandlers.current.up(e);
+    const blur = () => {
+      spaceRef.current = { held: false, used: false };
+      setSpaceHeld(false);
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", blur);
+    };
+  }, []);
+
+  // ---------------------------------------------------------------- derived render data
+
+  const pos = useCallback(
+    (kind: "a" | "n", item: { id: string; x: number; y: number }) => {
+      if (moveDelta && (kind === "a" ? moveDelta.aIds : moveDelta.nIds).has(item.id)) return { x: item.x + moveDelta.dx, y: item.y + moveDelta.dy };
+      return { x: item.x, y: item.y };
+    },
+    [moveDelta],
+  );
+
+  const selIndex = useMemo(() => new Map(selection.artifactIds.map((id, i) => [id, i])), [selection.artifactIds]);
+  const selNotes = useMemo(() => new Set(selection.noteIds), [selection.noteIds]);
+
+  const wires = useMemo(() => {
+    const byId = new Map(board.artifacts.map((a) => [a.id, a]));
+    const out: { key: string; d: string; hot: boolean; mask: boolean; x2: number; y2: number }[] = [];
+    for (const child of board.artifacts) {
+      for (const pid of lineageParents(child)) {
+        const parent = byId.get(pid);
+        if (!parent) continue;
+        const pp = pos("a", parent);
+        const cp = pos("a", child);
+        const x1 = pp.x + parent.w;
+        const y1 = pp.y + parent.h / 2;
+        const x2 = cp.x;
+        const y2 = cp.y + child.h / 2;
+        const hot = hoverId === pid || hoverId === child.id || selIndex.has(pid) || selIndex.has(child.id);
+        out.push({ key: `${pid}->${child.id}`, d: wirePath(x1, y1, x2, y2), hot, mask: child.maskForId === pid, x2, y2 });
+      }
+    }
+    out.sort((a, b) => Number(a.hot) - Number(b.hot));
+    return out;
+  }, [board.artifacts, pos, hoverId, selIndex]);
+
+  const selCount = selection.artifactIds.length + selection.noteIds.length;
+  const singleImage =
+    selection.artifactIds.length === 1 && selection.noteIds.length === 0
+      ? board.artifacts.find((a) => a.id === selection.artifactIds[0] && a.mediaKind === "image")
+      : undefined;
+
+  let gridSize = 24 * view.z;
+  while (gridSize < 12) gridSize *= 2;
+
+  const isEmpty = !board.artifacts.length && !board.notes.length && !pending.length;
+
+  return (
+    <div
+      ref={containerRef}
+      className={`dot-grid relative h-full w-full overflow-hidden ${panning ? "cursor-grabbing" : spaceHeld ? "cursor-grab" : "cursor-default"}`}
+      style={{ backgroundSize: `${gridSize}px ${gridSize}px`, backgroundPosition: `${view.x}px ${view.y}px` }}
+      onPointerDown={onCanvasPointerDown}
+      onDoubleClick={onCanvasDoubleClick}
+      onContextMenu={onCanvasContextMenu}
+    >
+      {/* World layer */}
+      <div className="absolute top-0 left-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}>
+        <svg className="pointer-events-none absolute top-0 left-0 overflow-visible" width={1} height={1}>
+          {wires.map((w) => (
+            <g key={w.key}>
+              <path
+                d={w.d}
+                fill="none"
+                stroke={w.hot ? (w.mask ? "#f0857f" : "#eab676") : w.mask ? "#5a2f2e" : "#34343c"}
+                strokeWidth={w.hot ? 1.8 : 1.3}
+                strokeDasharray={w.mask ? "5 4" : undefined}
+                vectorEffect="non-scaling-stroke"
+                style={w.hot ? { filter: `drop-shadow(0 0 4px ${w.mask ? "rgba(224,82,77,0.7)" : "rgba(217,155,82,0.75)"})` } : undefined}
+              />
+              <circle cx={w.x2} cy={w.y2} r={2.6} fill={w.hot ? (w.mask ? "#f0857f" : "#eab676") : "#3e3e48"} />
+            </g>
+          ))}
+        </svg>
+
+        {board.notes.map((n) => {
+          const p = pos("n", n);
+          const size = resize?.id === n.id ? resize : n;
+          return (
+            <NoteCard
+              key={n.id}
+              note={n}
+              x={p.x}
+              y={p.y}
+              w={size.w}
+              h={size.h}
+              selected={selNotes.has(n.id)}
+              editing={editingNote === n.id}
+              draft={editingNote === n.id ? draft : n.text}
+              onDraft={setDraft}
+              onCommit={commitNote}
+              onStartEdit={startEditNote}
+              onPointerDown={onNotePointerDown}
+              onResizeStart={onNoteResizeStart}
+              onContextMenu={onNoteContextMenu}
+              onHover={setHoverId}
+            />
+          );
+        })}
+
+        {board.artifacts.map((a) => {
+          const p = pos("a", a);
+          return (
+            <ArtifactCard
+              key={a.id}
+              artifact={a}
+              x={p.x}
+              y={p.y}
+              selectionIndex={selIndex.get(a.id) ?? -1}
+              hovered={hoverId === a.id}
+              onPointerDown={onArtifactPointerDown}
+              onContextMenu={onArtifactContextMenu}
+              onHover={setHoverId}
+              onOpenMask={onOpenMask}
+              onOpenLightbox={onOpenLightbox}
+              onDelete={(id) => void deleteItems([id], [])}
+            />
+          );
+        })}
+
+        {pending.map((p) => (
+          <div key={p.id} className="shimmer absolute overflow-hidden rounded-[10px] border border-sand/40" style={{ left: p.x, top: p.y, width: p.w, height: p.h }}>
+            <div className="absolute inset-x-0 bottom-0 p-2.5">
+              <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-sand-2">
+                <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-sand" /> 생성 중…
+              </div>
+              <div className="line-clamp-2 text-[11px] text-dust">{p.prompt}</div>
+            </div>
+          </div>
+        ))}
+
+        {marquee && (
+          <div
+            className="pointer-events-none absolute rounded-[3px] border border-sand/70 bg-sand/[0.07]"
+            style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }}
+          />
+        )}
+      </div>
+
+      {/* Empty state */}
+      {isEmpty && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+          <div className="text-center">
+            <div className="mb-2 text-[15px] font-medium text-ink/80">빈 캔버스</div>
+            <div className="text-[12.5px] leading-relaxed text-mute">
+              이미지·영상을 끌어다 놓거나 <span className="text-dust">Ctrl+V</span>로 붙여넣으세요
+              <br />
+              빈 곳을 <span className="text-dust">더블클릭</span>하면 생성·메모·가져오기를 바로 할 수 있어요
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quick popover */}
+      {popover && (
+        <div data-overlay>
+          <QuickPopover
+            left={popover.left}
+            top={popover.top}
+            settings={settings}
+            referenceCount={selection.artifactIds.length}
+            onClose={() => setPopover(null)}
+            onGenerate={(req) => {
+              const { wx, wy } = popover;
+              setPopover(null);
+              void generate(req, wx, wy);
+            }}
+            onAskAgent={() => {
+              setPopover(null);
+              onFocusAgent();
+            }}
+            onAddNote={() => {
+              const { wx, wy } = popover;
+              setPopover(null);
+              void addNoteAt(wx, wy);
+            }}
+            onImport={() => {
+              const { wx, wy } = popover;
+              setPopover(null);
+              onImport({ x: wx, y: wy });
+            }}
+          />
+        </div>
+      )}
+
+      {/* Context menu */}
+      {menu && (
+        <div
+          data-overlay
+          className="menu pop-in absolute z-40"
+          style={{ left: menu.left, top: menu.top }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {menu.kind === "empty" && (
+            <>
+              <MenuItem icon={<FileUp size={14} />} label="파일 가져오기..." onClick={() => (setMenu(null), onImport({ x: menu.wx, y: menu.wy }))} />
+              <MenuItem icon={<StickyNote size={14} />} label="텍스트 메모 추가" kbd="T" onClick={() => (setMenu(null), void addNoteAt(menu.wx, menu.wy))} />
+              <div className="menu-sep" />
+              <MenuItem icon={<Maximize size={14} />} label="화면에 맞춤" kbd="F" onClick={() => (setMenu(null), fit())} />
+              <MenuItem icon={<LayoutGrid size={14} />} label="그리드 정렬" onClick={() => (setMenu(null), arrangeGrid())} />
+              <MenuItem icon={<Network size={14} />} label="계보 정렬" onClick={() => (setMenu(null), arrangeLineage())} />
+            </>
+          )}
+          {menu.kind === "artifact" && (
+            <>
+              <MenuItem
+                icon={<Sparkles size={14} className="text-sand" />}
+                label="에이전트에게 보내기"
+                onClick={() => {
+                  setMenu(null);
+                  onFocusAgent();
+                }}
+              />
+              {board.artifacts.find((a) => a.id === menu.id)?.mediaKind === "image" && (
+                <MenuItem icon={<Brush size={14} />} label="브러시 마스크 그리기" onClick={() => (setMenu(null), onOpenMask(menu.id))} />
+              )}
+              <MenuItem icon={<Maximize2 size={14} />} label="크게 보기" kbd="Space" onClick={() => (setMenu(null), onOpenLightbox(menu.id))} />
+              <div className="menu-sep" />
+              <MenuItem icon={<Trash2 size={14} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
+            </>
+          )}
+          {menu.kind === "note" && (
+            <>
+              <MenuItem
+                icon={<Sparkles size={14} className="text-sand" />}
+                label="에이전트에게 보내기"
+                onClick={() => {
+                  setMenu(null);
+                  onFocusAgent();
+                }}
+              />
+              <MenuItem icon={<StickyNote size={14} />} label="메모 편집" onClick={() => (setMenu(null), startEditNote(menu.id))} />
+              <div className="menu-sep" />
+              <MenuItem icon={<Trash2 size={14} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Selection pill */}
+      {selCount > 0 && (
+        <div
+          data-overlay
+          className="pop-in absolute bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-hairline-2 bg-[#141418]/95 py-1 pr-1 pl-3.5 shadow-[0_14px_40px_rgba(0,0,0,0.5)] backdrop-blur"
+          onPointerDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <span className="mr-1 text-[12px] text-dust">
+            선택 <span className="font-semibold text-ink">{selCount}</span>개
+          </span>
+          <button
+            className="flex items-center gap-1.5 rounded-full bg-sand/12 px-3 py-1.5 text-[12px] font-medium text-sand-2 transition-colors hover:bg-sand/22"
+            onClick={onFocusAgent}
+            title="에이전트 입력창으로 이동"
+          >
+            <Sparkles size={12} /> 에이전트에 첨부됨
+          </button>
+          {selCount >= 2 && (
+            <button className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] text-dust hover:bg-ash hover:text-ink" onClick={arrangeGrid}>
+              <LayoutGrid size={12} /> 그리드 정렬
+            </button>
+          )}
+          {singleImage && (
+            <button className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] text-dust hover:bg-ash hover:text-ink" onClick={() => onOpenMask(singleImage.id)}>
+              <Brush size={12} /> 마스크
+            </button>
+          )}
+          <button className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] text-dust hover:bg-crimson/15 hover:text-crimson" onClick={deleteSelected}>
+            <Trash2 size={12} /> 삭제
+          </button>
+        </div>
+      )}
+
+      {/* Zoom pill */}
+      <button
+        data-overlay
+        className="absolute bottom-4 left-4 z-30 rounded-full border border-hairline bg-[#141418]/90 px-3 py-1 font-mono text-[11px] text-dust backdrop-blur transition-colors hover:border-hairline-2 hover:text-ink"
+        onPointerDown={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+        onClick={fit}
+        title="화면에 맞춤 (F)"
+      >
+        {Math.round(view.z * 100)}%
+      </button>
+    </div>
+  );
+}
+
+function MenuItem({ icon, label, kbd, danger, onClick }: { icon: ReactNode; label: string; kbd?: string; danger?: boolean; onClick: () => void }) {
+  return (
+    <button className={`menu-item ${danger ? "hover:text-crimson!" : ""}`} onClick={onClick}>
+      <span className="flex w-4 justify-center text-dust">{icon}</span>
+      {label}
+      {kbd && <span className="kbd">{kbd}</span>}
+    </button>
+  );
+}

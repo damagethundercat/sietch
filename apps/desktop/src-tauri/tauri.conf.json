@@ -1,0 +1,37 @@
+{
+  "productName": "Sietch",
+  "version": "0.1.0",
+  "identifier": "com.local.sietch",
+  "build": {
+    "frontendDist": "../web/dist",
+    "devUrl": "http://localhost:5174"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Sietch",
+        "width": 1480,
+        "height": 920,
+        "minWidth": 1040,
+        "minHeight": 680,
+        "backgroundColor": "#0B0B0D",
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "**"
+        ]
+      }
+    }
+  },
+  "bundle": {
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  }
+}

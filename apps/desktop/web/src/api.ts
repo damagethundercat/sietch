@@ -1,0 +1,471 @@
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import type {
+  AgentEvent,
+  AppSettings,
+  CanvasArtifact,
+  CanvasNote,
+  GenerateImageArgs,
+  ImportBytesArgs,
+  MediaKind,
+  MoveSpec,
+  SelectionSnapshot,
+  SettingsUpdate,
+  SpaceBoard,
+  SpaceSummary,
+  UpsertNoteArgs,
+} from "./types";
+
+export const BOARD_CHANGED_EVENT = "sietch:board-changed";
+export const AGENT_EVENT = "sietch:agent-event";
+
+/** True when running inside the Tauri webview (vs. plain `npm run dev` browser preview). */
+export const isTauri: boolean = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+export interface SietchApi {
+  getSettings(): Promise<AppSettings>;
+  updateSettings(update: SettingsUpdate): Promise<AppSettings>;
+  listSpaces(): Promise<SpaceSummary[]>;
+  createSpace(title: string, customDir?: string): Promise<SpaceBoard>;
+  openSpace(spaceDir: string): Promise<SpaceBoard>;
+  renameSpace(spaceDir: string, title: string): Promise<SpaceBoard>;
+  getBoard(spaceDir: string): Promise<SpaceBoard>;
+  importFiles(spaceDir: string, paths: string[], x?: number, y?: number): Promise<CanvasArtifact[]>;
+  importBytes(args: ImportBytesArgs): Promise<CanvasArtifact>;
+  moveArtifacts(spaceDir: string, moves: MoveSpec[]): Promise<SpaceBoard>;
+  deleteArtifacts(spaceDir: string, ids: string[]): Promise<SpaceBoard>;
+  upsertNote(args: UpsertNoteArgs): Promise<CanvasNote>;
+  moveNotes(spaceDir: string, moves: MoveSpec[]): Promise<SpaceBoard>;
+  deleteNotes(spaceDir: string, ids: string[]): Promise<SpaceBoard>;
+  syncSelection(spaceDir: string, selection: SelectionSnapshot): Promise<void>;
+  generateImage(args: GenerateImageArgs): Promise<CanvasArtifact>;
+  runAgent(spaceDir: string, prompt: string, threadId: string | undefined, selection: SelectionSnapshot): Promise<{ runId: string }>;
+  cancelAgent(runId: string): Promise<void>;
+}
+
+const tauriApi: SietchApi = {
+  getSettings: () => invoke("get_settings"),
+  updateSettings: (update) => invoke("update_settings", { update }),
+  listSpaces: () => invoke("list_spaces"),
+  createSpace: (title, customDir) => invoke("create_space", { title, customDir }),
+  openSpace: (spaceDir) => invoke("open_space", { spaceDir }),
+  renameSpace: (spaceDir, title) => invoke("rename_space", { spaceDir, title }),
+  getBoard: (spaceDir) => invoke("get_board", { spaceDir }),
+  importFiles: (spaceDir, paths, x, y) => invoke("import_files", { spaceDir, paths, x, y }),
+  importBytes: (args) => invoke("import_bytes", { ...args }),
+  moveArtifacts: (spaceDir, moves) => invoke("move_artifacts", { spaceDir, moves }),
+  deleteArtifacts: (spaceDir, ids) => invoke("delete_artifacts", { spaceDir, ids }),
+  upsertNote: (args) => invoke("upsert_note", { ...args }),
+  moveNotes: (spaceDir, moves) => invoke("move_notes", { spaceDir, moves }),
+  deleteNotes: (spaceDir, ids) => invoke("delete_notes", { spaceDir, ids }),
+  syncSelection: (spaceDir, selection) => invoke("sync_selection", { spaceDir, selection }),
+  generateImage: (args) => invoke("generate_image", { ...args }),
+  runAgent: (spaceDir, prompt, threadId, selection) => invoke("run_agent", { spaceDir, prompt, threadId, selection }),
+  cancelAgent: (runId) => invoke("cancel_agent", { runId }),
+};
+
+export function onBoardChanged(cb: (board: SpaceBoard) => void): Promise<UnlistenFn> {
+  if (isTauri) return listen<SpaceBoard>(BOARD_CHANGED_EVENT, (e) => cb(e.payload));
+  return Promise.resolve(mock.subscribe(BOARD_CHANGED_EVENT, cb as (p: unknown) => void));
+}
+
+export function onAgentEvent(cb: (event: AgentEvent) => void): Promise<UnlistenFn> {
+  if (isTauri) return listen<AgentEvent>(AGENT_EVENT, (e) => cb(e.payload));
+  return Promise.resolve(mock.subscribe(AGENT_EVENT, cb as (p: unknown) => void));
+}
+
+/** Native folder picker. Returns null when cancelled or unavailable (browser preview). */
+export async function pickFolder(title = "폴더 선택"): Promise<string | null> {
+  if (!isTauri) return null;
+  const res = await openDialog({ directory: true, multiple: false, title });
+  return typeof res === "string" ? res : null;
+}
+
+/** Native multi-file picker for media. Returns null in browser preview (caller falls back to <input type=file>). */
+export async function pickMediaFiles(): Promise<string[] | null> {
+  if (!isTauri) return null;
+  const res = await openDialog({
+    multiple: true,
+    title: "파일 가져오기",
+    filters: [{ name: "이미지·영상", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "webm", "mov"] }],
+  });
+  if (!res) return [];
+  return Array.isArray(res) ? res : [res];
+}
+
+/** Resolve an on-disk artifact path into a URL usable by <img>/<video>. */
+export function mediaSrc(filePath: string): string {
+  if (isTauri) return convertFileSrc(filePath);
+  return mock.media.get(filePath) ?? filePath;
+}
+
+export function errorText(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === "object" && "message" in err) return String((err as { message: unknown }).message);
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+export function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result ?? "");
+      const i = s.indexOf(",");
+      resolve(i >= 0 ? s.slice(i + 1) : s);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("파일을 읽지 못했습니다"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export function mediaKindForMime(mime: string): MediaKind {
+  return mime.startsWith("video/") ? "video" : "image";
+}
+
+// ---------------------------------------------------------------------------
+// In-memory browser preview backend (plain Vite, no Tauri)
+// ---------------------------------------------------------------------------
+
+type Listener = (payload: unknown) => void;
+
+function uid(prefix: string) {
+  return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+}
+
+function clamp(v: number, lo: number, hi: number) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function cardSize(width: number, height: number) {
+  const w = 280;
+  const h = width > 0 && height > 0 ? clamp(Math.round((w * height) / width), 140, 480) : 280;
+  return { w, h };
+}
+
+function measureMedia(url: string, kind: MediaKind): Promise<{ width: number; height: number }> {
+  return new Promise((resolve) => {
+    const fallback = { width: 1024, height: 1024 };
+    const timer = window.setTimeout(() => resolve(fallback), 4000);
+    if (kind === "video") {
+      const v = document.createElement("video");
+      v.preload = "metadata";
+      v.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        resolve({ width: v.videoWidth || 1280, height: v.videoHeight || 720 });
+      };
+      v.onerror = () => {
+        window.clearTimeout(timer);
+        resolve({ width: 1280, height: 720 });
+      };
+      v.src = url;
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      window.clearTimeout(timer);
+      resolve({ width: img.naturalWidth || 1024, height: img.naturalHeight || 1024 });
+    };
+    img.onerror = () => {
+      window.clearTimeout(timer);
+      resolve(fallback);
+    };
+    img.src = url;
+  });
+}
+
+function placeholderSvg(prompt: string, ratio: string): { url: string; width: number; height: number } {
+  const [rw, rh] = ratio && ratio !== "auto" && ratio.includes(":") ? ratio.split(":").map(Number) : [1, 1];
+  const width = 1024;
+  const height = Math.round((1024 * (rh || 1)) / (rw || 1));
+  const hue = Math.floor(Math.random() * 40) + 20;
+  const safe = prompt.replace(/[<&>"]/g, " ").slice(0, 60);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${hue},55%,22%)"/><stop offset="1" stop-color="hsl(${hue + 20},60%,55%)"/></linearGradient></defs>
+<rect width="100%" height="100%" fill="url(#g)"/>
+<circle cx="${width * 0.68}" cy="${height * 0.34}" r="${Math.min(width, height) * 0.12}" fill="hsl(${hue + 10},80%,78%)" opacity="0.85"/>
+<path d="M0 ${height * 0.72} Q ${width * 0.3} ${height * 0.58} ${width * 0.55} ${height * 0.7} T ${width} ${height * 0.66} V ${height} H 0 Z" fill="hsl(${hue},40%,14%)" opacity="0.9"/>
+<text x="48" y="${height - 56}" font-family="sans-serif" font-size="34" fill="#f5e6cf" opacity="0.85">${safe}</text>
+</svg>`;
+  return { url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`, width, height };
+}
+
+class MockBackend {
+  media = new Map<string, string>();
+  private boards = new Map<string, SpaceBoard>();
+  private updatedAt = new Map<string, string>();
+  private listeners = new Map<string, Set<Listener>>();
+  private settings: AppSettings = {
+    spacesRoot: "D:\\Projects\\Spaces",
+    codexPath: "",
+    codexModel: "",
+    geminiApiKeyConfigured: false,
+    geminiApiKeyHint: null,
+    openaiApiKeyConfigured: false,
+    openaiApiKeyHint: null,
+    codexAvailable: false,
+    codexVersion: null,
+  };
+  private cancelled = new Set<string>();
+
+  subscribe(event: string, cb: Listener): UnlistenFn {
+    let set = this.listeners.get(event);
+    if (!set) this.listeners.set(event, (set = new Set()));
+    set.add(cb);
+    return () => set!.delete(cb);
+  }
+
+  private emit(event: string, payload: unknown) {
+    this.listeners.get(event)?.forEach((cb) => cb(payload));
+  }
+
+  private board(spaceDir: string): SpaceBoard {
+    const b = this.boards.get(spaceDir);
+    if (!b) throw new Error(`Space를 찾을 수 없습니다: ${spaceDir}`);
+    return b;
+  }
+
+  private snapshot(b: SpaceBoard): SpaceBoard {
+    return structuredClone(b);
+  }
+
+  private touch(b: SpaceBoard) {
+    this.updatedAt.set(b.spaceDir, new Date().toISOString());
+    this.emit(BOARD_CHANGED_EVENT, this.snapshot(b));
+  }
+
+  private placeBeside(b: SpaceBoard, parentIds: string[] | undefined, w: number): { x: number; y: number } {
+    const parents = (parentIds ?? []).map((id) => b.artifacts.find((a) => a.id === id)).filter(Boolean) as CanvasArtifact[];
+    if (parents.length) {
+      const right = Math.max(...parents.map((p) => p.x + p.w));
+      const top = Math.min(...parents.map((p) => p.y));
+      let y = top;
+      const x = right + 80;
+      while (b.artifacts.some((a) => Math.abs(a.x - x) < w && Math.abs(a.y - y) < 120)) y += 140;
+      return { x, y };
+    }
+    if (!b.artifacts.length && !b.notes.length) return { x: 0, y: 0 };
+    const right = Math.max(...b.artifacts.map((a) => a.x + a.w), ...b.notes.map((n) => n.x + n.w));
+    const top = Math.min(...b.artifacts.map((a) => a.y), ...b.notes.map((n) => n.y));
+    return { x: right + 48, y: top };
+  }
+
+  private async addArtifact(
+    b: SpaceBoard,
+    url: string,
+    filename: string,
+    mimeType: string,
+    mediaKind: MediaKind,
+    opts: { x?: number; y?: number; parentIds?: string[]; maskForId?: string; label?: string; recipe?: CanvasArtifact["recipe"]; width?: number; height?: number },
+  ): Promise<CanvasArtifact> {
+    const dims = opts.width && opts.height ? { width: opts.width, height: opts.height } : await measureMedia(url, mediaKind);
+    const { w, h } = cardSize(dims.width, dims.height);
+    const pos = opts.x !== undefined && opts.y !== undefined ? { x: opts.x, y: opts.y } : this.placeBeside(b, opts.parentIds, w);
+    const id = uid("art");
+    const filePath = `${b.assetsDir}/${id}-${filename}`;
+    this.media.set(filePath, url);
+    const art: CanvasArtifact = {
+      id,
+      filename,
+      filePath,
+      mimeType,
+      mediaKind,
+      width: dims.width,
+      height: dims.height,
+      x: pos.x,
+      y: pos.y,
+      w,
+      h,
+      parentIds: opts.parentIds ?? [],
+      maskForId: opts.maskForId,
+      label: opts.label,
+      recipe: opts.recipe ?? { createdBy: "user" },
+      createdAt: new Date().toISOString(),
+    };
+    b.artifacts.push(art);
+    b.seq += 1;
+    this.touch(b);
+    return structuredClone(art);
+  }
+
+  api: SietchApi = {
+    getSettings: async () => ({ ...this.settings }),
+    updateSettings: async (u) => {
+      const s = this.settings;
+      if (u.spacesRoot !== undefined) s.spacesRoot = u.spacesRoot;
+      if (u.codexPath !== undefined) s.codexPath = u.codexPath;
+      if (u.codexModel !== undefined) s.codexModel = u.codexModel;
+      if (u.geminiApiKey !== undefined) {
+        s.geminiApiKeyConfigured = u.geminiApiKey !== "";
+        s.geminiApiKeyHint = u.geminiApiKey ? `••••${u.geminiApiKey.slice(-4)}` : null;
+      }
+      if (u.openaiApiKey !== undefined) {
+        s.openaiApiKeyConfigured = u.openaiApiKey !== "";
+        s.openaiApiKeyHint = u.openaiApiKey ? `sk-…${u.openaiApiKey.slice(-4)}` : null;
+      }
+      return { ...s };
+    },
+    listSpaces: async () =>
+      [...this.boards.values()]
+        .map((b) => ({
+          id: b.id,
+          title: b.title,
+          spaceDir: b.spaceDir,
+          artifactCount: b.artifacts.length,
+          updatedAt: this.updatedAt.get(b.spaceDir) ?? new Date().toISOString(),
+        }))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    createSpace: async (title, customDir) => {
+      const id = uid("space");
+      const spaceDir = customDir ?? `${this.settings.spacesRoot}\\${title.replace(/[\\/:*?"<>|]/g, "_")}-${id.slice(-4)}`;
+      const b: SpaceBoard = { id, title, spaceDir, scratchDir: `${spaceDir}\\scratch`, assetsDir: `${spaceDir}\\assets`, seq: 0, artifacts: [], notes: [] };
+      this.boards.set(spaceDir, b);
+      this.updatedAt.set(spaceDir, new Date().toISOString());
+      return this.snapshot(b);
+    },
+    openSpace: async (spaceDir) => {
+      if (!this.boards.has(spaceDir)) return this.api.createSpace(spaceDir.split(/[\\/]/).pop() || "Space", spaceDir);
+      return this.snapshot(this.board(spaceDir));
+    },
+    renameSpace: async (spaceDir, title) => {
+      const b = this.board(spaceDir);
+      b.title = title;
+      this.touch(b);
+      return this.snapshot(b);
+    },
+    getBoard: async (spaceDir) => this.snapshot(this.board(spaceDir)),
+    importFiles: async () => {
+      throw new Error("브라우저 미리보기에서는 경로 가져오기를 지원하지 않습니다");
+    },
+    importBytes: async (a) => {
+      const b = this.board(a.spaceDir);
+      const url = `data:${a.mimeType};base64,${a.bytesBase64}`;
+      const kind = a.mediaKind ?? mediaKindForMime(a.mimeType);
+      return this.addArtifact(b, url, a.filename, a.mimeType, kind, {
+        x: a.x,
+        y: a.y,
+        parentIds: a.parentIds,
+        maskForId: a.maskForId,
+        label: a.label,
+      });
+    },
+    moveArtifacts: async (spaceDir, moves) => {
+      const b = this.board(spaceDir);
+      for (const m of moves) {
+        const a = b.artifacts.find((x) => x.id === m.id);
+        if (!a) continue;
+        a.x = m.x;
+        a.y = m.y;
+        if (m.w !== undefined) a.w = m.w;
+        if (m.h !== undefined) a.h = m.h;
+      }
+      this.touch(b);
+      return this.snapshot(b);
+    },
+    deleteArtifacts: async (spaceDir, ids) => {
+      const b = this.board(spaceDir);
+      const set = new Set(ids);
+      b.artifacts = b.artifacts.filter((a) => !set.has(a.id));
+      this.touch(b);
+      return this.snapshot(b);
+    },
+    upsertNote: async (a) => {
+      const b = this.board(a.spaceDir);
+      let n = a.id ? b.notes.find((x) => x.id === a.id) : undefined;
+      if (n) {
+        Object.assign(n, { text: a.text, x: a.x, y: a.y, w: a.w ?? n.w, h: a.h ?? n.h });
+      } else {
+        n = { id: uid("note"), text: a.text, x: a.x, y: a.y, w: a.w ?? 240, h: a.h ?? 160, createdAt: new Date().toISOString() };
+        b.notes.push(n);
+      }
+      this.touch(b);
+      return { ...n };
+    },
+    moveNotes: async (spaceDir, moves) => {
+      const b = this.board(spaceDir);
+      for (const m of moves) {
+        const n = b.notes.find((x) => x.id === m.id);
+        if (!n) continue;
+        n.x = m.x;
+        n.y = m.y;
+        if (m.w !== undefined) n.w = m.w;
+        if (m.h !== undefined) n.h = m.h;
+      }
+      this.touch(b);
+      return this.snapshot(b);
+    },
+    deleteNotes: async (spaceDir, ids) => {
+      const b = this.board(spaceDir);
+      const set = new Set(ids);
+      b.notes = b.notes.filter((n) => !set.has(n.id));
+      this.touch(b);
+      return this.snapshot(b);
+    },
+    syncSelection: async () => {},
+    generateImage: async (a) => {
+      await new Promise((r) => setTimeout(r, 1400));
+      const b = this.board(a.spaceDir);
+      const ph = placeholderSvg(a.prompt, a.aspectRatio ?? "auto");
+      return this.addArtifact(b, ph.url, "generated.svg", "image/svg+xml", "image", {
+        x: a.targetX,
+        y: a.targetY,
+        parentIds: a.parentIds,
+        width: ph.width,
+        height: ph.height,
+        recipe: { createdBy: "user", model: a.modelId, prompt: a.prompt, aspectRatio: a.aspectRatio, imageSize: a.imageSize },
+      });
+    },
+    runAgent: async (spaceDir, prompt, threadId, selection) => {
+      const runId = uid("run");
+      const thread = threadId ?? uid("thread");
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      void (async () => {
+        const live = () => !this.cancelled.has(runId);
+        this.emit(AGENT_EVENT, { kind: "started", runId, threadId: thread } satisfies AgentEvent);
+        await sleep(300);
+        if (!live()) return;
+        const cmd = `curl -s "$SIETCH_API_URL/context"`;
+        this.emit(AGENT_EVENT, { kind: "command_start", runId, id: "c1", command: cmd } satisfies AgentEvent);
+        await sleep(700);
+        if (!live()) return;
+        const b = this.boards.get(spaceDir);
+        this.emit(AGENT_EVENT, {
+          kind: "command_end",
+          runId,
+          id: "c1",
+          command: cmd,
+          exitCode: 0,
+          output: JSON.stringify({ boardTitle: b?.title, selectedArtifacts: selection.artifactIds, selectedNotes: selection.noteIds }, null, 2),
+        } satisfies AgentEvent);
+        const reply = `브라우저 미리보기 모드입니다. 실제 앱에서는 Codex(OAuth GPT)가 선택한 ${selection.artifactIds.length}개 이미지와 ${selection.noteIds.length}개 메모를 보고 작업합니다.\n\n요청: “${prompt.slice(0, 120)}”`;
+        let acc = "";
+        for (const ch of reply.match(/.{1,6}/gs) ?? []) {
+          if (!live()) return;
+          acc += ch;
+          this.emit(AGENT_EVENT, { kind: "message_delta", runId, text: ch } satisfies AgentEvent);
+          await sleep(28);
+        }
+        this.emit(AGENT_EVENT, { kind: "message_done", runId, text: acc } satisfies AgentEvent);
+        this.emit(AGENT_EVENT, { kind: "finished", runId, threadId: thread } satisfies AgentEvent);
+      })();
+      return { runId };
+    },
+    cancelAgent: async (runId) => {
+      this.cancelled.add(runId);
+      this.emit(AGENT_EVENT, { kind: "error", runId, message: "사용자가 중단했습니다" } satisfies AgentEvent);
+    },
+  };
+}
+
+const mock = new MockBackend();
+
+export const api: SietchApi = isTauri ? tauriApi : mock.api;

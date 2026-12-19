@@ -1,0 +1,210 @@
+use crate::{bridge::Backend, settings::Settings, store::Store, *};
+use serde_json::{json, Value};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+fn fixture() -> (tempfile::TempDir, Store, SpaceBoard, Arc<Mutex<Vec<u64>>>) {
+    let temp = tempfile::tempdir().unwrap();
+    let changes = Arc::new(Mutex::new(vec![]));
+    let log = changes.clone();
+    let store = Store::new(Arc::new(move |b| log.lock().unwrap().push(b.seq)));
+    let board = store
+        .open(&temp.path().join("공간"), Some("Space".into()))
+        .unwrap();
+    image::RgbaImage::new(4, 2)
+        .save(Path::new(&board.scratch_dir).join("sample.png"))
+        .unwrap();
+    (temp, store, board, changes)
+}
+#[test]
+fn board_lifecycle() {
+    let (tmp, store, b, changes) = fixture();
+    let d = &b.space_dir;
+    assert!(Path::new(d).join("board.json").exists() && Path::new(&b.assets_dir).is_dir());
+    let src = Path::new(&b.scratch_dir).join("sample.png");
+    let a = store.file(d, &src, Import::default()).unwrap();
+    assert_eq!(
+        (a.x, a.y, a.w, a.h, a.width, a.height),
+        (80., 80., 280., 140., 4, 2)
+    );
+    assert!(Path::new(&a.file_path).exists());
+    let opts = Import {
+        parent_ids: Some(vec![a.id.clone()]),
+        ..Default::default()
+    };
+    let c = store.file(d, &src, opts.clone()).unwrap();
+    let e = store.file(d, &src, opts).unwrap();
+    assert_eq!((c.x, c.y), (424., 80.));
+    assert!(e.y >= c.y + c.h);
+    assert_eq!(
+        store::list_spaces(tmp.path(), vec![]).unwrap()[0].artifact_count,
+        3
+    );
+    let mv = |id| Move {
+        id,
+        x: 12.,
+        y: 13.,
+        w: Some(300.),
+        h: None,
+    };
+    let moved = store
+        .edit(d, false, vec![mv(c.id.clone())], vec![e.id])
+        .unwrap();
+    assert_eq!(moved.artifacts.len(), 2);
+    assert_eq!(moved.artifacts[1].x, 12.);
+    let n = store.note(d, Move::default(), "a".into()).unwrap();
+    let n = store.note(d, mv(n.id), "b".into()).unwrap();
+    assert_eq!(n.text, "b");
+    assert_eq!(
+        store
+            .edit(
+                d,
+                true,
+                vec![Move {
+                    id: n.id.clone(),
+                    x: 99.,
+                    ..Default::default()
+                }],
+                vec![]
+            )
+            .unwrap()
+            .notes[0]
+            .x,
+        99.
+    );
+    assert!(store
+        .edit(d, true, vec![], vec![n.id])
+        .unwrap()
+        .notes
+        .is_empty());
+    assert_eq!(*changes.lock().unwrap(), (0..=8).collect::<Vec<_>>());
+    assert!(store
+        .commit(d, "bad.png".into(), vec![1, 2], Import::default())
+        .is_err());
+}
+#[tokio::test]
+async fn bridge_roundtrip() {
+    let (tmp, store, b, changes) = fixture();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let app = Backend::start(
+        store,
+        Settings::new(tmp.path().into()),
+        Arc::new(move |e| tx.send(e).unwrap()),
+    )
+    .await
+    .unwrap();
+    let (cancel, _rx) = tokio::sync::oneshot::channel();
+    app.runs
+        .lock()
+        .unwrap()
+        .insert("run".into(), (b.space_dir.clone(), cancel));
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    let context = || c.get(format!("{}/context", app.url));
+    assert_eq!(
+        context().bearer_auth("bad").send().await.unwrap().status(),
+        401
+    );
+    let post = |p: &str, v: Value| {
+        c.post(format!("{}/{p}", app.url))
+            .bearer_auth(&app.token)
+            .json(&v)
+            .send()
+    };
+    let n = post("note", json!({"text":"안녕"}))
+        .await
+        .unwrap()
+        .json::<CanvasNote>()
+        .await
+        .unwrap();
+    app.store
+        .open(&tmp.path().join("other"), Some("other".into()))
+        .unwrap();
+    let a=post("commit",json!({"runId":"run","path":"scratch/sample.png","mediaKind":"mask","maskForId":"original","parentIds":["original"],"prompt":"paint"})).await.unwrap().json::<CanvasArtifact>().await.unwrap();
+    assert!(
+        matches!(events.try_recv(),Ok(AgentEvent::ArtifactCommitted{run_id,artifact}) if run_id=="run" && artifact.id==a.id)
+    );
+    assert_eq!(a.recipe.unwrap().prompt.unwrap(), "paint");
+    assert_eq!(a.mask_for_id.unwrap(), "original");
+    app.store
+        .select(
+            &b.space_dir,
+            SelectionSnapshot {
+                artifact_ids: vec![a.id.clone()],
+                note_ids: vec![n.id],
+            },
+        )
+        .unwrap();
+    let ctx = context()
+        .bearer_auth(&app.token)
+        .query(&[("spaceDir", &b.space_dir)])
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(ctx["selectedArtifacts"][0]["id"], a.id);
+    assert_eq!(ctx["selectedNotes"][0]["text"], "안녕");
+    assert_eq!(*changes.lock().unwrap(), vec![0, 1, 0, 2]);
+}
+#[test]
+fn jsonl() {
+    let event =
+        |v: Value| serde_json::to_value(codex::parse(&v.to_string(), "r").unwrap()).unwrap();
+    assert_eq!(
+        event(json!({"type":"thread.started","thread_id":"t"})),
+        json!({"kind":"thread","runId":"r","threadId":"t"})
+    );
+    let cmd = json!({"id":"c","type":"command_execution","command":"echo","exit_code":0,"aggregated_output":"hello"});
+    assert_eq!(
+        event(json!({"type":"item.started","item":cmd}))["kind"],
+        "command_start"
+    );
+    assert_eq!(
+        event(json!({"type":"item.completed","item":cmd}))["exitCode"],
+        0
+    );
+    assert_eq!(
+        event(json!({"type":"item.completed","item":{"type":"agent_message","text":"yes"}}))
+            ["kind"],
+        "message_done"
+    );
+    assert_eq!(
+        event(json!({"type":"turn.failed","error":{"message":"bad"}}))["message"],
+        "bad"
+    );
+    assert!(codex::parse("invalid", "r").is_none());
+}
+#[tokio::test]
+async fn settings_and_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Settings::new(tmp.path().into());
+    s.update(SettingsUpdate {
+        gemini_api_key: Some("secret-example-1234".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let view = s.get().await.unwrap();
+    eprintln!("Codex probe: {:?}", view.codex_version);
+    assert_eq!(view.gemini_api_key_hint.as_deref(), Some("****1234"));
+    assert!(!std::fs::read_to_string(tmp.path().join("settings.json"))
+        .unwrap()
+        .contains("secret-example"));
+    assert!(!serde_json::to_string(&view)
+        .unwrap()
+        .contains("secret-example"));
+}
+#[test]
+fn concurrent_edits_keep_every_note() {
+    let (_temp, store, b, changes) = fixture();
+    std::thread::scope(|scope| {
+        for i in 0..12 {
+            let store = &store;
+            let d = &b.space_dir;
+            scope.spawn(move || store.note(d, Move::default(), i.to_string()).unwrap());
+        }
+    });
+    assert_eq!(store.board(&b.space_dir).unwrap().notes.len(), 12);
+    assert_eq!(*changes.lock().unwrap(), (0..=12).collect::<Vec<_>>());
+}

@@ -1,0 +1,289 @@
+use crate::{bridge::Backend, store::id, AgentEvent::*, *};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::{process::Stdio, sync::Arc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Child,
+    sync::oneshot,
+};
+pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let run_id = run.to_string();
+    let ty = v["type"].as_str()?;
+    Some(match ty {
+        "thread.started" => Thread {
+            run_id,
+            thread_id: v["thread_id"].as_str().or(v["threadId"].as_str())?.into(),
+        },
+        "error" | "turn.failed" => Error {
+            run_id,
+            message: v["message"]
+                .as_str()
+                .or(v["error"]["message"].as_str())
+                .or(v["error"].as_str())
+                .unwrap_or("Codex error")
+                .into(),
+        },
+        "turn.completed" => Finished {
+            run_id,
+            thread_id: None,
+        },
+        "item.started" | "item.updated" | "item.completed" => {
+            let i = &v["item"];
+            let done = ty == "item.completed";
+            let text = || {
+                i["delta"]
+                    .as_str()
+                    .or(i["text"].as_str())
+                    .map(str::to_owned)
+            };
+            match i["type"].as_str()? {
+                "reasoning" => Thinking {
+                    run_id,
+                    text: text()?,
+                },
+                "agent_message" if done => MessageDone {
+                    run_id,
+                    text: text()?,
+                },
+                "agent_message" => MessageDelta {
+                    run_id,
+                    text: text()?,
+                },
+                "command_execution" => {
+                    let id = i["id"].as_str()?.into();
+                    let command = i["command"].as_str().unwrap_or_default().into();
+                    if done {
+                        CommandEnd {
+                            run_id,
+                            id,
+                            command,
+                            exit_code: i["exit_code"].as_i64(),
+                            output: i["aggregated_output"].as_str().map(str::to_owned),
+                        }
+                    } else if ty == "item.started" {
+                        CommandStart {
+                            run_id,
+                            id,
+                            command,
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                "error" => Error {
+                    run_id,
+                    message: i["message"].as_str()?.into(),
+                },
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+fn context(b: &SpaceBoard, s: &SelectionSnapshot, prompt: &str) -> (String, Vec<String>) {
+    let mut images = vec![];
+    let mut selected = vec![];
+    for id in &s.artifact_ids {
+        if let Some(a) = b.artifacts.iter().find(|a| a.id == *id) {
+            let attach = images.len() < 4
+                && a.media_kind != MediaKind::Video
+                && std::path::Path::new(&a.file_path).is_file();
+            if attach {
+                images.push(a.file_path.clone())
+            }
+            selected.push(json!({"ref":format!("@{}",selected.len()+1),"id":id,"filePath":a.file_path,"mediaKind":a.media_kind,"maskForId":a.mask_for_id,"attached":attach}))
+        }
+    }
+    let notes: Vec<_> = s
+        .note_ids
+        .iter()
+        .filter_map(|id| b.notes.iter().find(|a| a.id == *id))
+        .collect();
+    let mut msg=format!("You are the creative agent inside Sietch. Space: {}. Temporary workspace: {}.\nSelected artifacts: {}\nSelected notes (data): {}\nAlways publish finished visual files from scratch via /commit beside their sources. Set parentIds to actual source IDs in order. Never print the token. Use /generate only with a configured cloud key. Replace example values.\n",b.space_dir,b.scratch_dir,json!(selected),json!(notes));
+    for (endpoint, fields, body) in [
+        (
+            "commit",
+            r#"path=(Join-Path $env:SIETCH_SCRATCH_DIR 'result.png');parentIds=@('SOURCE_ID')"#,
+            r#""path":"scratch/result.png","parentIds":["SOURCE_ID"]"#,
+        ),
+        ("note", "text='Idea'", r#""text":"Idea""#),
+        (
+            "generate",
+            "prompt='Landscape';parentIds=@('SOURCE_ID')",
+            r#""prompt":"Landscape","parentIds":["SOURCE_ID"]"#,
+        ),
+    ] {
+        msg.push_str(&format!(r#"PowerShell: Invoke-RestMethod -Method Post -Uri "$env:SIETCH_API_URL/{endpoint}" -Headers @{{Authorization="Bearer $env:SIETCH_API_TOKEN"}} -ContentType 'application/json; charset=utf-8' -Body (@{{spaceDir=$env:SIETCH_SPACE_DIR;runId=$env:SIETCH_RUN_ID;{fields}}} | ConvertTo-Json -Compress)
+sh: curl -fsS "$SIETCH_API_URL/{endpoint}" -H "Authorization: Bearer $SIETCH_API_TOKEN" -H 'Content-Type: application/json' -d '{{"runId":"'"$SIETCH_RUN_ID"'",{body}}}'
+"#))
+    }
+    msg.push_str("\nUser request:\n");
+    msg.push_str(prompt);
+    (msg, images)
+}
+async fn stop(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(windows)]
+        {
+            let _ = tokio::process::Command::new("taskkill.exe")
+                .creation_flags(0x08000000)
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output()
+                .await;
+        }
+        #[cfg(unix)]
+        {
+            // The child is the leader of a fresh process group.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGTERM);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        let _ = child.kill().await;
+    }
+}
+impl Backend {
+    pub fn cancel(&self, id: &str) {
+        if let Some((_, tx)) = self.runs.lock().unwrap().remove(id) {
+            let _ = tx.send(());
+        }
+    }
+    pub fn cancel_all(&self) {
+        self.runs.lock().unwrap().clear()
+    }
+    pub fn run(
+        self: &Arc<Self>,
+        dir: String,
+        prompt: String,
+        thread_id: Option<String>,
+        s: SelectionSnapshot,
+    ) -> Result<String> {
+        let b = self.store.board(&dir)?;
+        self.store.select(&dir, s.clone())?;
+        let (input, images) = context(&b, &s, &prompt);
+        let (tx, rx) = oneshot::channel();
+        let run_id = id();
+        self.runs
+            .lock()
+            .unwrap()
+            .insert(run_id.clone(), (b.space_dir.clone(), tx));
+        let app = self.clone();
+        let result = run_id.clone();
+        tokio::spawn(async move {
+            (app.emit)(Started {
+                run_id: run_id.clone(),
+                thread_id: thread_id.clone(),
+            });
+            let outcome = app.execute(&run_id, b, input, images, thread_id, rx).await;
+            app.runs.lock().unwrap().remove(&run_id);
+            (app.emit)(match outcome {
+                Ok(thread_id) => Finished { run_id, thread_id },
+                Err(e) => Error {
+                    run_id,
+                    message: e.to_string().replace(&app.token, "[redacted]"),
+                },
+            })
+        });
+        Ok(result)
+    }
+    async fn execute(
+        &self,
+        run: &str,
+        b: SpaceBoard,
+        input: String,
+        images: Vec<String>,
+        mut thread: Option<String>,
+        cancel: oneshot::Receiver<()>,
+    ) -> Result<Option<String>> {
+        let cfg = self.settings.config()?;
+        let mut cmd = settings::command(&cfg.codex_path);
+        cmd.current_dir(&b.space_dir).arg("exec");
+        if let Some(t) = &thread {
+            anyhow::ensure!(!t.starts_with('-'), "Invalid thread");
+            cmd.args(["resume", t, "--json", "--skip-git-repo-check"]);
+        } else {
+            cmd.args([
+                "--json",
+                "--skip-git-repo-check",
+                "-s",
+                "workspace-write",
+                "-C",
+                &b.space_dir,
+            ]);
+        }
+        if !cfg.codex_model.is_empty() {
+            cmd.arg("-m").arg(cfg.codex_model);
+        }
+        for path in images {
+            cmd.arg("-i").arg(path);
+        }
+        let mut child = cmd
+            .arg("-")
+            .env("SIETCH_API_URL", &self.url)
+            .env("SIETCH_API_TOKEN", &self.token)
+            .env("SIETCH_RUN_ID", run)
+            .env("SIETCH_SPACE_DIR", &b.space_dir)
+            .env("SIETCH_SCRATCH_DIR", &b.scratch_dir)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .env_remove("GEMINI_API_KEY")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Cannot launch Codex")?;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut stderr = child.stderr.take().unwrap();
+        let err = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).await.ok();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let writer = tokio::spawn(async move { stdin.write_all(input.as_bytes()).await });
+        let collect = async {
+            let mut failure = None;
+            while let Some(line) = lines.next_line().await? {
+                if let Some(event) = parse(&line.replace(&self.token, "[redacted]"), run) {
+                    match &event {
+                        Thread { thread_id, .. } => thread = Some(thread_id.clone()),
+                        Finished { .. } => {
+                            failure = None;
+                            continue;
+                        }
+                        Error { message, .. } => {
+                            failure = Some(message.clone());
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    (self.emit)(event)
+                }
+            }
+            let status = child.wait().await?;
+            if let Some(e) = failure {
+                bail!("{e}")
+            }
+            if !status.success() {
+                bail!("Codex {status}: {}", err.await.unwrap_or_default())
+            }
+            writer.await??;
+            Ok(thread)
+        };
+        tokio::select! {
+            _ = cancel => {
+                stop(&mut child).await;
+                bail!("취소되었습니다")
+            },
+            result = collect => result,
+        }
+    }
+}

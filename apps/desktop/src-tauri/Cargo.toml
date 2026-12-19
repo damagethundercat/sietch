@@ -1,0 +1,19 @@
+[package]
+name = "sietch-desktop"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+sietch-core = { path = "../../../crates/sietch-core" }
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[build-dependencies]
+tauri-build = "2"
