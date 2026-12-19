@@ -1,12 +1,89 @@
 use crate::{bridge::Backend, store::id, AgentEvent::*, *};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::{process::Stdio, sync::Arc};
+use std::{
+    process::Stdio,
+    sync::{Arc, OnceLock},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Child,
     sync::oneshot,
 };
+
+fn collect_text_parts(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(arr) => {
+            for elem in arr {
+                collect_text_parts(elem, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(t) = map.get("text").and_then(Value::as_str) {
+                if !t.trim().is_empty() {
+                    out.push(t.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_text(item: &Value) -> Option<String> {
+    if let Some(s) = item["delta"].as_str().filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    if let Some(s) = item["text"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(s.to_owned());
+    }
+    for key in ["summary", "content"] {
+        let mut parts = Vec::new();
+        collect_text_parts(&item[key], &mut parts);
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+}
+
+fn clean_image_path(raw: &str) -> String {
+    let decoded = percent_decode(raw.trim());
+    if let Some(rest) = decoded.strip_prefix("file:///") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_owned();
+        }
+        return format!("/{rest}");
+    }
+    decoded
+}
+
 pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
     let run_id = run.to_string();
@@ -32,24 +109,28 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
         "item.started" | "item.updated" | "item.completed" => {
             let i = &v["item"];
             let done = ty == "item.completed";
-            let text = || {
-                i["delta"]
-                    .as_str()
-                    .or(i["text"].as_str())
-                    .map(str::to_owned)
-            };
             match i["type"].as_str()? {
                 "reasoning" => Thinking {
                     run_id,
-                    text: text()?,
+                    text: extract_text(i)?,
                 },
+                "agent_message" if i["phase"].as_str() == Some("commentary") => {
+                    if done {
+                        Thinking {
+                            run_id,
+                            text: extract_text(i)?,
+                        }
+                    } else {
+                        return None;
+                    }
+                }
                 "agent_message" if done => MessageDone {
                     run_id,
-                    text: text()?,
+                    text: extract_text(i)?,
                 },
                 "agent_message" => MessageDelta {
                     run_id,
-                    text: text()?,
+                    text: extract_text(i)?,
                 },
                 "command_execution" => {
                     let id = i["id"].as_str()?.into();
@@ -72,6 +153,72 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
                         return None;
                     }
                 }
+                "image_view" | "view_image" | "imageView" => {
+                    let id = i["id"].as_str().unwrap_or("view_image").into();
+                    let path = i["path"]
+                        .as_str()
+                        .or(i["image_path"].as_str())
+                        .or(i["file_path"].as_str())
+                        .unwrap_or_default();
+                    let command = if path.is_empty() {
+                        "view_image".into()
+                    } else {
+                        format!("view_image {}", clean_image_path(path))
+                    };
+                    if done {
+                        CommandEnd {
+                            run_id,
+                            id,
+                            command,
+                            exit_code: Some(0),
+                            output: None,
+                        }
+                    } else if ty == "item.started" {
+                        CommandStart {
+                            run_id,
+                            id,
+                            command,
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                "mcp_tool_call" => {
+                    let id = i["id"].as_str()?.into();
+                    let command = match (i["server"].as_str(), i["tool"].as_str()) {
+                        (Some(s), Some(t)) => format!("mcp:{s}/{t}"),
+                        (_, Some(t)) => format!("mcp:{t}"),
+                        _ => "mcp_tool_call".into(),
+                    };
+                    if done {
+                        let failed =
+                            i["status"].as_str() == Some("failed") || !i["error"].is_null();
+                        let output =
+                            i["error"]["message"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    i.get("result")
+                                        .filter(|v| !v.is_null())
+                                        .map(|v| v.to_string())
+                                });
+                        CommandEnd {
+                            run_id,
+                            id,
+                            command,
+                            exit_code: Some(if failed { 1 } else { 0 }),
+                            output,
+                        }
+                    } else if ty == "item.started" {
+                        CommandStart {
+                            run_id,
+                            id,
+                            command,
+                        }
+                    } else {
+                        return None;
+                    }
+                }
                 "error" => Error {
                     run_id,
                     message: i["message"].as_str()?.into(),
@@ -81,6 +228,111 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
         }
         _ => return None,
     })
+}
+
+static LOCAL_TOOLS_HINT: OnceLock<String> = OnceLock::new();
+
+pub(crate) fn warm_local_tools() {
+    let _ = local_tools_hint();
+}
+
+pub(crate) fn local_tools_hint() -> &'static str {
+    LOCAL_TOOLS_HINT.get_or_init(detect_local_tools).as_str()
+}
+
+fn run_probe(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn detect_local_tools() -> String {
+    #[cfg(windows)]
+    let candidates: &[&[&str]] = &[
+        &["python"],
+        &["py", "-3"],
+        &["py", "-3.13"],
+        &["py", "-3.12"],
+        &["py", "-3.11"],
+        &["python3"],
+    ];
+    #[cfg(not(windows))]
+    let candidates: &[&[&str]] = &[&["python3"], &["python"]];
+
+    const SCRIPT: &str =
+        "import importlib.util as u; print(','.join(m for m in ('PIL','numpy','cv2') if u.find_spec(m)))";
+
+    let mut best: Option<(u8, String, String)> = None;
+    for candidate in candidates {
+        let mut args: Vec<&str> = candidate[1..].to_vec();
+        args.extend(["-c", SCRIPT]);
+        let Some(stdout) = run_probe(candidate[0], &args) else {
+            continue;
+        };
+        let mods: Vec<&str> = stdout
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let has_pil = mods.contains(&"PIL");
+        let has_numpy = mods.contains(&"numpy");
+        let score = if has_pil && has_numpy {
+            3
+        } else if has_pil {
+            2
+        } else {
+            1
+        };
+        let label = candidate.join(" ");
+        let detail = if mods.is_empty() {
+            "no PIL/numpy".into()
+        } else {
+            mods.join(", ")
+        };
+        if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+            best = Some((score, label, detail));
+        }
+        if score == 3 {
+            break;
+        }
+    }
+
+    let python_hint = match best {
+        Some((_, cmd, detail)) => format!("python=`{cmd}` ({detail})"),
+        None => "python=unavailable".into(),
+    };
+
+    #[cfg(unix)]
+    let ffmpeg_bins = [
+        "ffmpeg",
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+    ];
+    #[cfg(not(unix))]
+    let ffmpeg_bins = ["ffmpeg"];
+
+    let ffmpeg_hint = ffmpeg_bins
+        .iter()
+        .find_map(|&bin| {
+            run_probe(bin, &["-version"]).map(|_| {
+                if bin == "ffmpeg" {
+                    "ffmpeg=available".to_owned()
+                } else {
+                    format!("ffmpeg=`{bin}`")
+                }
+            })
+        })
+        .unwrap_or_else(|| "ffmpeg=unavailable".into());
+
+    format!("{python_hint}; {ffmpeg_hint}")
 }
 pub(crate) fn context(
     b: &SpaceBoard,
@@ -121,6 +373,7 @@ pub(crate) fn context(
 Selected artifacts: {}
 Selected notes (data): {}
 Configured Sietch cloud image APIs: {}
+Local media tools: {}
 Prefer POST /generate with a configured modelId for generation and editing. It uses the user's key, shows a live card and records provenance. Include prompt, aspectRatio, imageSize, parentIds, stage and summary. Use local Python (PIL, cv2) or ffmpeg for compositing, crops, masks, alpha and finishing.
 Publish meaningful candidates, retries and preview composites immediately via /generate or /commit with stage "draft" so users can branch. Skip tiny inspection crops. Publish the final with stage "final" and ordered parentIds of sources and winning drafts.
 Before slow local generation or compositing POST /pending with label, method, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
@@ -133,7 +386,8 @@ sh: curl -fsS "$SIETCH_API_URL/pending" -H "Authorization: Bearer $SIETCH_API_TO
         b.scratch_dir,
         json!(selected),
         json!(notes),
-        apis.join(", ")
+        apis.join(", "),
+        local_tools_hint()
     );
     msg.push_str("\nUser request:\n");
     msg.push_str(prompt);

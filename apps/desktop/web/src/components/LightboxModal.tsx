@@ -68,7 +68,7 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
         ) : (
           <img
             src={src}
-            alt={a.label || prompt || a.filename}
+            alt={a.label || a.recipe?.summary || prompt || a.filename}
             draggable={false}
             className={`max-h-full max-w-full rounded-[6px] object-contain shadow-[0_24px_80px_rgba(0,0,0,0.6)] ${a.mediaKind === "mask" ? "checker" : ""}`}
             onLoad={(e) => setDims({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
@@ -78,7 +78,7 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
 
       <aside className="flex w-[320px] shrink-0 flex-col border-l border-line bg-band">
         <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line pr-2 pl-4">
-          <span className="truncate text-[13px] font-medium text-fg">{a.label || (a.mediaKind === "video" ? "영상" : a.mediaKind === "mask" ? "마스크" : "이미지")}</span>
+          <span className="truncate text-[13px] font-medium text-fg">{a.label || a.recipe?.summary || (a.mediaKind === "video" ? "영상" : a.mediaKind === "mask" ? "마스크" : "이미지")}</span>
           <button className="icon-btn" onClick={onClose} title="닫기 (Esc)">
             <X size={16} />
           </button>

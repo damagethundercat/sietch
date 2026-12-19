@@ -124,7 +124,7 @@ export function QuickPopover({ left, top, settings, references, generateOnly, on
                 <div key={a.id} className="flex shrink-0 items-center rounded-[8px] border-[0.5px] border-white/10 bg-base p-1">
                   <button className="flex items-center gap-1.5 text-[12px] text-fg-soft hover:text-fg" title={`@${i + 1} 삽입`}
                     onMouseDown={(e) => e.preventDefault()} onClick={() => insertRef(i)}>
-                    <img src={mediaSrc(a.filePath)} alt="" draggable={false} className="size-7 rounded-[5px] object-cover" />
+                    <img src={mediaSrc(a.thumbPath ?? a.filePath)} alt="" draggable={false} className="size-7 rounded-[5px] object-cover" />
                     @{i + 1}
                   </button>
                   <button className="icon-btn size-5!" title={`@${i + 1} 제외`} onClick={() => removeRef(i)}><X size={12} /></button>

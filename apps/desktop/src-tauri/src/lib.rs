@@ -298,6 +298,22 @@ fn encode_space(dir: &str) -> String {
     out
 }
 
+fn apply_platform_chrome<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
+    builder: tauri::WebviewWindowBuilder<'a, R, M>,
+) -> tauri::WebviewWindowBuilder<'a, R, M> {
+    #[cfg(target_os = "macos")]
+    {
+        builder
+            .decorations(true)
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder.decorations(false)
+    }
+}
+
 #[tauri::command]
 async fn open_panel_window(
     handle: tauri::AppHandle,
@@ -324,17 +340,18 @@ async fn open_panel_window(
             event.panel_id,
             encode_space(&space_dir)
         );
-        let mut builder = tauri::WebviewWindowBuilder::new(
-            &handle,
-            &label,
-            tauri::WebviewUrl::App(PathBuf::from(path)),
-        )
-        .title(&title)
-        .inner_size(width.unwrap_or(960.0), height.unwrap_or(720.0))
-        .min_inner_size(360.0, 320.0)
-        .decorations(false)
-        .shadow(true)
-        .background_color(tauri::window::Color(0x18, 0x18, 0x1b, 0xff));
+        let mut builder = apply_platform_chrome(
+            tauri::WebviewWindowBuilder::new(
+                &handle,
+                &label,
+                tauri::WebviewUrl::App(PathBuf::from(path)),
+            )
+            .title(&title)
+            .inner_size(width.unwrap_or(960.0), height.unwrap_or(720.0))
+            .min_inner_size(360.0, 320.0)
+            .shadow(true)
+            .background_color(tauri::window::Color(0x18, 0x18, 0x1b, 0xff)),
+        );
         if let (Some(px), Some(py)) = (x, y) {
             if px.is_finite() && py.is_finite() {
                 builder = builder.position(px, py);
@@ -472,7 +489,20 @@ pub fn run() {
                 }),
             ))?;
             app.manage(backend);
-            if let Some(main) = app.get_webview_window("main") {
+            let main = if let Some(win) = app.get_webview_window("main") {
+                Some(win)
+            } else if let Some(cfg) = app.config().app.windows.first() {
+                Some(
+                    apply_platform_chrome(tauri::WebviewWindowBuilder::from_config(
+                        app.handle(),
+                        cfg,
+                    )?)
+                    .build()?,
+                )
+            } else {
+                None
+            };
+            if let Some(main) = main {
                 let handle = app.handle().clone();
                 main.on_window_event(move |e| {
                     if matches!(e, tauri::WindowEvent::CloseRequested { .. }) {

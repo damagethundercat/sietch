@@ -91,6 +91,25 @@ export function lineageArrange(artifacts: CanvasArtifact[]): MoveSpec[] {
   };
   artifacts.forEach(depthOf);
 
+  // Pull parentless auxiliary roots (e.g. standalone textures/references) next to their earliest child column.
+  const childrenOf = new Map<string, string[]>();
+  for (const a of artifacts) {
+    for (const pid of lineageParents(a)) {
+      if (!byId.has(pid)) continue;
+      const list = childrenOf.get(pid);
+      if (list) list.push(a.id);
+      else childrenOf.set(pid, [a.id]);
+    }
+  }
+  for (const a of artifacts) {
+    const hasParent = lineageParents(a).some((pid) => byId.has(pid));
+    if (hasParent) continue;
+    const kids = childrenOf.get(a.id);
+    if (!kids?.length) continue;
+    const minChildDepth = Math.min(...kids.map((id) => depth.get(id) ?? 0));
+    if (minChildDepth > 1) depth.set(a.id, minChildDepth - 1);
+  }
+
   const b = boundsOf(artifacts)!;
   const cols = new Map<number, CanvasArtifact[]>();
   for (const a of artifacts) {
@@ -104,16 +123,17 @@ export function lineageArrange(artifacts: CanvasArtifact[]): MoveSpec[] {
   const maxDepth = Math.max(...cols.keys());
   for (let d = 0; d <= maxDepth; d++) {
     const col = cols.get(d) ?? [];
-    const key = (a: CanvasArtifact) => {
+    const parentY = (a: CanvasArtifact) => {
       const ys = lineageParents(a)
         .map((id) => placedY.get(id))
         .filter((v): v is number => v !== undefined);
-      return ys.length ? ys.reduce((s, v) => s + v, 0) / ys.length : a.y;
+      return ys.length ? ys.reduce((s, v) => s + v, 0) / ys.length : undefined;
     };
-    col.sort((p, q) => key(p) - key(q) || p.y - q.y);
+    col.sort((p, q) => (parentY(p) ?? p.y) - (parentY(q) ?? q.y) || p.y - q.y);
     let y = b.y;
     for (const a of col) {
-      const target = Math.max(y, d > 0 ? Math.round(key(a)) : y);
+      const py = parentY(a);
+      const target = Math.max(y, py !== undefined ? Math.round(py) : y);
       moves.push({ id: a.id, x: Math.round(x), y: Math.round(target) });
       placedY.set(a.id, target);
       y = target + a.h + GAP;

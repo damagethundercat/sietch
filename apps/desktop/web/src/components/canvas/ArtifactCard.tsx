@@ -8,6 +8,7 @@ export type ResizeCorner = "nw" | "ne" | "sw" | "se";
 interface Props {
   w?: number;
   h?: number;
+  preferFullRes?: boolean;
   onResizeStart?: (e: PointerEvent<HTMLDivElement>, id: string, corner: ResizeCorner) => void;
   artifact: CanvasArtifact;
   x: number;
@@ -24,13 +25,14 @@ interface Props {
 }
 
 function caption(a: CanvasArtifact) {
-  return a.label || a.recipe?.prompt || a.filename;
+  return a.label || a.recipe?.summary || a.recipe?.prompt || a.filename;
 }
 
 export const ArtifactCard = memo(function ArtifactCard({
   artifact: a,
   w = a.w,
   h = a.h,
+  preferFullRes = false,
   onResizeStart,
   x,
   y,
@@ -45,9 +47,9 @@ export const ArtifactCard = memo(function ArtifactCard({
   onDelete,
 }: Props) {
   const selected = selectionIndex >= 0;
-  const src = mediaSrc(a.filePath);
   const isMask = a.mediaKind === "mask";
   const isVideo = a.mediaKind === "video";
+  const src = mediaSrc(!isVideo && !preferFullRes && a.thumbPath ? a.thumbPath : a.filePath);
 
   const stop = (e: PointerEvent | MouseEvent) => e.stopPropagation();
 

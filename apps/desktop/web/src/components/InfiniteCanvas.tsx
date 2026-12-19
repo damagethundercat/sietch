@@ -192,12 +192,14 @@ export function InfiniteCanvas({
         if (e.spaceDir !== b.spaceDir || agents.has(e.pendingId)) return;
         const parent = b.artifacts.filter(a => e.parentIds.includes(a.id))
           .sort((a, b) => b.x + b.w - a.x - a.w)[0];
+        const anchor = parent ?? [...b.artifacts, ...b.notes]
+          .sort((a, b) => (b.x + b.w) - (a.x + a.w))[0];
         const center = viewportCenter();
         const p: Pending = {
           id: e.pendingId, spaceDir: e.spaceDir, runId: e.runId, parentIds: e.parentIds,
           method: e.method, stage: e.stage, prompt: e.label || "에이전트가 생성 중…",
-          w: 330, h: 330, x: parent ? parent.x + parent.w + 80 : center.x - 165,
-          y: parent ? parent.y : center.y - 165,
+          w: 330, h: 330, x: anchor ? anchor.x + anchor.w + 64 : center.x - 165,
+          y: anchor ? anchor.y : center.y - 165,
         };
         const waiting = [...agents.values(), ...jobsRef.current.filter(j => !j.runId)]
           .filter(j => j.spaceDir === b.spaceDir).map(j => ({ ...j, ...positions.get(j.id) }));
@@ -911,12 +913,14 @@ export function InfiniteCanvas({
 
         {artifacts.map((a) => {
           const p = pos("a", a);
+          const preferFullRes = Math.max(a.w, a.h) * view.z > 768;
           return (
             <ArtifactCard
               key={a.id}
               artifact={a}
               w={a.w}
               h={a.h}
+              preferFullRes={preferFullRes}
               onResizeStart={onArtifactResizeStart}
               x={p.x}
               y={p.y}

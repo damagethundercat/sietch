@@ -173,7 +173,7 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
         <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
           <Brush size={16} className="text-fg-muted" /> 브러시 마스크
         </div>
-        <span className="min-w-0 max-w-[260px] truncate text-[12px] text-fg-faint">{artifact.label || artifact.recipe?.prompt || artifact.filename}</span>
+        <span className="min-w-0 max-w-[260px] truncate text-[12px] text-fg-faint">{artifact.label || artifact.recipe?.summary || artifact.recipe?.prompt || artifact.filename}</span>
 
         <div className="mx-auto flex items-center gap-2">
           <div className="flex rounded-[8px] border-[0.5px] border-line-2 bg-sheet p-0.5">

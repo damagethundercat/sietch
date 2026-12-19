@@ -9,9 +9,10 @@ interface Context {
 
 export function AssetChip({ a, onFocusArtifact }: Pick<Context, "onFocusArtifact"> & { a: CanvasArtifact }) {
   const Media = a.mediaKind === "video" ? "video" : "img";
+  const src = mediaSrc(a.mediaKind !== "video" && a.thumbPath ? a.thumbPath : a.filePath);
   return <button className="asset-chip" onClick={() => onFocusArtifact(a.id)} title="캔버스에서 보기">
-    <Media className="size-4 shrink-0 rounded object-cover" src={mediaSrc(a.filePath)} />
-    <span className="truncate">{a.filename}</span>
+    <Media className="size-4 shrink-0 rounded object-cover" src={src} />
+    <span className="truncate">{a.label || a.filename}</span>
   </button>;
 }
 

@@ -715,3 +715,267 @@ fn sessions_roundtrip_and_redaction() {
     assert_eq!(loaded["sessions"][0]["threadId"], "thr-1");
     assert_eq!(loaded["sessions"][0]["turns"][0]["text"], "[redacted]");
 }
+
+#[test]
+fn parentless_placement_near_rightmost_cluster() {
+    let (_tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let src = Path::new(&b.scratch_dir).join("sample.png");
+    let left = store
+        .file(
+            d,
+            &src,
+            Import {
+                x: Some(-468.),
+                y: Some(80.),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let cluster = store
+        .file(
+            d,
+            &src,
+            Import {
+                x: Some(2594.),
+                y: Some(422.),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let orphan = store.file(d, &src, Import::default()).unwrap();
+    assert!(orphan.x > left.x + 1000.);
+    assert_eq!(orphan.x, cluster.x + cluster.w + 64.);
+    assert_eq!(orphan.y, cluster.y);
+    let second = store
+        .file(
+            d,
+            &src,
+            Import {
+                x: Some(orphan.x),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(second.x, orphan.x);
+    assert!(second.y >= orphan.y + orphan.h + 32.);
+}
+
+#[tokio::test]
+async fn bridge_utf8_charset_and_summary_label() {
+    let (tmp, store, b, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let ctx_res = c
+        .get(format!("{}/context", app.url))
+        .bearer_auth(&app.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ctx_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
+
+    let commit_res = c
+        .post(format!("{}/commit", app.url))
+        .bearer_auth(&app.token)
+        .json(&json!({
+            "path": "scratch/sample.png",
+            "summary": "최종 · 오래된 잡지 종이 곱하기 72%\n세부 설명",
+            "stage": "final",
+            "method": "Python 합성"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        commit_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
+    let art: CanvasArtifact = commit_res.json().await.unwrap();
+    assert_eq!(
+        art.label.as_deref(),
+        Some("최종 · 오래된 잡지 종이 곱하기 72%")
+    );
+    assert!(art.file_path.contains("공간"));
+
+    let explicit_res = c
+        .post(format!("{}/commit", app.url))
+        .bearer_auth(&app.token)
+        .json(&json!({
+            "path": "scratch/sample.png",
+            "label": "직접 지정 라벨",
+            "summary": "요약 텍스트"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let explicit: CanvasArtifact = explicit_res.json().await.unwrap();
+    assert_eq!(explicit.label.as_deref(), Some("직접 지정 라벨"));
+
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+             $r=Invoke-RestMethod -Uri '{}/context' -Headers @{{Authorization='Bearer {}'}}; \
+             Write-Output ($r.spaceDir + '|' + $r.allArtifacts[0].label)",
+            app.url, app.token
+        );
+        let out = tokio::process::Command::new("powershell.exe")
+            .creation_flags(0x08000000)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains(&b.space_dir) && text.contains("최종 · 오래된 잡지 종이 곱하기 72%"),
+            "PowerShell decoded unexpectedly: {text}"
+        );
+    }
+}
+
+#[test]
+fn codex_reasoning_view_image_and_tools_hint() {
+    let parse =
+        |v: Value| serde_json::to_value(codex::parse(&v.to_string(), "r").unwrap()).unwrap();
+    assert_eq!(
+        parse(json!({
+            "type": "item.completed",
+            "item": {"id": "item_1", "type": "reasoning", "summary": ["첫 단계", {"text": "둘째 단계"}]}
+        })),
+        json!({"kind": "thinking", "runId": "r", "text": "첫 단계\n둘째 단계"})
+    );
+    assert!(codex::parse(
+        &json!({"type": "item.started", "item": {"id": "item_1", "type": "reasoning", "summary": []}}).to_string(),
+        "r"
+    )
+    .is_none());
+    assert_eq!(
+        parse(json!({
+            "type": "item.completed",
+            "item": {
+                "id": "item_2",
+                "type": "agent_message",
+                "phase": "commentary",
+                "content": [{"type": "Text", "text": "중간 진행 공유"}]
+            }
+        })),
+        json!({"kind": "thinking", "runId": "r", "text": "중간 진행 공유"})
+    );
+    assert_eq!(
+        parse(json!({
+            "type": "item.completed",
+            "item": {
+                "id": "item_3",
+                "type": "image_view",
+                "path": "file:///D:/Spaces/%EC%B2%AB%20%EB%B2%88%EC%A7%B8/scratch/pv45.png"
+            }
+        })),
+        json!({
+            "kind": "command_end",
+            "runId": "r",
+            "id": "item_3",
+            "command": "view_image D:/Spaces/첫 번째/scratch/pv45.png",
+            "exitCode": 0
+        })
+    );
+    assert_eq!(
+        parse(json!({
+            "type": "item.started",
+            "item": {"id": "item_4", "type": "imageView", "path": "/tmp/a.png"}
+        })),
+        json!({
+            "kind": "command_start",
+            "runId": "r",
+            "id": "item_4",
+            "command": "view_image /tmp/a.png"
+        })
+    );
+    let (tmp, _store, b, _) = fixture();
+    let (msg, _) = codex::context(
+        &b,
+        &SelectionSnapshot::default(),
+        "hi",
+        &Settings::new(tmp.path().into()),
+    );
+    assert!(msg.contains("Local media tools: python="));
+    assert!(msg.contains("ffmpeg="));
+}
+
+#[test]
+fn thumbnails_generation_backfill_and_cleanup() {
+    let (_tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let small = store
+        .file(
+            d,
+            &Path::new(&b.scratch_dir).join("sample.png"),
+            Import::default(),
+        )
+        .unwrap();
+    assert!(small.thumb_path.is_none());
+
+    // Opaque 1200x800 gradient PNG -> should generate a smaller <=768px JPEG thumbnail.
+    let mut opaque = image::RgbImage::new(1200, 800);
+    for (x, y, p) in opaque.enumerate_pixels_mut() {
+        *p = image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+    }
+    let big_path = Path::new(&b.scratch_dir).join("big.png");
+    opaque.save(&big_path).unwrap();
+    let big = store.file(d, &big_path, Import::default()).unwrap();
+    let thumb = big.thumb_path.as_deref().expect("opaque thumb expected");
+    assert!(thumb.ends_with(".jpg") && Path::new(thumb).is_file());
+    let (tw, th) = image::image_dimensions(thumb).unwrap();
+    assert_eq!(tw.max(th), 768);
+    assert!(
+        std::fs::metadata(thumb).unwrap().len() < std::fs::metadata(&big.file_path).unwrap().len()
+    );
+    assert_eq!(
+        image::image_dimensions(&big.file_path).unwrap(),
+        (1200, 800)
+    );
+
+    // Transparent 1200x800 PNG -> should generate a WebP thumbnail preserving alpha.
+    let mut alpha = image::RgbaImage::new(1200, 800);
+    for (x, y, p) in alpha.enumerate_pixels_mut() {
+        *p = image::Rgba([
+            (x % 256) as u8,
+            (y % 256) as u8,
+            200,
+            if x < 600 { 128 } else { 255 },
+        ]);
+    }
+    let alpha_path = Path::new(&b.scratch_dir).join("alpha.png");
+    alpha.save(&alpha_path).unwrap();
+    let alpha_art = store.file(d, &alpha_path, Import::default()).unwrap();
+    let alpha_thumb = alpha_art
+        .thumb_path
+        .as_deref()
+        .expect("alpha thumb expected");
+    assert!(alpha_thumb.ends_with(".webp") && Path::new(alpha_thumb).is_file());
+
+    // Remove thumb and verify open() backfills it.
+    std::fs::remove_file(thumb).unwrap();
+    assert!(store.board(d).unwrap().artifacts[1].thumb_path.is_none());
+    let reopened = store.open(Path::new(d), None).unwrap();
+    assert!(reopened.artifacts[1]
+        .thumb_path
+        .as_deref()
+        .is_some_and(|p| Path::new(p).is_file()));
+
+    // Deleting the artifact removes its thumb cache file.
+    store.edit(d, false, vec![], vec![big.id]).unwrap();
+    assert!(!Path::new(thumb).exists());
+}

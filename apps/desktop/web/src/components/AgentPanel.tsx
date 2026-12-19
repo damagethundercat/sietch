@@ -212,7 +212,7 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
 }
 
 function Thumb({ a, size }: { a: CanvasArtifact; size: number }) {
-  const src = mediaSrc(a.filePath);
+  const src = mediaSrc(a.mediaKind !== "video" && a.thumbPath ? a.thumbPath : a.filePath);
   return (
     <span
       className={`relative block shrink-0 overflow-hidden rounded-[4px] ${a.mediaKind === "mask" ? "checker" : "bg-layer-1"}`}
@@ -368,7 +368,7 @@ function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item:
             )}
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-[13px] text-fg">{a.label || a.recipe?.prompt || a.filename}</span>
+            <span className="block truncate text-[13px] text-fg">{a.label || a.recipe?.summary || a.recipe?.prompt || a.filename}</span>
             <span className="block text-[12px] text-fg-muted">{a.recipe?.stage === "draft" ? <span className="stage-pill">시안</span> : "캔버스에 추가됨"}
               {a.recipe?.method && " · " + a.recipe.method}</span>
           </span>
