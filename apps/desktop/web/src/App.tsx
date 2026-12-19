@@ -1,5 +1,5 @@
 import { Files, Runs } from "./components/Drawers";
-import { WorkspaceDock, SessionTabs, useDock, isPanel, titles } from "./components/WorkspaceDock";
+import { WorkspaceDock, useDock, isPanel, panelTitle } from "./components/WorkspaceDock";
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -17,7 +17,8 @@ import type { SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, Sp
 const LS_LAST_SPACE = "sietch.lastSpaceDir";
 const query = new URLSearchParams(window.location.search);
 const requested = query.get("popout");
-const popout = isPanel(requested) ? requested : null;
+const popout = requested === "agent" ? "agent-1" : isPanel(requested) ? requested : null;
+const agentPopout = popout && popout !== "canvas" ? popout : null;
 const drawers = [
   ["Space 목록", Layers],
   ["작업실", FolderKanban],
@@ -64,10 +65,10 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const canvasRef = useRef<CanvasHandle>(null);
-  const agentRef = useRef<AgentPanelHandle>(null);
+  const agentRefs = useRef(new Map<string, AgentPanelHandle>());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const importAtRef = useRef<{ x: number; y: number } | undefined>(undefined);
-  const session = useAgentSession(popout === "canvas" ? undefined : board?.spaceDir, popout === "agent");
+  const session = useAgentSession(popout === "canvas" ? undefined : board?.spaceDir, !!agentPopout);
 
   // ------------------------------------------------------------------ helpers
 
@@ -77,7 +78,10 @@ export default function App() {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 6000 : 2800);
   }, []);
 
-  const dock = useDock(popout ? undefined : board?.spaceDir, toast);
+  const dock = useDock(popout ? undefined : board?.spaceDir, toast, session);
+  useEffect(() => {
+    if (agentPopout && board) session.ensure(agentPopout);
+  }, [board?.spaceDir, session.ensure]);
   const writes = useRef(Promise.resolve());
   const revision = useRef(0);
   function update(update: SettingsUpdate) {
@@ -360,7 +364,7 @@ export default function App() {
 
   // Native Tauri drag & drop (gives absolute paths).
   useEffect(() => {
-    if (!isTauri || popout === "agent") return;
+    if (!isTauri || !!agentPopout) return;
     let un: (() => void) | undefined;
     let disposed = false;
     getCurrentWebview()
@@ -388,7 +392,7 @@ export default function App() {
   // Clipboard image paste.
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
-      if (popout === "agent") return;
+      if (!!agentPopout) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
       const files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/") || f.type.startsWith("video/"));
@@ -406,7 +410,7 @@ export default function App() {
 
   // ------------------------------------------------------------------ agent / canvas bridges
 
-  const focusAgent = () => {
+  const focusAgent = (target?: string) => {
     if (popout === "canvas") {
       if (!isTauri || typeof BroadcastChannel === "undefined") return;
       const bus = new BroadcastChannel("sietch.focus-agent");
@@ -414,10 +418,12 @@ export default function App() {
       bus.close();
       return;
     }
-    if (!popout && !dock.focus("agent") && spaceDir) {
-      void api.openPanelWindow({ panelId: "agent", title: titles.agent, spaceDir }).catch((e) => toast(errorText(e), "error"));
+    const id = target ?? (dock.visible.includes(session.id) ? session.id : dock.visible.find(key => key !== "canvas") ?? session.id);
+    if (!dock.focus(id)) {
+      if (spaceDir) void api.openPanelWindow({ panelId: id, title: panelTitle(id), spaceDir }).catch((e) => toast(errorText(e), "error"));
+      return;
     }
-    requestAnimationFrame(() => agentRef.current?.focus());
+    requestAnimationFrame(() => agentRefs.current.get(id)?.focus());
   };
   const focusRef = useRef(focusAgent);
   focusRef.current = focusAgent;
@@ -430,7 +436,7 @@ export default function App() {
     return () => bus.close();
   }, []);
   const showArtifact = (id: string) => {
-    if (popout === "agent" || (!popout && !dock.focus("canvas"))) return false;
+    if (!!agentPopout || (!popout && !dock.focus("canvas"))) return false;
     setSelection({ artifactIds: [id], noteIds: [] });
     requestAnimationFrame(() => requestAnimationFrame(() => canvasRef.current?.centerOn(id)));
     return true;
@@ -502,9 +508,9 @@ export default function App() {
       selection={selection}
       setSelection={setSelection}
       settings={settings}
-      shortcutsEnabled={!modalOpen && !creatingSpace && !renamingDir && !titleEditing}
+      shortcutsEnabled={(!!popout || !dock.zoom || dock.zoom === "canvas") && !modalOpen && !creatingSpace && !renamingDir && !titleEditing}
       onImport={(at) => void importViaPicker(at)}
-      onFocusAgent={focusAgent}
+      onFocusAgent={() => focusAgent()}
       onOpenMask={(id) => {
         setLightboxFor(null);
         setMaskFor(id);
@@ -513,10 +519,14 @@ export default function App() {
       onToast={toast}
     />
   );
-  const agent = (
+  const agent = (id: string) => (
     <AgentPanel
       key={spaceDir}
-      ref={agentRef}
+      sessionId={id}
+      ref={(handle) => {
+        if (handle) agentRefs.current.set(id, handle);
+        else agentRefs.current.delete(id);
+      }}
       session={session}
       settings={settings}
       update={update}
@@ -539,7 +549,7 @@ export default function App() {
     <div
       className="flex h-full flex-col bg-band"
       onDragOver={(e) => {
-        if (popout === "agent" || isTauri || !e.dataTransfer.types.includes("Files")) return;
+        if (!!agentPopout || isTauri || !e.dataTransfer.types.includes("Files")) return;
         e.preventDefault();
         setDropActive(true);
       }}
@@ -547,7 +557,7 @@ export default function App() {
         if (!isTauri && e.currentTarget === e.target) setDropActive(false);
       }}
       onDrop={(e) => {
-        if (isTauri || popout === "agent" || !e.dataTransfer.types.includes("Files")) return;
+        if (isTauri || !!agentPopout || !e.dataTransfer.types.includes("Files")) return;
         e.preventDefault();
         setDropActive(false);
         const files = Array.from(e.dataTransfer.files);
@@ -562,7 +572,7 @@ export default function App() {
       <header className="topbar relative z-50" data-tauri-drag-region="deep">
         {popout ? (
           <div className="truncate px-3 text-fg-soft">
-            {board?.title ?? "Space"} · {titles[popout]}
+            {board?.title ?? "Space"} · {panelTitle(popout)}
           </div>
         ) : (
           <div
@@ -598,14 +608,6 @@ export default function App() {
         <div className="flex h-full items-center gap-0.5 pr-1.5">
           {popout ? (
             <>
-              {popout === "agent" && (
-                <>
-                  <SessionTabs session={session} />
-                  <button className="icon-btn" title="새 대화" onClick={session.create}>
-                    <Plus size={15} />
-                  </button>
-                </>
-              )}
               <button className="agent-picker" onClick={returnPanel}>
                 <ArrowDownLeft size={15} />
                 메인 창으로 복귀
@@ -647,7 +649,7 @@ export default function App() {
       <div className="flex min-h-0 flex-1 bg-band">
         {!popout && (
           <>
-            <nav className="flex shrink-0 flex-col items-center gap-1.5 pt-1 pb-1.5" style={{ width: RAIL_W }}>
+            <nav className="flex shrink-0 flex-col items-center gap-1.5 py-[8px]" style={{ width: RAIL_W }}>
               {drawers.map(([label, Icon], i) => (
                 <button
                   key={label}
@@ -777,12 +779,12 @@ export default function App() {
         )}
         <main className="relative min-w-0 flex-1 overflow-hidden bg-band">
           {board ? (
-            popout === "agent" ? (
-              agent
+            agentPopout ? (
+              agent(agentPopout)
             ) : popout === "canvas" ? (
               canvas
             ) : (
-              <WorkspaceDock dock={dock} canvas={canvas} agent={agent} session={session} />
+              <WorkspaceDock enabled={!modalOpen && !creatingSpace && !renamingDir && !titleEditing} dock={dock} canvas={canvas} agent={agent} session={session} />
             )
           ) : (
             <div className="flex h-full items-center justify-center text-[13px] text-fg-muted">

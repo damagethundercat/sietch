@@ -20,7 +20,7 @@ export type Turn =
   | { id: string; role: "user"; text: string; refs: TurnRef[] }
   | { id: string; role: "assistant"; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error" };
 
-interface Chat {
+export interface Chat {
   id: string;
   title: string;
   turns: Turn[];
@@ -30,7 +30,7 @@ interface Chat {
 }
 type State = { sessions: Chat[]; activeSessionId: string };
 type Action =
-  | { kind: "create" }
+  | { kind: "ensure" | "create"; id: string }
   | { kind: "request" }
   | { kind: "select" | "close" | "cancel"; id: string }
   | { kind: "send"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
@@ -133,11 +133,17 @@ function applyEvent(chat: Chat, e: AgentEvent) {
   }
 }
 
+export const agentTitle = (id: string) => id === "agent-1" ? "에이전트" : "에이전트 " + id.slice(6);
+export const isAgentId = (id: unknown): id is string =>
+  typeof id === "string" && /^agent-[1-9]\d*$/.test(id) && Number(id.slice(6)) < Number.MAX_SAFE_INTEGER;
+
 const nid = () => crypto.randomUUID();
 function createSpaceSessions(dir: string, detached: boolean) {
-  let count = 0;
-  const create = (): Chat => ({ id: nid(), title: "세션 " + ++count, turns: [], runId: null, running: false });
-  const first = create();
+  let count = 1;
+  const create = (id: string): Chat => ({
+    id, title: agentTitle(id), turns: [], runId: null, running: false,
+  });
+  const first = create("agent-1");
   let state: State = { sessions: [first], activeSessionId: first.id };
   let bus: BroadcastChannel | undefined;
   const listeners = new Set<() => void>();
@@ -169,20 +175,24 @@ function createSpaceSessions(dir: string, detached: boolean) {
   async function dispatch(action: Action) {
     if (detached) return bus?.postMessage(action);
     if (action.kind === "request") return publish(state);
-    if (action.kind === "create") {
-      const chat = create();
-      return publish({ sessions: [...state.sessions, chat], activeSessionId: chat.id });
-    }
+    if (!isAgentId(action.id)) return;
     const current = find(action.id);
+    if (action.kind === "create" || action.kind === "ensure") {
+      if (current) return;
+      count = Math.max(count, Number(action.id.slice(6)));
+      const chat = create(action.id);
+      return publish({ sessions: [...state.sessions, chat], activeSessionId: action.kind === "create" ? chat.id : state.activeSessionId });
+    }
     if (!current) return;
     const { id, runId } = current;
     switch (action.kind) {
       case "select":
         return publish({ ...state, activeSessionId: id });
       case "close": {
-        if (state.sessions.length === 1) return;
+
         const index = state.sessions.indexOf(current);
         const sessions = state.sessions.filter((s) => s.id !== id);
+        if (!sessions.length) sessions.push(create("agent-1"));
         publish({ sessions, activeSessionId: state.activeSessionId === id ? sessions[Math.max(0, index - 1)].id : state.activeSessionId });
         if (runId) void api.cancelAgent(runId).catch(() => {});
         return;
@@ -214,7 +224,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         update({ ...current, running: true, turns: [...turns, reply] });
         try {
           const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, options);
-          if (!find(id)) {
+          if (find(id)?.turns.at(-1)?.id !== reply.id) {
             void api.cancelAgent(runId).catch(() => {});
             return;
           }
@@ -223,7 +233,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
           early.delete(runId);
           update(chat);
         } catch (err) {
-          if (find(id))
+          if (find(id)?.turns.at(-1)?.id === reply.id)
             update({ ...current, turns: [...turns, { ...reply, status: "error", items: [{ type: "error", message: errorText(err) }] }] });
         } finally {
           pending--;
@@ -237,6 +247,15 @@ function createSpaceSessions(dir: string, detached: boolean) {
     handleEvent,
     dispatch,
     read: () => state,
+    get: find,
+    ensure(id: string) {
+      if (!find(id)) void dispatch({ kind: "ensure", id });
+    },
+    async create() {
+      const id = "agent-" + ++count;
+      await dispatch({ kind: "create", id });
+      return id;
+    },
     subscribe(fn: () => void) {
       listeners.add(fn);
       return () => {
@@ -249,7 +268,10 @@ function createSpaceSessions(dir: string, detached: boolean) {
       bus = new BroadcastChannel("sietch.agent." + dir);
       bus.onmessage = ({ data }: MessageEvent<Action | { kind: "snapshot"; state: State }>) => {
         if (data.kind === "snapshot") {
-          if (detached) publish(data.state);
+          if (detached) {
+            for (const chat of data.state.sessions) count = Math.max(count, Number(chat.id.slice(6)));
+            publish(data.state);
+          }
         } else if (!detached) void dispatch(data);
       };
       if (detached) bus.postMessage({ kind: "request" });
@@ -274,7 +296,12 @@ export function useAgentSession(spaceDir = "", detached = false) {
     ...state,
     ...active,
     handleEvent,
-    create: () => store.dispatch({ kind: "create" }),
+    get: store.get,
+    ensure: store.ensure,
+    create: store.create,
+    cancelFor: (id: string) => store.dispatch({ kind: "cancel", id }),
+    sendFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
+      store.dispatch({ kind: "send", id, prompt, selection, refs, options }),
     select: (id: string) => store.dispatch({ kind: "select", id }),
     close: (id: string) => store.dispatch({ kind: "close", id }),
     cancel: (id = active.id) => store.dispatch({ kind: "cancel", id }),

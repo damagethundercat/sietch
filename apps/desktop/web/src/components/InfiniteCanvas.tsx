@@ -1,4 +1,4 @@
-import { Brush, FileUp, LayoutGrid, Maximize, Maximize2, MessageSquare, Network, StickyNote, Trash2 } from "lucide-react";
+import { Brush, FileUp, LayoutGrid, Maximize, Maximize2, MessageSquare, Network, StickyNote, Trash2, Wand2 } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -47,6 +47,7 @@ interface View {
 }
 
 type Drag =
+  | { kind: "pending"; id: string; offsetX: number; offsetY: number }
   | { kind: "pan"; sx: number; sy: number; ox: number; oy: number; moved: boolean; clearOnClick: boolean }
   | {
       kind: "move";
@@ -63,7 +64,11 @@ type Drag =
   | { kind: "marquee"; wx: number; wy: number; base: SelectionSnapshot }
   | { kind: "resize"; id: string; sx: number; sy: number; w0: number; h0: number };
 
+const GENERATION_WIDTH = 280;
+
 interface Pending {
+  spaceDir: string;
+  parentIds: string[];
   id: string;
   x: number;
   y: number;
@@ -116,12 +121,20 @@ export function InfiniteCanvas({
   hoverRef.current = hoverId;
   const [editingNote, setEditingNote] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
-  const [popover, setPopover] = useState<{ left: number; top: number; wx: number; wy: number } | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const [placingNote, setPlacingNote] = useState(false);
+  const [pointer, setPointer] = useState({ x: 0, y: 0 });
+  const [popover, setPopover] = useState<{
+    left: number; top: number; wx: number; wy: number;
+    references: CanvasArtifact[]; generateOnly?: boolean;
+  } | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   useEffect(() => {
     if (menu) containerRef.current?.querySelector<HTMLButtonElement>(".menu button")?.focus();
   }, [menu]);
-  const [pending, setPending] = useState<Pending[]>([]);
+  const pendingPosRef = useRef(new Map<string, { x: number; y: number }>());
+  const [jobs, setJobs] = useState<Pending[]>([]);
+  const pending = useMemo(() => jobs.filter((p) => p.spaceDir === board.spaceDir), [jobs, board.spaceDir]);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceRef = useRef({ held: false, used: false });
   const [panning, setPanning] = useState(false);
@@ -177,6 +190,9 @@ export function InfiniteCanvas({
   useEffect(() => {
     if (fittedFor.current === spaceDir) return;
     fittedFor.current = spaceDir;
+    setPlacingNote(false);
+    setPopover(null);
+    setMenu(null);
     requestAnimationFrame(fit);
   }, [spaceDir, fit]);
 
@@ -281,17 +297,18 @@ export function InfiniteCanvas({
 
   const generate = useCallback(
     async (req: QuickGenerateRequest, wx: number, wy: number) => {
-      const parentIds = selRef.current.artifactIds.slice();
-      let w = 280,
-        h = 280;
+      const parentIds = req.referenceIds;
+      const w = GENERATION_WIDTH;
+      let h = w;
       if (req.aspectRatio?.includes(":")) {
         const [rw, rh] = req.aspectRatio.split(":").map(Number);
-        if (rw > 0 && rh > 0) h = clamp(Math.round((280 * rh) / rw), 140, 480);
+        if (rw > 0 && rh > 0) h = clamp(Math.round((w * rh) / rw), 140, 480);
       }
       const x = Math.round(wx - w / 2);
       const y = Math.round(wy - h / 2);
       const pid = `pending-${Date.now()}`;
-      setPending((p) => [...p, { id: pid, x, y, w, h, prompt: req.prompt }]);
+      pendingPosRef.current.set(pid, { x, y });
+      setJobs((p) => [...p, { id: pid, spaceDir, parentIds, x, y, w, h, prompt: req.prompt }]);
       try {
         const art = await api.generateImage({
           spaceDir,
@@ -303,12 +320,26 @@ export function InfiniteCanvas({
           targetX: x,
           targetY: y,
         });
-        setBoard((b) => (b.artifacts.some((a) => a.id === art.id) ? b : { ...b, artifacts: [...b.artifacts, art] }));
-        setSelection({ artifactIds: [art.id], noteIds: [] });
+        const latest = pendingPosRef.current.get(pid) ?? { x, y };
+        const moved = latest.x !== x || latest.y !== y;
+        // A board event can deliver the artifact before the IPC response.
+        setBoard((b) => {
+          if (b.spaceDir !== spaceDir) return b;
+          if (b.artifacts.some((a) => a.id === art.id)) {
+            return moved ? { ...b, artifacts: b.artifacts.map((a) => a.id === art.id ? { ...a, ...latest } : a) } : b;
+          }
+          return { ...b, artifacts: [...b.artifacts, moved ? { ...art, ...latest } : art] };
+        });
+        if (boardRef.current.spaceDir === spaceDir) setSelection({ artifactIds: [art.id], noteIds: [] });
+        if (moved) {
+          void api.moveArtifacts(spaceDir, [{ id: art.id, ...latest }]).catch((err) =>
+            onToast(`위치를 저장하지 못했습니다: ${errorText(err)}`, "error"));
+        }
       } catch (err) {
         onToast(`생성 실패: ${errorText(err)}`, "error");
       } finally {
-        setPending((p) => p.filter((x) => x.id !== pid));
+        pendingPosRef.current.delete(pid);
+        setJobs((p) => p.filter((x) => x.id !== pid));
       }
     },
     [spaceDir, setBoard, setSelection, onToast],
@@ -347,6 +378,12 @@ export function InfiniteCanvas({
       d.moved = true;
       if (spaceRef.current.held) spaceRef.current.used = true;
       setView((v) => ({ ...v, x: d.ox + dx, y: d.oy + dy }));
+    } else if (d.kind === "pending") {
+      if (!pendingPosRef.current.has(d.id)) return;
+      const world = screenToWorld(e.clientX, e.clientY);
+      const next = { x: Math.round(world.x - d.offsetX), y: Math.round(world.y - d.offsetY) };
+      pendingPosRef.current.set(d.id, next);
+      setJobs((items) => items.map((p) => p.id === d.id ? { ...p, ...next } : p));
     } else if (d.kind === "move") {
       const z = viewRef.current.z;
       const dx = (e.clientX - d.sx) / z;
@@ -377,6 +414,7 @@ export function InfiniteCanvas({
 
   handlers.current.up = (e: PointerEvent) => {
     const d = dragRef.current;
+    if (d?.kind === "pending" && e.type === "pointerup") handlers.current.move(e);
     dragRef.current = null;
     if (!d) return;
     if (d.kind === "pan") {
@@ -499,12 +537,35 @@ export function InfiniteCanvas({
     };
   };
 
+  const imagesById = useMemo(() => new Map(board.artifacts.filter((a) => a.mediaKind === "image").map((a) => [a.id, a])), [board.artifacts]);
+  const selectedImages = useMemo(() => selection.artifactIds.map((id) => imagesById.get(id))
+    .filter((a): a is CanvasArtifact => !!a), [selection.artifactIds, imagesById]);
+
+  const generateFromRef = useCallback((id?: string) => {
+    const image = id ? imagesById.get(id) : undefined;
+    const references = image && !selection.artifactIds.includes(image.id) ? [image] : selectedImages;
+    const bounds = boundsOf(references);
+    const el = containerRef.current;
+    if (!bounds || !el) return;
+    const v = viewRef.current;
+    const right = bounds.x + bounds.w;
+    const wy = bounds.y + bounds.h / 2;
+    const left = v.x + right * v.z + 14;
+    const alternate = v.x + bounds.x * v.z - 374;
+    setMenu(null);
+    setPopover({
+      generateOnly: true, references, wx: right + 48 + GENERATION_WIDTH / 2, wy,
+      left: left + 368 > el.clientWidth && alternate >= 8 ? alternate : left,
+      top: v.y + wy * v.z - 80,
+    });
+  }, [imagesById, selectedImages, selection.artifactIds]);
+
   const onCanvasDoubleClick = (e: RMouseEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest("[data-item],[data-overlay]")) return;
     const w = screenToWorld(e.clientX, e.clientY);
-    const pos = localPoint(e.clientX, e.clientY, 320, 260);
+    const pos = localPoint(e.clientX, e.clientY, 360, 220);
     setMenu(null);
-    setPopover({ ...pos, wx: w.x, wy: w.y });
+    setPopover({ ...pos, wx: w.x, wy: w.y, references: selectedImages });
   };
 
   const onCanvasContextMenu = (e: RMouseEvent<HTMLDivElement>) => {
@@ -520,7 +581,7 @@ export function InfiniteCanvas({
     e.stopPropagation();
     if (!selRef.current.artifactIds.includes(id)) setSelection({ artifactIds: [id], noteIds: [] });
     setPopover(null);
-    setMenu({ kind: "artifact", ...localPoint(e.clientX, e.clientY, 220, 170), id });
+    setMenu({ kind: "artifact", ...localPoint(e.clientX, e.clientY, 220, 200), id });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setSelection]);
 
@@ -560,7 +621,8 @@ export function InfiniteCanvas({
   const keyHandlers = useRef({ down: (_e: KeyboardEvent) => {}, up: (_e: KeyboardEvent) => {} });
   keyHandlers.current.down = (e: KeyboardEvent) => {
     if (!shortcutsEnabled || isEditable(e.target) || !containerRef.current?.getClientRects().length) return;
-    if (document.querySelector(".picker-menu:popover-open") || (e.target instanceof Element && e.target.closest("button,[role=tab]"))) return;
+    if (document.querySelector(".picker-menu:popover-open")) return;
+    if (e.target instanceof Element && e.target.closest("button,[role=tab]") && e.key.toLowerCase() !== "t" && !placingNote) return;
     if (e.key === " ") {
       e.preventDefault();
       if (!spaceRef.current.held) {
@@ -586,8 +648,11 @@ export function InfiniteCanvas({
       case "t":
       case "T": {
         e.preventDefault();
-        const c = viewportCenter();
-        void addNoteAt(c.x, c.y);
+        if (dragRef.current) return;
+        closeOverlays();
+        const el = containerRef.current;
+        setPointer(lastPointerRef.current ?? { x: el.clientWidth / 2, y: el.clientHeight / 2 });
+        setPlacingNote(true);
         break;
       }
       case "Delete":
@@ -598,7 +663,8 @@ export function InfiniteCanvas({
         }
         break;
       case "Escape":
-        if (popover || menu) closeOverlays();
+        if (placingNote) setPlacingNote(false);
+        else if (popover || menu) closeOverlays();
         else setSelection(EMPTY_SEL);
         break;
     }
@@ -647,7 +713,7 @@ export function InfiniteCanvas({
 
   const wires = useMemo(() => {
     const byId = new Map(board.artifacts.map((a) => [a.id, a]));
-    const out: { key: string; d: string; hot: boolean; mask: boolean; x2: number; y2: number }[] = [];
+    const out: { key: string; d: string; hot: boolean; mask: boolean; pending?: boolean; x2: number; y2: number }[] = [];
     for (const child of board.artifacts) {
       for (const pid of lineageParents(child)) {
         const parent = byId.get(pid);
@@ -662,9 +728,20 @@ export function InfiniteCanvas({
         out.push({ key: `${pid}->${child.id}`, d: wirePath(x1, y1, x2, y2), hot, mask: child.maskForId === pid, x2, y2 });
       }
     }
+    for (const child of pending) {
+      for (const id of child.parentIds) {
+        const parent = byId.get(id);
+        if (!parent) continue;
+        const p = pos("a", parent);
+        const x2 = child.x;
+        const y2 = child.y + child.h / 2;
+        out.push({ key: `${id}->${child.id}`, d: wirePath(p.x + parent.w, p.y + parent.h / 2, x2, y2),
+          hot: false, mask: false, pending: true, x2, y2 });
+      }
+    }
     out.sort((a, b) => Number(a.hot) - Number(b.hot));
     return out;
-  }, [board.artifacts, pos, hoverId, selIndex]);
+  }, [board.artifacts, pos, hoverId, selIndex, pending]);
 
   const selCount = selection.artifactIds.length + selection.noteIds.length;
   const singleImage =
@@ -682,6 +759,12 @@ export function InfiniteCanvas({
       ref={containerRef}
       className={`dot-grid relative h-full w-full overflow-hidden ${panning ? "cursor-grabbing" : spaceHeld ? "cursor-grab" : "cursor-default"}`}
       style={{ backgroundSize: `${gridSize}px ${gridSize}px`, backgroundPosition: `${view.x}px ${view.y}px` }}
+      onPointerMoveCapture={(e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        const point = { x: e.clientX - r.left, y: e.clientY - r.top };
+        lastPointerRef.current = point;
+        if (placingNote) setPointer(point);
+      }}
       onPointerDown={onCanvasPointerDown}
       onDoubleClick={onCanvasDoubleClick}
       onContextMenu={onCanvasContextMenu}
@@ -696,7 +779,7 @@ export function InfiniteCanvas({
                 fill="none"
                 stroke={w.mask ? (w.hot ? "#ff6e69" : "rgba(255,110,105,0.55)") : w.hot ? "#5bb0ff" : "rgba(255,255,255,0.18)"}
                 strokeWidth={w.hot ? 2 : 1.5}
-                strokeDasharray={w.mask ? "5 4" : undefined}
+                strokeDasharray={w.mask || w.pending ? "5 4" : undefined}
                 vectorEffect="non-scaling-stroke"
               />
               <circle cx={w.x2} cy={w.y2} r={2.5} fill={w.mask ? "#ff6e69" : w.hot ? "#5bb0ff" : "rgba(255,255,255,0.3)"} />
@@ -742,6 +825,7 @@ export function InfiniteCanvas({
               onPointerDown={onArtifactPointerDown}
               onContextMenu={onArtifactContextMenu}
               onHover={setHoverId}
+              onGenerateFromRef={generateFromRef}
               onOpenMask={onOpenMask}
               onOpenLightbox={onOpenLightbox}
               onDelete={(id) => void deleteItems([id], [])}
@@ -750,7 +834,18 @@ export function InfiniteCanvas({
         })}
 
         {pending.map((p) => (
-          <div key={p.id} className="shimmer absolute overflow-hidden rounded-[10px] border border-line-2" style={{ left: p.x, top: p.y, width: p.w, height: p.h }}>
+          <div key={p.id} data-item="pending"
+            className="shimmer absolute cursor-grab touch-none overflow-hidden rounded-[10px] border border-line-2 active:cursor-grabbing"
+            style={{ left: p.x, top: p.y, width: p.w, height: p.h }}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || spaceRef.current.held) return;
+              e.stopPropagation();
+              e.preventDefault();
+              closeOverlays();
+              const world = screenToWorld(e.clientX, e.clientY);
+              beginDrag({ kind: "pending", id: p.id, offsetX: world.x - p.x, offsetY: world.y - p.y });
+            }}
+          >
             <div className="absolute inset-x-0 bottom-0 p-2.5">
               <div className="mb-1 flex items-center gap-1.5 text-[12px] text-fg-soft">
                 <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-fg-muted" /> 생성 중…
@@ -769,7 +864,7 @@ export function InfiniteCanvas({
       </div>
 
       {/* Empty state */}
-      {isEmpty && (
+      {isEmpty && !placingNote && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className="px-4 text-center text-balance break-keep">
             <div className="mb-1.5 text-[14px] font-medium text-fg-soft">빈 캔버스</div>
@@ -782,6 +877,29 @@ export function InfiniteCanvas({
         </div>
       )}
 
+      {placingNote && (
+        <div className={`absolute inset-0 z-50 ${panning ? "cursor-grabbing" : spaceHeld ? "cursor-grab" : "cursor-crosshair"}`}
+          onPointerDown={(e) => {
+            if (e.button !== 0 || spaceRef.current.held) return;
+            e.stopPropagation();
+            e.preventDefault();
+            const world = screenToWorld(e.clientX, e.clientY);
+            setPlacingNote(false);
+            void addNoteAt(world.x, world.y);
+          }}
+          onContextMenu={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            setPlacingNote(false);
+          }}
+        >
+          <div className="pointer-events-none absolute grid h-[160px] w-[240px] place-items-center rounded-[10px] border-[0.5px] border-dashed border-white/30 bg-base/65 text-[13px] text-fg-muted"
+            style={{ left: pointer.x - 120, top: pointer.y - 80, transform: `scale(${view.z})` }}>
+            클릭해서 메모 놓기
+          </div>
+        </div>
+      )}
+
       {/* Quick popover */}
       {popover && (
         <div data-overlay>
@@ -789,7 +907,9 @@ export function InfiniteCanvas({
             left={popover.left}
             top={popover.top}
             settings={settings}
-            referenceCount={selection.artifactIds.length}
+            key={JSON.stringify([popover.generateOnly, popover.references.map((a) => a.id)])}
+            references={popover.references}
+            generateOnly={popover.generateOnly}
             onClose={() => setPopover(null)}
             onGenerate={(req) => {
               const { wx, wy } = popover;
@@ -849,7 +969,10 @@ export function InfiniteCanvas({
                 }}
               />
               {board.artifacts.find((a) => a.id === menu.id)?.mediaKind === "image" && (
-                <MenuItem icon={<Brush size={15} />} label="브러시 마스크 그리기" onClick={() => (setMenu(null), onOpenMask(menu.id))} />
+                <>
+                  <MenuItem icon={<Wand2 size={15} />} label="레퍼런스로 이어서 생성" onClick={() => generateFromRef(menu.id)} />
+                  <MenuItem icon={<Brush size={15} />} label="브러시 마스크 그리기" onClick={() => (setMenu(null), onOpenMask(menu.id))} />
+                </>
               )}
               <MenuItem icon={<Maximize2 size={15} />} label="크게 보기" kbd="Space" onClick={() => (setMenu(null), onOpenLightbox(menu.id))} />
               <div className="menu-sep" />
@@ -878,7 +1001,7 @@ export function InfiniteCanvas({
       {selCount > 0 && (
         <div
           data-overlay
-          className="floating-pill selection-bar pop-in absolute bottom-4 left-1/2 z-30 -translate-x-1/2 gap-0.5 pr-[3px] pl-3"
+          className="floating-pill selection-bar pop-in absolute max-w-[calc(100%-16px)] overflow-x-auto [&>*]:shrink-0 bottom-4 left-1/2 z-30 -translate-x-1/2 gap-0.5 pr-[3px] pl-3"
           onPointerDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
         >
@@ -893,6 +1016,11 @@ export function InfiniteCanvas({
           >
             <MessageSquare size={14} /> <span>에이전트에 첨부됨</span>
           </button>
+          {selectedImages.length > 0 && (
+            <button className="pill-btn" title="레퍼런스로 생성" aria-label="레퍼런스로 생성" onClick={() => generateFromRef()}>
+              <Wand2 size={14} /> <span>레퍼런스로 생성</span>
+            </button>
+          )}
           {selCount >= 2 && (
             <button className="pill-btn" aria-label="그리드 정렬" title="그리드 정렬" onClick={arrangeGrid}>
               <LayoutGrid size={14} /> <span>그리드 정렬</span>

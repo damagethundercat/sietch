@@ -12,6 +12,7 @@ export interface AgentPanelHandle {
 interface Props {
   ref?: Ref<AgentPanelHandle>;
   session: AgentSession;
+  sessionId?: string;
   settings: AppSettings | null;
   board: SpaceBoard | null;
   selection: SelectionSnapshot;
@@ -28,11 +29,13 @@ interface Chip {
   note?: CanvasNote;
 }
 
-export function AgentPanel({ ref, session, settings, board, selection, onOpenSettings, onFocusArtifact, update }: Props) {
+export function AgentPanel({ ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, update }: Props) {
+  const id = sessionId ?? session.id;
+  const { turns = [], running = false } = session.get(id) ?? {};
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const input = drafts[session.id] ?? "";
-  const setInput = (text: string) => setDrafts(prev => ({ ...prev, [session.id]: text }));
-  useEffect(() => { stickRef.current = true; }, [session.id]);
+  const input = drafts[id] ?? "";
+  const setInput = (text: string) => setDrafts(prev => ({ ...prev, [id]: text }));
+  useEffect(() => { stickRef.current = true; }, [id]);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -100,15 +103,15 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
   useEffect(() => {
     const el = scrollRef.current;
     if (el && stickRef.current) el.scrollTop = el.scrollHeight;
-  }, [session.turns]);
+  }, [turns]);
 
   const send = () => {
     const text = input.trim();
-    if (!text || !board || session.running) return;
+    if (!text || !board || running) return;
     const refs: TurnRef[] = chips.map((c) => ({ index: c.index, kind: c.kind, artifactId: c.artifact?.id, noteId: c.note?.id }));
     setInput("");
     stickRef.current = true;
-    void session.send(text, selection, refs, settings ? agentOptions(settings) : {});
+    void session.sendFor(id, text, selection, refs, settings ? agentOptions(settings) : {});
   };
 
   const codexOk = !!settings?.codexAvailable;
@@ -134,12 +137,12 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
         }}
       >
         <div className="mx-auto flex min-h-full w-full max-w-[760px] flex-col gap-[16px]">
-          {session.turns.length === 0 ? (
+          {turns.length === 0 ? (
             <div className="flex flex-1 items-center justify-center px-4 text-center text-balance break-keep text-[14px] text-fg-muted">
               캔버스에서 항목을 선택하고 지시하세요
             </div>
           ) : (
-            session.turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} />)
+            turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} />)
           )}
         </div>
       </div>
@@ -188,9 +191,9 @@ export function AgentPanel({ ref, session, settings, board, selection, onOpenSet
           <div className="flex items-center gap-[4px] pt-[6px]">
             {settings && <AgentControls settings={settings} update={update} />}
             <div className="ml-auto flex shrink-0 items-center gap-1">
-              {session.running && <span className="pulse-dot size-1.5 rounded-full bg-fg-muted" />}
-              {session.running ? (
-                <button className="send-btn" onClick={() => void session.cancel()} title="중단">
+              {running && <span className="pulse-dot size-1.5 rounded-full bg-fg-muted" />}
+              {running ? (
+                <button className="send-btn" onClick={() => void session.cancelFor(id)} title="중단">
                   <Square size={12} fill="currentColor" />
                 </button>
               ) : (

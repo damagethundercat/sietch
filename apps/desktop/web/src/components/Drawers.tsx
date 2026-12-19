@@ -79,11 +79,16 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
   );
 }
 
-export function Runs({ session, focus }: { session: AgentSession; focus: () => void }) {
+export function Runs({ session, focus }: { session: AgentSession; focus: (id: string) => void }) {
   const turns = session.sessions.flatMap((chat) => chat.turns.map((t, i) => ({ chat, t, prompt: chat.turns[i - 1] })));
   return (
     <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
       <h2 className="drawer-heading">실행 이력</h2>
+      {session.sessions.map(chat => (
+        <button key={chat.id} className="session-row w-full" onClick={() => focus(chat.id)}>
+          {chat.title}
+        </button>
+      ))}
       {!turns.length && <p className="px-1">아직 실행한 작업이 없습니다</p>}
       {turns
         .map(({ chat, t, prompt }) => {
@@ -93,10 +98,7 @@ export function Runs({ session, focus }: { session: AgentSession; focus: () => v
             <div key={t.id} className="flex items-center rounded-[6px] px-1 hover:bg-hover">
               <button
                 className="min-w-0 flex-1 py-2 text-left"
-                onClick={() => {
-                  void session.select(chat.id);
-                  focus();
-                }}
+                onClick={() => focus(chat.id)}
               >
                 <div className="mb-0.5 truncate text-[13px] text-fg-soft">
                   <span
@@ -111,7 +113,7 @@ export function Runs({ session, focus }: { session: AgentSession; focus: () => v
                 {t.items.filter((x) => x.type === "command").length}개 · 결과 {t.items.filter((x) => x.type === "artifact").length}개
               </button>
               {running && (
-                <button className="icon-btn" title="중단" onClick={() => void session.cancel(chat.id)}>
+                <button className="icon-btn" title="중단" onClick={() => void session.cancelFor(chat.id)}>
                   <Square size={12} fill="currentColor" />
                 </button>
               )}

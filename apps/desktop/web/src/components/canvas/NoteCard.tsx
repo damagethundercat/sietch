@@ -1,4 +1,3 @@
-import { StickyNote } from "lucide-react";
 import { memo, useEffect, useRef, type MouseEvent, type PointerEvent } from "react";
 import type { CanvasNote } from "../../types";
 
@@ -69,14 +68,9 @@ export const NoteCard = memo(function NoteCard({
     >
       <div
         className={`flex h-full w-full flex-col overflow-hidden rounded-[10px] border bg-base transition-[box-shadow,border-color] duration-100 ${
-          selected
-            ? "border-accent shadow-[0_0_0_0.5px_#5bb0ff,0_8px_24px_rgba(0,0,0,0.35)]"
-            : "border-white/[0.10] shadow-[0_4px_16px_rgba(0,0,0,0.28)] group-hover:border-white/[0.18]"
+          editing ? "border-white/[0.24]" : selected ? "border-accent" : "border-white/[0.10] group-hover:border-white/[0.18]"
         }`}
       >
-        <div className="flex items-center gap-1.5 px-3 pt-2.5 pb-1 text-[12px] text-fg-muted">
-          <StickyNote size={13} /> 메모
-        </div>
         {editing ? (
           <textarea
             ref={taRef}
@@ -94,10 +88,10 @@ export const NoteCard = memo(function NoteCard({
                 taRef.current?.blur();
               }
             }}
-            className="scroll-thin min-h-0 flex-1 resize-none bg-transparent px-3 pb-3 text-[13.5px] leading-[21px] text-fg outline-none placeholder:text-fg-faint"
+            className="scroll-thin min-h-0 flex-1 resize-none bg-transparent p-3 text-[13.5px] leading-[22px] text-fg outline-none focus:outline-none focus-visible:outline-none! placeholder:text-fg-faint"
           />
         ) : (
-          <div className="scroll-thin flex-1 overflow-hidden px-3 pb-3 text-[13.5px] leading-[21px] whitespace-pre-wrap break-words text-fg">
+          <div className="scroll-thin flex-1 overflow-hidden p-3 text-[13.5px] leading-[22px] whitespace-pre-wrap break-words text-fg">
             {note.text || <span className="text-fg-faint">더블클릭해서 메모 작성</span>}
           </div>
         )}

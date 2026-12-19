@@ -12,11 +12,13 @@ const effortLabels: Record<string, string> = {
   max: "최대",
   ultra: "최상",
 };
-const access = [
-  { value: "read-only", label: "읽기 전용", desc: "파일을 읽고 분석만 합니다." },
-  { value: "workspace-write", label: "워크스페이스", desc: "작업 폴더 안에서 파일을 수정합니다." },
-  { value: "full-access", label: "전체 허용", desc: "작업 폴더 밖에서도 파일을 수정할 수 있습니다." },
-];
+export const access = [
+  { value: "default", label: "Default", desc: "파일 읽기 및 기본 응답 중심" },
+  { value: "plan", label: "Plan", desc: "수정 없이 분석과 계획만 제안" },
+  { value: "accept-edits", label: "Accept edits", desc: "작업 공간 내 파일 편집 자동 허용" },
+  { value: "auto", label: "Auto", desc: "작업 공간 안에서 자율 실행" },
+  { value: "full-access", label: "Full Access", desc: "작업 공간 밖 파일·명령까지 전체 허용" },
+] satisfies { value: AgentAccessMode; label: string; desc: string }[];
 
 export function agentOptions(s: AppSettings) {
   const current = s.codexModels.find((m) => m.slug === s.codexModel) ?? s.codexModels[0];
@@ -56,16 +58,17 @@ export function Menu({ title, trigger, children, below = false }: { title: strin
           items[(next + items.length) % items.length].focus();
         }}
         id={id}
-        className="menu picker-menu scroll-thin"
+        className="menu picker-menu scroll-thin rounded-[10px]!"
         onClick={(e) => e.currentTarget.hidePopover()}
         onBeforeToggle={(e) => {
           if (!button.current) return;
           const r = button.current.getBoundingClientRect();
+          const down = below ? innerHeight - r.bottom >= 180 || r.top < innerHeight - r.bottom : r.top < 250 && r.top < innerHeight - r.bottom;
           Object.assign(e.currentTarget.style, {
             left: Math.max(6, Math.min(innerWidth - Math.min(250, innerWidth * .95) - 6, r.left)) + "px",
-            top: below ? r.bottom + 3 + "px" : "auto",
-            bottom: below ? "auto" : innerHeight - r.top + 5 + "px",
-            maxHeight: Math.max(60, (below ? innerHeight - r.bottom : r.top) - 12) + "px",
+            top: down ? r.bottom + 3 + "px" : "auto",
+            bottom: down ? "auto" : innerHeight - r.top + 5 + "px",
+            maxHeight: Math.max(60, (down ? innerHeight - r.bottom : r.top) - 12) + "px",
           });
         }}
       >
@@ -75,7 +78,7 @@ export function Menu({ title, trigger, children, below = false }: { title: strin
   );
 }
 
-function Picker({
+export function Picker({
   title,
   value,
   options,
@@ -132,7 +135,7 @@ export function AgentControls({ settings, update }: { settings: AppSettings; upd
       />
       <Picker
         shield
-        title="접근 권한"
+        title="실행 모드"
         value={accessMode}
         options={access}
         change={(value) => update({ codexAccessMode: value as AgentAccessMode })}

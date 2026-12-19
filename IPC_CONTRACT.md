@@ -8,7 +8,7 @@ All JSON field names use `camelCase`.
 ```ts
 export type MediaKind = "image" | "video" | "mask";
 
-export type AgentAccessMode = "read-only" | "workspace-write" | "full-access";
+export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
 export interface CodexModelOption {
   slug: string;
@@ -91,7 +91,7 @@ export interface AppSettings {
   codexPath: string;         // Default "" (auto-detect `codex` on PATH)
   codexModel: string;        // Default "" (use Codex config default or first discovered model)
   codexReasoningEffort: string; // Default "medium" (or "" for Codex default)
-  codexAccessMode: AgentAccessMode; // Default "workspace-write"
+  codexAccessMode: AgentAccessMode; // Default "auto"
   codexModels: CodexModelOption[];  // Discovered from $CODEX_HOME/models_cache.json (visibility === "list") with fallback
   geminiApiKeyConfigured: boolean;
   geminiApiKeyHint: string | null;

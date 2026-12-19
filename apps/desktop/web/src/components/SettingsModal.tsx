@@ -1,3 +1,4 @@
+import { access, Picker } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Bot, ChevronDown, FileJson, Folder, FolderOpen, Images, Info, Keyboard,
@@ -21,11 +22,6 @@ type Category = (typeof categories)[number][0];
 const effortNames: Record<string, string> = {
   low: "낮음", medium: "보통", high: "높음", xhigh: "매우 높음", max: "최대", ultra: "최상",
 };
-const policies = [
-  ["read-only", "읽기 전용", "파일을 읽고 내용을 확인할 수 있습니다."],
-  ["workspace-write", "워크스페이스", "작업 공간 안에서 파일을 읽고 수정할 수 있습니다."],
-  ["full-access", "전체 허용", "작업 공간 밖의 파일 수정과 명령 실행도 허용합니다."],
-] as const;
 const folders = [
   [Images, "assets/", "캔버스에 추가한 이미지와 영상"],
   [Folder, "scratch/", "에이전트의 임시 작업 파일"],
@@ -151,7 +147,6 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
           <header className="flex h-[56px] shrink-0 items-center justify-between border-b border-line px-8 max-sm:px-4">
             <h2 className="text-[15px] font-semibold text-fg">{category}</h2>
             <div className="flex items-center gap-1.5">
-              <kbd className={keycap}>Esc</kbd>
               <button className="icon-btn" title="닫기 (Esc)" aria-label="닫기" onClick={onClose}><X size={16} /></button>
             </div>
           </header>
@@ -317,53 +312,49 @@ function Defaults({ settings, disabled, save }: {
   return (
     <Card title="실행 기본값">
       <Dropdown title="기본 모델" description={model?.slug ?? "Codex 기본값"}
-        disabled={disabled || !model} value={model?.slug ?? ""} onChange={changeModel}>
-        {!model && <option value="">자동</option>}
-        {codexModels.map(({ slug, displayName }) => (
-          <option key={slug} value={slug}>{displayName === slug ? slug : `${displayName} · ${slug}`}</option>
-        ))}
-      </Dropdown>
+        disabled={disabled || !model} value={model?.slug ?? ""} onChange={changeModel}
+        options={codexModels.map(({ slug, displayName }) => ({
+          value: slug, label: displayName === slug ? slug : `${displayName} · ${slug}`,
+        }))} />
       <Dropdown title="기본 추론 강도" description="답변에 들이는 추론량입니다."
         disabled={disabled || !efforts.length} value={effort ?? ""}
-        onChange={(codexReasoningEffort) => save({ codexReasoningEffort })}>
-        {!efforts.length && <option value="">자동</option>}
-        {efforts.map((item) => <option key={item} value={item}>{effortNames[item] ?? item}</option>)}
-      </Dropdown>
+        onChange={(codexReasoningEffort) => save({ codexReasoningEffort })}
+        options={efforts.map((value) => ({ value, label: effortNames[value] ?? value }))} />
       <div className="space-y-2 px-4 py-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className={label}>기본 접근 권한</span>
-          <div role="group" aria-label="기본 접근 권한" className="flex flex-wrap gap-0.5 rounded-[9px] border border-line bg-sheet p-0.5">
-            {policies.map(([mode, name]) => (
-              <button key={mode} disabled={disabled} aria-pressed={codexAccessMode === mode}
-                className="flex-auto rounded-[7px] px-2.5 py-1 text-[12px] text-fg-muted hover:text-fg aria-pressed:bg-layer-1 aria-pressed:font-medium aria-pressed:text-fg aria-pressed:shadow-sm"
-                onClick={() => save({ codexAccessMode: mode })}>{name}</button>
-            ))}
-          </div>
+        <div className={label}>기본 실행 모드</div>
+        <div role="group" aria-label="기본 실행 모드" className="grid gap-1">
+          {access.map(({ value, label, desc }) => (
+            <button key={value} disabled={disabled} aria-pressed={codexAccessMode === value}
+              className="flex items-center gap-3 rounded-[9px] border-[0.5px] border-transparent px-3 py-2 text-left hover:bg-white/5 aria-pressed:border-line-2 aria-pressed:bg-base"
+              onClick={() => save({ codexAccessMode: value })}>
+              <span className={`size-3 shrink-0 rounded-full ${codexAccessMode === value ? "border-[3px] border-accent" : "border border-white/25"}`} />
+              <span className="flex flex-wrap items-baseline gap-x-3">
+                <span className="w-24 text-[13px] text-fg">{label}</span>
+                <span className={muted}>{desc}</span>
+              </span>
+            </button>
+          ))}
         </div>
-        <p className={muted}>{policies.find(([mode]) => mode === codexAccessMode)?.[2]}</p>
       </div>
     </Card>
   );
 }
 
-function Dropdown({ title, description, disabled, value, onChange, children }: {
+function Dropdown({ title, description, disabled, value, onChange, options }: {
   title: string; description: string; disabled: boolean; value: string;
-  onChange: (value: string) => void; children: ReactNode;
+  onChange: (value: string) => void; options: { value: string; label: string }[];
 }) {
   return (
-    <label className={row + " flex-wrap gap-y-2"}>
+    <div className={row + " flex-wrap gap-y-2"}>
       <span className="min-w-0">
         <span className={label}>{title}</span>
         <span className={muted + " block truncate"}>{description}</span>
       </span>
-      <span className="relative w-[220px] max-w-full">
-        <select aria-label={title} className={field + " w-full appearance-none truncate pr-7 [color-scheme:dark]"}
-          disabled={disabled} value={value} onChange={(event) => onChange(event.target.value)}>
-          {children}
-        </select>
-        <ChevronDown size={14} className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-fg-muted" />
-      </span>
-    </label>
+      <div className="max-w-full [&>.agent-picker]:max-w-[220px]">
+        {disabled ? <span className={muted}>{options.find((o) => o.value === value)?.label ?? "자동"}</span>
+          : <Picker title={title} value={value} options={options} change={onChange} />}
+      </div>
+    </div>
   );
 }
 

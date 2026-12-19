@@ -236,7 +236,7 @@ class MockBackend {
     codexPath: "",
     codexModel: "",
     codexReasoningEffort: "medium",
-    codexAccessMode: "workspace-write",
+    codexAccessMode: "auto",
     codexModels: ["GPT-6.3-Astra", "GPT-6.2-Sol", "GPT-6.1 Terra"].map((displayName, i) => ({
       displayName,
       slug: displayName.toLowerCase().replace(" ", "-"),

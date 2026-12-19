@@ -243,7 +243,7 @@ fn model_cache_and_legacy_config() {
     let cfg = settings.config().unwrap();
     assert_eq!(cfg.codex_model, "saved");
     assert_eq!(cfg.codex_reasoning_effort, "medium");
-    assert_eq!(cfg.codex_access_mode, AgentAccessMode::WorkspaceWrite);
+    assert_eq!(cfg.codex_access_mode, AgentAccessMode::Auto);
     settings
         .update(
             serde_json::from_value(
@@ -254,7 +254,7 @@ fn model_cache_and_legacy_config() {
         .unwrap();
     let cfg = settings.config().unwrap();
     assert_eq!(cfg.codex_reasoning_effort, "high");
-    assert_eq!(cfg.codex_access_mode, AgentAccessMode::ReadOnly);
+    assert_eq!(cfg.codex_access_mode, AgentAccessMode::Plan);
     assert_eq!(cfg.codex_model, "saved");
 }
 
@@ -330,16 +330,48 @@ fn selection_roundtrip() {
 }
 
 #[test]
+fn access_modes_and_prompt() {
+    use AgentAccessMode::*;
+    for (key, mode) in [
+        ("default", Default),
+        ("plan", Plan),
+        ("accept-edits", AcceptEdits),
+        ("auto", Auto),
+        ("full-access", FullAccess),
+    ] {
+        assert_eq!(serde_json::to_value(mode).unwrap(), key);
+        assert_eq!(
+            serde_json::from_value::<AgentAccessMode>(json!(key)).unwrap(),
+            mode
+        );
+        let prompt = codex::mode_prompt(mode, "context".into());
+        if mode == Plan {
+            assert_eq!(prompt, "Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan.\ncontext");
+        } else {
+            assert_eq!(prompt, "context");
+        }
+    }
+    for (key, mode) in [("read-only", Plan), ("workspace-write", Auto)] {
+        assert_eq!(
+            serde_json::from_value::<AgentAccessMode>(json!(key)).unwrap(),
+            mode
+        );
+    }
+}
+
+#[test]
 fn codex_exec_and_resume() {
     let cfg = settings::Config {
         codex_model: "saved".into(),
         codex_reasoning_effort: "low".into(),
-        codex_access_mode: AgentAccessMode::ReadOnly,
+        codex_access_mode: AgentAccessMode::Plan,
         ..Default::default()
     };
     for (mode, sandbox) in [
-        (AgentAccessMode::ReadOnly, "read-only"),
-        (AgentAccessMode::WorkspaceWrite, "workspace-write"),
+        (AgentAccessMode::Default, "read-only"),
+        (AgentAccessMode::Plan, "read-only"),
+        (AgentAccessMode::AcceptEdits, "workspace-write"),
+        (AgentAccessMode::Auto, "workspace-write"),
         (AgentAccessMode::FullAccess, "danger-full-access"),
     ] {
         let opts = AgentRunOptions {

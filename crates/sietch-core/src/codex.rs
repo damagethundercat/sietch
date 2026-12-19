@@ -148,6 +148,14 @@ async fn stop(child: &mut Child) {
     }
 }
 
+pub(crate) fn mode_prompt(mode: AgentAccessMode, input: String) -> String {
+    if mode == AgentAccessMode::Plan {
+        format!("Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan.\n{input}")
+    } else {
+        input
+    }
+}
+
 pub(crate) fn exec_args(
     cfg: &settings::Config,
     options: &AgentRunOptions,
@@ -167,8 +175,8 @@ pub(crate) fn exec_args(
         .filter(|v| !v.is_empty())
         .unwrap_or(cfg.codex_reasoning_effort.trim());
     let sandbox = match options.access_mode.unwrap_or(cfg.codex_access_mode) {
-        AgentAccessMode::ReadOnly => "read-only",
-        AgentAccessMode::WorkspaceWrite => "workspace-write",
+        AgentAccessMode::Default | AgentAccessMode::Plan => "read-only",
+        AgentAccessMode::AcceptEdits | AgentAccessMode::Auto => "workspace-write",
         AgentAccessMode::FullAccess => "danger-full-access",
     };
     let mut args = vec!["exec".to_owned()];
@@ -251,6 +259,7 @@ impl Backend {
         cancel: oneshot::Receiver<()>,
     ) -> Result<Option<String>> {
         let cfg = self.settings.config()?;
+        let input = mode_prompt(options.access_mode.unwrap_or(cfg.codex_access_mode), input);
         let mut cmd = settings::command(&cfg.codex_path);
         cmd.current_dir(&b.space_dir).args(exec_args(
             &cfg,

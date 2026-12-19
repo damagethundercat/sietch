@@ -232,9 +232,13 @@ pub(crate) fn default_effort() -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentAccessMode {
-    ReadOnly,
+    Default,
+    #[serde(alias = "read-only")]
+    Plan,
+    AcceptEdits,
     #[default]
-    WorkspaceWrite,
+    #[serde(alias = "workspace-write")]
+    Auto,
     FullAccess,
 }
 
