@@ -1,7 +1,8 @@
+import { AssetChip, MarkdownView } from "./MarkdownView";
 import { useEffect, useState } from "react";
 import { RefreshCw, Square } from "lucide-react";
-import { api, errorText, mediaSrc } from "../api";
-import type { SpaceBoard, WorkspaceFileEntry } from "../types";
+import { api, onAgentEvent, errorText, mediaSrc } from "../api";
+import type { RunLogEntry, SpaceBoard, WorkspaceFileEntry } from "../types";
 import type { AgentSession } from "../agentSession";
 
 function size(n: number) {
@@ -79,8 +80,64 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
   );
 }
 
-export function Runs({ session, focus }: { session: AgentSession; focus: (id: string) => void }) {
-  const turns = session.sessions.flatMap((chat) => chat.turns.map((t, i) => ({ chat, t, prompt: chat.turns[i - 1] })));
+const statuses = { running: "실행 중", done: "완료", cancelled: "중단", error: "실패" };
+const modes = { default: "기본", plan: "계획", "accept-edits": "편집 허용", auto: "자동", "full-access": "전체 권한" };
+
+export function Runs({ session, focus, board, onFocusArtifact }: {
+  session: AgentSession;
+  focus: (id: string) => void;
+  board: SpaceBoard;
+  onFocusArtifact: (id: string) => void;
+}) {
+  const [logs, setLogs] = useState<RunLogEntry[]>([]);
+  const [expanded, setExpanded] = useState("");
+  const [error, setError] = useState("");
+  const { spaceDir } = board;
+  useEffect(() => {
+    let version = 0;
+    let active = true;
+    async function refresh() {
+      const request = ++version;
+      try {
+        const entries = await api.listRunLogs(spaceDir);
+        if (!active || version !== request) return;
+        setLogs(entries);
+        setError("");
+      } catch (err) {
+        if (active && version === request) setError(errorText(err));
+      }
+    }
+    const off = onAgentEvent(e => {
+      if (active && (e.kind === "finished" || e.kind === "error")) void refresh();
+    });
+    void refresh();
+    return () => { active = false; void off.then(stop => stop()); };
+  }, [spaceDir]);
+
+  type Row = {
+    prompt: string; status: RunLogEntry["status"]; commands: number; results: number;
+    chatId?: string; log?: RunLogEntry;
+  };
+  const recent: [string, Row][] = [];
+  for (const chat of session.sessions) {
+    chat.turns.forEach((t, i) => {
+      if (t.role !== "assistant") return;
+      const prompt = chat.turns[i - 1];
+      recent.push([t.runId ?? t.id, {
+        prompt: prompt?.role === "user" ? prompt.text : "에이전트 작업",
+        status: t.status, commands: t.items.filter(x => x.type === "command").length,
+        results: t.items.filter(x => x.type === "artifact").length, chatId: chat.id,
+      }]);
+    });
+  }
+  const rows = new Map<string, Row>();
+  for (const log of logs) {
+    rows.set(log.runId, {
+      log, prompt: log.prompt, status: log.status, commands: log.commands.length, results: log.committedArtifactIds.length,
+    });
+  }
+  const live = recent.reverse().filter(([id, row]) => row.status === "running" || !rows.has(id));
+  for (const [id] of live) rows.delete(id);
   return (
     <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
       <h2 className="drawer-heading">실행 이력</h2>
@@ -90,38 +147,42 @@ export function Runs({ session, focus }: { session: AgentSession; focus: (id: st
           <span className="text-[11px] text-fg-muted">{chat.provider === "antigravity" ? "AGY" : "Codex"}</span>
         </button>
       ))}
-      {!turns.length && <p className="px-1">아직 실행한 작업이 없습니다</p>}
-      {turns
-        .map(({ chat, t, prompt }) => {
-          if (t.role !== "assistant") return null;
-          const running = t.status === "running";
-          return (
-            <div key={t.id} className="flex items-center rounded-[6px] px-1 hover:bg-hover">
-              <button
-                className="min-w-0 flex-1 py-2 text-left"
-                onClick={() => focus(chat.id)}
-              >
-                <div className="mb-0.5 truncate text-[13px] text-fg-soft">
-                  <span
-                    className={
-                      "mr-2 inline-block size-1.5 rounded-full " +
-                      (running ? "pulse-dot bg-fg" : t.status === "error" ? "bg-danger" : "bg-fg-muted")
-                    }
-                  />
-                  {prompt?.role === "user" ? prompt.text : "에이전트 작업"}
-                </div>
-                {chat.title} · {running ? "실행 중" : t.status === "error" ? "중단 또는 실패" : "완료"} · 명령{" "}
-                {t.items.filter((x) => x.type === "command").length}개 · 결과 {t.items.filter((x) => x.type === "artifact").length}개
-              </button>
-              {running && (
-                <button className="icon-btn" title="중단" onClick={() => void session.cancelFor(chat.id)}>
-                  <Square size={12} fill="currentColor" />
-                </button>
-              )}
+      {error && <p className="text-danger">{error}</p>}
+      {!rows.size && !live.length && <p className="px-1">아직 실행한 작업이 없습니다</p>}
+      {[...live, ...rows].map(([id, row]) => {
+        const { log, chatId } = row;
+        const open = expanded === id;
+        return <div key={id}>
+          <div className="flex items-center rounded-md hover:bg-hover">
+            <button className="min-w-0 flex-1 px-1 py-2 text-left" aria-expanded={log ? open : undefined}
+              onClick={() => chatId ? focus(chatId) : setExpanded(open ? "" : id)}>
+              <div className="truncate text-[13px] text-fg">{row.prompt}</div>
+              {statuses[row.status]} · 명령 {row.commands}개 · 결과 {row.results}개
+            </button>
+            {chatId && row.status === "running" &&
+              <button className="icon-btn" title="중단" onClick={() => void session.cancelFor(chatId)}>
+                <Square size={12} fill="currentColor" />
+              </button>}
+          </div>
+          {open && log && <div className="space-y-2 rounded-lg border-[0.5px] border-line bg-sheet p-2 [overflow-wrap:anywhere]">
+            <div className="rounded bg-base p-1 text-fg-soft">
+              {[log.provider === "antigravity" ? "AGY" : "Codex", log.model, modes[log.accessMode ?? "default"]].filter(Boolean).join(" · ")}
             </div>
-          );
-        })
-        .reverse()}
+            <div>{new Date(log.startedAt).toLocaleString("ko-KR")}</div>
+            <p className="whitespace-pre-wrap text-fg select-text">{log.prompt}</p>
+            <div>명령 {row.commands}개 · 결과 {row.results}개</div>
+            <div className="flex flex-wrap gap-1">{log.committedArtifactIds.map(id => {
+              const a = board.artifacts.find(a => a.id === id);
+              return a ? <AssetChip key={id} a={a} onFocusArtifact={onFocusArtifact} /> : <span key={id}>삭제된 결과</span>;
+            })}</div>
+            {log.error && <p className="text-danger">{log.error}</p>}
+            {log.responseText && <details className="text-fg-soft">
+              <summary className="mb-2 cursor-pointer">응답 보기</summary>
+              <MarkdownView text={log.responseText} board={board} onFocusArtifact={onFocusArtifact} />
+            </details>}
+          </div>}
+        </div>;
+      })}
     </div>
   );
 }

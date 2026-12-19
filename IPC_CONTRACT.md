@@ -8,6 +8,8 @@ All JSON field names use `camelCase`.
 ```ts
 export type MediaKind = "image" | "video" | "mask";
 
+export type ArtifactStage = "draft" | "final";
+
 export type AgentProvider = "codex" | "antigravity"; // Defaults to Codex when omitted
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
@@ -32,11 +34,43 @@ export interface WorkspaceFileEntry {
 export interface ArtifactRecipe {
   model?: string;
   provider?: string;
+  method?: string;
+  summary?: string;
   prompt?: string;
   aspectRatio?: string;
   imageSize?: string;
   command?: string;
+  runId?: string;
+  stage?: ArtifactStage;
   createdBy: "user" | "agent";
+}
+
+export interface RunLogCommand {
+  id: string;
+  command: string;
+  exitCode?: number;
+  output?: string;
+}
+
+export interface RunLogEntry {
+  runId: string;
+  spaceDir: string;
+  provider: AgentProvider;
+  model?: string;
+  reasoningEffort?: string;
+  accessMode?: AgentAccessMode;
+  threadId?: string;
+  prompt: string;
+  selectedArtifactIds: string[];
+  selectedNoteIds: string[];
+  status: "running" | "done" | "error" | "cancelled";
+  startedAt: string;
+  finishedAt?: string;
+  thinking: string[];
+  commands: RunLogCommand[];
+  committedArtifactIds: string[];
+  responseText: string;
+  error?: string;
 }
 
 export interface CanvasArtifact {
@@ -156,7 +190,18 @@ export type AgentEvent =
   | { kind: "command_end"; runId: string; id: string; command: string; exitCode?: number; output?: string }
   | { kind: "message_delta"; runId: string; text: string }
   | { kind: "message_done"; runId: string; text: string }
-  | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact }
+  | {
+      kind: "artifact_pending";
+      runId: string;
+      pendingId: string;
+      spaceDir: string;
+      parentIds: string[];
+      label: string;
+      method?: string;
+      stage?: ArtifactStage;
+    }
+  | { kind: "artifact_pending_done"; runId: string; pendingId: string; artifactId?: string }
+  | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact; pendingId?: string }
   | { kind: "finished"; runId: string; threadId?: string }
   | { kind: "error"; runId: string; message: string };
 ```
@@ -188,6 +233,8 @@ export type AgentEvent =
 22. **`close_panel_window`** `({ panelId: string })` -> `void`
 23. **`broadcast_active_space`** `({ spaceDir: string })` -> `void`
 24. **`broadcast_focus_artifact`** `({ spaceDir: string, artifactId: string })` -> `void`
+25. **`list_run_logs`** `({ spaceDir: string })` -> `RunLogEntry[]` (newest first, up to 50)
+26. **`get_run_log`** `({ spaceDir: string, runId: string })` -> `RunLogEntry`
 
 ## Tauri Events (`listen`)
 
@@ -207,4 +254,9 @@ Capabilities in `apps/desktop/src-tauri/capabilities/default.json` cover `["main
 
 ## Local HTTP Bridge (for Agent / Codex shell tools)
 
-Unchanged from v0.1 (`GET /context`, `POST /commit`, `POST /note`, `POST /generate` on `127.0.0.1:0` with Bearer token).
+Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
+- `GET /context`
+- `POST /pending` (`{ spaceDir?, runId?, label, method?, parentIds?, stage? }`) -> `{ pendingId }` (emits `artifact_pending`)
+- `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
+- `POST /note` (`{ spaceDir?, runId?, text, x?, y? }`) -> `CanvasNote`
+- `POST /generate` (`{ spaceDir?, runId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish)

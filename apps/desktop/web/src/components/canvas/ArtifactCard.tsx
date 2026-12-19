@@ -72,11 +72,13 @@ export const ArtifactCard = memo(function ArtifactCard({
       }}
     >
       <div
-        className={`relative h-full w-full overflow-hidden rounded-[10px] border transition-[box-shadow,border-color] duration-100 ${
+        className={`relative h-full w-full overflow-hidden rounded-[10px] border-[0.5px] transition-[box-shadow,border-color] duration-100 ${
           isMask ? "checker" : "bg-band"
         } ${
           selected
             ? "border-accent shadow-[0_0_0_0.5px_#5bb0ff,0_8px_24px_rgba(0,0,0,0.35)]"
+            : a.recipe?.stage === "draft"
+              ? "border-dashed border-white/[0.18]"
             : hovered
               ? "border-white/[0.18] shadow-[0_8px_24px_rgba(0,0,0,0.35)]"
               : "border-line shadow-[0_4px_16px_rgba(0,0,0,0.28)]"
@@ -96,6 +98,7 @@ export const ArtifactCard = memo(function ArtifactCard({
 
         {/* Kind badges */}
         <div className="pointer-events-none absolute right-2 bottom-1 z-10 flex gap-1">
+          {a.recipe?.stage === "draft" && <span className="stage-pill">시안</span>}
           {isVideo && (
             <span className="flex h-[20px] items-center gap-1 rounded-[4px] bg-black/60 px-1.5 text-[12px] text-fg">
               <Play size={10} fill="currentColor" /> 영상
@@ -111,6 +114,7 @@ export const ArtifactCard = memo(function ArtifactCard({
         {/* Hover caption */}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
           <div className="truncate pr-16 text-[12px] text-fg">{caption(a)}</div>
+          {(a.recipe?.method || a.recipe?.model) && <div className="truncate pr-16 text-[11px] text-fg-muted">{a.recipe.method || a.recipe.model}</div>}
         </div>
 
         {/* Hover micro-actions */}

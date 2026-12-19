@@ -1,3 +1,4 @@
+import { MarkdownView } from "./MarkdownView";
 import { AgentControls, agentOptions } from "./AgentControls";
 import { ArrowUp, ChevronRight, Loader2, Play, Square, StickyNote, TriangleAlert } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
@@ -262,10 +263,10 @@ function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBo
   }
   return (
     <div className="space-y-[10px]">
-      {turn.items.map((it, i) => (
-        <AssistantItemView key={i} item={it} onFocusArtifact={onFocusArtifact} />
-      ))}
-      {turn.status === "running" && !turn.items.some((it) => it.type === "text" && it.streaming) && (
+      {groupSteps(turn.items).map((item, i) => Array.isArray(item)
+        ? <Steps key={i + turn.status} items={item} running={turn.status === "running"} board={board} onFocusArtifact={onFocusArtifact} />
+        : <AssistantItemView key={i} item={item} board={board} onFocusArtifact={onFocusArtifact} />)}
+      {turn.status === "running" && !turn.items.length && (
         <div className="flex items-center gap-2 text-[13px] text-fg-muted">
           <Loader2 size={13} className="animate-spin" /> 생각 중…
         </div>
@@ -274,13 +275,45 @@ function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBo
   );
 }
 
-function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onFocusArtifact: (id: string) => void }) {
+type ItemProps = Pick<Props, "board" | "onFocusArtifact">;
+type Step = Extract<AssistantItem, { type: "thinking" | "command" }>;
+
+function groupSteps(items: AssistantItem[]) {
+  const groups: (AssistantItem | Step[])[] = [];
+  for (const item of items) {
+    const last = groups.at(-1);
+    if (item.type !== "command" && item.type !== "thinking") groups.push(item);
+    else if (Array.isArray(last)) last.push(item);
+    else groups.push([item]);
+  }
+  return groups;
+}
+
+function Steps({ items, running, ...props }: ItemProps & { items: Step[]; running: boolean }) {
+  const [open, setOpen] = useState(false);
+  const commands = items.filter(i => i.type === "command").length;
+  const last = items[items.length - 1];
+  return <div className="space-y-2">
+    <button className="flex w-full items-center gap-1.5 rounded-md bg-band p-2 text-xs text-fg-muted hover:text-fg"
+      aria-expanded={open} onClick={() => setOpen(!open)}>
+      <ChevronRight size={14} className={open ? "rotate-90" : ""} />
+      {running ? <>
+        <Loader2 size={12} className="shrink-0 animate-spin" />
+        <span className="shrink-0">작업 중 · {items.length}단계</span>
+        <span className="truncate">{last.type === "thinking" ? last.text : last.command}</span>
+      </> : <>작업 과정 · 명령 {commands}개 · 생각 {items.length - commands}개</>}
+    </button>
+    {open && items.map((item, i) => <AssistantItemView key={i} item={item} {...props} />)}
+  </div>;
+}
+
+function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item: AssistantItem }) {
   const [open, setOpen] = useState(false);
   switch (item.type) {
     case "text":
       return (
-        <div className="max-w-[72ch] text-[14px] leading-[23px] whitespace-pre-wrap text-fg select-text">
-          {item.text}
+        <div className="max-w-[72ch] text-[14px] leading-[23px] text-fg select-text">
+          <MarkdownView text={item.text} board={board} onFocusArtifact={onFocusArtifact} />
           {item.streaming && <span className="pulse-dot ml-0.5 inline-block h-[15px] w-[2px] translate-y-[3px] bg-fg-muted" />}
         </div>
       );
@@ -303,12 +336,12 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
       return (
         <div className="shell-output">
           <button
-            className="flex h-[32px] w-full items-center gap-2 px-2.5 text-left hover:bg-white/[0.03]"
+            className="flex min-h-[32px] w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-white/[0.03]"
             aria-expanded={open}
             onClick={() => setOpen((o) => !o)}
           >
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
-            <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg-soft">{item.command}</span>
+            <span className={`min-w-0 flex-1 font-mono text-[12px] text-fg-soft ${open ? "whitespace-pre-wrap break-all" : "truncate"}`}>{item.command}</span>
             {!item.running && !ok && <span className="shrink-0 font-mono text-[12px] text-danger">종료 코드 {item.exitCode}</span>}
             <ChevronRight size={14} className={`shrink-0 text-fg-muted transition-transform ${open ? "rotate-90" : ""}`} />
           </button>
@@ -336,7 +369,8 @@ function AssistantItemView({ item, onFocusArtifact }: { item: AssistantItem; onF
           </span>
           <span className="min-w-0 flex-1">
             <span className="block truncate text-[13px] text-fg">{a.label || a.recipe?.prompt || a.filename}</span>
-            <span className="block text-[12px] text-fg-muted">캔버스에 추가됨</span>
+            <span className="block text-[12px] text-fg-muted">{a.recipe?.stage === "draft" ? <span className="stage-pill">시안</span> : "캔버스에 추가됨"}
+              {a.recipe?.method && " · " + a.recipe.method}</span>
           </span>
           <ChevronRight size={15} className="mr-1 text-fg-faint group-hover:text-fg-muted" />
         </button>

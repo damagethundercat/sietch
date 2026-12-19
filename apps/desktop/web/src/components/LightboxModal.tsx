@@ -39,11 +39,15 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
     }
   };
 
+  const provider = a.recipe?.provider?.toLowerCase();
+  const agent = provider === "antigravity" || provider === "agy" ? " · AGY" : provider === "codex" ? " · Codex" : "";
   const meta: [string, string | undefined][] = [
-    ["생성", a.recipe ? (a.recipe.createdBy === "agent" ? "에이전트" : "사용자") : undefined],
+    ["주체", a.recipe?.createdBy === "agent" ? "에이전트" + agent : "사용자"],
+    ["단계", a.recipe?.stage === "draft" ? "시안" : a.recipe?.stage === "final" ? "최종" : undefined],
+    ["방식", a.recipe?.method],
     ["모델", a.recipe?.model],
     ["비율", a.recipe?.aspectRatio],
-    ["해상도", dims.w && dims.h ? `${dims.w} × ${dims.h}` : undefined],
+    ["해상도", [dims.w && dims.h ? `${dims.w} × ${dims.h}` : undefined, a.recipe?.imageSize].filter(Boolean).join(" · ")],
     ["파일", a.filename],
     ["명령", a.recipe?.command],
   ];
@@ -80,6 +84,10 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
           </button>
         </div>
         <div className="scroll-thin flex-1 space-y-5 overflow-y-auto p-4">
+          {a.recipe?.summary && <section>
+            <div className="mb-1.5 text-xs text-fg-muted">작업 요약</div>
+            <p className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere] select-text">{a.recipe.summary}</p>
+          </section>}
           {prompt && (
             <section>
               <div className="mb-1.5 text-[12px] text-fg-muted">프롬프트</div>
@@ -92,7 +100,7 @@ export function LightboxModal({ artifact: a, onClose, onOpenMask }: Props) {
               .map(([k, v]) => (
                 <div key={k} className="flex gap-3 text-[13px] tabular-nums">
                   <span className="w-12 shrink-0 text-fg-muted">{k}</span>
-                  <span className={`min-w-0 break-all text-fg-soft select-text ${k === "명령" ? "font-mono text-[12px]" : ""}`}>{v}</span>
+                  <span className={`min-w-0 break-all text-fg-soft select-text ${k === "방식" ? "font-medium text-fg" : k === "명령" ? "font-mono text-[12px]" : ""}`}>{v}</span>
                 </div>
               ))}
           </section>

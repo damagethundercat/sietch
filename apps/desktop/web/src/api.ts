@@ -2,7 +2,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
-  AgentEvent,
+  AgentEvent, RunLogEntry,
   AgentOptions,
   PanelWindowArgs,
   WorkspaceFileEntry,
@@ -64,6 +64,8 @@ export interface SietchApi {
     selection: SelectionSnapshot,
     options?: AgentOptions,
   ): Promise<{ runId: string }>;
+  listRunLogs(spaceDir: string): Promise<RunLogEntry[]>;
+  getRunLog(spaceDir: string, runId: string): Promise<RunLogEntry>;
   cancelAgent(runId: string): Promise<void>;
 }
 
@@ -91,6 +93,8 @@ const tauriApi: SietchApi = {
   broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { spaceDir, artifactId }),
   generateImage: (args) => invoke("generate_image", { ...args }),
   runAgent: (spaceDir, prompt, threadId, selection, options) => invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options, provider: options?.provider }),
+  listRunLogs: (spaceDir) => invoke("list_run_logs", { spaceDir }),
+  getRunLog: (spaceDir, runId) => invoke("get_run_log", { spaceDir, runId }),
   cancelAgent: (runId) => invoke("cancel_agent", { runId }),
 };
 
@@ -173,8 +177,9 @@ function clamp(v: number, lo: number, hi: number) {
 }
 
 function cardSize(width: number, height: number) {
-  const w = 280;
-  const h = width > 0 && height > 0 ? clamp(Math.round((w * height) / width), 140, 480) : 280;
+  const scale = width > 0 && height > 0 ? Math.sqrt(clamp(width / height, 0.25, 4)) : 1;
+  const w = Math.round(330 * scale);
+  const h = Math.round(330 / scale);
   return { w, h };
 }
 
@@ -264,6 +269,7 @@ class MockBackend {
     codexAvailable: true,
     codexVersion: null,
   };
+  private logs = new Map<string, RunLogEntry>();
   private cancelled = new Set<string>();
 
   subscribe(event: string, cb: Listener): UnlistenFn {
@@ -550,29 +556,65 @@ class MockBackend {
         recipe: { createdBy: "user", model: a.modelId, prompt: a.prompt, aspectRatio: a.aspectRatio, imageSize: a.imageSize },
       });
     },
-    runAgent: async (spaceDir, prompt, threadId, selection) => {
+    listRunLogs: async (dir) => structuredClone([...this.logs.values()].filter(r => r.spaceDir === dir).reverse().slice(0, 50)),
+    getRunLog: async (dir, id) => {
+      const log = this.logs.get(id);
+      if (!log || log.spaceDir !== dir) throw new Error("실행 기록을 찾을 수 없습니다");
+      return structuredClone(log);
+    },
+    runAgent: async (spaceDir, prompt, threadId, selection, options) => {
       const runId = uid("run");
       const thread = threadId ?? uid("thread");
+      const log: RunLogEntry = {
+        ...options, provider: options?.provider ?? "codex", runId, spaceDir, prompt, threadId: thread,
+        selectedArtifactIds: selection.artifactIds, selectedNoteIds: selection.noteIds,
+        startedAt: new Date().toISOString(), status: "running", thinking: [], commands: [],
+        committedArtifactIds: [], responseText: "",
+      };
+      this.logs.set(runId, log);
+      const emit = (e: AgentEvent) => this.emit(AGENT_EVENT, e);
       const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
       void (async () => {
         const live = () => !this.cancelled.has(runId);
         this.emit(AGENT_EVENT, { kind: "started", runId, threadId: thread } satisfies AgentEvent);
         await sleep(300);
         if (!live()) return;
+        log.thinking.push("선택한 자료와 캔버스 구성을 확인합니다.");
+        emit({ kind: "thinking", runId, text: log.thinking[0] });
         const cmd = `curl -s "$SIETCH_API_URL/context"`;
         this.emit(AGENT_EVENT, { kind: "command_start", runId, id: "c1", command: cmd } satisfies AgentEvent);
         await sleep(700);
         if (!live()) return;
-        const b = this.boards.get(spaceDir);
-        this.emit(AGENT_EVENT, {
-          kind: "command_end",
-          runId,
-          id: "c1",
-          command: cmd,
-          exitCode: 0,
-          output: JSON.stringify({ boardTitle: b?.title, selectedArtifacts: selection.artifactIds, selectedNotes: selection.noteIds }, null, 2),
-        } satisfies AgentEvent);
-        const reply = `브라우저 미리보기 모드입니다. 실제 앱에서는 Codex가 선택한 ${selection.artifactIds.length}개 이미지와 ${selection.noteIds.length}개 메모를 보고 작업합니다.\n\n요청: “${prompt.slice(0, 120)}”`;
+        const b = this.board(spaceDir);
+        const command = { id: "c1", command: cmd, exitCode: 0, output: JSON.stringify(selection, null, 2) };
+        log.commands.push(command);
+        emit({ kind: "command_end", runId, ...command });
+        let parentIds = selection.artifactIds;
+        let path = "";
+        for (const stage of ["draft", "final"] as const) {
+          const draft = stage === "draft";
+          // Let the canvas receive the draft board before positioning its child.
+          if (!draft) await sleep(32);
+          if (!live()) return;
+          const method = draft ? "API · Nano Banana 3" : "API · Nano Banana 3 + Python 합성";
+          const label = draft ? "룩북 시안" : "룩북 최종본";
+          const pendingId = uid("pending");
+          emit({ kind: "artifact_pending", runId, spaceDir, parentIds, label, method, stage, pendingId });
+          await sleep(draft ? 600 : 500);
+          if (!live()) return;
+          const ph = placeholderSvg(label, "16:9");
+          const artifact = await this.addArtifact(b, ph.url, draft ? "draft.png" : "lookbook.png", "image/svg+xml", "image", {
+            label, parentIds, width: ph.width, height: ph.height,
+            recipe: { createdBy: "agent", provider: log.provider, runId, stage, prompt, method, model: "Nano Banana 3",
+              aspectRatio: "16:9", summary: draft ? "1차 시안 생성" : "배경 누끼 및 톤 보정 완료" },
+          });
+          log.committedArtifactIds.push(artifact.id);
+          emit({ kind: "artifact_committed", runId, artifact, pendingId });
+          emit({ kind: "artifact_pending_done", runId, pendingId, artifactId: artifact.id });
+          parentIds = [artifact.id];
+          path = encodeURI(artifact.filePath.replaceAll("\\", "/").replace(/^\/+/, "")).replaceAll("#", "%23");
+        }
+        const reply = "### 주요 수정 사항\n- **배경**을 제거했습니다.\n- `Python`으로 톤을 보정했습니다.\n\n[lookbook.png](file:///" + path + ")";
         let acc = "";
         for (const ch of reply.match(/.{1,6}/gs) ?? []) {
           if (!live()) return;
@@ -580,12 +622,20 @@ class MockBackend {
           this.emit(AGENT_EVENT, { kind: "message_delta", runId, text: ch } satisfies AgentEvent);
           await sleep(28);
         }
+        if (!live()) return;
+        log.responseText = acc;
+        log.status = "done";
+        log.finishedAt = new Date().toISOString();
         this.emit(AGENT_EVENT, { kind: "message_done", runId, text: acc } satisfies AgentEvent);
         this.emit(AGENT_EVENT, { kind: "finished", runId, threadId: thread } satisfies AgentEvent);
       })();
       return { runId };
     },
     cancelAgent: async (runId) => {
+      const log = this.logs.get(runId);
+      if (!log || log.status !== "running") return;
+      log.status = "cancelled";
+      log.finishedAt = new Date().toISOString();
       this.cancelled.add(runId);
       this.emit(AGENT_EVENT, { kind: "error", runId, message: "사용자가 중단했습니다" } satisfies AgentEvent);
     },

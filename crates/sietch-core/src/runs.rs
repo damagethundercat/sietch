@@ -1,0 +1,238 @@
+use crate::{bridge::Backend, *};
+use anyhow::{ensure, Result};
+use chrono::Utc;
+use std::{collections::HashSet, fs, path::Path};
+use tokio::sync::oneshot;
+
+pub(crate) struct Active {
+    pub log: RunLogEntry,
+    pub cancel: oneshot::Sender<()>,
+    pending: HashSet<String>,
+    thinking: bool,
+}
+fn save(log: &RunLogEntry, token: &str) -> Result<()> {
+    let dir = Path::new(&log.space_dir).join("runs");
+    fs::create_dir_all(&dir)?;
+    let data = serde_json::to_string_pretty(log)?.replace(token, "[redacted]");
+    store::atomic(&dir.join(format!("{}.json", log.run_id)), data.as_bytes())
+}
+pub fn get(space_dir: &str, run_id: &str) -> Result<RunLogEntry> {
+    ensure!(
+        !run_id.is_empty()
+            && run_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        "Invalid run ID"
+    );
+    let path = Path::new(space_dir)
+        .join("runs")
+        .join(format!("{run_id}.json"));
+    ensure!(path.symlink_metadata()?.is_file(), "Invalid log file");
+    let log: RunLogEntry = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(log.run_id == run_id, "Mismatched run ID");
+    Ok(log)
+}
+pub fn list(space_dir: &str) -> Result<Vec<RunLogEntry>> {
+    let dir = Path::new(space_dir).join("runs");
+    if !dir.try_exists()? {
+        return Ok(vec![]);
+    }
+    let mut logs = vec![];
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if let Some(id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".json"))
+        {
+            if let Ok(log) = get(space_dir, id) {
+                logs.push(log)
+            }
+        }
+    }
+    logs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    logs.truncate(50);
+    Ok(logs)
+}
+impl Backend {
+    pub(crate) fn pending_run(&self, dir: &str, pid: &str) -> Option<String> {
+        self.runs
+            .lock()
+            .unwrap()
+            .values()
+            .find(|a| a.log.space_dir == dir && a.pending.contains(pid))
+            .map(|a| a.log.run_id.clone())
+    }
+    pub(crate) fn begin_run(&self, log: RunLogEntry, cancel: oneshot::Sender<()>) -> Result<()> {
+        save(&log, &self.token)?;
+        self.runs.lock().unwrap().insert(
+            log.run_id.clone(),
+            Active {
+                log,
+                cancel,
+                pending: Default::default(),
+                thinking: false,
+            },
+        );
+        Ok(())
+    }
+    pub(crate) fn emit_pending(
+        &self,
+        run: &str,
+        pid: &str,
+        dir: &str,
+        parent_ids: Vec<String>,
+        label: String,
+        method: Option<String>,
+        stage: Option<ArtifactStage>,
+    ) -> bool {
+        let mut runs = self.runs.lock().unwrap();
+        let Some(active) = runs.get_mut(run) else {
+            return false;
+        };
+        if active.pending.insert(pid.into()) {
+            active.thinking = false;
+            (self.emit)(AgentEvent::ArtifactPending {
+                run_id: run.into(),
+                pending_id: pid.into(),
+                space_dir: dir.into(),
+                parent_ids,
+                label,
+                method,
+                stage,
+            });
+        }
+        true
+    }
+    pub(crate) fn finish_pending(&self, run: &str, pid: &str, artifact_id: Option<String>) {
+        let mut runs = self.runs.lock().unwrap();
+        if let Some(active) = runs.get_mut(run) {
+            if active.pending.remove(pid) {
+                active.thinking = false;
+                (self.emit)(AgentEvent::ArtifactPendingDone {
+                    run_id: run.into(),
+                    pending_id: pid.into(),
+                    artifact_id,
+                });
+            }
+        }
+    }
+    fn cleanup_pending(&self, active: &mut Active) {
+        for pending_id in active.pending.drain() {
+            (self.emit)(AgentEvent::ArtifactPendingDone {
+                run_id: active.log.run_id.clone(),
+                pending_id,
+                artifact_id: None,
+            });
+        }
+    }
+    pub fn cancel(&self, id: &str) {
+        self.end_run(
+            id,
+            AgentEvent::Error {
+                run_id: id.into(),
+                message: "취소되었습니다".into(),
+            },
+            true,
+        );
+    }
+    pub fn cancel_all(&self) {
+        let ids: Vec<_> = self.runs.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.cancel(&id)
+        }
+    }
+    fn end_run(&self, id: &str, event: AgentEvent, cancelled: bool) {
+        let Some(mut active) = self.runs.lock().unwrap().remove(id) else {
+            return;
+        };
+        self.cleanup_pending(&mut active);
+        if cancelled {
+            let _ = active.cancel.send(());
+        }
+        let log = &mut active.log;
+        log.finished_at = Some(Utc::now().to_rfc3339());
+        match &event {
+            AgentEvent::Finished { thread_id, .. } => {
+                log.status = "done".into();
+                if thread_id.is_some() {
+                    log.thread_id = thread_id.clone()
+                }
+            }
+            AgentEvent::Error { message, .. } => {
+                log.status = if cancelled { "cancelled" } else { "error" }.into();
+                log.error = Some(message.clone())
+            }
+            _ => unreachable!(),
+        }
+        if let Err(e) = save(log, &self.token) {
+            eprintln!("Failed to save run log: {e}")
+        }
+        (self.emit)(event)
+    }
+    pub(crate) fn emit_event(&self, event: AgentEvent) {
+        use AgentEvent::*;
+        let id = match &event {
+            Started { run_id, .. }
+            | Thread { run_id, .. }
+            | Thinking { run_id, .. }
+            | CommandStart { run_id, .. }
+            | CommandEnd { run_id, .. }
+            | MessageDelta { run_id, .. }
+            | MessageDone { run_id, .. }
+            | ArtifactCommitted { run_id, .. }
+            | ArtifactPending { run_id, .. }
+            | ArtifactPendingDone { run_id, .. } => run_id,
+            Finished { run_id, .. } | Error { run_id, .. } => {
+                return self.end_run(&run_id.clone(), event, false)
+            }
+        };
+        let mut runs = self.runs.lock().unwrap();
+        let Some(active) = runs.get_mut(id) else {
+            return;
+        };
+        let log = &mut active.log;
+        match &event {
+            Thread { thread_id, .. } => log.thread_id = Some(thread_id.clone()),
+            Thinking { text, .. } => {
+                if !active.thinking {
+                    log.thinking.push(String::new())
+                }
+                log.thinking.last_mut().unwrap().push_str(text);
+            }
+            CommandStart { id, command, .. } | CommandEnd { id, command, .. } => {
+                let cmd = match log.commands.iter_mut().find(|c| c.id == *id) {
+                    Some(c) => c,
+                    None => {
+                        log.commands.push(RunLogCommand {
+                            id: id.clone(),
+                            command: command.clone(),
+                            ..Default::default()
+                        });
+                        log.commands.last_mut().unwrap()
+                    }
+                };
+                if let CommandEnd {
+                    exit_code, output, ..
+                } = &event
+                {
+                    cmd.exit_code = *exit_code;
+                    cmd.output = output.as_ref().map(|s| {
+                        s.replace(&self.token, "[redacted]")
+                            .chars()
+                            .take(4096)
+                            .collect()
+                    })
+                }
+            }
+            MessageDelta { text, .. } => log.response_text.push_str(text),
+            MessageDone { text, .. } => log.response_text = text.clone(),
+            ArtifactCommitted { artifact, .. } => {
+                log.committed_artifact_ids.push(artifact.id.clone())
+            }
+            _ => {}
+        }
+        active.thinking = matches!(event, Thinking { .. });
+        (self.emit)(event);
+    }
+}

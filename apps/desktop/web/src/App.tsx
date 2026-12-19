@@ -684,7 +684,7 @@ export default function App() {
                     />
                   )
                 ) : drawer === 2 ? (
-                  <Runs session={session} focus={focusAgent} />
+                  board && <Runs key={board.spaceDir} board={board} session={session} focus={focusAgent} onFocusArtifact={focusArtifact} />
                 ) : (
                   <>
                     <div className="drawer-heading mx-2">

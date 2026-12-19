@@ -20,8 +20,27 @@ fn size(r: &str, s: &str) -> Result<String> {
     let px = |n: f64| ((n * scale / 16.).round().max(1.) as u32) * 16;
     Ok(format!("{}x{}", px(a), px(b)))
 }
+pub(crate) fn method(model: Option<&str>) -> String {
+    let name = match model.unwrap_or(GEMINI) {
+        GEMINI => "Nano Banana 3",
+        "gpt-image-2.6-flare" => "GPT Image 2.6 Flare",
+        "gpt-image-2.6-sunburst" => "GPT Image 2.6 Sunburst",
+        other => other,
+    };
+    format!("API · {name}")
+}
 impl Backend {
     pub async fn generate(&self, d: &str, g: Generate, agent: bool) -> Result<CanvasArtifact> {
+        self.generate_with_run(d, g, agent, None).await
+    }
+    pub(crate) async fn generate_with_run(
+        &self,
+        d: &str,
+        g: Generate,
+        agent: bool,
+        run_id: Option<String>,
+    ) -> Result<CanvasArtifact> {
+        let method = method(g.model_id.as_deref());
         let model = g.model_id.unwrap_or_else(|| GEMINI.into());
         let google = model == GEMINI;
         ensure!(
@@ -134,6 +153,10 @@ impl Backend {
                     image_size: Some(res),
                     created_by: if agent { "agent" } else { "user" }.into(),
                     command: None,
+                    method: Some(method),
+                    summary: g.summary,
+                    stage: g.stage,
+                    run_id,
                 }),
                 ..Default::default()
             },

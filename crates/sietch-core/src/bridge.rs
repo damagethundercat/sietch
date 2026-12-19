@@ -18,14 +18,14 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tokio::sync::oneshot;
+
 pub struct Backend {
     pub store: Store,
     pub settings: Settings,
     pub url: String,
     pub token: String,
     pub(crate) emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
-    pub(crate) runs: Mutex<HashMap<String, (String, oneshot::Sender<()>)>>,
+    pub(crate) runs: Mutex<HashMap<String, runs::Active>>,
 }
 type App = Arc<Backend>;
 impl Backend {
@@ -45,6 +45,7 @@ impl Backend {
         });
         let router = Router::new()
             .route("/context", get(context))
+            .route("/pending", post(pending))
             .route("/commit", post(commit))
             .route("/note", post(note))
             .route("/generate", post(generate))
@@ -55,13 +56,15 @@ impl Backend {
         });
         Ok(app)
     }
-    fn notify(&self, run: Option<String>, a: &CanvasArtifact) {
+    fn notify(&self, run: Option<String>, pid: Option<String>, a: &CanvasArtifact) {
         if let Some(run_id) = run {
-            if self.runs.lock().unwrap().contains_key(&run_id) {
-                (self.emit)(AgentEvent::ArtifactCommitted {
-                    run_id,
-                    artifact: a.clone(),
-                })
+            self.emit_event(AgentEvent::ArtifactCommitted {
+                run_id: run_id.clone(),
+                pending_id: pid.clone(),
+                artifact: a.clone(),
+            });
+            if let Some(pid) = pid {
+                self.finish_pending(&run_id, &pid, Some(a.id.clone()))
             }
         }
     }
@@ -93,7 +96,11 @@ impl Target {
             .clone()
             .or_else(|| {
                 let id = self.run_id.as_ref()?;
-                app.runs.lock().unwrap().get(id).map(|(dir, _)| dir.clone())
+                app.runs
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(|a| a.log.space_dir.clone())
             })
             .unwrap_or_else(|| app.store.active())
     }
@@ -116,7 +123,48 @@ async fn context(State(app): State<App>, Query(t): Query<Target>) -> Reply<Value
     ))
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pending {
+    #[serde(flatten)]
+    target: Target,
+    label: String,
+    method: Option<String>,
+    parent_ids: Option<Vec<String>>,
+    stage: Option<ArtifactStage>,
+}
+async fn pending(State(app): State<App>, Json(p): Json<Pending>) -> Reply<Value> {
+    let dir = p.target.dir(&app);
+    let run = p
+        .target
+        .run_id
+        .or_else(|| {
+            let runs = app.runs.lock().unwrap();
+            let mut matching = runs.values().filter(|r| r.log.space_dir == dir);
+            let id = matching.next()?.log.run_id.clone();
+            matching.next().is_none().then_some(id)
+        })
+        .ok_or_else(|| bad(anyhow::anyhow!("Specify an active runId")))?;
+    let pid = id();
+    if !app.emit_pending(
+        &run,
+        &pid,
+        &dir,
+        p.parent_ids.unwrap_or_default(),
+        p.label,
+        p.method,
+        p.stage,
+    ) {
+        return Err(bad(anyhow::anyhow!("Inactive runId")));
+    }
+    Ok(Json(json!({"pendingId":pid})))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Commit {
+    pending_id: Option<String>,
+    method: Option<String>,
+    summary: Option<String>,
+    stage: Option<ArtifactStage>,
     #[serde(flatten)]
     target: Target,
     path: PathBuf,
@@ -128,9 +176,28 @@ struct Commit {
 }
 async fn commit(State(app): State<App>, Json(mut c): Json<Commit>) -> Reply<CanvasArtifact> {
     let d = c.target.dir(&app);
+    if c.target.run_id.is_none() {
+        if let Some(pid) = &c.pending_id {
+            c.target.run_id = app.pending_run(&d, pid);
+        }
+    }
+    let provider = c.target.run_id.as_ref().and_then(|id| {
+        app.runs.lock().unwrap().get(id).map(|r| {
+            match r.log.provider {
+                AgentProvider::Codex => "codex",
+                AgentProvider::Antigravity => "antigravity",
+            }
+            .into()
+        })
+    });
     c.options.recipe = Some(ArtifactRecipe {
         created_by: "agent".into(),
         model: c.model,
+        provider,
+        method: c.method,
+        summary: c.summary,
+        stage: c.stage,
+        run_id: c.target.run_id.clone(),
         prompt: c.prompt,
         command: c.command,
         ..Default::default()
@@ -138,8 +205,13 @@ async fn commit(State(app): State<App>, Json(mut c): Json<Commit>) -> Reply<Canv
     let a = app
         .store
         .file(&d, &PathBuf::from(&d).join(c.path), c.options)
-        .map_err(bad)?;
-    app.notify(c.target.run_id, &a);
+        .map_err(|e| {
+            if let (Some(run), Some(pid)) = (&c.target.run_id, &c.pending_id) {
+                app.finish_pending(run, pid, None)
+            }
+            bad(e)
+        })?;
+    app.notify(c.target.run_id, c.pending_id, &a);
     Ok(Json(a))
 }
 #[derive(Deserialize)]
@@ -172,10 +244,35 @@ struct RequestImage {
     options: Generate,
 }
 async fn generate(State(app): State<App>, Json(g): Json<RequestImage>) -> Reply<CanvasArtifact> {
-    let a = app
-        .generate(&g.target.dir(&app), g.options, true)
+    let dir = g.target.dir(&app);
+    let run = g.target.run_id;
+    let pid = run.as_ref().map(|run| {
+        let pid = id();
+        let opt = &g.options;
+        app.emit_pending(
+            run,
+            &pid,
+            &dir,
+            opt.parent_ids.clone().unwrap_or_default(),
+            opt.prompt.chars().take(80).collect(),
+            Some(generate::method(opt.model_id.as_deref())),
+            opt.stage,
+        );
+        pid
+    });
+    match app
+        .generate_with_run(&dir, g.options, true, run.clone())
         .await
-        .map_err(bad)?;
-    app.notify(g.target.run_id, &a);
-    Ok(Json(a))
+    {
+        Ok(a) => {
+            app.notify(run, pid, &a);
+            Ok(Json(a))
+        }
+        Err(e) => {
+            if let (Some(run), Some(pid)) = (run, pid) {
+                app.finish_pending(&run, &pid, None)
+            }
+            Err(bad(e))
+        }
+    }
 }

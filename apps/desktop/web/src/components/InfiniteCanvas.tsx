@@ -1,4 +1,4 @@
-import { Brush, FileUp, LayoutGrid, Maximize, Maximize2, MessageSquare, Network, StickyNote, Trash2, Wand2 } from "lucide-react";
+import { Loader2, Brush, FileUp, LayoutGrid, Maximize, Maximize2, MessageSquare, Network, StickyNote, Trash2, Wand2 } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -11,7 +11,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { api, errorText } from "../api";
+import { api, errorText, onAgentEvent } from "../api";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import type { AppSettings, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import { ArtifactCard, type ResizeCorner } from "./canvas/ArtifactCard";
@@ -81,6 +81,9 @@ function artifactRect(d: Extract<Drag, { kind: "resize-artifact" }>, e: PointerE
 const GENERATION_WIDTH = 280;
 
 interface Pending {
+  runId?: string;
+  method?: string;
+  stage?: string;
   spaceDir: string;
   parentIds: string[];
   id: string;
@@ -171,6 +174,60 @@ export function InfiniteCanvas({
     if (!r) return { x: 0, y: 0 };
     return screenToWorld(r.left + r.width / 2, r.top + r.height / 2);
   }, [screenToWorld]);
+
+  const agentJobs = useRef(new Map<string, Pending>());
+  const toastRef = useRef(onToast);
+  toastRef.current = onToast;
+  const jobsRef = useRef(jobs);
+  jobsRef.current = jobs;
+
+  useEffect(() => {
+    let active = true;
+    const off = onAgentEvent(e => {
+      if (!active) return;
+      const b = boardRef.current;
+      const agents = agentJobs.current;
+      const positions = pendingPosRef.current;
+      if (e.kind === "artifact_pending") {
+        if (e.spaceDir !== b.spaceDir || agents.has(e.pendingId)) return;
+        const parent = b.artifacts.filter(a => e.parentIds.includes(a.id))
+          .sort((a, b) => b.x + b.w - a.x - a.w)[0];
+        const center = viewportCenter();
+        const p: Pending = {
+          id: e.pendingId, spaceDir: e.spaceDir, runId: e.runId, parentIds: e.parentIds,
+          method: e.method, stage: e.stage, prompt: e.label || "에이전트가 생성 중…",
+          w: 330, h: 330, x: parent ? parent.x + parent.w + 80 : center.x - 165,
+          y: parent ? parent.y : center.y - 165,
+        };
+        const waiting = [...agents.values(), ...jobsRef.current.filter(j => !j.runId)]
+          .filter(j => j.spaceDir === b.spaceDir).map(j => ({ ...j, ...positions.get(j.id) }));
+        const occupied = [...b.artifacts, ...b.notes, ...waiting];
+        let hit;
+        while ((hit = occupied.find(a => intersects(p, a)))) p.y = hit.y + hit.h + 32;
+        agents.set(p.id, p);
+        positions.set(p.id, { x: p.x, y: p.y });
+        setJobs(old => [...old, p]);
+        return;
+      }
+      if (e.kind !== "artifact_committed" && e.kind !== "artifact_pending_done" &&
+          e.kind !== "finished" && e.kind !== "error") return;
+      for (const [id, p] of agents) {
+        if (p.runId !== e.runId) continue;
+        if ((e.kind === "artifact_committed" || e.kind === "artifact_pending_done") && e.pendingId !== id) continue;
+        const pos = positions.get(id);
+        const artifactId = e.kind === "artifact_committed" ? e.artifact.id :
+          e.kind === "artifact_pending_done" ? e.artifactId : undefined;
+        if (artifactId && pos && (pos.x !== p.x || pos.y !== p.y)) {
+          void api.moveArtifacts(p.spaceDir, [{ id: artifactId, ...pos }])
+            .catch(err => toastRef.current("위치를 저장하지 못했습니다. " + errorText(err), "error"));
+        }
+        agents.delete(id);
+        positions.delete(id);
+        setJobs(old => old.filter(j => j.id !== id));
+      }
+    });
+    return () => { active = false; void off.then(stop => stop()); };
+  }, [viewportCenter]);
 
   const fit = useCallback(() => {
     const el = containerRef.current;
@@ -818,6 +875,7 @@ export function InfiniteCanvas({
                 fill="none"
                 stroke={w.mask ? (w.hot ? "#ff6e69" : "rgba(255,110,105,0.55)") : w.hot ? "#5bb0ff" : "rgba(255,255,255,0.18)"}
                 strokeWidth={w.hot ? 2 : 1.5}
+                style={w.pending ? { animation: "pending-wire 1s linear infinite" } : undefined}
                 strokeDasharray={w.mask || w.pending ? "5 4" : undefined}
                 vectorEffect="non-scaling-stroke"
               />
@@ -889,10 +947,15 @@ export function InfiniteCanvas({
             }}
           >
             <div className="absolute inset-x-0 bottom-0 p-2.5">
-              <div className="mb-1 flex items-center gap-1.5 text-[12px] text-fg-soft">
-                <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-fg-muted" /> 생성 중…
+              <div className="mb-2 flex items-center gap-1">
+                {p.stage === "draft" && <span className="stage-pill">시안</span>}
+                {p.method && <span className="stage-pill truncate">{p.method}</span>}
               </div>
-              <div className="line-clamp-2 text-[12px] text-fg-muted">{p.prompt}</div>
+              <div className="flex items-center gap-1.5 text-[12px] text-fg-soft">
+                <Loader2 size={13} className="shrink-0 animate-spin" />
+                <span className="line-clamp-2">{p.runId ? p.prompt : "생성 중…"}</span>
+              </div>
+              {!p.runId && <div className="line-clamp-2 text-[12px] text-fg-muted">{p.prompt}</div>}
             </div>
           </div>
         ))}

@@ -2,6 +2,8 @@
 
 export type MediaKind = "image" | "video" | "mask";
 
+export type ArtifactStage = "draft" | "final";
+
 export type AgentProvider = "codex" | "antigravity";
 
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
@@ -27,11 +29,43 @@ export interface WorkspaceFileEntry {
 export interface ArtifactRecipe {
   model?: string;
   provider?: string;
+  method?: string;
+  summary?: string;
   prompt?: string;
   aspectRatio?: string;
   imageSize?: string;
   command?: string;
+  runId?: string;
+  stage?: ArtifactStage;
   createdBy: "user" | "agent";
+}
+
+export interface RunLogCommand {
+  id: string;
+  command: string;
+  exitCode?: number;
+  output?: string;
+}
+
+export interface RunLogEntry {
+  runId: string;
+  spaceDir: string;
+  provider: AgentProvider;
+  model?: string;
+  reasoningEffort?: string;
+  accessMode?: AgentAccessMode;
+  threadId?: string;
+  prompt: string;
+  selectedArtifactIds: string[];
+  selectedNoteIds: string[];
+  status: "running" | "done" | "error" | "cancelled";
+  startedAt: string;
+  finishedAt?: string;
+  thinking: string[];
+  commands: RunLogCommand[];
+  committedArtifactIds: string[];
+  responseText: string;
+  error?: string;
 }
 
 export interface CanvasArtifact {
@@ -151,7 +185,18 @@ export type AgentEvent =
   | { kind: "command_end"; runId: string; id: string; command: string; exitCode?: number; output?: string }
   | { kind: "message_delta"; runId: string; text: string }
   | { kind: "message_done"; runId: string; text: string }
-  | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact }
+  | {
+      kind: "artifact_pending";
+      runId: string;
+      pendingId: string;
+      spaceDir: string;
+      parentIds: string[];
+      label: string;
+      method?: string;
+      stage?: ArtifactStage;
+    }
+  | { kind: "artifact_pending_done"; runId: string; pendingId: string; artifactId?: string }
+  | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact; pendingId?: string }
   | { kind: "finished"; runId: string; threadId?: string }
   | { kind: "error"; runId: string; message: string };
 

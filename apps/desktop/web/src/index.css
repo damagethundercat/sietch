@@ -573,3 +573,30 @@
   .pop-in, .shimmer, .pulse-dot { animation: none; }
   .shimmer { background: var(--mx-bg-base); }
 }
+
+.answer { overflow-wrap: anywhere; }
+.answer > * + * { margin-top: 10px; }
+.answer :is(h1,h2,h3,strong) { font-weight: 600; }
+.answer h1 { font-size: 18px; }
+.answer h2 { font-size: 16px; }
+.answer h3 { font-size: 15px; }
+.answer :is(p,blockquote) { white-space: pre-wrap; }
+.answer ul { list-style: disc; }
+.answer ol { list-style: decimal; }
+.answer :is(ul,ol) { padding-left: 1.4em; }
+.answer blockquote { padding-left: 10px; border-left: 2px solid #ffffff30; opacity: .8; }
+.answer hr { border-top: .5px solid #ffffff24; }
+.answer a { text-decoration: underline; text-underline-offset: 3px; }
+.answer a:focus-visible { outline: .5px solid #ffffff60; }
+.asset-chip, .stage-pill, .answer code {
+  background: #222225;
+  border: .5px solid #ffffff20;
+  border-radius: 5px;
+  padding: 2px 5px;
+  font-size: 12px;
+}
+.asset-chip { display: inline-flex; max-width: 100%; align-items: center; gap: 5px; vertical-align: middle; line-height: 18px; }
+button.asset-chip:hover { border-color: #ffffff50; }
+.stage-pill { border-radius: 999px; color: #efeff0; }
+@keyframes pending-wire { to { stroke-dashoffset: -18; } }
+.answer summary:focus-visible, details > summary:focus-visible { outline: .5px solid #ffffff48; }

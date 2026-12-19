@@ -10,6 +10,14 @@ pub enum MediaKind {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactRecipe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<ArtifactStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,6 +166,10 @@ pub struct Move {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Generate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<ArtifactStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     pub prompt: String,
@@ -232,7 +244,26 @@ pub enum AgentEvent {
         run_id: String,
         text: String,
     },
+    ArtifactPending {
+        run_id: String,
+        pending_id: String,
+        space_dir: String,
+        parent_ids: Vec<String>,
+        label: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        method: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage: Option<ArtifactStage>,
+    },
+    ArtifactPendingDone {
+        run_id: String,
+        pending_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        artifact_id: Option<String>,
+    },
     ArtifactCommitted {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pending_id: Option<String>,
         run_id: String,
         artifact: CanvasArtifact,
     },
@@ -328,4 +359,51 @@ pub struct SpaceChangedEvent {
 pub struct FocusArtifactEvent {
     pub space_dir: String,
     pub artifact_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArtifactStage {
+    Draft,
+    Final,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunLogCommand {
+    pub id: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunLogEntry {
+    pub run_id: String,
+    pub space_dir: String,
+    pub provider: AgentProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AgentAccessMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub prompt: String,
+    pub selected_artifact_ids: Vec<String>,
+    pub selected_note_ids: Vec<String>,
+    pub status: String,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    pub thinking: Vec<String>,
+    pub commands: Vec<RunLogCommand>,
+    pub committed_artifact_ids: Vec<String>,
+    pub response_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }

@@ -247,14 +247,7 @@ impl Store {
             MediaKind::Image
         });
         ensure!(video == (kind == MediaKind::Video), "Media kind mismatch");
-        let (w, h) = if video {
-            (320., 180.)
-        } else {
-            (
-                280.,
-                (280. * height as f64 / width as f64).clamp(140., 480.),
-            )
-        };
+        let (w, h) = card_size(width, height, video);
         let uid = id();
         let stem = Path::new(&name)
             .file_stem()
@@ -452,4 +445,19 @@ fn scan_files(
         });
     }
     Ok(())
+}
+
+pub(crate) fn card_size(width: u32, height: u32, video: bool) -> (f64, f64) {
+    if width == 0 || height == 0 {
+        return if video { (384., 216.) } else { (320., 320.) };
+    }
+    let ratio = width as f64 / height as f64;
+    let mut w = (330. * ratio.sqrt()).clamp(220., 540.);
+    let h = w / ratio;
+    if h > 480. {
+        w = (480. * ratio).clamp(160., 540.)
+    } else if h < 140. {
+        w = (140. * ratio).clamp(220., 540.)
+    }
+    (w, w / ratio)
 }

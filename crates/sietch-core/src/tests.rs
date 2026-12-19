@@ -26,7 +26,7 @@ fn board_lifecycle() {
     let a = store.file(d, &src, Import::default()).unwrap();
     assert_eq!(
         (a.x, a.y, a.w, a.h, a.width, a.height),
-        (80., 80., 280., 140., 4, 2)
+        (80., 80., 330. * 2_f64.sqrt(), 165. * 2_f64.sqrt(), 4, 2)
     );
     assert!(Path::new(&a.file_path).exists());
     let opts = Import {
@@ -35,7 +35,7 @@ fn board_lifecycle() {
     };
     let c = store.file(d, &src, opts.clone()).unwrap();
     let e = store.file(d, &src, opts).unwrap();
-    assert_eq!((c.x, c.y), (424., 80.));
+    assert_eq!((c.x, c.y), (a.x + a.w + 64., 80.));
     assert!(e.y >= c.y + c.h);
     assert_eq!(
         store::list_spaces(tmp.path(), vec![]).unwrap()[0].artifact_count,
@@ -95,10 +95,17 @@ async fn bridge_roundtrip() {
     .await
     .unwrap();
     let (cancel, _rx) = tokio::sync::oneshot::channel();
-    app.runs
-        .lock()
-        .unwrap()
-        .insert("run".into(), (b.space_dir.clone(), cancel));
+    app.begin_run(
+        RunLogEntry {
+            run_id: "run".into(),
+            space_dir: b.space_dir.clone(),
+            status: "running".into(),
+            prompt: format!("raw {}", app.token),
+            ..Default::default()
+        },
+        cancel,
+    )
+    .unwrap();
     let c = reqwest::Client::builder().no_proxy().build().unwrap();
     let context = || c.get(format!("{}/context", app.url));
     assert_eq!(
@@ -120,9 +127,25 @@ async fn bridge_roundtrip() {
     app.store
         .open(&tmp.path().join("other"), Some("other".into()))
         .unwrap();
-    let a=post("commit",json!({"runId":"run","path":"scratch/sample.png","mediaKind":"mask","maskForId":"original","parentIds":["original"],"prompt":"paint"})).await.unwrap().json::<CanvasArtifact>().await.unwrap();
+    let p = post(
+        "pending",
+        json!({"runId":"run","label":"Preview","stage":"draft","parentIds":["original"]}),
+    )
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    let pid = p["pendingId"].as_str().unwrap();
     assert!(
-        matches!(events.try_recv(),Ok(AgentEvent::ArtifactCommitted{run_id,artifact}) if run_id=="run" && artifact.id==a.id)
+        matches!(events.try_recv(),Ok(AgentEvent::ArtifactPending{pending_id,stage:Some(ArtifactStage::Draft),..}) if pending_id==pid)
+    );
+    let a=post("commit",json!({"runId":"run","pendingId":pid,"method":"Python","summary":"합성","stage":"draft","path":"scratch/sample.png","mediaKind":"mask","maskForId":"original","parentIds":["original"],"prompt":"paint"})).await.unwrap().json::<CanvasArtifact>().await.unwrap();
+    assert!(
+        matches!(events.try_recv(),Ok(AgentEvent::ArtifactCommitted{run_id,artifact,pending_id:Some(p)}) if p==pid && run_id=="run" && artifact.id==a.id)
+    );
+    assert!(
+        matches!(events.try_recv(),Ok(AgentEvent::ArtifactPendingDone{pending_id,artifact_id:Some(id),..}) if pending_id==pid && id==a.id)
     );
     assert_eq!(a.recipe.unwrap().prompt.unwrap(), "paint");
     assert_eq!(a.mask_for_id.unwrap(), "original");
@@ -147,6 +170,35 @@ async fn bridge_roundtrip() {
     assert_eq!(ctx["selectedArtifacts"][0]["id"], a.id);
     assert_eq!(ctx["selectedNotes"][0]["text"], "안녕");
     assert_eq!(*changes.lock().unwrap(), vec![0, 1, 0, 2]);
+    let final_art=post("commit",json!({"runId":"run","path":"scratch/sample.png","parentIds":[a.id],"stage":"final","summary":"완성","method":"Python"})).await.unwrap().json::<CanvasArtifact>().await.unwrap();
+    let board = std::fs::read(Path::new(&b.space_dir).join("board.json")).unwrap();
+    let mut saved: Value = serde_json::from_slice(&board).unwrap();
+    let recipe = &saved["artifacts"][0]["recipe"];
+    assert_eq!(recipe["stage"], "draft");
+    assert_eq!(recipe["method"], "Python");
+    assert_eq!(recipe["summary"], "합성");
+    assert_eq!(recipe["runId"], "run");
+    assert_eq!(recipe["provider"], "codex");
+    assert_eq!(saved["artifacts"][1]["recipe"]["stage"], "final");
+    saved["artifacts"][0]["recipe"] = json!({"createdBy":"agent","prompt":"old"});
+    let legacy: SpaceBoard = serde_json::from_value(saved).unwrap();
+    let old = legacy.artifacts[0].recipe.as_ref().unwrap();
+    assert!(
+        old.stage.is_none()
+            && old.method.is_none()
+            && old.summary.is_none()
+            && old.run_id.is_none()
+    );
+    assert_eq!(runs::get(&b.space_dir, "run").unwrap().status, "running");
+    app.emit_event(AgentEvent::Finished {
+        run_id: "run".into(),
+        thread_id: Some("thread".into()),
+    });
+    let log = runs::get(&b.space_dir, "run").unwrap();
+    assert_eq!(log.status, "done");
+    assert_eq!(log.prompt, "raw [redacted]");
+    assert_eq!(log.committed_artifact_ids, [a.id, final_art.id]);
+    assert_eq!(log.thread_id.as_deref(), Some("thread"));
 }
 #[test]
 fn jsonl() {
@@ -517,4 +569,127 @@ fn agy_legacy_and_roundtrip() {
     assert_eq!(c.agy_model, "gemini-4-neon");
     assert_eq!(c.agy_reasoning_effort, "high");
     assert_eq!(c.agy_access_mode, AgentAccessMode::AcceptEdits);
+}
+
+#[test]
+fn balanced_sizes() {
+    for (x, y) in [(3, 4), (1, 1), (16, 9), (21, 9), (9, 16)] {
+        let (w, h) = store::card_size(x, y, false);
+        assert!((w / h - x as f64 / y as f64).abs() < 1e-10);
+        assert!((w * h - 330. * 330.).abs() < 1e-6);
+        if x > y {
+            assert!(w > 430. && h > 210.)
+        }
+    }
+    assert_eq!(store::card_size(0, 0, true), (384., 216.));
+    assert_eq!(store::card_size(0, 1, false), (320., 320.));
+}
+#[test]
+fn agy_image_tools() {
+    for u in [
+        json!({"name":"generate_image"}),
+        json!({"title":"Image-Generator"}),
+        json!({"title":"invoke_subagent","rawInput":{"TypeName":"image-generator"}}),
+        json!({"name":"subagent","rawInput":json!({"typeName":"IMAGE-GENERATOR"}).to_string()}),
+    ] {
+        assert!(agy::detect_image_generation(&u));
+    }
+    for name in ["run_command", "read_file", "update_steps"] {
+        assert!(!agy::detect_image_generation(
+            &json!({"title":name,"rawInput":{"typeName":"image-generator"}})
+        ));
+    }
+}
+#[tokio::test]
+async fn logs_and_pending_cleanup() {
+    use AgentEvent::*;
+    let (tmp, store, b, _) = fixture();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let app = Backend::start(
+        store,
+        Settings::new(tmp.path().into()),
+        Arc::new(move |e| tx.send(e).unwrap()),
+    )
+    .await
+    .unwrap();
+    let d = &b.space_dir;
+    for id in ["a", "b"] {
+        let run_id = id.to_string();
+        let (cancel, _rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: run_id.clone(),
+                space_dir: d.clone(),
+                started_at: format!("2026-01-0{}T00:00:00Z", if id == "a" { 1 } else { 2 }),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .unwrap();
+        for text in ["one", "two"] {
+            app.emit_event(Thinking {
+                run_id: run_id.clone(),
+                text: text.into(),
+            })
+        }
+        app.emit_event(CommandStart {
+            run_id: run_id.clone(),
+            id: "cmd".into(),
+            command: "test".into(),
+        });
+        app.emit_event(CommandEnd {
+            run_id: run_id.clone(),
+            id: "cmd".into(),
+            command: "test".into(),
+            output: Some("가".repeat(5000)),
+            exit_code: Some(0),
+        });
+        app.emit_event(MessageDelta {
+            run_id: run_id.clone(),
+            text: "partial".into(),
+        });
+        app.emit_event(MessageDone {
+            run_id: run_id.clone(),
+            text: app.token.clone(),
+        });
+        app.emit_pending(id, "pid", d, vec![], "preview".into(), None, None);
+        if id == "a" {
+            app.cancel(id)
+        } else {
+            app.emit_event(Error {
+                run_id,
+                message: app.token.clone(),
+            })
+        }
+        app.finish_pending(id, "pid", None);
+    }
+    let mut count = 0;
+    while let Ok(e) = events.try_recv() {
+        if matches!(
+            e,
+            ArtifactPendingDone {
+                artifact_id: None,
+                ..
+            }
+        ) {
+            count += 1
+        }
+    }
+    assert_eq!(count, 2);
+    std::fs::write(Path::new(d).join("runs/bad.json"), "{").unwrap();
+    let logs = runs::list(d).unwrap();
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0].status, "error");
+    assert_eq!(logs[1].status, "cancelled");
+    assert_eq!(logs[0].error.as_deref(), Some("[redacted]"));
+    assert_eq!(logs[0].response_text, "[redacted]");
+    assert_eq!(logs[0].thinking, ["onetwo"]);
+    assert_eq!(logs[0].commands.len(), 1);
+    assert_eq!(
+        logs[0].commands[0].output.as_ref().unwrap().chars().count(),
+        4096
+    );
+    for id in ["../runs/a", r"..\runs\a", "a/b", "..", "C:a"] {
+        assert!(runs::get(d, id).is_err())
+    }
 }

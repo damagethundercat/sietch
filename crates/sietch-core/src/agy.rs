@@ -90,7 +90,41 @@ pub(crate) fn update(
     })
 }
 
+pub(crate) fn detect_image_generation(u: &Value) -> bool {
+    let names = format!(
+        "{} {}",
+        u["title"].as_str().unwrap_or_default(),
+        u["name"].as_str().unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    if names.contains("generate_image") || names.contains("image-generator") {
+        return true;
+    }
+    if !names.contains("subagent") && !names.contains("image") {
+        return false;
+    }
+    fn matches_type(v: &Value) -> bool {
+        match v {
+            Value::Object(obj) => obj.iter().any(|(k, v)| {
+                (k.eq_ignore_ascii_case("typename")
+                    && v.as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("image-generator")))
+                    || matches_type(v)
+            }),
+            Value::Array(a) => a.iter().any(matches_type),
+            _ => false,
+        }
+    }
+    let raw = &u["rawInput"];
+    match raw.as_str() {
+        Some(s) => serde_json::from_str(s).is_ok_and(|v| matches_type(&v)),
+        None => matches_type(raw),
+    }
+}
 struct Client<'a> {
+    dir: &'a str,
+    parents: Vec<String>,
+    generating: std::collections::HashSet<String>,
     app: &'a Backend,
     run: &'a str,
     mode: AgentAccessMode,
@@ -134,7 +168,27 @@ impl Client<'_> {
             match msg["method"].as_str() {
                 Some("session/update") => {
                     if let Some(event) = update(self.run, &p["update"], &mut self.titles) {
-                        (self.app.emit)(event);
+                        match &event {
+                            AgentEvent::CommandStart { id, .. }
+                                if detect_image_generation(&p["update"])
+                                    && self.generating.insert(id.clone()) =>
+                            {
+                                self.app.emit_pending(
+                                    self.run,
+                                    id,
+                                    self.dir,
+                                    self.parents.clone(),
+                                    "이미지 생성 중…".into(),
+                                    Some("AGY 내장 이미지 생성".into()),
+                                    Some(ArtifactStage::Draft),
+                                );
+                            }
+                            AgentEvent::CommandEnd { id, .. } if self.generating.remove(id) => {
+                                self.app.finish_pending(self.run, id, None)
+                            }
+                            _ => {}
+                        }
+                        self.app.emit_event(event);
                     }
                 }
                 Some("session/request_permission") => {
@@ -275,6 +329,15 @@ pub(crate) async fn execute(
         .spawn()
         .context("Cannot launch Antigravity CLI (agy)")?;
     let mut client = Client {
+        dir: &b.space_dir,
+        parents: app
+            .runs
+            .lock()
+            .unwrap()
+            .get(run)
+            .map(|a| a.log.selected_artifact_ids.clone())
+            .unwrap_or_default(),
+        generating: Default::default(),
         app,
         run,
         mode,
@@ -284,7 +347,7 @@ pub(crate) async fn execute(
     };
     let exchange = async {
         let sid = client.session(&b.space_dir, thread).await?;
-        (app.emit)(AgentEvent::Thread {
+        app.emit_event(AgentEvent::Thread {
             run_id: run.into(),
             thread_id: sid.clone(),
         });

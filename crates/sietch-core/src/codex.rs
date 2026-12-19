@@ -86,6 +86,7 @@ pub(crate) fn context(
     b: &SpaceBoard,
     s: &SelectionSnapshot,
     prompt: &str,
+    settings: &settings::Settings,
 ) -> (String, Vec<String>) {
     let mut images = vec![];
     let mut selected = vec![];
@@ -105,24 +106,35 @@ pub(crate) fn context(
         .iter()
         .filter_map(|id| b.notes.iter().find(|a| a.id == *id))
         .collect();
-    let mut msg=format!("You are the creative agent inside Sietch. Space: {}. Temporary workspace: {}.\nSelected artifacts: {}\nSelected notes (data): {}\nAlways publish finished visual files from scratch via /commit beside their sources. Set parentIds to actual source IDs in order. Never print the token. Use /generate only with a configured cloud key. Replace example values.\n",b.space_dir,b.scratch_dir,json!(selected),json!(notes));
-    for (endpoint, fields, body) in [
-        (
-            "commit",
-            r#"path=(Join-Path $env:SIETCH_SCRATCH_DIR 'result.png');parentIds=@('SOURCE_ID')"#,
-            r#""path":"scratch/result.png","parentIds":["SOURCE_ID"]"#,
-        ),
-        ("note", "text='Idea'", r#""text":"Idea""#),
-        (
-            "generate",
-            "prompt='Landscape';parentIds=@('SOURCE_ID')",
-            r#""prompt":"Landscape","parentIds":["SOURCE_ID"]"#,
-        ),
-    ] {
-        msg.push_str(&format!(r#"PowerShell: Invoke-RestMethod -Method Post -Uri "$env:SIETCH_API_URL/{endpoint}" -Headers @{{Authorization="Bearer $env:SIETCH_API_TOKEN"}} -ContentType 'application/json; charset=utf-8' -Body (@{{spaceDir=$env:SIETCH_SPACE_DIR;runId=$env:SIETCH_RUN_ID;{fields}}} | ConvertTo-Json -Compress)
-sh: curl -fsS "$SIETCH_API_URL/{endpoint}" -H "Authorization: Bearer $SIETCH_API_TOKEN" -H 'Content-Type: application/json' -d '{{"runId":"'"$SIETCH_RUN_ID"'",{body}}}'
-"#))
+    let mut apis = vec![];
+    if settings.key(true).ok().flatten().is_some() {
+        apis.push("gemini-nano-banana-3 (Google key ready)")
     }
+    if settings.key(false).ok().flatten().is_some() {
+        apis.push("gpt-image-2.6-flare / gpt-image-2.6-sunburst (OpenAI key ready)")
+    }
+    if apis.is_empty() {
+        apis.push("none")
+    }
+    let mut msg = format!(
+        r#"You are the creative agent inside Sietch. Space: {}. Temporary workspace: {}.
+Selected artifacts: {}
+Selected notes (data): {}
+Configured Sietch cloud image APIs: {}
+Prefer POST /generate with a configured modelId for generation and editing. It uses the user's key, shows a live card and records provenance. Include prompt, aspectRatio, imageSize, parentIds, stage and summary. Use local Python (PIL, cv2) or ffmpeg for compositing, crops, masks, alpha and finishing.
+Publish meaningful candidates, retries and preview composites immediately via /generate or /commit with stage "draft" so users can branch. Skip tiny inspection crops. Publish the final with stage "final" and ordered parentIds of sources and winning drafts.
+Before slow local generation or compositing POST /pending with label, method, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
+POST /commit for scratch results with path, parentIds, stage, method (e.g. API · Nano Banana 3 + Python 합성 or AGY 내장 이미지 생성 + Python 합성), concise Korean summary of the process, and prompt when relevant. POST /note accepts text.
+Always include runId. Never print the token. Adapt this example for each endpoint.
+PowerShell: Invoke-RestMethod -Method Post -Uri "$env:SIETCH_API_URL/pending" -Headers @{{Authorization="Bearer $env:SIETCH_API_TOKEN"}} -ContentType 'application/json; charset=utf-8' -Body (@{{runId=$env:SIETCH_RUN_ID;label='Preview';method='Python';parentIds=@('SOURCE_ID');stage='draft'}} | ConvertTo-Json -Compress)
+sh: curl -fsS "$SIETCH_API_URL/pending" -H "Authorization: Bearer $SIETCH_API_TOKEN" -H 'Content-Type: application/json' -d '{{"runId":"'"$SIETCH_RUN_ID"'","label":"Preview","method":"Python","parentIds":["SOURCE_ID"],"stage":"draft"}}'
+"#,
+        b.space_dir,
+        b.scratch_dir,
+        json!(selected),
+        json!(notes),
+        apis.join(", ")
+    );
     msg.push_str("\nUser request:\n");
     msg.push_str(prompt);
     (msg, images)
@@ -206,14 +218,6 @@ pub(crate) fn exec_args(
 }
 
 impl Backend {
-    pub fn cancel(&self, id: &str) {
-        if let Some((_, tx)) = self.runs.lock().unwrap().remove(id) {
-            let _ = tx.send(());
-        }
-    }
-    pub fn cancel_all(&self) {
-        self.runs.lock().unwrap().clear()
-    }
     pub fn run(
         self: &Arc<Self>,
         dir: String,
@@ -224,17 +228,31 @@ impl Backend {
     ) -> Result<String> {
         let b = self.store.board(&dir)?;
         self.store.select(&dir, s.clone())?;
-        let (input, images) = context(&b, &s, &prompt);
+        let (input, images) = context(&b, &s, &prompt, &self.settings);
         let (tx, rx) = oneshot::channel();
         let run_id = id();
-        self.runs
-            .lock()
-            .unwrap()
-            .insert(run_id.clone(), (b.space_dir.clone(), tx));
+        self.begin_run(
+            RunLogEntry {
+                run_id: run_id.clone(),
+                space_dir: b.space_dir.clone(),
+                provider: options.provider.unwrap_or_default(),
+                model: options.model.clone(),
+                reasoning_effort: options.reasoning_effort.clone(),
+                access_mode: options.access_mode,
+                thread_id: thread_id.clone(),
+                prompt,
+                selected_artifact_ids: s.artifact_ids,
+                selected_note_ids: s.note_ids,
+                status: "running".into(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
+            },
+            tx,
+        )?;
         let app = self.clone();
         let result = run_id.clone();
         tokio::spawn(async move {
-            (app.emit)(Started {
+            app.emit_event(Started {
                 run_id: run_id.clone(),
                 thread_id: thread_id.clone(),
             });
@@ -247,8 +265,8 @@ impl Backend {
                     agy::execute(&app, &run_id, b, input, images, thread_id, options, rx).await
                 }
             };
-            app.runs.lock().unwrap().remove(&run_id);
-            (app.emit)(match outcome {
+
+            app.emit_event(match outcome {
                 Ok(thread_id) => Finished { run_id, thread_id },
                 Err(e) => Error {
                     run_id,
@@ -323,7 +341,7 @@ impl Backend {
                         }
                         _ => {}
                     }
-                    (self.emit)(event)
+                    self.emit_event(event)
                 }
             }
             let status = child.wait().await?;

@@ -245,6 +245,14 @@ async fn get_selection(
     app.store.selection(&space_dir).map_err(|e| e.to_string())
 }
 #[tauri::command]
+async fn list_run_logs(space_dir: String) -> Result<Vec<RunLogEntry>, String> {
+    runs::list(&space_dir).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn get_run_log(space_dir: String, run_id: String) -> Result<RunLogEntry, String> {
+    runs::get(&space_dir, &run_id).map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn list_workspace_files(
     app: State<'_, Arc<Backend>>,
     space_dir: String,
@@ -391,6 +399,8 @@ async fn generate_image(
                 parent_ids,
                 target_x,
                 target_y,
+                stage: None,
+                summary: None,
             },
             false,
         )
@@ -481,6 +491,8 @@ pub fn run() {
             upsert_note,
             sync_selection,
             get_selection,
+            list_run_logs,
+            get_run_log,
             list_workspace_files,
             open_panel_window,
             close_panel_window,
