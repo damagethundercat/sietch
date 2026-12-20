@@ -7,9 +7,9 @@ interface Context {
   onFocusArtifact: (id: string) => void;
 }
 
-export function AssetChip({ a, onFocusArtifact }: Pick<Context, "onFocusArtifact"> & { a: CanvasArtifact }) {
+export function AssetChip({ a, onFocusArtifact, spaceDir }: Pick<Context, "onFocusArtifact"> & { a: CanvasArtifact; spaceDir?: string }) {
   const Media = a.mediaKind === "video" ? "video" : "img";
-  const { src, onError } = useArtifactSrc(a);
+  const { src, onError } = useArtifactSrc(a, false, spaceDir);
   return <button className="asset-chip" onClick={() => onFocusArtifact(a.id)} title="캔버스에서 보기">
     <Media className="size-4 shrink-0 rounded object-cover" src={src} onError={onError} />
     <span className="truncate">{artifactCaption(a)}</span>
@@ -29,7 +29,7 @@ function Link({ href, label, board, onFocusArtifact }: Context & { href: string;
   const filename = path.split("/").at(-1);
   const a = board?.artifacts.find(a => normalize(a.filePath) === path)
     ?? board?.artifacts.find(a => a.filename === filename || (/^[a-z]:/i.test(path) && a.filename.toLowerCase() === filename));
-  return a ? <AssetChip a={a} onFocusArtifact={onFocusArtifact} /> : <span className="asset-chip">{filename || "파일"}</span>;
+  return a ? <AssetChip a={a} onFocusArtifact={onFocusArtifact} spaceDir={board?.spaceDir} /> : <span className="asset-chip">{filename || "파일"}</span>;
 }
 
 function Code({ lang, value }: { lang: string; value: string }) {
@@ -48,6 +48,56 @@ function Code({ lang, value }: { lang: string; value: string }) {
 }
 
 const block = /^(#{1,3} |[-*] |\d+\. |> ?|---$|```)/;
+const tableRule = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
+type Align = "left" | "center" | "right" | undefined;
+
+/**
+ * Split a GFM pipe-table row on unescaped pipes. Pipes inside a code span (matched by its
+ * opening backtick-run length) stay in the cell; `\|` is an escaped pipe, `\\|` is an escaped
+ * backslash followed by a delimiter.
+ */
+function splitRow(row: string): string[] {
+  const line = row.trim().replace(/^\|/, "");
+  const out: string[] = [];
+  let cur = "";
+  let fence = 0;
+  let trailing = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    trailing = false;
+    if (ch === "\\") {
+      const next = line[i + 1];
+      if (next === "|") cur += "|";
+      else cur += next === undefined ? ch : ch + next;
+      i++;
+    } else if (ch === "`") {
+      let run = 1;
+      while (line[i + run] === "`") run++;
+      if (!fence) fence = run;
+      else if (run === fence) fence = 0;
+      cur += line.slice(i, i + run);
+      i += run - 1;
+    } else if (ch === "|" && !fence) {
+      out.push(cur.trim());
+      cur = "";
+      trailing = true;
+    } else cur += ch;
+  }
+  // A closing delimiter pipe ends the row without opening an extra empty cell.
+  if (!trailing || !out.length) out.push(cur.trim());
+  return out;
+}
+
+function isTableStart(lines: string[], i: number) {
+  const head = lines[i]?.trim() ?? "";
+  const rule = lines[i + 1]?.trim() ?? "";
+  return head.includes("|") && rule.includes("-") && tableRule.test(rule) && splitRow(head).length === splitRow(rule).length;
+}
+
+function alignOf(spec: string): Align {
+  const l = spec.startsWith(":"), r = spec.endsWith(":");
+  return l && r ? "center" : r ? "right" : l ? "left" : undefined;
+}
 
 export function MarkdownView({ text, ...ctx }: Context & { text: string }) {
   function inline(line: string, depth = 0): ReactNode[] {
@@ -73,7 +123,20 @@ export function MarkdownView({ text, ...ctx }: Context & { text: string }) {
     const line = lines[i++].trim();
     if (!line) continue;
     const heading = line.match(/^(#{1,3}) (.*)/);
-    if (line.startsWith("```")) {
+    if (isTableStart(lines, key)) {
+      const head = splitRow(line);
+      const aligns = splitRow(lines[i++].trim()).map(alignOf);
+      const body: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes("|") && !block.test(lines[i].trim())) body.push(splitRow(lines[i++]));
+      const pad = (row: string[]) => head.map((_, c) => row[c] ?? "");
+      blocks.push(<div key={key} className="md-table scroll-thin">
+        <table>
+          <thead><tr>{head.map((h, c) => <th key={c} style={{ textAlign: aligns[c] }}>{inline(h)}</th>)}</tr></thead>
+          <tbody>{body.map((row, r) => <tr key={r}>{pad(row).map((v, c) =>
+            <td key={c} style={{ textAlign: aligns[c] }}>{inline(v)}</td>)}</tr>)}</tbody>
+        </table>
+      </div>);
+    } else if (line.startsWith("```")) {
       const start = i;
       while (i < lines.length && lines[i].trim() !== "```") i++;
       blocks.push(<Code key={key} lang={line.slice(3)} value={lines.slice(start, i++).join("\n")} />);
@@ -90,7 +153,7 @@ export function MarkdownView({ text, ...ctx }: Context & { text: string }) {
         <li key={j}>{inline(l.trim().replace(marker, ""))}</li>)}</List>);
     } else {
       const Tag = line.startsWith(">") ? "blockquote" : "p";
-      while (i < lines.length && lines[i].trim() && (Tag === "blockquote"
+      while (i < lines.length && lines[i].trim() && !isTableStart(lines, i) && (Tag === "blockquote"
         ? lines[i].trim().startsWith(">") : !block.test(lines[i].trim()))) i++;
       blocks.push(<Tag key={key}>{inline(lines.slice(key, i).join("\n").replace(/^ *> ?/gm, ""))}</Tag>);
     }

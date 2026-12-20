@@ -5,9 +5,9 @@ use chrono::Utc;
 use std::{
     collections::HashMap,
     fs,
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 pub fn id() -> String {
@@ -56,8 +56,10 @@ fn read(dir: &str) -> Result<SpaceBoard> {
     }
     Ok(b)
 }
+type Repair = OnceLock<Result<Option<String>, String>>;
 #[derive(Default)]
 struct Session {
+    repairs: HashMap<String, Arc<Repair>>,
     selection: SelectionSnapshot,
     backfilling: bool,
     updated_assets: Option<HashMap<String, String>>,
@@ -87,6 +89,29 @@ impl Store {
             .entry(d.into())
             .or_default()
             .clone()
+    }
+    pub fn repair_thumbnail(&self, dir: &str, artifact_id: &str) -> Result<Option<String>> {
+        ensure!(valid_artifact_id(artifact_id), "Invalid artifact id");
+        let dir = absolute(Path::new(dir))?;
+        let session = self.session(&dir);
+        let job = session
+            .lock()
+            .unwrap()
+            .repairs
+            .entry(artifact_id.to_owned())
+            .or_default()
+            .clone();
+        let result =
+            job.get_or_init(|| repair_one(&dir, artifact_id, &session).map_err(|e| e.to_string()));
+        let mut guard = session.lock().unwrap();
+        if guard
+            .repairs
+            .get(artifact_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &job))
+        {
+            guard.repairs.remove(artifact_id);
+        }
+        result.clone().map_err(anyhow::Error::msg)
     }
     pub fn active(&self) -> String {
         self.active.lock().unwrap().clone()
@@ -391,13 +416,67 @@ impl Store {
 fn path_for(d: &str, name: &str) -> String {
     Path::new(d).join(name).to_string_lossy().into()
 }
-fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
+// Box sizes include their headers. A zero size extends to the end of the parent.
+fn boxes_of<'a>(mut data: &'a [u8], kind: &'static [u8; 4]) -> impl Iterator<Item = &'a [u8]> {
+    std::iter::from_fn(move || loop {
+        let tag = data.get(4..8)?;
+        let (header, size) = match u32::from_be_bytes(data[..4].try_into().ok()?) {
+            0 => (8, data.len()),
+            1 => (
+                16,
+                usize::try_from(u64::from_be_bytes(data.get(8..16)?.try_into().ok()?)).ok()?,
+            ),
+            n => (8, n as usize),
+        };
+        let payload = data.get(header..size)?;
+        data = &data[size..];
+        if tag == kind {
+            return Some(payload);
+        }
+    })
+}
+fn track_size(data: &[u8]) -> Option<(u32, u32)> {
+    let matrix = match data.first()? {
+        0 => 40,
+        1 => 52,
+        _ => return None,
+    };
+    let field = |i: usize| Some(u32::from_be_bytes(data.get(i..i + 4)?.try_into().ok()?));
+    let (w, h) = (field(matrix + 36)? >> 16, field(matrix + 40)? >> 16);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let swap = field(matrix)? == 0
+        && field(matrix + 16)? == 0
+        && field(matrix + 4)? != 0
+        && field(matrix + 12)? != 0;
+    Some(if swap { (h, w) } else { (w, h) })
+}
+fn mp4_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    boxes_of(data, b"moov")
+        .flat_map(|m| boxes_of(m, b"trak"))
+        .filter_map(|trak| {
+            let handler = boxes_of(trak, b"mdia")
+                .flat_map(|m| boxes_of(m, b"hdlr"))
+                .next()?;
+            if handler.get(8..12)? != b"vide" {
+                return None;
+            }
+            let tkhd = boxes_of(trak, b"tkhd").next()?;
+            let (w, h) = track_size(tkhd)?;
+            Some((tkhd[3] & 1 != 0, w, h))
+        })
+        .max_by_key(|&(enabled, w, h)| (enabled, u64::from(w) * u64::from(h)))
+        .map(|(_, w, h)| (w, h))
+}
+pub(crate) fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
     if data.len() >= 24
         && &data[4..8] == b"ftyp"
         && data.windows(4).any(|s| s == b"mdat")
         && data.windows(4).any(|s| s == b"moov")
     {
-        return Ok(("video/mp4", 320, 180));
+        let (w, h) = mp4_dimensions(data).unwrap_or((320, 180));
+        return Ok(("video/mp4", w, h));
     }
     let format = image::guess_format(data)?;
     use image::ImageFormat::*;
@@ -420,6 +499,102 @@ pub(crate) fn valid_artifact_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+const MAX_SOURCE: u64 = 64 * 1024 * 1024;
+
+fn is_linked_dir(path: &Path) -> Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(!meta.is_dir() || meta.is_symlink())
+}
+
+// Always derive the path from the board filename, never a persisted absolute path.
+fn open_asset(dir: &str, filename: &str) -> Result<Option<fs::File>> {
+    ensure!(
+        Path::new(filename).file_name() == Some(filename.as_ref()),
+        "Invalid asset filename"
+    );
+    let assets = Path::new(dir).join("assets");
+    ensure!(!is_linked_dir(&assets)?, "Unsafe assets directory");
+    let path = assets.join(filename);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(meta.is_file() && !meta.is_symlink(), "Unsafe asset file");
+    let file = fs::File::open(&path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_SOURCE,
+        "Invalid or oversized thumbnail source"
+    );
+    ensure!(
+        path.canonicalize()?.parent() == Some(assets.canonicalize()?.as_path())
+            && !is_linked_dir(&assets)?,
+        "Unsafe asset path"
+    );
+    Ok(Some(file))
+}
+fn read_asset(file: fs::File) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_SOURCE,
+        "Oversized thumbnail source"
+    );
+    Ok(bytes)
+}
+fn board_artifact(dir: &str, id: &str) -> Result<Option<CanvasArtifact>> {
+    let b: SpaceBoard = serde_json::from_slice(&fs::read(Path::new(dir).join("board.json"))?)?;
+    Ok(b.artifacts.into_iter().find(|a| a.id == id))
+}
+fn repair_one(dir: &str, id: &str, session: &Mutex<Session>) -> Result<Option<String>> {
+    let Some(a) = board_artifact(dir, id)? else {
+        return Ok(None);
+    };
+    thumbs_dir(dir, true)?;
+    if a.media_kind == MediaKind::Video || a.mime_type == "image/gif" {
+        return Ok(None);
+    }
+    let Some(file) = open_asset(dir, &a.filename)? else {
+        return Ok(None);
+    };
+    let data = read_asset(file)?;
+    let (mime, w, h) = media(&data)?;
+    if !mime.starts_with("image/") || mime == "image/gif" {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    {
+        session.lock().unwrap().attempts += 1;
+    }
+    let result = build_thumb(&data, mime, w, h, a.media_kind);
+    let mut guard = session.lock().unwrap();
+    if !board_artifact(dir, id)?
+        .is_some_and(|now| now.filename == a.filename && now.media_kind == a.media_kind)
+    {
+        return Ok(None);
+    }
+    let thumbs = thumbs_dir(dir, false)?;
+    guard.negative.remove(id);
+    let mut repaired = None;
+    for ext in THUMB_EXTS {
+        let path = thumb_path(&thumbs, id, ext)?;
+        if let Some((_, bytes)) = result.as_ref().filter(|(kind, _)| *kind == ext) {
+            atomic(&path, bytes)?;
+            repaired = Some(path.to_string_lossy().into_owned());
+        } else if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(repaired)
+}
 fn thumbs_dir(dir: &str, create: bool) -> Result<PathBuf> {
     let path = Path::new(dir).join("thumbs");
     if create {
@@ -427,16 +602,7 @@ fn thumbs_dir(dir: &str, create: bool) -> Result<PathBuf> {
             ensure!(e.kind() == std::io::ErrorKind::AlreadyExists, "{e}");
         }
     }
-    let meta = fs::symlink_metadata(&path)?;
-    ensure!(meta.is_dir(), "Unsafe thumbnail directory");
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        ensure!(
-            meta.file_attributes() & 0x400 == 0,
-            "Thumbnail directory is a reparse point"
-        );
-    }
+    ensure!(!is_linked_dir(&path)?, "Unsafe thumbnail directory");
     Ok(path)
 }
 
@@ -463,7 +629,22 @@ fn find_thumb(dir: &str, id: &str) -> Option<String> {
     let thumbs = thumbs_dir(dir, false).ok()?;
     THUMB_EXTS.iter().find_map(|ext| {
         let p = thumb_path(&thumbs, id, ext).ok()?;
-        p.is_file().then(|| p.to_string_lossy().into())
+        let mut header = [0; 12];
+        let mut file = fs::File::open(&p).ok()?;
+        file.read_exact(&mut header).ok()?;
+        if !(header.starts_with(&[0xff, 0xd8, 0xff])
+            || header.starts_with(b"\x89PNG\r\n\x1a\n")
+            || (header.starts_with(b"RIFF") && &header[8..] == b"WEBP"))
+        {
+            return None;
+        }
+        std::io::Seek::rewind(&mut file).ok()?;
+        let (w, h) = image::ImageReader::new(std::io::BufReader::new(file))
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()?;
+        (w > 0 && h > 0 && w.max(h) <= THUMB_MAX_EDGE).then(|| p.to_string_lossy().into())
     })
 }
 
@@ -491,8 +672,25 @@ fn build_thumb(
     if width.max(height) <= THUMB_MAX_EDGE && data.len() <= THUMB_MIN_BYTES {
         return None;
     }
-    let img = image::load_from_memory(data).ok()?;
-    let resized = if width.max(height) > THUMB_MAX_EDGE {
+    if data.len() as u64 > MAX_SOURCE {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    if !matches!(
+        reader.format(),
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+    ) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let resized = if img.width().max(img.height()) > THUMB_MAX_EDGE {
         img.resize(
             THUMB_MAX_EDGE,
             THUMB_MAX_EDGE,
@@ -532,7 +730,10 @@ fn backfill_thumbs(
 ) {
     let mut created = false;
     for a in artifacts.iter().filter(|a| needs_thumb(a)) {
-        let Ok(meta) = fs::symlink_metadata(&a.file_path) else {
+        let Ok(Some(file)) = open_asset(dir, &a.filename) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
             continue;
         };
         if !meta.is_file()
@@ -544,7 +745,7 @@ fn backfill_thumbs(
         if stamp.is_some() && session.lock().unwrap().negative.get(&a.id).copied() == stamp {
             continue;
         }
-        let Ok(data) = fs::read(&a.file_path) else {
+        let Ok(data) = read_asset(file) else {
             continue;
         };
         #[cfg(test)]

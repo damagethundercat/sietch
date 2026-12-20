@@ -3,6 +3,7 @@ import { AgentControls, agentOptions } from "./AgentControls";
 import { ArrowUp, ChevronRight, Loader2, Play, Square, StickyNote, TriangleAlert } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
+import { fiveHourWindow, pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
 import type { AgentSession, AssistantItem, Turn, TurnRef } from "../agentSession";
 import type { AppSettings, CanvasArtifact, CanvasNote, SelectionSnapshot, SpaceBoard } from "../types";
 
@@ -32,6 +33,8 @@ interface Chip {
 
 export function AgentPanel({ ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, update }: Props) {
   const id = sessionId ?? session.id;
+  // sessions.json still loading: block every mutation so nothing can be saved over it.
+  const loading = !session.hydrated;
   const { turns = [], running = false, provider = "codex" } = session.get(id) ?? {};
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const input = drafts[id] ?? "";
@@ -108,7 +111,7 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
 
   const send = () => {
     const text = input.trim();
-    if (!text || !board || running) return;
+    if (!text || !board || running || loading) return;
     const refs: TurnRef[] = chips.map((c) => ({ index: c.index, kind: c.kind, artifactId: c.artifact?.id, noteId: c.note?.id }));
     setInput("");
     stickRef.current = true;
@@ -116,10 +119,26 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
   };
 
   const available = provider === "codex" ? settings?.codexAvailable : settings?.agyAvailable;
-  const canSend = !!input.trim() && !!board;
+
+  // Quiet 5h quota pill: shared store, refreshed on mount and after each finished run.
+  const usage = useUsage();
+  const providerUsage = provider === "codex" ? usage.snapshot?.codex : usage.snapshot?.antigravity;
+  const quota = fiveHourWindow(providerUsage);
+  const wasRunning = useRef(running);
+  useEffect(() => {
+    void refreshUsage(5 * 60_000);
+  }, []);
+  useEffect(() => {
+    if (wasRunning.current && !running) void refreshUsage(15_000);
+    wasRunning.current = running;
+  }, [running]);
+  const quotaTitle = providerUsage?.windows
+    .map((w) => [`${w.label} · 남음 ${pct(w.remainingPct)}`, resetClock(w.resetsAt), resetIn(w.resetsAt)].filter(Boolean).join(" · "))
+    .join("\n");
+  const canSend = !!input.trim() && !!board && !loading;
 
   return (
-    <div className="flex h-full min-w-0 flex-col bg-sheet">
+    <div className="agent-panel flex h-full min-w-0 flex-col bg-sheet">
       {!available && (
         <div className="flex items-center gap-2 border-b border-line px-3 py-1 text-[12px] text-fg-muted">
           <TriangleAlert size={14} /> {provider === "codex" ? "Codex를 찾지 못했습니다" : "Antigravity (agy)를 찾지 못했습니다"}
@@ -138,7 +157,11 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
         }}
       >
         <div className="mx-auto flex min-h-full w-full max-w-[760px] flex-col gap-[16px]">
-          {turns.length === 0 ? (
+          {loading && turns.length === 0 ? (
+            <div role="status" className="flex flex-1 items-center justify-center gap-2 px-4 text-[13px] text-fg-muted">
+              <Loader2 size={14} className="animate-spin" /> 대화 기록을 불러오는 중…
+            </div>
+          ) : turns.length === 0 ? (
             <div className="flex flex-1 items-center justify-center px-4 text-center text-balance break-keep text-[14px] text-fg-muted">
               캔버스에서 항목을 선택하고 지시하세요
             </div>
@@ -155,11 +178,11 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
               {chips.map((c) => (
                 <button
                   key={c.key}
-                  className="flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] bg-white/[0.06] pr-2 pl-1 text-[12px] text-fg-soft transition-colors hover:bg-white/[0.1]"
+                  className="flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] bg-tint/[0.06] pr-2 pl-1 text-[12px] text-fg-soft transition-colors hover:bg-tint/[0.1]"
                   onClick={() => (c.index ? insertAtCursor(`@${c.index}`) : c.artifact ? onFocusArtifact(c.artifact.id) : undefined)}
                   title={c.index ? `@${c.index} 입력` : "메모"}
                 >
-                  {c.artifact && <Thumb a={c.artifact} size={20} />}
+                  {c.artifact && <Thumb a={c.artifact} size={20} spaceDir={board?.spaceDir} />}
                   {c.index > 0 && <span className="font-medium tabular-nums">{c.index}</span>}
                   {c.kind === "mask" && <span className="text-fg-muted">마스크</span>}
                   {c.kind === "video" && <span className="text-fg-muted">영상</span>}
@@ -186,20 +209,30 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
               }
             }}
             rows={1}
-            placeholder={chips.length ? `선택 ${chips.length}개 · 무엇을 할까요? (@1, @2)` : "무엇을 만들어 볼까요?"}
+            placeholder={loading ? "대화 기록을 불러오는 중…" : chips.length ? `선택 ${chips.length}개 · 무엇을 할까요? (@1, @2)` : "무엇을 만들어 볼까요?"}
             className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[8px] pt-[4px] pb-[6px] text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
           <div className="composer-footer flex min-w-0 flex-wrap items-center gap-[4px] pt-[6px]">
             {settings && <AgentControls settings={settings} update={update} provider={provider}
-              onProviderChange={(p) => void session.setProvider(id, p)} />}
+              onProviderChange={(p) => { if (!loading) void session.setProvider(id, p); }} />}
             <div className="ml-auto flex shrink-0 items-center gap-1">
+              {quota && (
+                <span className="usage-pill" title={quotaTitle} aria-label={`5시간 한도 ${pct(quota.remainingPct)} 남음`}>
+                  <span className="usage-label">5h</span>
+                  <span className="usage-track">
+                    <span className="usage-fill block" data-level={quota.remainingPct < 15 ? "low" : undefined}
+                      style={{ width: pct(quota.remainingPct) }} />
+                  </span>
+                  {pct(quota.remainingPct)}
+                </span>
+              )}
               {running && <span className="pulse-dot size-1.5 rounded-full bg-fg-muted" />}
               {running ? (
                 <button className="send-btn" onClick={() => void session.cancelFor(id)} title="중단">
                   <Square size={12} fill="currentColor" />
                 </button>
               ) : (
-                <button className="send-btn" disabled={!canSend} onClick={send} title="전송 (Enter)">
+                <button className="send-btn" disabled={!canSend} onClick={send} title={loading ? "대화 기록을 불러오는 중…" : "전송 (Enter)"}>
                   <ArrowUp size={16} />
                 </button>
               )}
@@ -211,8 +244,8 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
   );
 }
 
-function Thumb({ a, size }: { a: CanvasArtifact; size: number }) {
-  const { src, onError } = useArtifactSrc(a);
+function Thumb({ a, size, spaceDir }: { a: CanvasArtifact; size: number; spaceDir?: string }) {
+  const { src, onError } = useArtifactSrc(a, false, spaceDir);
   return (
     <span
       className={`relative block shrink-0 overflow-hidden rounded-[4px] ${a.mediaKind === "mask" ? "checker" : "bg-layer-1"}`}
@@ -246,10 +279,10 @@ function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBo
                 return (
                   <button
                     key={i}
-                    className="inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-white/[0.08] pr-1.5 pl-0.5 text-[12px] leading-none text-fg-soft hover:bg-white/[0.14]"
+                    className="inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-tint/[0.08] pr-1.5 pl-0.5 text-[12px] leading-none text-fg-soft hover:bg-tint/[0.14]"
                     onClick={() => r.artifactId && onFocusArtifact(r.artifactId)}
                   >
-                    {a ? <Thumb a={a} size={16} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
+                    {a ? <Thumb a={a} size={16} spaceDir={board?.spaceDir} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
                     {r.kind === "note" ? "메모" : `@${r.index}`}
                     {r.kind === "mask" && <span className="text-fg-muted">마스크</span>}
                   </button>
@@ -337,7 +370,7 @@ function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item:
       return (
         <div className="shell-output">
           <button
-            className="flex min-h-[32px] w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-white/[0.03]"
+            className="flex min-h-[32px] w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-tint/[0.03]"
             aria-expanded={open}
             onClick={() => setOpen((o) => !o)}
           >
@@ -363,7 +396,7 @@ function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item:
           title="캔버스에서 보기"
         >
           <span className="relative">
-            <Thumb a={a} size={40} />
+            <Thumb a={a} size={40} spaceDir={board?.spaceDir} />
             {a.mediaKind === "video" && (
               <Play size={12} className="absolute inset-0 m-auto text-white drop-shadow" fill="currentColor" />
             )}

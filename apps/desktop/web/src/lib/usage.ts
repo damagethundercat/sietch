@@ -1,0 +1,155 @@
+import { useSyncExternalStore } from "react";
+import { api, errorText } from "../api";
+import type { ProviderUsage, RunLogUsage, UsageSnapshot, UsageWindow } from "../types";
+
+interface UsageState {
+  snapshot: UsageSnapshot | null;
+  loading: boolean;
+  error: string | null;
+  fetchedAt: number;
+}
+
+// One shared store: Settings and every agent tile read the same snapshot, so N tiles
+// finishing at once still cost a single backend call.
+let state: UsageState = { snapshot: null, loading: false, error: null, fetchedAt: 0 };
+let inflight: Promise<void> | null = null;
+const listeners = new Set<() => void>();
+
+function set(patch: Partial<UsageState>) {
+  state = { ...state, ...patch };
+  listeners.forEach((fn) => fn());
+}
+
+function windowsOf(snapshot: UsageSnapshot | null): UsageWindow[] {
+  return snapshot ? [...snapshot.codex.windows, ...snapshot.antigravity.windows] : [];
+}
+
+/** A cached window whose reset time passed after the fetch shows stale numbers. */
+function resetElapsed(now = Date.now()) {
+  return windowsOf(state.snapshot).some((w) => {
+    const t = w.resetsAt ? new Date(w.resetsAt).getTime() : NaN;
+    return Number.isFinite(t) && t > state.fetchedAt && t <= now;
+  });
+}
+
+let resetTimer: number | undefined;
+/** While someone is listening, refetch shortly after the earliest upcoming reset. */
+function scheduleResetRefresh() {
+  if (resetTimer !== undefined) window.clearTimeout(resetTimer);
+  resetTimer = undefined;
+  if (!listeners.size || typeof window === "undefined") return;
+  const now = Date.now();
+  const next = Math.min(
+    ...windowsOf(state.snapshot)
+      .map((w) => (w.resetsAt ? new Date(w.resetsAt).getTime() : NaN))
+      .filter((t) => Number.isFinite(t) && t > now),
+  );
+  if (!Number.isFinite(next)) return;
+  resetTimer = window.setTimeout(() => void refreshUsage(0), Math.min(next - now + 5_000, 2_147_000_000));
+}
+
+/** Fetch provider usage unless a fresh snapshot (younger than `maxAgeMs`) already exists. */
+export function refreshUsage(maxAgeMs = 60_000): Promise<void> {
+  if (inflight) return inflight;
+  if (state.snapshot && Date.now() - state.fetchedAt < maxAgeMs && !resetElapsed()) return Promise.resolve();
+  set({ loading: true });
+  inflight = api
+    .getProviderUsage()
+    .then(
+      (snapshot) => set({ snapshot, error: null, fetchedAt: Date.now() }),
+      (err) => set({ error: errorText(err), fetchedAt: Date.now() }),
+    )
+    .finally(() => {
+      inflight = null;
+      set({ loading: false });
+      scheduleResetRefresh();
+    });
+  return inflight;
+}
+
+function onVisible() {
+  if (document.visibilityState === "visible") void refreshUsage(60_000);
+}
+
+export function useUsage(): UsageState {
+  return useSyncExternalStore(
+    (fn) => {
+      if (!listeners.size && typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", onVisible);
+        listeners.add(fn);
+        scheduleResetRefresh();
+      } else listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+        if (!listeners.size && typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", onVisible);
+          scheduleResetRefresh();
+        }
+      };
+    },
+    () => state,
+  );
+}
+
+const FIVE_HOURS = /(?:^|[^\d])5\s*(?:h|시간)/i;
+
+/**
+ * The rolling 5-hour window: structured `windowMinutes` first, then an anchored label match
+ * (so `15시간` never counts), then Codex `primary` only when its length is unknown.
+ */
+export function fiveHourWindow(usage: ProviderUsage | undefined): UsageWindow | undefined {
+  if (!usage || usage.status !== "available") return undefined;
+  return (
+    usage.windows.find((w) => w.windowMinutes != null && w.windowMinutes >= 240 && w.windowMinutes <= 360) ??
+    usage.windows.find((w) => w.windowMinutes == null && FIVE_HOURS.test(w.label)) ??
+    usage.windows.find((w) => w.id === "primary" && w.windowMinutes == null)
+  );
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
+
+/** `16:58 리셋`, `내일 09:00 리셋`, `12월 24일 (화) 09:00 리셋`. */
+export function resetClock(iso?: string, now = new Date()): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diffDays = Math.round((day(d) - day(now)) / 86_400_000);
+  if (diffDays <= 0) return `${clock} 리셋`;
+  if (diffDays === 1) return `내일 ${clock} 리셋`;
+  return `${d.getMonth() + 1}월 ${d.getDate()}일 (${WEEKDAYS[d.getDay()]}) ${clock} 리셋`;
+}
+
+/** `2시간 24분 후`, `18분 후`, `3일 후`. */
+export function resetIn(iso?: string, now = Date.now()): string | null {
+  if (!iso) return null;
+  const ms = new Date(iso).getTime() - now;
+  if (!Number.isFinite(ms)) return null;
+  // An expired reset means the snapshot is stale, not that a reset is imminent.
+  if (ms <= 0) return "갱신 대기";
+  if (ms <= 60_000) return "곧";
+  const mins = Math.round(ms / 60_000);
+  if (mins < 60) return `${mins}분 후`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 48) return `${hours}시간${mins % 60 ? ` ${mins % 60}분` : ""} 후`;
+  return `${Math.round(hours / 24)}일 후`;
+}
+
+export const pct = (v: number) => `${Math.round(Math.max(0, Math.min(100, v)))}%`;
+
+/** `83.5K`, `1.2M`, `695`. */
+export function compactTokens(n: number): string {
+  if (!Number.isFinite(n)) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1).replace(/\.0$/, "")}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, "")}K`;
+  return String(Math.round(n));
+}
+
+/** `토큰 입력 83.5K (캐시 93%) · 출력 695 (추론 212)`. */
+export function usageSummary(u: RunLogUsage): string {
+  const cache = u.inputTokens > 0 && u.cachedInputTokens > 0 ? ` (캐시 ${pct((u.cachedInputTokens / u.inputTokens) * 100)})` : "";
+  const reasoning = u.reasoningOutputTokens ? ` (추론 ${compactTokens(u.reasoningOutputTokens)})` : "";
+  return `토큰 입력 ${compactTokens(u.inputTokens)}${cache} · 출력 ${compactTokens(u.outputTokens)}${reasoning}`;
+}

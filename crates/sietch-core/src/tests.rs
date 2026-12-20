@@ -190,11 +190,30 @@ async fn bridge_roundtrip() {
             && old.run_id.is_none()
     );
     assert_eq!(runs::get(&b.space_dir, "run").unwrap().status, "running");
+    let completed = json!({
+        "type":"turn.completed",
+        "usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":21,"reasoning_output_tokens":5}
+    });
+    let AgentEvent::Finished { usage, .. } = codex::parse(&completed.to_string(), "run").unwrap()
+    else {
+        panic!()
+    };
     app.emit_event(AgentEvent::Finished {
+        usage,
         run_id: "run".into(),
         thread_id: Some("thread".into()),
     });
     let log = runs::get(&b.space_dir, "run").unwrap();
+    assert_eq!(
+        log.usage,
+        Some(RunLogUsage {
+            input_tokens: 100,
+            cached_input_tokens: 80,
+            output_tokens: 21,
+            reasoning_output_tokens: Some(5),
+            total_tokens: 121
+        })
+    );
     assert_eq!(log.status, "done");
     assert_eq!(log.prompt, "raw [redacted]");
     assert_eq!(log.committed_artifact_ids, [a.id, final_art.id]);
@@ -443,6 +462,13 @@ fn codex_exec_and_resume() {
         for thread in [None, Some("thread")] {
             let args = codex::exec_args(&cfg, &opts, thread, "dir").unwrap();
             let pair = |flag: &str, value: &str| args.windows(2).any(|w| w == [flag, value]);
+            #[cfg(not(target_os = "macos"))]
+            assert!(!pair("-c", "sandbox_workspace_write.network_access=true"));
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                pair("-c", "sandbox_workspace_write.network_access=true"),
+                sandbox == "workspace-write"
+            );
             assert_eq!(args[0], "exec");
             assert!(pair("-m", "chosen") && pair("-c", r#"model_reasoning_effort="high""#));
             if thread.is_some() {
@@ -910,6 +936,8 @@ fn codex_reasoning_view_image_and_tools_hint() {
         &SelectionSnapshot::default(),
         "hi",
         &Settings::new(tmp.path().into()),
+        false,
+        &Default::default(),
     );
     assert!(msg.contains("Local media tools: python="));
     assert!(msg.contains("ffmpeg="));
@@ -938,6 +966,31 @@ fn thumbnails_generation_backfill_and_cleanup() {
     let big = store.file(d, &big_path, Import::default()).unwrap();
     let thumb = big.thumb_path.as_deref().expect("opaque thumb expected");
     assert!(thumb.ends_with(".jpg") && Path::new(thumb).is_file());
+    std::fs::write(thumb, [0x41; 24]).unwrap();
+    assert!(store.board(d).unwrap().artifacts[1].thumb_path.is_none());
+    assert!(store.repair_thumbnail(d, "../escape").is_err());
+    for header in [
+        b"\x89PNG\r\n\x1a\n1234",
+        b"\xff\xd8\xff\xe0abcdefgh",
+        b"RIFF1234WEBP",
+    ] {
+        std::fs::write(thumb, header).unwrap();
+        assert!(store.board(d).unwrap().artifacts[1].thumb_path.is_none());
+    }
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                assert_eq!(
+                    store.repair_thumbnail(d, &big.id).unwrap().as_deref(),
+                    Some(thumb)
+                );
+            });
+        }
+    });
+    assert_eq!(store.backfill_state(d).1, 1);
+    assert!(store.repair_thumbnail(d, &small.id).unwrap().is_none());
     let (tw, th) = image::image_dimensions(thumb).unwrap();
     assert_eq!(tw.max(th), 768);
     assert!(
@@ -1088,6 +1141,7 @@ fn linked_thumbs_directory_is_rejected() {
             .success());
     }
     assert!(store.open(Path::new(d), None).is_err());
+    assert!(store.repair_thumbnail(d, &a.id).is_err());
     assert!(store.board(d).unwrap().artifacts[0].thumb_path.is_none());
     store.edit(d, false, vec![], vec![a.id]).unwrap();
     assert_eq!(fs::read(sentinel).unwrap(), b"safe");
@@ -1153,5 +1207,380 @@ fn backfill_caches_negative_results_until_asset_changes() {
         }
         store.open(Path::new(d), None).unwrap();
         assert_eq!(wait_for_backfill(&store, d), expected);
+    }
+}
+
+#[test]
+fn provider_usage_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("2026/12/20");
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(settings::codex_usage(tmp.path()).is_none());
+    let event = json!({"timestamp":"2026-12-20T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"plus","primary":{"used_percent":12.5,"window_minutes":300,"resets_at":0},"secondary":{"used_percent":110,"window_minutes":10080}}}});
+    let mut old = event.clone();
+    old["payload"]["rate_limits"]["plan_type"] = json!("old");
+    std::fs::write(
+        dir.join("rollout.jsonl"),
+        format!("{old}\n{event}\n{}", "x".repeat(65450)),
+    )
+    .unwrap();
+    old["timestamp"] = json!("2026-12-20T05:00:00+09:00");
+    std::fs::write(dir.join("z-newer-file.jsonl"), old.to_string()).unwrap();
+    let mut hidden = event.clone();
+    hidden["timestamp"] = json!("2027-01-01T00:00:00Z");
+    std::fs::write(
+        dir.join("large.jsonl"),
+        format!("{hidden}\n{}", "x".repeat(262144)),
+    )
+    .unwrap();
+    let u = settings::codex_usage(tmp.path()).unwrap();
+    assert_eq!(u.windows[0].window_minutes, Some(300));
+    assert_eq!(u.windows[1].window_minutes, Some(10080));
+    assert_eq!(u.plan.as_deref(), Some("plus"));
+    assert_eq!(u.updated_at.as_deref(), Some("2026-12-20T00:00:00Z"));
+    assert_eq!(u.windows[0].remaining_pct, 87.5);
+    assert_eq!(u.windows[0].label, "5시간 한도");
+    assert_eq!(
+        u.windows[0].resets_at.as_deref(),
+        Some("1970-01-01T00:00:00+00:00")
+    );
+    assert_eq!(u.windows[1].label, "주간 한도");
+    assert_eq!(u.windows[1].remaining_pct, 0.);
+    let agy = json!({"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"id":"a","window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-21T00:00:00Z"},{"id":"b","window":"weekly","remaining_fraction":1.1}]}]}}});
+    let u = settings::parse_agy_usage(&agy.to_string()).unwrap();
+    assert_eq!(u.windows[0].window_minutes, Some(300));
+    assert_eq!(u.windows[1].window_minutes, Some(10080));
+    assert_eq!(u.windows[0].used_pct, 25.);
+    assert_eq!(u.windows[0].label, "Gemini · 5h");
+    assert_eq!(u.windows[1].label, "Gemini · 주간");
+    assert_eq!(u.windows[1].remaining_pct, 100.);
+    assert!(settings::parse_agy_usage("{}").is_none());
+
+    // A valid event below sixteen newer 256 KiB files exceeds the 4 MiB scan budget.
+    let bounded = tmp.path().join("bounded");
+    std::fs::create_dir(&bounded).unwrap();
+    std::fs::write(bounded.join("a.jsonl"), event.to_string()).unwrap();
+    for n in 0..16 {
+        std::fs::File::create(bounded.join(format!("z{n}.jsonl")))
+            .unwrap()
+            .set_len(256 * 1024)
+            .unwrap();
+    }
+    assert!(settings::codex_usage(&bounded).is_none());
+}
+#[test]
+fn mp4_track_dimensions_and_rotation() {
+    fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [&((body.len() + 8) as u32).to_be_bytes()[..], name, body].concat()
+    }
+    fn track(handler: &[u8; 4], tkhd: &[u8]) -> Vec<u8> {
+        let mut hdlr = vec![0; 8];
+        hdlr.extend_from_slice(handler);
+        atom(
+            b"trak",
+            &[atom(b"tkhd", tkhd), atom(b"mdia", &atom(b"hdlr", &hdlr))].concat(),
+        )
+    }
+    let file = |tracks: &[u8]| {
+        [
+            atom(b"ftyp", &[]),
+            atom(b"mdat", &[]),
+            atom(b"moov", tracks),
+        ]
+        .concat()
+    };
+    assert_eq!(store::media(&file(&[])).unwrap(), ("video/mp4", 320, 180));
+    let sized = |handler: &[u8; 4], enabled: bool, w: u32, h: u32| {
+        let mut header = [0; 84];
+        header[3] = u8::from(enabled);
+        header[76..80].copy_from_slice(&(w << 16).to_be_bytes());
+        header[80..].copy_from_slice(&(h << 16).to_be_bytes());
+        track(handler, &header)
+    };
+    let mixed = [
+        sized(b"soun", true, 4096, 4096),
+        sized(b"sbtl", true, 4096, 4096),
+        sized(b"text", true, 4096, 4096),
+        sized(b"vide", false, 3840, 2160),
+        sized(b"vide", true, 320, 180),
+        sized(b"vide", true, 1080, 1920),
+    ]
+    .concat();
+    assert_eq!(
+        store::media(&file(&mixed)).unwrap(),
+        ("video/mp4", 1080, 1920)
+    );
+    for (v, w, h, rotate) in [
+        (0, 1080u32, 1080u32, false),
+        (1, 1920, 1080, false),
+        (0, 1920, 1080, true),
+        (1, 720, 1280, false),
+    ] {
+        let offset = if v == 0 { 76 } else { 88 };
+        let mut header = vec![0; offset + 8];
+        header[0] = v;
+        header[offset..offset + 4].copy_from_slice(&(w << 16).to_be_bytes());
+        header[offset + 4..].copy_from_slice(&(h << 16).to_be_bytes());
+        if rotate {
+            header[offset - 32..offset - 28].copy_from_slice(&65536i32.to_be_bytes());
+            header[offset - 24..offset - 20].copy_from_slice(&(-65536i32).to_be_bytes());
+        }
+        let tracks = [
+            atom(b"trak", &atom(b"tkhd", &[0; 84])),
+            track(b"vide", &header),
+        ]
+        .concat();
+        let (_, x, y) = store::media(&file(&tracks)).unwrap();
+        assert_eq!((x, y), if rotate { (h, w) } else { (w, h) });
+        let (cw, ch) = store::card_size(x, y, true);
+        assert!((cw / ch - x as f64 / y as f64).abs() < 1e-10);
+    }
+}
+#[test]
+fn resume_context_and_image_calls() {
+    let (tmp, store, b, _) = fixture();
+    let a = store
+        .file(
+            &b.space_dir,
+            &Path::new(&b.scratch_dir).join("sample.png"),
+            Import::default(),
+        )
+        .unwrap();
+    let b = store.board(&b.space_dir).unwrap();
+    let s = SelectionSnapshot {
+        artifact_ids: vec![a.id],
+        ..Default::default()
+    };
+    let settings = Settings::new(tmp.path().into());
+    let keys = [codex::attachment_key(&a.file_path).unwrap()]
+        .into_iter()
+        .collect();
+    let ctx = |resume| codex::context(&b, &s, "go", &settings, resume, &keys);
+    let (full, images) = ctx(false);
+    assert!(full.contains("Invoke-RestMethod") && images.len() == 1);
+    let (short, images) = ctx(true);
+    assert!(
+        images.is_empty()
+            && short.contains(r#""previouslyAttached":true"#)
+            && short.contains(r#""attached":false"#)
+    );
+    assert_eq!(short.split("\n\n").next().unwrap().lines().count(), 2);
+    assert!(short.contains("runId") && !short.contains("Invoke-RestMethod"));
+    let modified = std::fs::metadata(&a.file_path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&a.file_path).unwrap();
+    bytes[10] ^= 1;
+    std::fs::write(&a.file_path, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&a.file_path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&a.file_path).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(ctx(true).1.len(), 1);
+    for phase in ["item.started", "item.updated", "item.completed"] {
+        for call in [
+            json!({"type":"custom_tool_call","name":"view_image","input":{"path":"a.png"}}),
+            json!({"type":"tool_call","function":{"name":"image_view","arguments":"{\"path\":\"a.png\"}"}}),
+            json!({"type":"imageView","path":"a.png"}),
+        ] {
+            let event = codex::parse(&json!({"type":phase,"item":call}).to_string(), "r").unwrap();
+            let v = serde_json::to_value(event).unwrap();
+            assert_eq!(v["command"], "view_image a.png");
+            assert_eq!(
+                v["kind"],
+                if phase == "item.completed" {
+                    "command_end"
+                } else {
+                    "command_start"
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn thumbnail_sources_are_contained_and_bounded() {
+    use std::fs;
+    let (tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let src = Path::new(&b.scratch_dir).join("large.png");
+    image::RgbImage::new(1024, 20).save(&src).unwrap();
+    let a = store.file(d, &src, Import::default()).unwrap();
+    let outside = tmp.path().join("outside");
+    fs::rename(&b.assets_dir, &outside).unwrap();
+    // Use a new store to avoid a cached negative from import.
+    let store = Store::new(Arc::new(|_| {}));
+    let reject = || {
+        assert!(store.repair_thumbnail(d, &a.id).is_err());
+        store.open(Path::new(d), None).unwrap();
+        assert_eq!(wait_for_backfill(&store, d), 0);
+        assert!(store.board(d).unwrap().artifacts[0].thumb_path.is_none());
+    };
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &b.assets_dir).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&b.assets_dir)
+        .arg(&outside)
+        .status()
+        .unwrap()
+        .success());
+    reject();
+    #[cfg(unix)]
+    fs::remove_file(&b.assets_dir).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&b.assets_dir).unwrap();
+    fs::create_dir(&b.assets_dir).unwrap();
+    let target = outside.join(&a.filename);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &a.file_path).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(&target, &a.file_path) {
+        assert_eq!(e.raw_os_error(), Some(1314));
+        eprintln!("No file symlink privilege, exercising a junction at the file path");
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&a.file_path)
+            .arg(&outside)
+            .status()
+            .unwrap()
+            .success());
+    }
+    reject();
+    fs::remove_file(&a.file_path)
+        .or_else(|_| fs::remove_dir(&a.file_path))
+        .unwrap();
+    fs::File::create(&a.file_path)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    reject();
+    assert_eq!(fs::read(target).unwrap(), fs::read(src).unwrap());
+    // Highly compressible but over the decoder's maximum dimension.
+    let wide = image::RgbImage::from_fn(16385, 4, |x, y| {
+        image::Rgb([(x * x) as u8, (x * y) as u8, (x >> 4) as u8])
+    });
+    wide.save(&a.file_path).unwrap();
+    assert!(store.repair_thumbnail(d, &a.id).unwrap().is_none());
+    assert!(store.board(d).unwrap().artifacts[0].thumb_path.is_none());
+}
+
+#[test]
+fn nested_image_calls_have_distinct_log_ids() {
+    let parse = |path: &str| {
+        let item = json!({"type":"tool_call","tool_call":{"function":{"name":"view_image"},"arguments":{"path":path}}});
+        let line = json!({"type":"item.updated","item":item});
+        let AgentEvent::CommandStart { id, command, .. } =
+            codex::parse(&line.to_string(), "r").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(command, format!("view_image {path}"));
+        id
+    };
+    assert_ne!(parse("assets/ref.png"), parse("assets/other.png"));
+    assert_eq!(parse("assets/ref.png"), parse("assets/ref.png"));
+}
+
+#[test]
+fn list_retains_latest_two_hundred_runs() {
+    let (_tmp, _store, b, _) = fixture();
+    let dir = Path::new(&b.space_dir).join("runs");
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in 0..201 {
+        let id = format!("{n:03}");
+        let log = RunLogEntry {
+            run_id: id.clone(),
+            started_at: id.clone(),
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::to_vec(&log).unwrap(),
+        )
+        .unwrap();
+    }
+    let logs = runs::list(&b.space_dir).unwrap();
+    assert_eq!(logs.len(), 200);
+    assert_eq!(logs[0].run_id, "200");
+    assert_eq!(logs[199].run_id, "001");
+}
+
+#[tokio::test]
+async fn attachment_cache_only_commits_successful_matching_turns() {
+    let (tmp, store, b, _) = fixture();
+    let a = store
+        .file(
+            &b.space_dir,
+            &Path::new(&b.scratch_dir).join("sample.png"),
+            Import::default(),
+        )
+        .unwrap();
+    let b = store.board(&b.space_dir).unwrap();
+    let s = SelectionSnapshot {
+        artifact_ids: vec![a.id],
+        ..Default::default()
+    };
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let retry = |thread: &str| {
+        let keys = app
+            .attached
+            .lock()
+            .unwrap()
+            .get(thread)
+            .cloned()
+            .unwrap_or_default();
+        codex::context(&b, &s, "retry", &app.settings, true, &keys).1
+    };
+    for id in ["failed", "cancelled", "success", "changed"] {
+        let thread = if id == "changed" {
+            "unexpected"
+        } else {
+            "thread"
+        };
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: id.into(),
+                thread_id: Some("thread".into()),
+                space_dir: b.space_dir.clone(),
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+        app.runs.lock().unwrap().get_mut(id).unwrap().pending_images =
+            vec![codex::attachment_key(&a.file_path).unwrap()];
+        app.emit_event(AgentEvent::Thread {
+            run_id: id.into(),
+            thread_id: thread.into(),
+        });
+        assert_eq!(retry(thread).len(), 1);
+        let finish = || {
+            app.emit_event(AgentEvent::Finished {
+                run_id: id.into(),
+                thread_id: Some(thread.into()),
+                usage: None,
+            })
+        };
+        match id {
+            "failed" => app.emit_event(AgentEvent::Error {
+                run_id: id.into(),
+                message: "failed".into(),
+            }),
+            "cancelled" => {
+                app.cancel(id);
+                finish();
+            }
+            _ => finish(),
+        }
+        assert_eq!(retry(thread).is_empty(), id == "success");
     }
 }

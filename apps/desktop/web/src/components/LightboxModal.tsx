@@ -105,7 +105,7 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
   ];
 
   return (
-    <ModalSurface aria-label="크게 보기" className="pop-in fixed inset-0 z-[60] flex bg-black/85" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
+    <ModalSurface aria-label="크게 보기" className="pop-in fixed inset-0 z-[60] flex bg-stage" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="relative flex min-w-0 flex-1 items-center justify-center p-8" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
         {a.mediaKind === "video" ? (
           <video
@@ -139,7 +139,7 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
         )}
       </div>
 
-      <aside className="flex w-[320px] shrink-0 flex-col border-l border-line bg-band">
+      <aside className="glass-panel flex w-[320px] shrink-0 flex-col border-l border-line bg-band">
         <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line pr-2 pl-4">
           <span className="truncate text-[13px] font-medium text-fg">{artifactCaption(a)}</span>
           <button className="icon-btn" onClick={onClose} title="닫기 (Esc)">

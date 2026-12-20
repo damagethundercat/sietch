@@ -7,6 +7,27 @@ use sietch_core::{
 use std::{path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager, State};
 #[tauri::command]
+async fn get_provider_usage(app: State<'_, Arc<Backend>>) -> Result<UsageSnapshot, String> {
+    let backend = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.settings.usage())
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn repair_thumbnail(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    artifact_id: String,
+) -> Result<Option<String>, String> {
+    let backend = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        backend.store.repair_thumbnail(&space_dir, &artifact_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn get_settings(app: State<'_, Arc<Backend>>) -> Result<AppSettings, String> {
     async { app.settings.get().await }
         .await
@@ -517,6 +538,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_provider_usage,
+            repair_thumbnail,
             get_settings,
             update_settings,
             list_spaces,

@@ -1,6 +1,7 @@
 use crate::{store::atomic, *};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -191,13 +192,7 @@ impl Settings {
             codex_model: c.codex_model,
             codex_reasoning_effort: c.codex_reasoning_effort,
             codex_access_mode: c.codex_access_mode,
-            codex_models: model_options(
-                env::var_os("CODEX_HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| env::home_dir().map(|p| p.join(".codex")))
-                    .as_deref(),
-            ),
+            codex_models: model_options(codex_home().as_deref()),
             gemini_api_key_configured: g.is_some(),
             gemini_api_key_hint: g.map(hint),
             openai_api_key_configured: o.is_some(),
@@ -509,4 +504,198 @@ pub(crate) fn parse_agy_models(text: &str) -> Vec<CodexModelOption> {
             .into();
     }
     models
+}
+
+fn codex_home() -> Option<PathBuf> {
+    env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|p| p.join(".codex")))
+}
+fn unavailable(provider: AgentProvider, note: &str) -> ProviderUsage {
+    ProviderUsage {
+        provider,
+        status: "unavailable".into(),
+        note: Some(note.into()),
+        ..Default::default()
+    }
+}
+impl Settings {
+    pub fn usage(&self) -> UsageSnapshot {
+        std::thread::scope(|scope| {
+            let scan =
+                scope.spawn(|| codex_home().and_then(|home| codex_usage(&home.join("sessions"))));
+            let agy = self.config().ok().and_then(|cfg| {
+                let path = resolve_agy(&cfg.agy_path);
+                crate::codex::run_probe_with_timeout(
+                    path.to_str()?,
+                    &["usage", "--json"],
+                    Duration::from_secs(4),
+                )
+            });
+            let agy_note =
+                "AGY 사용량을 확인할 수 없습니다. CLI 설치, 로그인 및 네트워크 상태를 확인하세요.";
+            let codex_note = "최근 Codex 세션에서 한도 정보를 찾지 못했습니다. Codex로 작업한 뒤 다시 확인하세요.";
+            let antigravity = agy
+                .as_deref()
+                .and_then(parse_agy_usage)
+                .unwrap_or_else(|| unavailable(AgentProvider::Antigravity, agy_note));
+            let codex = scan
+                .join()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| unavailable(AgentProvider::Codex, codex_note));
+            UsageSnapshot { codex, antigravity }
+        })
+    }
+}
+pub(crate) fn parse_agy_usage(text: &str) -> Option<ProviderUsage> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let mut windows = Vec::new();
+    for group in v.pointer("/command/data/groups")?.as_array()? {
+        for bucket in group["buckets"].as_array().into_iter().flatten() {
+            let Some(f) = bucket["remaining_fraction"].as_f64() else {
+                continue;
+            };
+            let remaining_pct = (100. * f).clamp(0., 100.);
+            let name = group["name"]
+                .as_str()
+                .or(bucket["name"].as_str())
+                .unwrap_or("AGY");
+            let window = match bucket["window"].as_str() {
+                Some("weekly") => "주간",
+                Some(w) => w,
+                None => continue,
+            };
+            windows.push(UsageWindow {
+                id: bucket["id"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("{name}-{window}")),
+                label: format!("{name} · {window}"),
+                window_minutes: match bucket["window"].as_str() {
+                    Some("5h") => Some(300),
+                    Some("weekly") => Some(10080),
+                    _ => None,
+                },
+                remaining_pct,
+                used_pct: 100. - remaining_pct,
+                resets_at: bucket["reset_time"].as_str().map(String::from),
+            });
+        }
+    }
+    (!windows.is_empty()).then(|| ProviderUsage {
+        provider: AgentProvider::Antigravity,
+        status: "available".into(),
+        updated_at: Some(chrono::Utc::now().to_rfc3339()),
+        windows,
+        ..Default::default()
+    })
+}
+fn rate_event(line: &[u8]) -> Option<ProviderUsage> {
+    if !line.windows(11).any(|w| w == b"rate_limits") {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(line).ok()?;
+    if v["type"] != "event_msg" || v["payload"]["type"] != "token_count" {
+        return None;
+    }
+    let limits = &v["payload"]["rate_limits"];
+    let windows: Vec<_> = ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|id| {
+            let w = &limits[id];
+            let used_pct = w["used_percent"].as_f64()?;
+            let label = match w["window_minutes"].as_u64() {
+                Some(10080) => "주간 한도".into(),
+                Some(m) if m % 60 == 0 => format!("{}시간 한도", m / 60),
+                Some(m) => format!("{m}분 한도"),
+                None if id == "primary" => "기본 한도".into(),
+                None => "추가 한도".into(),
+            };
+            Some(UsageWindow {
+                id: id.into(),
+                window_minutes: w["window_minutes"].as_u64(),
+                label,
+                used_pct,
+                remaining_pct: (100. - used_pct).clamp(0., 100.),
+                resets_at: w["resets_at"]
+                    .as_i64()
+                    .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                    .map(|d| d.to_rfc3339()),
+            })
+        })
+        .collect();
+    (!windows.is_empty()).then(|| ProviderUsage {
+        provider: AgentProvider::Codex,
+        status: "available".into(),
+        plan: limits["plan_type"].as_str().map(String::from),
+        updated_at: v["timestamp"].as_str().map(String::from),
+        windows,
+        note: None,
+    })
+}
+fn latest_rate(
+    path: &Path,
+    modified: std::time::SystemTime,
+    budget: &mut u64,
+) -> Option<(chrono::DateTime<chrono::Utc>, ProviderUsage)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let n = len.min(256 * 1024).min(*budget);
+    *budget -= n;
+    file.seek(SeekFrom::Start(len - n)).ok()?;
+    let mut buf = Vec::with_capacity(n as usize);
+    file.take(n).read_to_end(&mut buf).ok()?;
+    buf.split(|b| *b == b'\n')
+        .filter_map(rate_event)
+        .map(|mut usage| {
+            let parsed = usage
+                .updated_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.to_utc());
+            let timestamp = parsed.unwrap_or_else(|| modified.into());
+            if parsed.is_none() {
+                usage.updated_at = Some(timestamp.to_rfc3339());
+            }
+            (timestamp, usage)
+        })
+        .max_by_key(|(time, _)| *time)
+}
+pub(crate) fn codex_usage(root: &Path) -> Option<ProviderUsage> {
+    let mut dirs = vec![root.to_owned()];
+    let mut files = std::collections::BinaryHeap::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path)
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+                if let Ok(time) = entry.metadata().and_then(|m| m.modified()) {
+                    files.push(std::cmp::Reverse((time, path)));
+                    if files.len() > 20 {
+                        files.pop();
+                    }
+                }
+            }
+        }
+    }
+    let mut budget = 4 * 1024 * 1024;
+    files
+        .into_sorted_vec()
+        .into_iter()
+        .filter_map(|std::cmp::Reverse((time, path))| {
+            if budget == 0 {
+                None
+            } else {
+                latest_rate(&path, time, &mut budget)
+            }
+        })
+        .max_by_key(|(time, _)| *time)
+        .map(|(_, usage)| usage)
 }

@@ -4,6 +4,7 @@ import { RefreshCw, Square } from "lucide-react";
 import { api, onAgentEvent, errorText, mediaSrc } from "../api";
 import type { RunLogEntry, SpaceBoard, WorkspaceFileEntry } from "../types";
 import type { AgentSession } from "../agentSession";
+import { usageSummary } from "../lib/usage";
 
 function size(n: number) {
   return n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
@@ -171,9 +172,10 @@ export function Runs({ session, focus, board, onFocusArtifact }: {
             <div>{new Date(log.startedAt).toLocaleString("ko-KR")}</div>
             <p className="whitespace-pre-wrap text-fg select-text">{log.prompt}</p>
             <div>명령 {row.commands}개 · 결과 {row.results}개</div>
+            {log.usage && <div className="text-fg-soft" title={`총 ${log.usage.totalTokens.toLocaleString("ko-KR")} 토큰`}>{usageSummary(log.usage)}</div>}
             <div className="flex flex-wrap gap-1">{log.committedArtifactIds.map(id => {
               const a = board.artifacts.find(a => a.id === id);
-              return a ? <AssetChip key={id} a={a} onFocusArtifact={onFocusArtifact} /> : <span key={id}>삭제된 결과</span>;
+              return a ? <AssetChip key={id} a={a} onFocusArtifact={onFocusArtifact} spaceDir={spaceDir} /> : <span key={id}>삭제된 결과</span>;
             })}</div>
             {log.error && <p className="text-danger">{log.error}</p>}
             {log.responseText && <details className="text-fg-soft">
@@ -182,7 +184,12 @@ export function Runs({ session, focus, board, onFocusArtifact }: {
             </details>}
             <button
               className="btn w-full justify-center text-[12px]"
-              onClick={() => focus(session.openFromLog(log, board))}
+              disabled={!session.hydrated}
+              title={session.hydrated ? undefined : "대화 기록을 불러오는 중…"}
+              onClick={() => {
+                const id = session.openFromLog(log, board, logs);
+                if (id) focus(id);
+              }}
             >
               {log.threadId ? "이어서 대화" : "채팅에서 열기"}
             </button>
