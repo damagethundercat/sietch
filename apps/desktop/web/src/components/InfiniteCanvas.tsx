@@ -883,13 +883,15 @@ export function InfiniteCanvas({
               <path
                 d={w.d}
                 fill="none"
-                stroke={w.mask ? (w.hot ? "#ff6e69" : "rgba(255,110,105,0.55)") : w.hot ? "#5bb0ff" : "rgba(255,255,255,0.18)"}
                 strokeWidth={w.hot ? 2 : 1.5}
-                style={w.pending ? { animation: "pending-wire 1s linear infinite" } : undefined}
+                style={{
+                  stroke: w.mask ? (w.hot ? "var(--mx-wire-mask-hot)" : "var(--mx-wire-mask)") : w.hot ? "var(--mx-wire-hot)" : "var(--mx-wire)",
+                  animation: w.pending ? "pending-wire 1s linear infinite" : undefined,
+                }}
                 strokeDasharray={w.mask || w.pending ? "5 4" : undefined}
                 vectorEffect="non-scaling-stroke"
               />
-              <circle cx={w.x2} cy={w.y2} r={2.5} fill={w.mask ? "#ff6e69" : w.hot ? "#5bb0ff" : "rgba(255,255,255,0.3)"} />
+              <circle cx={w.x2} cy={w.y2} r={2.5} style={{ fill: w.mask ? "var(--mx-wire-mask-hot)" : w.hot ? "var(--mx-wire-hot)" : "var(--mx-wire-dot)" }} />
             </g>
           ))}
         </svg>
@@ -930,6 +932,7 @@ export function InfiniteCanvas({
               w={a.w}
               h={a.h}
               preferFullRes={preferFullRes}
+              spaceDir={board.spaceDir}
               onResizeStart={onArtifactResizeStart}
               x={p.x}
               y={p.y}
@@ -1011,7 +1014,7 @@ export function InfiniteCanvas({
             setPlacingNote(false);
           }}
         >
-          <div className="pointer-events-none absolute grid h-[160px] w-[240px] place-items-center rounded-[10px] border-[0.5px] border-dashed border-white/30 bg-base/65 text-[13px] text-fg-muted"
+          <div className="pointer-events-none absolute grid h-[160px] w-[240px] place-items-center rounded-[10px] border-[0.5px] border-dashed border-tint/30 bg-base/65 text-[13px] text-fg-muted"
             style={{ left: pointer.x - 120, top: pointer.y - 80, transform: `scale(${view.z})` }}>
             클릭해서 메모 놓기
           </div>
@@ -1022,6 +1025,7 @@ export function InfiniteCanvas({
       {popover && (
         <div data-overlay>
           <QuickPopover
+            spaceDir={board.spaceDir}
             left={popover.left}
             top={popover.top}
             settings={settings}

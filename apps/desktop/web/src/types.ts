@@ -47,6 +47,39 @@ export interface RunLogCommand {
   output?: string;
 }
 
+export type AppTheme = "dark" | "light" | "glass-anime" | "liquid-glass";
+
+export interface RunLogUsage {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens?: number;
+  totalTokens: number;
+}
+
+export interface UsageWindow {
+  id: string;
+  label: string;
+  usedPct: number;
+  remainingPct: number;
+  windowMinutes?: number;
+  resetsAt?: string;
+}
+
+export interface ProviderUsage {
+  provider: AgentProvider;
+  status: "available" | "unavailable" | "error";
+  plan?: string;
+  updatedAt?: string;
+  windows: UsageWindow[];
+  note?: string;
+}
+
+export interface UsageSnapshot {
+  codex: ProviderUsage;
+  antigravity: ProviderUsage;
+}
+
 export interface RunLogEntry {
   runId: string;
   spaceDir: string;
@@ -65,6 +98,7 @@ export interface RunLogEntry {
   commands: RunLogCommand[];
   committedArtifactIds: string[];
   responseText: string;
+  usage?: RunLogUsage;
   error?: string;
 }
 
@@ -198,7 +232,7 @@ export type AgentEvent =
     }
   | { kind: "artifact_pending_done"; runId: string; pendingId: string; artifactId?: string }
   | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact; pendingId?: string }
-  | { kind: "finished"; runId: string; threadId?: string }
+  | { kind: "finished"; runId: string; threadId?: string; usage?: RunLogUsage }
   | { kind: "error"; runId: string; message: string };
 
 export interface AgentOptions {

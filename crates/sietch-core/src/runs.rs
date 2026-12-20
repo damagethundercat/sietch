@@ -7,6 +7,8 @@ use tokio::sync::oneshot;
 pub(crate) struct Active {
     pub log: RunLogEntry,
     pub cancel: oneshot::Sender<()>,
+    pub(crate) pending_images: Vec<String>,
+    resume_thread: Option<String>,
     pending: HashSet<String>,
     thinking: bool,
 }
@@ -51,7 +53,7 @@ pub fn list(space_dir: &str) -> Result<Vec<RunLogEntry>> {
         }
     }
     logs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-    logs.truncate(50);
+    logs.truncate(200);
     Ok(logs)
 }
 pub fn read_sessions(space_dir: &str) -> Result<Option<serde_json::Value>> {
@@ -86,6 +88,8 @@ impl Backend {
         self.runs.lock().unwrap().insert(
             log.run_id.clone(),
             Active {
+                resume_thread: log.thread_id.clone(),
+                pending_images: Vec::new(),
                 log,
                 cancel,
                 pending: Default::default(),
@@ -171,7 +175,29 @@ impl Backend {
         let log = &mut active.log;
         log.finished_at = Some(Utc::now().to_rfc3339());
         match &event {
-            AgentEvent::Finished { thread_id, .. } => {
+            AgentEvent::Finished {
+                thread_id, usage, ..
+            } => {
+                log.usage = usage.clone();
+                // Only the terminal event that wins removal from runs can publish keys.
+                if let Some(id) = thread_id
+                    .as_ref()
+                    .filter(|_| matches!(log.provider, AgentProvider::Codex))
+                {
+                    let mut attached = self.attached.lock().unwrap();
+                    if active
+                        .resume_thread
+                        .as_ref()
+                        .is_some_and(|previous| previous != id)
+                    {
+                        attached.remove(id);
+                    } else if !active.pending_images.is_empty() {
+                        attached
+                            .entry(id.clone())
+                            .or_default()
+                            .extend(active.pending_images);
+                    }
+                }
                 log.status = "done".into();
                 if thread_id.is_some() {
                     log.thread_id = thread_id.clone()

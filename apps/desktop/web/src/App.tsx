@@ -3,8 +3,9 @@ import { WorkspaceDock, useDock, isPanel, panelTitle } from "./components/Worksp
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Pencil, Plus, Settings } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Pencil, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
+import { cycleTheme, THEMES, useTheme } from "./lib/theme";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAgentSession } from "./agentSession";
 import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, pickFolder, pickMediaFiles } from "./api";
 import { AgentPanel, type AgentPanelHandle } from "./components/AgentPanel";
@@ -30,6 +31,7 @@ const SIDEBAR_W = 228;
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
 const DEFAULT_SPACE_TITLE = "첫 번째 Sietch";
 const EMPTY_SEL: SelectionSnapshot = { artifactIds: [], noteIds: [] };
+const THEME_ICONS = { dark: Moon, light: Sun, "glass-anime": Sparkles, "liquid-glass": Droplets } as const;
 
 interface Toast {
   id: number;
@@ -80,8 +82,8 @@ export default function App() {
 
   const dock = useDock(popout ? undefined : board?.spaceDir, toast, session);
   useEffect(() => {
-    if (agentPopout && board) session.ensure(agentPopout);
-  }, [board?.spaceDir, session.ensure]);
+    if (agentPopout && board && session.hydrated) session.ensure(agentPopout);
+  }, [board?.spaceDir, session.ensure, session.hydrated]);
   const writes = useRef(Promise.resolve());
   const revision = useRef(0);
   function update(update: SettingsUpdate) {
@@ -114,6 +116,14 @@ export default function App() {
   const refreshSpaces = useCallback(() => {
     api.listSpaces().then(setSpaces, () => {});
   }, []);
+
+  // The active Space's count is derived from the live board, so a late listSpaces() can't revert it.
+  const liveDir = board?.spaceDir;
+  const liveCount = board?.artifacts.length;
+  const shownSpaces = useMemo(
+    () => (liveDir === undefined ? spaces : spaces.map((s) => (s.spaceDir === liveDir && s.artifactCount !== liveCount ? { ...s, artifactCount: liveCount! } : s))),
+    [spaces, liveDir, liveCount],
+  );
 
   const activate = useCallback(
     (b: SpaceBoard) => {
@@ -503,6 +513,10 @@ export default function App() {
     : [];
   const modalOpen = settingsOpen || !!maskArtifact || !!lightboxArtifact;
   const showCaption = isTauri && !IS_MAC;
+  const { theme } = useTheme();
+  const themeIndex = THEMES.findIndex((t) => t.id === theme);
+  const nextTheme = THEMES[(themeIndex + 1) % THEMES.length];
+  const ThemeIcon = THEME_ICONS[theme];
 
   const canvas = board && (
     <InfiniteCanvas
@@ -551,7 +565,7 @@ export default function App() {
 
   return (
     <div
-      className="flex h-full flex-col bg-band"
+      className="app-shell flex h-full flex-col bg-band"
       onDragOver={(e) => {
         if (!!agentPopout || isTauri || !e.dataTransfer.types.includes("Files")) return;
         e.preventDefault();
@@ -653,10 +667,10 @@ export default function App() {
       </header>
 
       {/* Desktop body */}
-      <div className="flex min-h-0 flex-1 bg-band">
+      <div className="app-body flex min-h-0 flex-1 bg-band">
         {!popout && (
           <>
-            <nav className="flex shrink-0 flex-col items-center gap-1.5 py-[8px]" style={{ width: RAIL_W }}>
+            <nav className="app-rail flex shrink-0 flex-col items-center gap-1.5 py-[8px]" style={{ width: RAIL_W }}>
               {drawers.map(([label, Icon], i) => (
                 <button
                   key={label}
@@ -672,14 +686,22 @@ export default function App() {
                   {i === 2 && session.sessions.some(s => s.running) && <span className="pulse-dot absolute top-1 right-1 size-1.5 rounded-full bg-fg" />}
                 </button>
               ))}
-              <button className="rail-btn mt-auto" title="설정" onClick={() => setSettingsOpen(true)}>
+              <button
+                className="rail-btn theme-btn mt-auto"
+                title={`테마: ${THEMES[themeIndex].label} · 클릭하면 ${nextTheme.label}`}
+                aria-label={`테마 전환 (현재 ${THEMES[themeIndex].label}, 다음 ${nextTheme.label})`}
+                onClick={cycleTheme}
+              >
+                <ThemeIcon key={theme} size={18} className="pop-in" />
+              </button>
+              <button className="rail-btn" title="설정" onClick={() => setSettingsOpen(true)}>
                 <Settings size={20} />
               </button>
             </nav>
 
             {/* Spaces sidebar */}
             {sidebarOpen && (
-              <aside className="flex shrink-0 flex-col pr-[8px]" style={{ width: SIDEBAR_W }}>
+              <aside className="app-sidebar flex shrink-0 flex-col pr-[8px]" style={{ width: SIDEBAR_W }}>
                 {drawer === 1 ? (
                   board && (
                     <Files
@@ -714,7 +736,7 @@ export default function App() {
                       </div>
                     </div>
                     <div className="scroll-thin min-h-0 flex-1 space-y-px overflow-y-auto px-2 pt-1.5 pb-2">
-                      {spaces.map((s) => {
+                      {shownSpaces.map((s) => {
                         const active = s.spaceDir === board?.spaceDir;
                         if (renamingDir === s.spaceDir) {
                           return (
@@ -784,7 +806,7 @@ export default function App() {
             )}
           </>
         )}
-        <main className="relative min-w-0 flex-1 overflow-hidden bg-band">
+        <main className="app-main relative min-w-0 flex-1 overflow-hidden bg-band">
           {board ? (
             agentPopout ? (
               agent(agentPopout)
@@ -818,7 +840,7 @@ export default function App() {
           )}
 
           {dropActive && (
-            <div className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-[12px] border border-dashed border-line-3 bg-white/[0.02]">
+            <div className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-[12px] border border-dashed border-line-3 bg-tint/[0.02]">
               <div className="floating-pill px-4">여기에 놓아 캔버스에 추가</div>
             </div>
           )}
@@ -828,7 +850,7 @@ export default function App() {
             {toasts.map((t) => (
               <div
                 key={t.id}
-                className={`pop-in max-w-[380px] rounded-[10px] px-3.5 py-2 text-[13px] shadow-[0_12px_28px_rgba(0,0,0,0.38)] ${
+                className={`glass-panel pop-in max-w-[380px] rounded-[10px] px-3.5 py-2 text-[13px] shadow-[0_12px_28px_rgba(0,0,0,0.38)] ${
                   t.kind === "error" ? "border border-danger/30 bg-danger-bg text-fg" : "border-[0.5px] border-line-2 bg-base text-fg"
                 }`}
               >

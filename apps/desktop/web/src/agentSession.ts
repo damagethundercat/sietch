@@ -29,7 +29,9 @@ export interface Chat {
   runId: string | null;
   running: boolean;
 }
-type State = { sessions: Chat[]; activeSessionId: string };
+/** `loading` until sessions.json is read; `error` if it could not be read (never overwrite it then). */
+export type Hydration = "loading" | "ready" | "error";
+type State = { sessions: Chat[]; activeSessionId: string; hydration: Hydration };
 type Action =
   | { kind: "ensure" | "create"; id: string; provider?: AgentProvider }
   | { kind: "provider"; id: string; provider: AgentProvider }
@@ -221,7 +223,39 @@ function sanitizeLoaded(raw: unknown): State | null {
     typeof obj.activeSessionId === "string" && sessions.some((s) => s.id === obj.activeSessionId)
       ? obj.activeSessionId
       : sessions[0].id;
-  return { sessions, activeSessionId };
+  return { sessions, activeSessionId, hydration: "ready" };
+}
+
+/** Saved turns win; live turns the saved copy does not know about are kept, in order. */
+function mergeTurns(saved: Turn[], live: Turn[]): Turn[] {
+  const ids = new Set(saved.map((t) => t.id));
+  return [...saved, ...live.filter((t) => !ids.has(t.id))];
+}
+
+/**
+ * Insert runs missing from `turns` in `startedAt` order, never after a live in-progress turn
+ * (events are applied to the last turn).
+ */
+function mergeRuns(turns: Turn[], runs: RunLogEntry[], board: SpaceBoard, running: boolean): Turn[] {
+  const have = new Set(turns.flatMap((t) => (t.role === "assistant" && t.runId ? [t.runId] : [])));
+  const missing = runs.filter((r) => !have.has(r.runId));
+  if (!missing.length) return turns;
+  const startOf = new Map(runs.map((r) => [r.runId, r.startedAt]));
+  const out = [...turns];
+  for (const run of missing) {
+    let at = out.length;
+    for (let i = 0; i < out.length; i++) {
+      const t = out[i];
+      const started = t.role === "assistant" && t.runId ? startOf.get(t.runId) : undefined;
+      if (started && started > run.startedAt) {
+        at = i > 0 && out[i - 1].role === "user" ? i - 1 : i;
+        break;
+      }
+    }
+    if (running && out.length >= 2) at = Math.min(at, out.length - 2);
+    out.splice(at, 0, ...turnsFromLog(run, board));
+  }
+  return out;
 }
 
 function turnsFromLog(log: RunLogEntry, board: SpaceBoard): Turn[] {
@@ -254,14 +288,14 @@ function createSpaceSessions(dir: string, detached: boolean) {
     id, title: agentTitle(id), turns: [], runId: null, running: false,
   });
   const first = create("agent-1");
-  let state: State = { sessions: [first], activeSessionId: first.id };
+  let state: State = { sessions: [first], activeSessionId: first.id, hydration: !dir || detached ? "ready" : "loading" };
   let bus: BroadcastChannel | undefined;
   const listeners = new Set<() => void>();
   const early = new Map<string, AgentEvent[]>();
   let pending = 0;
-  let hydrated = !dir || detached;
   let hydrating = false;
   let dirty = false;
+  const ready = () => state.hydration === "ready";
   let saveTimer: number | undefined;
   const find = (id: string) => state.sessions.find((s) => s.id === id);
 
@@ -283,7 +317,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       window.clearTimeout(saveTimer);
       saveTimer = undefined;
     }
-    if (detached || !dir || (!hydrated && !dirty)) return;
+    if (detached || !dir || !ready()) return;
     save();
   }
 
@@ -304,6 +338,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
   }
 
   function save() {
+    // Never write before sessions.json was read successfully: that would clobber saved chats.
+    if (!ready()) return;
     const target = dir;
     void api.saveSessions(target, snapshotPayload()).catch((err) => {
       const msg = errorText(err);
@@ -316,7 +352,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
   }
 
   function scheduleSave(immediate = false) {
-    if (detached || !dir || (!hydrated && !dirty)) return;
+    if (detached || !dir || !ready()) return;
     if (immediate) {
       flushSave();
       return;
@@ -358,34 +394,29 @@ function createSpaceSessions(dir: string, detached: boolean) {
   }
 
   async function hydrate() {
-    if (detached || !dir || hydrated || hydrating) return;
+    if (detached || !dir || state.hydration !== "loading" || hydrating) return;
     hydrating = true;
     try {
       const raw = await api.getSessions(dir);
       const loaded = sanitizeLoaded(raw);
-      hydrated = true;
-      if (!loaded) return;
+      // A missing file (`null`) is a fresh Space: ready, and new sessions may save.
+      if (!loaded) return publish({ ...state, hydration: "ready" });
       for (const chat of loaded.sessions) count = Math.max(count, Number(chat.id.slice(6)));
-      if (!dirty) {
-        publish(loaded, "none");
-        return;
-      }
-      // Merge persisted sessions without clobbering sessions the user already touched.
+      if (!dirty) return publish(loaded, "none");
+      // Merge persisted sessions with anything live, by turn id, so saved turns are never dropped.
       const byId = new Map(state.sessions.map((s) => [s.id, s]));
       const merged: Chat[] = [];
       for (const saved of loaded.sessions) {
         const live = byId.get(saved.id);
-        if (live && (live.turns.length > 0 || live.running)) merged.push(live);
-        else merged.push(saved);
+        merged.push(live ? { ...live, threadId: live.threadId ?? saved.threadId, turns: mergeTurns(saved.turns, live.turns) } : saved);
         byId.delete(saved.id);
       }
       for (const rest of byId.values()) merged.push(rest);
-      const activeSessionId = merged.some((s) => s.id === state.activeSessionId)
-        ? state.activeSessionId
-        : loaded.activeSessionId;
-      publish({ sessions: merged, activeSessionId }, "immediate");
-    } catch {
-      hydrated = true;
+      const activeSessionId = merged.some((s) => s.id === loaded.activeSessionId) ? loaded.activeSessionId : merged[0].id;
+      publish({ sessions: merged, activeSessionId, hydration: "ready" }, "immediate");
+    } catch (err) {
+      console.warn(`[sietch] failed to read agent sessions for ${dir}; saving disabled: ${errorText(err)}`);
+      publish({ ...state, hydration: "error" });
     } finally {
       hydrating = false;
     }
@@ -394,6 +425,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
     if (detached) return bus?.postMessage(action);
     if (action.kind === "request") return publish(state);
     if (!isAgentId(action.id)) return;
+    // Nothing may mutate (and later be saved over sessions.json) before it has been read.
+    if (state.hydration === "loading" && action.kind !== "cancel") return;
     const current = find(action.id);
     if (action.kind === "create" || action.kind === "ensure") {
       if (current) return;
@@ -401,7 +434,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       const chat = create(action.id, action.provider);
       dirty = true;
       return publish(
-        { sessions: [...state.sessions, chat], activeSessionId: action.kind === "create" ? chat.id : state.activeSessionId },
+        { ...state, sessions: [...state.sessions, chat], activeSessionId: action.kind === "create" ? chat.id : state.activeSessionId },
         action.kind === "create" ? "immediate" : "debounce",
       );
     }
@@ -420,7 +453,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         if (!sessions.length) sessions.push(create("agent-1"));
         dirty = true;
         publish(
-          { sessions, activeSessionId: state.activeSessionId === id ? sessions[Math.max(0, index - 1)].id : state.activeSessionId },
+          { ...state, sessions, activeSessionId: state.activeSessionId === id ? sessions[Math.max(0, index - 1)].id : state.activeSessionId },
           "immediate",
         );
         if (runId) void api.cancelAgent(runId).catch(() => {});
@@ -484,33 +517,50 @@ function createSpaceSessions(dir: string, detached: boolean) {
     ensure(id: string) {
       if (!find(id)) void dispatch({ kind: "ensure", id });
     },
-    async create(provider: AgentProvider = "codex"): Promise<string> {
+    async create(provider: AgentProvider = "codex"): Promise<string | null> {
+      if (state.hydration === "loading") return null;
       const id = "agent-" + ++count;
       await dispatch({ kind: "create", id, provider });
       return id;
     },
-    openFromLog(log: RunLogEntry, board: SpaceBoard): string {
-      const existing = state.sessions.find(
-        (s) =>
-          (log.threadId && s.threadId === log.threadId) ||
-          s.turns.some((t) => t.role === "assistant" && t.runId === log.runId),
-      );
+    /**
+     * Restore a run (and, when it belongs to a thread, every run of that thread) as a chat.
+     * An existing session for the thread gets its missing runs merged in. Null while loading.
+     */
+    openFromLog(log: RunLogEntry, board: SpaceBoard, allLogs: RunLogEntry[] = []): string | null {
+      if (state.hydration === "loading") return null;
+      const runs = new Map<string, RunLogEntry>();
+      for (const entry of log.threadId ? [...allLogs.filter((l) => l.threadId === log.threadId), log] : [log])
+        if (!runs.has(entry.runId)) runs.set(entry.runId, entry);
+      const thread = [...runs.values()].sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.runId.localeCompare(b.runId));
+      const existing =
+        (log.threadId ? state.sessions.find((s) => s.threadId === log.threadId) : undefined) ??
+        state.sessions.find((s) => s.turns.some((t) => t.role === "assistant" && t.runId === log.runId));
       if (existing) {
-        publish({ ...state, activeSessionId: existing.id }, "debounce");
+        const turns = mergeRuns(existing.turns, thread, board, existing.running);
+        if (turns === existing.turns) {
+          publish({ ...state, activeSessionId: existing.id }, "debounce");
+        } else {
+          dirty = true;
+          publish(
+            { ...state, activeSessionId: existing.id, sessions: state.sessions.map((s) => (s.id === existing.id ? { ...s, turns } : s)) },
+            "immediate",
+          );
+        }
         return existing.id;
       }
       const id = "agent-" + ++count;
       const chat: Chat = {
         id,
-        provider: log.provider,
+        provider: thread.at(-1)?.provider ?? log.provider,
         title: agentTitle(id),
         threadId: log.threadId,
-        turns: turnsFromLog(log, board),
+        turns: thread.flatMap((entry) => turnsFromLog(entry, board)),
         runId: null,
         running: false,
       };
       dirty = true;
-      publish({ sessions: [...state.sessions, chat], activeSessionId: id }, "immediate");
+      publish({ ...state, sessions: [...state.sessions, chat], activeSessionId: id }, "immediate");
       return id;
     },
     subscribe(fn: () => void) {
@@ -564,6 +614,8 @@ export function useAgentSession(spaceDir = "", detached = false) {
     ensure: store.ensure,
     create: store.create,
     openFromLog: store.openFromLog,
+    /** False while persisted sessions.json is still loading (mutations are blocked). */
+    hydrated: state.hydration !== "loading",
     setProvider: (id: string, provider: AgentProvider) => store.dispatch({ kind: "provider", id, provider }),
     cancelFor: (id: string) => store.dispatch({ kind: "cancel", id }),
     sendFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>

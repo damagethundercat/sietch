@@ -168,9 +168,9 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
   };
 
   return (
-    <ModalSurface aria-label="브러시 마스크" className="pop-in fixed inset-0 z-[60] flex flex-col bg-black/85">
+    <ModalSurface aria-label="브러시 마스크" className="pop-in fixed inset-0 z-[60] flex flex-col bg-stage">
       {/* Toolbar */}
-      <div className="flex h-[48px] shrink-0 whitespace-nowrap items-center gap-3 border-b border-line bg-band px-4">
+      <div className="glass-panel flex h-[48px] shrink-0 whitespace-nowrap items-center gap-3 border-b border-line bg-band px-4">
         <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
           <Brush size={16} className="text-fg-muted" /> 브러시 마스크
         </div>
@@ -197,7 +197,7 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
           </div>
           <div className="flex h-[30px] items-center gap-2 rounded-[8px] border-[0.5px] border-line-2 bg-sheet px-3">
             <span className="text-[12px] text-fg-muted">크기</span>
-            <input type="range" aria-label="브러시 크기" min={8} max={96} value={brush} onChange={(e) => setBrush(Number(e.target.value))} className="w-28 accent-[#5bb0ff]" />
+            <input type="range" aria-label="브러시 크기" min={8} max={96} value={brush} onChange={(e) => setBrush(Number(e.target.value))} className="w-28 accent-accent" />
             <span className="w-6 text-right font-mono text-[12px] text-fg">{brush}</span>
           </div>
           <button className="btn" onClick={undo} disabled={!strokes.length} title="실행 취소 (Ctrl+Z)">

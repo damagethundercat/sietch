@@ -66,9 +66,27 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   const popped = useRef(new Set<string>());
   const visible = computeLayout(tree).panes.map((p) => p.id);
   const focused = visible.includes(selected) ? selected : visible[0];
-  const error = (e: unknown) => toast(errorText(e), "error");
+  // Invariant: a zoom target must be a live leaf, or every pane would be hidden.
+  const zoomed = zoom && visible.includes(zoom) ? zoom : null;
   useEffect(() => {
-    if (!spaceDir) return;
+    if (zoom && !zoomed) setZoom(null);
+  }, [zoom, zoomed]);
+  const error = (e: unknown) => toast(errorText(e), "error");
+  const reconciled = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    // Ensuring tiles before sessions.json loads would mint blank sessions that shadow saved chats.
+    if (!spaceDir || !session.hydrated) return;
+    if (reconciled.current !== spaceDir) {
+      reconciled.current = spaceDir;
+      const next = reconcileTiles(tree, session, popped.current);
+      if (next) {
+        setTree(next.tree);
+        setZoom((z) => (z === next.from ? next.id : z));
+        setSelected(next.id);
+        if (session.id !== next.id) void session.select(next.id);
+        return;
+      }
+    }
     for (const id of [...visible, ...popped.current]) if (isAgentId(id)) session.ensure(id);
     if (!popped.current.size)
       try {
@@ -76,7 +94,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       } catch {
         /* Storage disabled */
       }
-  }, [tree, spaceDir, session.ensure]);
+  }, [tree, spaceDir, session.ensure, session.hydrated]);
 
   function select(id: string) {
     setSelected(id);
@@ -148,6 +166,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   }
   async function add(target = focused, provider = session.get(target)?.provider) {
     const id = await session.create(provider);
+    if (!id) return toast("대화 기록을 불러오는 중입니다. 잠시 후 다시 시도하세요");
     open(id, target);
   }
   const spawn = (["codex", "antigravity"] as const).map((provider) => (
@@ -188,8 +207,32 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       </Menu>
     </>
   );
-  return { tree, setTree, stage, stageSize, setStageSize, visible, focused, select, focus, add, detach, hide, restore, menu, zoom, setZoom };
+  return { tree, setTree, stage, stageSize, setStageSize, visible, focused, select, focus, add, detach, hide, restore, menu, zoom: zoomed, setZoom };
 }
+
+function renameLeaf(node: TileNode, from: string, to: string): TileNode {
+  if (node.type === "leaf") return node.id === from ? { ...node, id: to } : node;
+  return { ...node, a: renameLeaf(node.a, from, to), b: renameLeaf(node.b, from, to) };
+}
+
+/**
+ * The saved tile layout and sessions.json are stored separately, so a layout can point at an
+ * empty `agent-2` while the conversation lives in `agent-1`. When no visible agent tile shows a
+ * conversation, swap the first empty agent tile for the Space's active (or latest) populated chat.
+ */
+function reconcileTiles(tree: Tree, session: AgentSession, popped: Set<string>): { tree: TileNode; id: string; from: string } | null {
+  if (!tree) return null;
+  const agents = computeLayout(tree).panes.map((p) => p.id).filter(isAgentId);
+  const filled = (id: string) => !!session.get(id)?.turns.length;
+  if (!agents.length || agents.some(filled)) return null;
+  const candidates = session.sessions.filter((s) => s.turns.length && !popped.has(s.id) && !agents.includes(s.id));
+  const target = candidates.find((s) => s.id === session.activeSessionId) ?? candidates.at(-1);
+  if (!target) return null;
+  return { tree: renameLeaf(tree, agents[0], target.id), id: target.id, from: agents[0] };
+}
+
+const isEditable = (t: EventTarget | null) =>
+  t instanceof HTMLElement && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName));
 
 const css = (v: Len) => `calc(${v.pct}% + ${v.px}px)`;
 const style = (r: Rect) => ({ left: css(r.left), top: css(r.top), width: css(r.width), height: css(r.height) });
@@ -257,6 +300,8 @@ export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) 
         return;
       const dir = directions[e.key];
       if (!dir && e.code !== "KeyZ") return;
+      // macOS Option+Arrow word jumps / Option+Shift+Arrow selection belong to text fields.
+      if (isEditable(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
       if (!dir) {
@@ -331,7 +376,7 @@ export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) 
     } else setTree(s.live);
   }
   return (
-    <div className="h-full bg-band pr-[8px] pb-[8px]">
+    <div className="dock-shell h-full bg-band pr-[8px] pb-[8px]">
       <div ref={stage} className="relative isolate h-full" data-resizing={!!gutter.current}>
         {panes
           .sort((a, b) => a.id.localeCompare(b.id))
@@ -342,11 +387,12 @@ export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) 
               <section
                 key={id}
                 data-tile={id}
+                data-active={active || undefined}
                 style={style(zoom === id ? full : rect)}
                 inert={hidden}
                 onPointerDownCapture={() => dock.select(id)}
                 onFocusCapture={() => dock.select(id)}
-                className={`tile absolute flex flex-col overflow-hidden rounded-[12px] border-[0.5px] bg-sheet ${active ? "z-20 border-accent/60 shadow-lg ring-1 ring-accent/20" : focused === id ? "border-white/[0.14]" : "border-line"} ${hidden ? "invisible" : ""}`}
+                className={`tile absolute flex flex-col overflow-hidden rounded-[12px] border-[0.5px] bg-sheet ${active ? "z-20 border-accent/60 shadow-lg ring-1 ring-accent/20" : focused === id ? "border-tint/[0.14]" : "border-line"} ${hidden ? "invisible" : ""}`}
               >
                 <header
                   tabIndex={-1}

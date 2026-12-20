@@ -52,6 +52,37 @@ export interface RunLogCommand {
   output?: string;
 }
 
+export interface RunLogUsage {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens?: number;
+  totalTokens: number;
+}
+
+export interface UsageWindow {
+  id: string;
+  label: string;
+  usedPct: number;
+  remainingPct: number;
+  windowMinutes?: number;    // e.g. 300 (5h), 10080 (weekly)
+  resetsAt?: string;         // ISO-8601
+}
+
+export interface ProviderUsage {
+  provider: AgentProvider;
+  status: "available" | "unavailable" | "error";
+  plan?: string;
+  updatedAt?: string;        // ISO-8601
+  windows: UsageWindow[];
+  note?: string;
+}
+
+export interface UsageSnapshot {
+  codex: ProviderUsage;
+  antigravity: ProviderUsage;
+}
+
 export interface RunLogEntry {
   runId: string;
   spaceDir: string;
@@ -70,6 +101,7 @@ export interface RunLogEntry {
   commands: RunLogCommand[];
   committedArtifactIds: string[];
   responseText: string;
+  usage?: RunLogUsage;
   error?: string;
 }
 
@@ -203,7 +235,7 @@ export type AgentEvent =
     }
   | { kind: "artifact_pending_done"; runId: string; pendingId: string; artifactId?: string }
   | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact; pendingId?: string }
-  | { kind: "finished"; runId: string; threadId?: string }
+  | { kind: "finished"; runId: string; threadId?: string; usage?: RunLogUsage }
   | { kind: "error"; runId: string; message: string };
 ```
 
@@ -238,6 +270,8 @@ export type AgentEvent =
 26. **`get_run_log`** `({ spaceDir: string, runId: string })` -> `RunLogEntry`
 27. **`get_sessions`** `({ spaceDir: string })` -> `unknown | null` (persisted `<spaceDir>/sessions.json` chat sessions)
 28. **`save_sessions`** `({ spaceDir: string, data: unknown })` -> `void` (atomic write to `<spaceDir>/sessions.json`)
+29. **`get_provider_usage`** `()` -> `UsageSnapshot` (reads Codex rollout rate limits and official `agy usage --json`)
+30. **`repair_thumbnail`** `({ spaceDir: string, artifactId: string })` -> `string | null` (removes corrupt cached thumb and regenerates from `assets/` original)
 
 ## Tauri Events (`listen`)
 

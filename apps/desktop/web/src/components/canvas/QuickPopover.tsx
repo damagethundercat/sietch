@@ -17,6 +17,7 @@ interface Props {
   top: number;
   settings: AppSettings | null;
   references: CanvasArtifact[];
+  spaceDir?: string;
   generateOnly?: boolean;
   onGenerate: (req: QuickGenerateRequest) => void;
   onAskAgent: () => void;
@@ -29,7 +30,7 @@ const LS_MODEL = "sietch.quick.model";
 const LS_RATIO = "sietch.quick.ratio";
 const LS_SIZE = "sietch.quick.size";
 
-export function QuickPopover({ left, top, settings, references, generateOnly, onGenerate, onAskAgent, onAddNote, onImport, onClose }: Props) {
+export function QuickPopover({ left, top, settings, references, spaceDir, generateOnly, onGenerate, onAskAgent, onAddNote, onImport, onClose }: Props) {
   const available = useMemo(
     () =>
       IMAGE_MODELS.filter((m) => (m.provider === "gemini" ? settings?.geminiApiKeyConfigured : settings?.openaiApiKeyConfigured)),
@@ -117,14 +118,14 @@ export function QuickPopover({ left, top, settings, references, generateOnly, on
       }}
     >
       {canGenerate ? (
-        <div className="rounded-[10px] border-[0.5px] border-white/10 bg-band transition-colors focus-within:border-white/[0.18]">
+        <div className="rounded-[10px] border-[0.5px] border-tint/10 bg-band transition-colors focus-within:border-tint/[0.18]">
           {refs.length > 0 && (
             <div className="scroll-thin flex gap-1.5 overflow-x-auto px-2 pt-2">
               {refs.map((a, i) => (
-                <div key={a.id} className="flex shrink-0 items-center rounded-[8px] border-[0.5px] border-white/10 bg-base p-1">
+                <div key={a.id} className="flex shrink-0 items-center rounded-[8px] border-[0.5px] border-tint/10 bg-base p-1">
                   <button className="flex items-center gap-1.5 text-[12px] text-fg-soft hover:text-fg" title={`@${i + 1} 삽입`}
                     onMouseDown={(e) => e.preventDefault()} onClick={() => insertRef(i)}>
-                    <RefThumb a={a} />
+                    <RefThumb a={a} spaceDir={spaceDir} />
                     @{i + 1}
                   </button>
                   <button className="icon-btn size-5!" title={`@${i + 1} 제외`} onClick={() => removeRef(i)}><X size={12} /></button>
@@ -179,7 +180,7 @@ export function QuickPopover({ left, top, settings, references, generateOnly, on
   );
 }
 
-function RefThumb({ a }: { a: CanvasArtifact }) {
-  const { src, onError } = useArtifactSrc(a);
+function RefThumb({ a, spaceDir }: { a: CanvasArtifact; spaceDir?: string }) {
+  const { src, onError } = useArtifactSrc(a, false, spaceDir);
   return <img src={src} onError={onError} alt="" draggable={false} className="size-7 rounded-[5px] object-cover" />;
 }

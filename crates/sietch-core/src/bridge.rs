@@ -14,7 +14,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -25,6 +25,7 @@ pub struct Backend {
     pub url: String,
     pub token: String,
     pub(crate) emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+    pub(crate) attached: Mutex<HashMap<String, HashSet<String>>>,
     pub(crate) runs: Mutex<HashMap<String, runs::Active>>,
 }
 type App = Arc<Backend>;
@@ -41,6 +42,7 @@ impl Backend {
             emit,
             url: format!("http://{}", listener.local_addr()?),
             token: id(),
+            attached: Default::default(),
             runs: Default::default(),
         });
         let router = Router::new()

@@ -22,6 +22,7 @@ import type {
   SpaceBoard,
   SpaceSummary,
   UpsertNoteArgs,
+  UsageSnapshot,
 } from "./types";
 
 export const BOARD_CHANGED_EVENT = "sietch:board-changed";
@@ -69,6 +70,9 @@ export interface SietchApi {
   getSessions(spaceDir: string): Promise<unknown | null>;
   saveSessions(spaceDir: string, data: unknown): Promise<void>;
   cancelAgent(runId: string): Promise<void>;
+  getProviderUsage(): Promise<UsageSnapshot>;
+  /** Regenerate a corrupt cached thumbnail; returns the fresh thumb path or null. */
+  repairThumbnail(spaceDir: string, artifactId: string): Promise<string | null>;
 }
 
 const tauriApi: SietchApi = {
@@ -100,6 +104,8 @@ const tauriApi: SietchApi = {
   getSessions: (spaceDir) => invoke("get_sessions", { spaceDir }),
   saveSessions: (spaceDir, data) => invoke("save_sessions", { spaceDir, data }),
   cancelAgent: (runId) => invoke("cancel_agent", { runId }),
+  getProviderUsage: () => invoke("get_provider_usage"),
+  repairThumbnail: (spaceDir, artifactId) => invoke("repair_thumbnail", { spaceDir, artifactId }),
 };
 
 function subscribe<T>(event: string) {
@@ -646,10 +652,32 @@ class MockBackend {
         log.status = "done";
         log.finishedAt = new Date().toISOString();
         this.emit(AGENT_EVENT, { kind: "message_done", runId, text: acc } satisfies AgentEvent);
-        this.emit(AGENT_EVENT, { kind: "finished", runId, threadId: thread } satisfies AgentEvent);
+        log.usage = { inputTokens: 83512, cachedInputTokens: 77660, outputTokens: 695, reasoningOutputTokens: 212, totalTokens: 84207 };
+        this.emit(AGENT_EVENT, { kind: "finished", runId, threadId: thread, usage: log.usage } satisfies AgentEvent);
       })();
       return { runId };
     },
+    getProviderUsage: async () => {
+      const at = (h: number) => new Date(Date.now() + h * 3600_000).toISOString();
+      const now = new Date().toISOString();
+      return {
+        codex: {
+          provider: "codex", status: "available", plan: "plus", updatedAt: now,
+          windows: [
+            { id: "primary", label: "5시간 한도", windowMinutes: 300, usedPct: 38, remainingPct: 62, resetsAt: at(2.4) },
+            { id: "secondary", label: "주간 한도", windowMinutes: 10080, usedPct: 71, remainingPct: 29, resetsAt: at(70) },
+          ],
+        },
+        antigravity: {
+          provider: "antigravity", status: "available", updatedAt: now,
+          windows: [
+            { id: "gemini-5h", label: "Gemini · 5h", windowMinutes: 300, usedPct: 12, remainingPct: 88, resetsAt: at(4.1) },
+            { id: "gemini-weekly", label: "Gemini · 주간", windowMinutes: 10080, usedPct: 94, remainingPct: 6, resetsAt: at(30) },
+          ],
+        },
+      } satisfies UsageSnapshot;
+    },
+    repairThumbnail: async () => null,
     cancelAgent: async (runId) => {
       const log = this.logs.get(runId);
       if (!log || log.status !== "running") return;

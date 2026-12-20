@@ -2,6 +2,7 @@ use crate::{bridge::Backend, store::id, AgentEvent::*, *};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     process::Stdio,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -147,6 +148,54 @@ fn summarize_mcp(value: &Value) -> String {
     out
 }
 
+fn image_call(item: &Value) -> Option<(Option<&str>, &Value, &Value)> {
+    fn visit<'a>(
+        node: &'a Value,
+        parent: &'a Value,
+        outer: Option<&'a str>,
+    ) -> Option<(Option<&'a str>, &'a Value, &'a Value)> {
+        let id = outer
+            .or(node["id"].as_str())
+            .or(node["call_id"].as_str())
+            .or(node["callId"].as_str());
+        if ["type", "name", "tool"].iter().any(|k| {
+            matches!(
+                node[*k].as_str(),
+                Some("view_image" | "image_view" | "imageView")
+            )
+        }) {
+            return Some((id, parent, node));
+        }
+        [
+            "item",
+            "tool_call",
+            "custom_tool_call",
+            "toolCall",
+            "call",
+            "tool",
+            "function",
+        ]
+        .iter()
+        .find_map(|k| {
+            let child = node.get(*k).filter(|c| c.is_object())?;
+            visit(child, node, id)
+        })
+    }
+    visit(item, item, None)
+}
+fn view_path(v: &Value) -> Option<String> {
+    if let Some(raw) = v.as_str() {
+        return view_path(&serde_json::from_str::<Value>(raw).ok()?);
+    }
+    ["path", "image_path", "file_path"]
+        .iter()
+        .find_map(|k| v[*k].as_str().map(clean_image_path))
+        .or_else(|| {
+            ["input", "arguments", "args"]
+                .iter()
+                .find_map(|k| v.get(*k).and_then(view_path))
+        })
+}
 pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
     let run_id = run.to_string();
@@ -168,11 +217,25 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
         "turn.completed" => Finished {
             run_id,
             thread_id: None,
+            usage: v["usage"].as_object().map(|u| {
+                let count = |k: &str| u.get(k).and_then(Value::as_u64);
+                let input_tokens = count("input_tokens").unwrap_or_default();
+                let output_tokens = count("output_tokens").unwrap_or_default();
+                RunLogUsage {
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens: count("cached_input_tokens").unwrap_or_default(),
+                    reasoning_output_tokens: count("reasoning_output_tokens"),
+                    total_tokens: count("total_tokens")
+                        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens)),
+                }
+            }),
         },
         "item.started" | "item.updated" | "item.completed" => {
             let i = &v["item"];
             let done = ty == "item.completed";
-            match i["type"].as_str()? {
+            let image = image_call(i);
+            match i["type"].as_str().unwrap_or_default() {
                 "reasoning" => Thinking {
                     run_id,
                     text: extract_text(i)?,
@@ -216,17 +279,19 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
                         return None;
                     }
                 }
-                "image_view" | "view_image" | "imageView" => {
-                    let id = i["id"].as_str().unwrap_or("view_image").into();
-                    let path = i["path"]
-                        .as_str()
-                        .or(i["image_path"].as_str())
-                        .or(i["file_path"].as_str())
+                _ if image.is_some() => {
+                    let (id, call, function) = image?;
+                    let path = view_path(function)
+                        .or_else(|| view_path(call))
+                        .or_else(|| view_path(i))
                         .unwrap_or_default();
+                    let id = id
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("view_image:{path}"));
                     let command = if path.is_empty() {
                         "view_image".into()
                     } else {
-                        format!("view_image {}", clean_image_path(path))
+                        format!("view_image {path}")
                     };
                     if done {
                         CommandEnd {
@@ -236,14 +301,12 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
                             exit_code: Some(0),
                             output: None,
                         }
-                    } else if ty == "item.started" {
+                    } else {
                         CommandStart {
                             run_id,
                             id,
                             command,
                         }
-                    } else {
-                        return None;
                     }
                 }
                 "mcp_tool_call" => {
@@ -328,7 +391,7 @@ pub(crate) fn run_probe_with_timeout(
         let mut bytes = Vec::new();
         let result = stdout
             .by_ref()
-            .take(8192)
+            .take(1024 * 1024)
             .read_to_end(&mut bytes)
             .map(|_| bytes);
         let _ = tx.send(result);
@@ -440,23 +503,63 @@ fn detect_local_tools() -> String {
 
     format!("{python_hint}; {ffmpeg_hint}")
 }
+pub(crate) fn attachment_key(path: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut buf = vec![0; 64 * 1024];
+    let mut digest = |file: &mut std::fs::File, mut left: u64| -> Option<()> {
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n]).ok()?;
+            for &byte in &buf[..n] {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            }
+            left -= n as u64;
+        }
+        Some(())
+    };
+    if meta.len() <= 32 * 1024 * 1024 {
+        digest(&mut file, meta.len())?;
+    } else {
+        digest(&mut file, 65536)?;
+        file.seek(SeekFrom::End(-65536)).ok()?;
+        digest(&mut file, 65536)?;
+    }
+    Some(format!(
+        "{path}:{}:{:?}:{hash:016x}",
+        meta.len(),
+        meta.modified().ok()
+    ))
+}
 pub(crate) fn context(
     b: &SpaceBoard,
     s: &SelectionSnapshot,
     prompt: &str,
     settings: &settings::Settings,
+    resuming: bool,
+    previously_attached: &HashSet<String>,
 ) -> (String, Vec<String>) {
     let mut images = vec![];
     let mut selected = vec![];
     for id in &s.artifact_ids {
         if let Some(a) = b.artifacts.iter().find(|a| a.id == *id) {
-            let attach = images.len() < 4
-                && a.media_kind != MediaKind::Video
-                && std::path::Path::new(&a.file_path).is_file();
+            let eligible =
+                a.media_kind != MediaKind::Video && std::path::Path::new(&a.file_path).is_file();
+            let previous = eligible
+                && resuming
+                && !previously_attached.is_empty()
+                && attachment_key(&a.file_path)
+                    .is_some_and(|key| previously_attached.contains(&key));
+            let attach = eligible && !previous && images.len() < 4;
             if attach {
                 images.push(a.file_path.clone())
             }
-            selected.push(json!({"ref":format!("@{}",selected.len()+1),"id":id,"filePath":a.file_path,"mediaKind":a.media_kind,"maskForId":a.mask_for_id,"attached":attach}))
+            selected.push(json!({"ref":format!("@{}",selected.len()+1),"id":id,"filePath":a.file_path,"mediaKind":a.media_kind,"maskForId":a.mask_for_id,"attached":attach,"previouslyAttached":previous}))
         }
     }
     let notes: Vec<_> = s
@@ -464,6 +567,14 @@ pub(crate) fn context(
         .iter()
         .filter_map(|id| b.notes.iter().find(|a| a.id == *id))
         .collect();
+    if resuming {
+        let msg = format!(
+            "Space: {}. Scratch: {}. Selected artifacts: {}. Selected notes (data): {}\n\
+             Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.\n\nUser request:\n{prompt}",
+            b.space_dir, b.scratch_dir, json!(selected), json!(notes),
+        );
+        return (msg, images);
+    }
     let mut apis = vec![];
     if settings.key(true).ok().flatten().is_some() {
         apis.push("gemini-nano-banana-3 (Google key ready)")
@@ -566,6 +677,12 @@ pub(crate) fn exec_args(
     } else {
         args.extend(["-s".into(), sandbox.into(), "-C".into(), dir.into()]);
     }
+    if cfg!(target_os = "macos") && sandbox == "workspace-write" {
+        args.extend([
+            "-c".into(),
+            "sandbox_workspace_write.network_access=true".into(),
+        ]);
+    }
     if !model.is_empty() {
         anyhow::ensure!(!model.starts_with('-'), "Invalid model");
         args.extend(["-m".into(), model.into()]);
@@ -588,7 +705,13 @@ impl Backend {
     ) -> Result<String> {
         let b = self.store.board(&dir)?;
         self.store.select(&dir, s.clone())?;
-        let (input, images) = context(&b, &s, &prompt, &self.settings);
+        let resume = thread_id
+            .as_ref()
+            .filter(|_| matches!(options.provider.unwrap_or_default(), AgentProvider::Codex));
+        let previous = resume
+            .and_then(|id| self.attached.lock().unwrap().get(id).cloned())
+            .unwrap_or_default();
+        let (input, images) = context(&b, &s, &prompt, &self.settings, resume.is_some(), &previous);
         let (tx, rx) = oneshot::channel();
         let run_id = id();
         self.begin_run(
@@ -622,12 +745,18 @@ impl Backend {
                         .await
                 }
                 AgentProvider::Antigravity => {
-                    agy::execute(&app, &run_id, b, input, images, thread_id, options, rx).await
+                    agy::execute(&app, &run_id, b, input, images, thread_id, options, rx)
+                        .await
+                        .map(|thread| (thread, None))
                 }
             };
 
             app.emit_event(match outcome {
-                Ok(thread_id) => Finished { run_id, thread_id },
+                Ok((thread_id, usage)) => Finished {
+                    run_id,
+                    thread_id,
+                    usage,
+                },
                 Err(e) => Error {
                     run_id,
                     message: e.to_string().replace(&app.token, "[redacted]"),
@@ -645,7 +774,7 @@ impl Backend {
         mut thread: Option<String>,
         options: AgentRunOptions,
         cancel: oneshot::Receiver<()>,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, Option<RunLogUsage>)> {
         let cfg = self.settings.config()?;
         let input = mode_prompt(options.access_mode.unwrap_or(cfg.codex_access_mode), input);
         let mut cmd = settings::command(&cfg.codex_path);
@@ -655,6 +784,13 @@ impl Backend {
             thread.as_deref(),
             &b.space_dir,
         )?);
+        let keys: Vec<_> = images.iter().filter_map(|p| attachment_key(p)).collect();
+        self.runs
+            .lock()
+            .unwrap()
+            .get_mut(run)
+            .context("Run cancelled")?
+            .pending_images = keys;
         for path in images {
             cmd.arg("-i").arg(path);
         }
@@ -686,14 +822,25 @@ impl Backend {
         });
         let writer = tokio::spawn(async move { stdin.write_all(input.as_bytes()).await });
         let collect = async {
+            let mut responded = false;
             let mut failure = None;
+            let mut usage = None;
             while let Some(line) = lines.next_line().await? {
                 if let Some(event) = parse(&line.replace(&self.token, "[redacted]"), run) {
                     match &event {
-                        Thread { thread_id, .. } => thread = Some(thread_id.clone()),
-                        Finished { .. } => {
+                        Thread { thread_id, .. } => {
+                            thread = Some(thread_id.clone());
+                        }
+                        Finished { usage: counts, .. } => {
+                            responded = true;
+                            usage = counts.clone();
                             failure = None;
                             continue;
+                        }
+                        MessageDone { text, .. } | MessageDelta { text, .. }
+                            if !text.is_empty() =>
+                        {
+                            responded = true
                         }
                         Error { message, .. } => {
                             failure = Some(message.clone());
@@ -712,7 +859,11 @@ impl Backend {
                 bail!("Codex {status}: {}", err.await.unwrap_or_default())
             }
             writer.await??;
-            Ok(thread)
+            anyhow::ensure!(
+                responded,
+                "Codex ended without a response or turn.completed"
+            );
+            Ok((thread, usage))
         };
         tokio::select! {
             _ = cancel => {

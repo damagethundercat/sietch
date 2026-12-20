@@ -9,6 +9,8 @@ interface Props {
   w?: number;
   h?: number;
   preferFullRes?: boolean;
+  /** Enables background repair of corrupt cached thumbnails. */
+  spaceDir?: string;
   onResizeStart?: (e: PointerEvent<HTMLDivElement>, id: string, corner: ResizeCorner) => void;
   artifact: CanvasArtifact;
   x: number;
@@ -29,6 +31,7 @@ export const ArtifactCard = memo(function ArtifactCard({
   w = a.w,
   h = a.h,
   preferFullRes = false,
+  spaceDir,
   onResizeStart,
   x,
   y,
@@ -45,7 +48,7 @@ export const ArtifactCard = memo(function ArtifactCard({
   const selected = selectionIndex >= 0;
   const isMask = a.mediaKind === "mask";
   const isVideo = a.mediaKind === "video";
-  const { src, onError } = useArtifactSrc(a, preferFullRes);
+  const { src, onError } = useArtifactSrc(a, preferFullRes, spaceDir);
 
   const stop = (e: PointerEvent | MouseEvent) => e.stopPropagation();
 
@@ -74,11 +77,11 @@ export const ArtifactCard = memo(function ArtifactCard({
           isMask ? "checker" : "bg-band"
         } ${
           selected
-            ? "border-accent shadow-[0_0_0_0.5px_#5bb0ff,0_8px_24px_rgba(0,0,0,0.35)]"
+            ? "border-accent shadow-[0_0_0_0.5px_var(--color-accent),0_8px_24px_rgba(0,0,0,0.35)]"
             : a.recipe?.stage === "draft"
-              ? "border-dashed border-white/[0.18]"
+              ? "border-dashed border-tint/[0.18]"
             : hovered
-              ? "border-white/[0.18] shadow-[0_8px_24px_rgba(0,0,0,0.35)]"
+              ? "border-tint/[0.18] shadow-[0_8px_24px_rgba(0,0,0,0.35)]"
               : "border-line shadow-[0_4px_16px_rgba(0,0,0,0.28)]"
         }`}
       >
@@ -99,12 +102,12 @@ export const ArtifactCard = memo(function ArtifactCard({
         <div className="pointer-events-none absolute right-2 bottom-1 z-10 flex gap-1">
           {a.recipe?.stage === "draft" && <span className="stage-pill">시안</span>}
           {isVideo && (
-            <span className="flex h-[20px] items-center gap-1 rounded-[4px] bg-black/60 px-1.5 text-[12px] text-fg">
+            <span className="flex h-[20px] items-center gap-1 rounded-[4px] bg-black/60 px-1.5 text-[12px] text-white">
               <Play size={10} fill="currentColor" /> 영상
             </span>
           )}
           {isMask && (
-            <span className="flex h-[20px] items-center rounded-[4px] bg-black/60 px-1.5 text-[12px] text-fg">
+            <span className="flex h-[20px] items-center rounded-[4px] bg-black/60 px-1.5 text-[12px] text-white">
               마스크
             </span>
           )}
@@ -112,8 +115,8 @@ export const ArtifactCard = memo(function ArtifactCard({
 
         {/* Hover caption */}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
-          <div className="truncate pr-16 text-[12px] text-fg">{artifactCaption(a)}</div>
-          {(a.recipe?.method || a.recipe?.model) && <div className="truncate pr-16 text-[11px] text-fg-muted">{a.recipe.method || a.recipe.model}</div>}
+          <div className="truncate pr-16 text-[12px] text-white">{artifactCaption(a)}</div>
+          {(a.recipe?.method || a.recipe?.model) && <div className="truncate pr-16 text-[11px] text-white/70">{a.recipe.method || a.recipe.model}</div>}
         </div>
 
         {/* Hover micro-actions */}
@@ -163,7 +166,7 @@ export const ArtifactCard = memo(function ArtifactCard({
 
       {/* Ordered selection badge */}
       {selected && (
-        <div className="pointer-events-none absolute -top-2 left-3 flex h-[20px] min-w-[20px] items-center justify-center rounded-full bg-accent px-1.5 text-[12px] font-semibold text-deep tabular-nums shadow-[0_2px_6px_rgba(0,0,0,0.4)]">
+        <div className="pointer-events-none absolute -top-2 left-3 flex h-[20px] min-w-[20px] items-center justify-center rounded-full bg-accent px-1.5 text-[12px] font-semibold text-on-accent tabular-nums shadow-[0_2px_6px_rgba(0,0,0,0.4)]">
           {selectionIndex + 1}
         </div>
       )}

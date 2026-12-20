@@ -1,11 +1,13 @@
 import { accessOptions, agentOptions, modelUpdate, Picker } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Bot, ChevronDown, FileJson, Folder, FolderOpen, Images, Info, Keyboard,
-  KeyRound, RefreshCw, SlidersHorizontal, Terminal, X,
+  Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Info, Keyboard,
+  KeyRound, RefreshCw, RotateCcw, SlidersHorizontal, Terminal, X,
 } from "lucide-react";
-import { api, errorText, isTauri, pickFolder } from "../api";
-import type { AgentProvider, AppSettings, SettingsUpdate } from "../types";
+import { api, errorText, isTauri, mediaSrc, pickFolder, pickMediaFiles } from "../api";
+import type { AgentProvider, AppSettings, AppTheme, ProviderUsage, SettingsUpdate } from "../types";
+import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
+import { pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
 import { ModalSurface } from "./ModalSurface";
 
 interface Props {
@@ -27,16 +29,24 @@ const folders = [
   [Folder, "scratch/", "에이전트의 임시 작업 파일"],
   [FileJson, "board.json", "로컬 보드의 배치와 메모"],
 ] as const;
-const shortcuts = [
+const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
+const ALT = IS_MAC ? "Option" : "Alt";
+const shortcuts: [string, string[][], string?][] = [
   ["캔버스", [
     ["캔버스 이동", "Space", "드래그"], ["다중 선택", "Shift", "드래그"],
     ["전체 맞춤", "F"], ["메모 추가", "T"], ["크게 보기", "Space"],
     ["이미지 붙여넣기", "Ctrl", "V"], ["선택 삭제", "Delete"],
   ]],
+  ["크게 보기", [
+    ["이전 항목", "←"], ["다음 항목", "→"], ["닫기", "Esc"],
+  ]],
+  ["타일 레이아웃", [
+    ["인접 타일로 포커스 이동", ALT, "방향키"], ["포커스 타일 위치 이동", ALT, "Shift", "방향키"], ["포커스 타일 확대 · 해제", ALT, "Z"],
+  ], `입력창에 커서가 있을 때 ${ALT}+방향키는 단어 단위 이동·선택에 쓰입니다.`],
   ["에이전트", [
     ["메시지 전송", "Enter"], ["줄바꿈", "Shift", "Enter"], ["모달 닫기 · 선택 해제", "Esc"],
   ]],
-] as const;
+];
 
 const row = "flex items-center justify-between gap-4 px-4 py-3.5";
 const label = "text-[13.5px] font-medium text-fg";
@@ -120,10 +130,10 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
         if (editing) setEditing(null);
         else onClose();
       }}
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-scrim"
       onPointerDown={(event) => event.target === event.currentTarget && onClose()}
     >
-      <div className="pop-in grid h-[min(620px,calc(100vh-48px))] w-[min(860px,calc(100vw-32px))] grid-cols-[216px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] overflow-hidden rounded-[14px] border-[0.5px] border-line-2 bg-sheet break-keep shadow-[0_20px_48px_rgb(0_0_0/55%),0_2px_8px_rgb(0_0_0/30%)] max-sm:grid-cols-[52px_minmax(0,1fr)]">
+      <div className="glass-panel pop-in grid h-[min(620px,calc(100vh-48px))] w-[min(860px,calc(100vw-32px))] grid-cols-[216px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] overflow-hidden rounded-[14px] border-[0.5px] border-line-2 bg-sheet break-keep shadow-[0_20px_48px_rgb(0_0_0/55%),0_2px_8px_rgb(0_0_0/30%)] max-sm:grid-cols-[52px_minmax(0,1fr)]">
         <nav aria-label="설정 카테고리" className="scroll-thin flex flex-col gap-0.5 overflow-y-auto border-r border-line bg-band p-3.5 max-sm:px-2">
           <div className="px-2.5 pt-1 pb-3 text-[13px] font-medium text-fg-muted max-sm:sr-only">설정</div>
           {categories.map(([name, Icon]) => (
@@ -133,7 +143,7 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
               title={name}
               onClick={() => { setEditing(null); setCategory(name); }}
               className={`flex h-8 shrink-0 items-center gap-2.5 rounded-[8px] px-2.5 text-[13px] transition-colors max-sm:justify-center max-sm:px-0 ${
-                category === name ? "bg-white/[0.09] font-medium text-fg" : "text-fg-soft hover:bg-white/[0.05] hover:text-fg"
+                category === name ? "bg-tint/[0.09] font-medium text-fg" : "text-fg-soft hover:bg-tint/[0.05] hover:text-fg"
               }`}
             >
               <Icon size={16} /><span className="max-sm:sr-only">{name}</span>
@@ -161,6 +171,7 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
             {!settings && category !== "단축키" && (
               <Card><div className={row}>{locked ? "설정을 불러오는 중…" : "설정을 불러오지 못했습니다."}{retry}</div></Card>
             )}
+            {category === "일반" && <Appearance onToast={onToast} />}
             {settings && category === "일반" && (
               <>
                 <Card title="저장 공간">
@@ -196,7 +207,7 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
                   <div className="grid gap-2 p-3 sm:grid-cols-2">
                     {providers.map(({ id, title, available, version }) => (
                       <button key={id} aria-pressed={provider === id} onClick={() => setProvider(id)}
-                        className="rounded-[9px] border border-line px-3 py-3 text-left hover:bg-white/5 aria-pressed:border-accent aria-pressed:bg-base">
+                        className="rounded-[9px] border border-line px-3 py-3 text-left hover:bg-tint/5 aria-pressed:border-accent aria-pressed:bg-base">
                         <span className={label + " flex items-center gap-2"}><Terminal size={15} />{title}</span>
                         <span role="status" className={muted + " mt-1.5 flex items-center gap-1.5"}>
                           <Dot active={available} />
@@ -206,6 +217,7 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
                     ))}
                   </div>
                 </Card>
+                <UsageCard />
                 <Defaults provider={provider} settings={settings} disabled={locked} save={save} />
                 <Card title="고급 경로">
                   <PathRow title="Codex 실행 파일 경로" description="비워두면 PATH에서 자동 감지합니다."
@@ -244,7 +256,7 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
                 </Card>
               </>
             )}
-            {category === "단축키" && shortcuts.map(([title, actions]) => (
+            {category === "단축키" && shortcuts.map(([title, actions, note]) => (
               <Card key={title} title={title}>
                 {actions.map(([action, ...keys]) => (
                   <div key={action} className={row + " flex-wrap gap-y-2 py-2.5 text-[13px] text-fg-soft"}>
@@ -258,12 +270,175 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
                     </span>
                   </div>
                 ))}
+                {note && <p className={muted + " px-4 py-2.5"}>{note}</p>}
               </Card>
             ))}
           </div>
         </div>
       </div>
     </ModalSurface>
+  );
+}
+
+const SWATCH: Record<AppTheme, { bg: string; tile: string; rim: string; ink: string; glass?: boolean }> = {
+  dark: { bg: "#18181b", tile: "#111113", rim: "rgba(255,255,255,0.1)", ink: "rgba(233,233,233,0.5)" },
+  light: { bg: "#e8e8ec", tile: "#f8f8fa", rim: "rgba(0,0,0,0.1)", ink: "rgba(24,24,27,0.35)" },
+  "glass-anime": { bg: "", tile: "rgba(17,17,21,0.6)", rim: "rgba(255,255,255,0.2)", ink: "rgba(244,244,246,0.6)", glass: true },
+  "liquid-glass": { bg: "", tile: "rgba(13,19,36,0.5)", rim: "rgba(255,255,255,0.32)", ink: "rgba(242,245,251,0.7)", glass: true },
+};
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+
+function Appearance({ onToast }: { onToast: Props["onToast"] }) {
+  const { theme, customWallpaper, glassBlur, glassOpacity } = useTheme();
+  const glass = isGlassTheme(theme);
+  const fileName = customWallpaper.split(/[\\/]/).pop();
+
+  async function pickWallpaper() {
+    try {
+      const paths = await pickMediaFiles();
+      if (!paths?.length) return;
+      const image = paths.find((p) => IMAGE_EXT.test(p));
+      if (image) updateTheme({ customWallpaper: image });
+      else onToast("배경으로는 이미지 파일만 사용할 수 있습니다", "error");
+    } catch (err) {
+      onToast(errorText(err), "error");
+    }
+  }
+
+  return (
+    <Card title="외관 · 테마">
+      <div role="radiogroup" aria-label="테마" className="grid grid-cols-2 gap-2 p-3 @[560px]:grid-cols-4">
+        {THEMES.map(({ id, label, hint }) => {
+          const sw = SWATCH[id];
+          const bg = sw.glass
+            ? `${toCssUrl(id === theme && customWallpaper ? mediaSrc(customWallpaper) : bundledWallpaper(id))} center / cover, ${id === "liquid-glass" ? "#0d1324" : "#0c0c11"}`
+            : sw.bg;
+          const tile = {
+            background: sw.tile,
+            boxShadow: `inset 0 0 0 0.5px ${sw.rim}${sw.glass ? ", inset 0 1px 0 rgba(255,255,255,0.18)" : ""}`,
+            backdropFilter: sw.glass ? "blur(6px) saturate(160%)" : undefined,
+            WebkitBackdropFilter: sw.glass ? "blur(6px) saturate(160%)" : undefined,
+          };
+          return (
+            <button key={id} role="radio" aria-checked={theme === id} aria-pressed={theme === id} className="theme-card" onClick={() => updateTheme({ theme: id })}>
+              <span className="theme-swatch" style={{ background: bg }} aria-hidden>
+                <span />
+                <span style={tile} />
+                <span style={tile} className="flex flex-col justify-end p-[3px]">
+                  <span className="block h-[6px] rounded-[3px]" style={{ background: sw.ink, opacity: 0.55 }} />
+                </span>
+              </span>
+              <span className="flex items-center justify-between gap-1.5 px-1">
+                <span className="min-w-0">
+                  <span className="block truncate text-[12.5px] font-medium text-fg">{label}</span>
+                  <span className="block truncate text-[11.5px] text-fg-muted">{hint}</span>
+                </span>
+                {theme === id && <Check size={14} className="shrink-0 text-accent" />}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {glass && (
+        <>
+          <div className={row + " flex-wrap gap-y-3"}>
+            <div className="min-w-0">
+              <div className={label}>배경 이미지</div>
+              <div className={muted + " truncate"} title={customWallpaper || undefined}>
+                {customWallpaper ? fileName : theme === "liquid-glass" ? "기본 일러스트 · 하늘과 바다" : "기본 일러스트 · 황혼의 아틀리에"}
+              </div>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" className={button} disabled={!isTauri} title={isTauri ? undefined : "데스크톱 앱에서 사용 가능"} onClick={() => void pickWallpaper()}>
+                <ImageUp size={14} /> 이미지 선택
+              </button>
+              <button type="button" className={button + " btn-ghost"} disabled={!customWallpaper} onClick={() => updateTheme({ customWallpaper: "" })}>
+                <RotateCcw size={13} /> 기본 일러스트
+              </button>
+            </div>
+          </div>
+          <Slider title="글래스 블러" description="패널 뒤 배경을 흐리는 정도입니다." value={glassBlur}
+            min={GLASS_BLUR.min} max={GLASS_BLUR.max} step={1} format={(v) => `${v}px`}
+            onChange={(v) => updateTheme({ glassBlur: v })} />
+          <Slider title="글래스 불투명도" description="높을수록 글자가 또렷하고 배경은 옅어집니다." value={glassOpacity}
+            min={GLASS_OPACITY.min} max={GLASS_OPACITY.max} step={0.01} format={(v) => pct(v * 100)}
+            onChange={(v) => updateTheme({ glassOpacity: v })} />
+        </>
+      )}
+    </Card>
+  );
+}
+
+function Slider({ title, description, value, min, max, step, format, onChange }: {
+  title: string; description: string; value: number; min: number; max: number; step: number;
+  format: (v: number) => string; onChange: (v: number) => void;
+}) {
+  return (
+    <label className={row + " flex-wrap gap-y-2"}>
+      <span className="min-w-0">
+        <span className={label + " block"}>{title}</span>
+        <span className={muted + " block"}>{description}</span>
+      </span>
+      <span className="flex w-[min(260px,100%)] items-center gap-3">
+        <input type="range" className="theme-range" min={min} max={max} step={step} value={value}
+          onChange={(e) => onChange(Number(e.target.value))} />
+        <span className="w-11 shrink-0 text-right text-[12px] text-fg-soft tabular-nums">{format(value)}</span>
+      </span>
+    </label>
+  );
+}
+
+function UsageCard() {
+  const { snapshot, loading, error } = useUsage();
+  useEffect(() => {
+    void refreshUsage(30_000);
+  }, []);
+  const items: [string, ProviderUsage | undefined][] = [["Codex · GPT", snapshot?.codex], ["Antigravity · AGY", snapshot?.antigravity]];
+  return (
+    <section>
+      <div className="mb-2 flex items-center justify-between px-1">
+        <h3 className="text-[12.5px] font-medium text-fg-muted">연결된 계정 사용량</h3>
+        <button className="icon-btn h-[24px]! w-[24px]!" title="사용량 새로고침" aria-label="사용량 새로고침" disabled={loading} onClick={() => void refreshUsage(0)}>
+          <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
+        </button>
+      </div>
+      <div className="divide-y divide-line rounded-[12px] border-[0.5px] border-line bg-band/65">
+        {!snapshot && (
+          <div className={row + " " + muted}>{loading ? "사용량을 확인하는 중…" : error ? `사용량을 불러오지 못했습니다: ${error}` : "사용량 정보가 없습니다."}</div>
+        )}
+        {snapshot && items.map(([name, usage]) => (
+          <div key={name} className="space-y-2.5 px-4 py-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <span className={label + " flex items-center gap-2"}>
+                <Dot active={usage?.status === "available"} />{name}
+                {usage?.plan && <span className="rounded-full border-[0.5px] border-line-2 px-1.5 text-[11px] font-normal text-fg-muted capitalize">{usage.plan}</span>}
+              </span>
+              {usage?.updatedAt && <span className="text-[11.5px] text-fg-faint tabular-nums">{resetClock(usage.updatedAt)?.replace(" 리셋", "")} 기준</span>}
+            </div>
+            {usage?.status === "available" && usage.windows.length ? (
+              <div className="grid gap-2.5">
+                {usage.windows.map((w) => (
+                  <div key={w.id} className="grid grid-cols-[minmax(84px,auto)_minmax(60px,1fr)_auto] items-center gap-x-3 gap-y-1 text-[12px]">
+                    <span className="truncate text-fg-soft">{w.label}</span>
+                    <span className="usage-track" role="meter" aria-label={`${w.label} 남은 사용량`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(w.remainingPct)}>
+                      <span className="usage-fill block" data-level={w.remainingPct < 15 ? "low" : undefined} style={{ width: pct(w.remainingPct) }} />
+                    </span>
+                    <span className="text-right text-fg tabular-nums">{pct(w.remainingPct)} 남음</span>
+                    {w.resetsAt && (
+                      <span className="col-span-3 text-[11.5px] text-fg-muted tabular-nums">
+                        {[resetClock(w.resetsAt), resetIn(w.resetsAt)].filter(Boolean).join(" · ")}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className={muted}>{usage?.note || "사용량을 확인할 수 없습니다. CLI 설치와 로그인 상태를 확인하세요."}</p>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -329,9 +504,9 @@ function Defaults({ provider, settings, disabled, save }: {
         <div role="group" aria-label="기본 실행 모드" className="grid gap-1">
           {accessOptions(provider).map(({ value, label, desc }) => (
             <button key={value} disabled={disabled} aria-pressed={accessMode === value}
-              className="flex items-center gap-3 rounded-[9px] border-[0.5px] border-transparent px-3 py-2 text-left hover:bg-white/5 aria-pressed:border-line-2 aria-pressed:bg-base"
+              className="flex items-center gap-3 rounded-[9px] border-[0.5px] border-transparent px-3 py-2 text-left hover:bg-tint/5 aria-pressed:border-line-2 aria-pressed:bg-base"
               onClick={() => save({ [`${key}AccessMode`]: value })}>
-              <span className={`size-3 shrink-0 rounded-full ${accessMode === value ? "border-[3px] border-accent" : "border border-white/25"}`} />
+              <span className={`size-3 shrink-0 rounded-full ${accessMode === value ? "border-[3px] border-accent" : "border border-tint/25"}`} />
               <span className="flex flex-wrap items-baseline gap-x-3">
                 <span className="w-24 text-[13px] text-fg">{label}</span>
                 <span className={muted}>{desc}</span>
@@ -370,7 +545,7 @@ function Provider({ name, model, configured, hint, disabled, open, toggle, commi
   return (
     <div>
       <button ref={trigger} aria-expanded={open} onClick={toggle} disabled={disabled}
-        className={row + " w-full flex-wrap gap-y-2 rounded-[11px] text-left hover:bg-white/[0.035]"}>
+        className={row + " w-full flex-wrap gap-y-2 rounded-[11px] text-left hover:bg-tint/[0.035]"}>
         <span>
           <span className={label}>{name}</span>
           <span className={muted + " block"}>{model}</span>

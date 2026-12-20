@@ -68,7 +68,7 @@ export const NoteCard = memo(function NoteCard({
     >
       <div
         className={`flex h-full w-full flex-col overflow-hidden rounded-[10px] border bg-base transition-[box-shadow,border-color] duration-100 ${
-          editing ? "border-white/[0.24]" : selected ? "border-accent" : "border-white/[0.10] group-hover:border-white/[0.18]"
+          editing ? "border-tint/[0.24]" : selected ? "border-accent" : "border-tint/[0.10] group-hover:border-tint/[0.18]"
         }`}
       >
         {editing ? (
