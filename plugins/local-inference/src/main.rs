@@ -1,0 +1,267 @@
+mod catalog;
+mod h3;
+mod runner;
+mod sdcpp;
+#[cfg(test)]
+mod tests;
+#[cfg(windows)]
+mod windows;
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as V};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, BufRead, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+};
+
+#[derive(Deserialize, Serialize, Debug)]
+struct Lora {
+    name: String,
+    #[serde(default = "one")]
+    strength: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+}
+fn one() -> f64 {
+    1.0
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Reference {
+    path: String,
+    media_kind: String,
+    id: Option<String>,
+    mask_for_id: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Request {
+    job_id: String,
+    generator_id: String,
+    prompt: String,
+    output_dir: PathBuf,
+    #[serde(default)]
+    references: Vec<Reference>,
+    #[serde(default)]
+    params: V,
+    #[serde(default)]
+    config: V,
+    aspect_ratio: Option<String>,
+    image_size: Option<String>,
+}
+fn field<'a>(v: &'a V, key: &str) -> Option<&'a str> {
+    v[key].as_str().filter(|s| !s.trim().is_empty())
+}
+fn integer(v: &V, key: &str, default: i64, min: i64, max: i64) -> Result<i64> {
+    if v[key].is_null() {
+        return Ok(default);
+    }
+    let n = v[key]
+        .as_i64()
+        .with_context(|| format!("Expected integer {key}"))?;
+    ensure!((min..=max).contains(&n), "{key} outside {min}..{max}");
+    Ok(n)
+}
+struct Plan {
+    exe: PathBuf,
+    args: Vec<String>,
+    output: PathBuf,
+    preview: Option<PathBuf>,
+    dry: bool,
+    recipe: V,
+}
+fn arg(args: &mut Vec<String>, flag: &str, value: impl ToString) {
+    args.extend([flag.to_owned(), value.to_string()])
+}
+fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
+    let paths = catalog::Paths::new(&r.config);
+    let loras: Vec<Lora> =
+        serde_json::from_value(r.params.get("loras").cloned().unwrap_or(json!([])))?;
+    let mut plan = match r.generator_id.as_str() {
+        "h3-ref2va" => h3::build(&r, &paths, &loras)?,
+        "sd-cpp" => sdcpp::build(&r, &paths, &loras)?,
+        _ => bail!("Unknown generatorId"),
+    };
+    fs::create_dir_all(&r.output_dir)?;
+    ensure!(
+        plan.dry || !plan.output.exists(),
+        "Output already exists, use a fresh outputDir"
+    );
+    if let Some(dir) = &plan.preview {
+        fs::create_dir_all(dir)?;
+    }
+    let mut command = runner::command(&plan.exe);
+    command.args(&plan.args);
+    let cmd = format!("{command:?}");
+    let output = runner::run(command, &r.job_id, cancel, &plan)?;
+    if plan.dry {
+        let report: V = serde_json::from_str(&output)?;
+        ensure!(
+            report["ok"] == true,
+            "H3 validation failed: {}",
+            report["report"]
+        );
+        // A successful v1 generation must point to importable media.
+        progress(
+            &r.job_id,
+            "validated",
+            Some(100.),
+            "H3 dry run passed",
+            None,
+        );
+        bail!("H3 설정 검증 완료 · Dry run passed. Disable dryRun to render an MP4. Checkpoint {} · {}",
+            report["resolved"]["checkpoint"], report["report"]);
+    }
+    ensure!(
+        plan.output
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0),
+        "Backend produced no media at {}",
+        plan.output.display()
+    );
+    let result = &mut plan.recipe;
+    result["path"] = json!(plan.output);
+    result["command"] = json!(cmd);
+    result["params"] = r.params;
+    result["loras"] = json!(loras);
+    result["model"] = json!(r.generator_id);
+    progress(&r.job_id, "done", Some(100.), "Complete", None);
+    Ok(plan.recipe)
+}
+
+fn send(v: V) {
+    let mut out = io::stdout().lock();
+    if writeln!(out, "{v}").and_then(|_| out.flush()).is_err() {
+        eprintln!("stdout unavailable")
+    }
+}
+fn notification(
+    job: &str,
+    stage: &str,
+    percent: Option<f64>,
+    message: &str,
+    preview: Option<&Path>,
+) -> V {
+    let mut params = json!({"jobId":job,"stage":stage,"message":message});
+    if let Some(n) = percent {
+        params["percent"] = json!(n)
+    }
+    if let Some(path) = preview {
+        params["previewPath"] = json!(path)
+    }
+    json!({"jsonrpc":"2.0","method":"plugin.progress","params":params})
+}
+fn progress(job: &str, stage: &str, percent: Option<f64>, message: &str, preview: Option<&Path>) {
+    send(notification(job, stage, percent, message, preview))
+}
+fn response(id: V, result: Result<V>, code: i32) -> V {
+    match result {
+        Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+        Err(e) => json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":format!("{e:#}")}}),
+    }
+}
+fn parse(line: &str) -> std::result::Result<V, V> {
+    let v: V = serde_json::from_str(line)
+        .map_err(|_| response(V::Null, Err(anyhow::anyhow!("Parse error")), -32700))?;
+    if v["jsonrpc"] != "2.0"
+        || !v["method"].is_string()
+        || !(v["id"].is_null() || v["id"].is_string() || v["id"].is_number())
+    {
+        return Err(response(
+            V::Null,
+            Err(anyhow::anyhow!("Invalid Request")),
+            -32600,
+        ));
+    }
+    Ok(v)
+}
+fn main() {
+    let jobs = Arc::new(Mutex::new(HashMap::<String, Arc<AtomicBool>>::new()));
+    let mut handles: Vec<thread::JoinHandle<()>> = vec![];
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        handles.retain(|h| !h.is_finished());
+        let v = match parse(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                send(e);
+                continue;
+            }
+        };
+        let p = &v["params"];
+        let request_id = v.get("id").cloned();
+        let reply = move |res, code| {
+            if let Some(id) = request_id {
+                send(response(id, res, code))
+            }
+        };
+        match v["method"].as_str().unwrap() {
+            "plugin.cancel" => {
+                let cancelled = field(p, "jobId").is_some_and(|id| {
+                    jobs.lock()
+                        .unwrap()
+                        .get(id)
+                        .is_some_and(|c| !c.swap(true, Ordering::SeqCst))
+                });
+                reply(Ok(json!({"cancelled":cancelled})), 0)
+            }
+            "plugin.generate" => {
+                let r: Request = match serde_json::from_value::<Request>(p.clone()) {
+                    Ok(r) if !r.job_id.trim().is_empty() => r,
+                    _ => {
+                        reply(
+                            Err(anyhow::anyhow!(
+                                "Invalid generation parameters or missing jobId"
+                            )),
+                            -32602,
+                        );
+                        continue;
+                    }
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                let id = r.job_id.clone();
+                let jobs = jobs.clone();
+                {
+                    let mut map = jobs.lock().unwrap();
+                    if map.contains_key(&id) {
+                        reply(Err(anyhow::anyhow!("Duplicate jobId")), -32602);
+                        continue;
+                    }
+                    map.insert(id.clone(), cancel.clone());
+                }
+                handles.push(thread::spawn(move || {
+                    let result = generate(r, &cancel);
+                    jobs.lock().unwrap().remove(&id);
+                    if cancel.load(Ordering::SeqCst) {
+                        reply(Err(anyhow::anyhow!("Cancelled")), -32800)
+                    } else {
+                        reply(result, -32000)
+                    }
+                }));
+            }
+            "plugin.describe" | "plugin.action" => {
+                let action = if v["method"] == "plugin.describe" {
+                    "describe"
+                } else {
+                    field(p, "action").unwrap_or("")
+                }
+                .to_owned();
+                let config = p["config"].clone();
+                handles.push(thread::spawn(move || {
+                    reply(catalog::query(&config, &action), -32602)
+                }));
+            }
+            _ => reply(Err(anyhow::anyhow!("Method not found")), -32601),
+        }
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+}

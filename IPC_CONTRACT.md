@@ -1,4 +1,4 @@
-# Sietch Desktop IPC Contract (v0.2)
+# Sietch Desktop IPC Contract (v0.3)
 
 Exact contract between `apps/desktop/src-tauri` (Rust) and `apps/desktop/web` (TypeScript).
 All JSON field names use `camelCase`.
@@ -31,9 +31,22 @@ export interface WorkspaceFileEntry {
   modifiedAt: string;     // ISO-8601
 }
 
+export interface RecipeLora {
+  name: string;
+  strength: number;
+  mode?: string;              // e.g. "fold" | "branch"
+}
+
 export interface ArtifactRecipe {
   model?: string;
   provider?: string;
+  pluginId?: string;
+  checkpoint?: string;
+  loras?: RecipeLora[];
+  seed?: number;
+  steps?: number;
+  cfg?: number;
+  params?: Record<string, unknown>;
   method?: string;
   summary?: string;
   prompt?: string;
@@ -43,6 +56,88 @@ export interface ArtifactRecipe {
   runId?: string;
   stage?: ArtifactStage;
   createdBy: "user" | "agent";
+}
+
+export type PluginFieldKind = "text" | "path" | "folder" | "number" | "boolean" | "select" | "loras";
+
+export interface PluginFieldOption {
+  value: string;
+  label: string;
+  hint?: string;
+}
+
+export interface PluginFieldSchema {
+  key: string;
+  label: string;
+  kind: PluginFieldKind;
+  description?: string;
+  defaultValue?: unknown;
+  required?: boolean;
+  min?: number;
+  max?: number;
+  step?: number;
+  placeholder?: string;
+  options?: PluginFieldOption[];
+}
+
+export interface PluginGeneratorSpec {
+  /** Fully-qualified modelId used in generate_image & POST /generate: "<pluginId>:<generatorId>" */
+  modelId: string;
+  pluginId: string;
+  generatorId: string;
+  label: string;
+  description?: string;
+  mediaKind: MediaKind;
+  supportsReferences: boolean;
+  supportsMask?: boolean;
+  paramsSchema: PluginFieldSchema[];
+}
+
+export interface PluginActionSpec {
+  id: string;
+  label: string;
+  description: string;
+  paramsSchema?: PluginFieldSchema[];
+}
+
+export interface PluginDoctorCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export type PluginStatus = "running" | "stopped" | "disabled" | "unsupported" | "error";
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  path: string;
+  enabled: boolean;
+  supported: boolean;
+  status: PluginStatus;
+  error?: string;
+  platforms: string[];
+  capabilities: string[];
+  settingsSchema: PluginFieldSchema[];
+  config: Record<string, unknown>;
+  generators: PluginGeneratorSpec[];
+  actions: PluginActionSpec[];
+  doctor: PluginDoctorCheck[];
+  healthy: boolean;
+}
+
+export interface PluginProgressEvent {
+  pluginId: string;
+  jobId: string;
+  runId?: string;
+  pendingId?: string;
+  spaceDir: string;
+  percent?: number;
+  stage?: string;
+  message?: string;
+  previewPath?: string;
 }
 
 export interface RunLogCommand {
@@ -258,7 +353,9 @@ export type AgentEvent =
 15. **`sync_selection`** `({ spaceDir: string, selection: SelectionSnapshot })` -> `void` (also emits `sietch:selection-changed` to all windows)
 16. **`get_selection`** `({ spaceDir: string })` -> `SelectionSnapshot`
 17. **`list_workspace_files`** `({ spaceDir: string })` -> `WorkspaceFileEntry[]`
-18. **`generate_image`** `({ spaceDir: string, modelId: "gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst", prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number })` -> `CanvasArtifact`
+18. **`generate_image`** `({ spaceDir: string, modelId: string, prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number, params?: Record<string, unknown>, jobId?: string })` -> `CanvasArtifact`
+    - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
+    - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
 19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode })` -> `{ runId: string }`
     - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Auto approves one-time requests, Full Access additionally bypasses CLI permission checks.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
@@ -272,6 +369,15 @@ export type AgentEvent =
 28. **`save_sessions`** `({ spaceDir: string, data: unknown })` -> `void` (atomic write to `<spaceDir>/sessions.json`)
 29. **`get_provider_usage`** `()` -> `UsageSnapshot` (reads Codex rollout rate limits and official `agy usage --json`)
 30. **`repair_thumbnail`** `({ spaceDir: string, artifactId: string })` -> `string | null` (removes corrupt cached thumb and regenerates from `assets/` original)
+31. **`list_plugins`** `()` -> `PluginInfo[]`
+32. **`install_plugin`** `({ path: string })` -> `PluginInfo` (validates `sietch-plugin.json`, registers path in `~/.sietch/plugins.json`, starts & describes plugin)
+33. **`remove_plugin`** `({ pluginId: string })` -> `void` (stops subprocess and removes registration from `~/.sietch/plugins.json`; never deletes local plugin folder)
+34. **`set_plugin_enabled`** `({ pluginId: string, enabled: boolean })` -> `PluginInfo`
+35. **`reload_plugin`** `({ pluginId: string })` -> `PluginInfo` (restarts subprocess and re-runs `plugin.describe`)
+36. **`update_plugin_config`** `({ pluginId: string, config: Record<string, unknown> })` -> `PluginInfo` (persists config and reloads plugin)
+37. **`get_plugin_logs`** `({ pluginId: string })` -> `string[]` (recent stderr/lifecycle lines, up to 200)
+38. **`run_plugin_action`** `({ pluginId: string, action: string, params?: Record<string, unknown>, spaceDir?: string })` -> `unknown`
+39. **`cancel_plugin_job`** `({ pluginId: string, jobId: string })` -> `void`
 
 ## Tauri Events (`listen`)
 
@@ -281,6 +387,8 @@ export type AgentEvent =
 - **`sietch:panel-window`**: payload `PanelWindowEvent` (emitted when a popped-out panel window opens or closes/destroys)
 - **`sietch:space-changed`**: payload `SpaceChangedEvent` (emitted on `broadcast_active_space`)
 - **`sietch:focus-artifact`**: payload `FocusArtifactEvent` (emitted on `broadcast_focus_artifact`)
+- **`sietch:plugins-changed`**: payload `PluginInfo[]` (broadcast whenever plugins are installed, removed, enabled/disabled, configured, or reloaded)
+- **`sietch:plugin-progress`**: payload `PluginProgressEvent` (live generation progress from an active plugin job)
 
 ## Pop-out Window URL Convention
 
@@ -296,4 +404,40 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /pending` (`{ spaceDir?, runId?, label, method?, parentIds?, stage? }`) -> `{ pendingId }` (emits `artifact_pending`)
 - `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
 - `POST /note` (`{ spaceDir?, runId?, text, x?, y? }`) -> `CanvasNote`
-- `POST /generate` (`{ spaceDir?, runId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish)
+- `POST /generate` (`{ spaceDir?, runId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models)
+- `GET /plugins` -> `PluginInfo[]` (active/registered plugins and their generators/actions)
+- `POST /plugins/{pluginId}/{action}` (`{ spaceDir?, runId?, params? }`) -> `unknown` (executes a plugin action)
+
+## Stdio Plugin Protocol (`sietch-plugin.json` + JSON-RPC 2.0 NDJSON)
+
+Manifest `<pluginDir>/sietch-plugin.json`:
+```json
+{
+  "protocolVersion": 1,
+  "id": "local-inference",
+  "name": "로컬 추론 엔진",
+  "version": "0.1.0",
+  "description": "...",
+  "platforms": ["windows", "linux"],
+  "capabilities": ["generator", "agent-tools", "settings"],
+  "backend": {
+    "type": "stdio-jsonrpc",
+    "command": {
+      "windows": "target/release/sietch-plugin-local-inference.exe",
+      "default": "target/release/sietch-plugin-local-inference"
+    },
+    "args": [],
+    "env": {}
+  },
+  "settingsSchema": []
+}
+```
+- `command` may be a string or an OS map (`windows` / `macos` / `linux` / `default`). Relative paths resolve against `<pluginDir>`.
+- One JSON-RPC 2.0 message per line over stdin/stdout; stderr lines are captured into plugin logs.
+- **Host → Plugin requests**:
+  - `plugin.describe`: `{ config, hostPlatform }` -> `{ generators, actions, settingsSchema?, doctor, healthy }`
+  - `plugin.generate`: `{ jobId, generatorId, prompt, references: [{ id, path, mimeType, mediaKind, maskForId? }], aspectRatio?, imageSize?, params, outputDir, config }` -> `{ path, mediaKind?, mimeType?, label?, summary?, method?, model?, checkpoint?, loras?, seed?, steps?, cfg?, command?, params? }`
+  - `plugin.action`: `{ action, params, spaceDir?, config }` -> `unknown`
+  - `plugin.cancel`: `{ jobId }` -> `{ cancelled: boolean }`
+- **Plugin → Host notifications**:
+  - `plugin.progress`: `{ jobId, percent?, stage?, message?, previewPath? }`

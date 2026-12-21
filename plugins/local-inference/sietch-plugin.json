@@ -1,0 +1,46 @@
+{
+  "protocolVersion": 1,
+  "id": "local-inference",
+  "name": "로컬 추론 엔진",
+  "version": "0.1.0",
+  "platforms": [
+    "windows",
+    "linux"
+  ],
+  "capabilities": [
+    "generator",
+    "agent-tools",
+    "settings"
+  ],
+  "backend": {
+    "type": "stdio-jsonrpc",
+    "command": {
+      "windows": "target/release/sietch-plugin-local-inference.exe",
+      "default": "target/release/sietch-plugin-local-inference"
+    },
+    "args": [],
+    "env": {}
+  },
+  "settingsSchema": [
+    {
+      "key": "modelsRoot",
+      "kind": "folder",
+      "label": "로컬 모델 폴더"
+    },
+    {
+      "key": "h3StudioPath",
+      "kind": "path",
+      "label": "H3 Studio 실행 파일 (h3-studio)"
+    },
+    {
+      "key": "h3DllPath",
+      "kind": "path",
+      "label": "Tela h3.dll 경로 (선택)"
+    },
+    {
+      "key": "sdCliPath",
+      "kind": "path",
+      "label": "stable-diffusion.cpp 실행 파일 (sd-cli)"
+    }
+  ]
+}

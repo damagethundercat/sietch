@@ -938,6 +938,7 @@ fn codex_reasoning_view_image_and_tools_hint() {
         &Settings::new(tmp.path().into()),
         false,
         &Default::default(),
+        None,
     );
     assert!(msg.contains("Local media tools: python="));
     assert!(msg.contains("ffmpeg="));
@@ -1355,7 +1356,7 @@ fn resume_context_and_image_calls() {
     let keys = [codex::attachment_key(&a.file_path).unwrap()]
         .into_iter()
         .collect();
-    let ctx = |resume| codex::context(&b, &s, "go", &settings, resume, &keys);
+    let ctx = |resume| codex::context(&b, &s, "go", &settings, resume, &keys, None);
     let (full, images) = ctx(false);
     assert!(full.contains("Invoke-RestMethod") && images.len() == 1);
     let (short, images) = ctx(true);
@@ -1537,7 +1538,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
             .get(thread)
             .cloned()
             .unwrap_or_default();
-        codex::context(&b, &s, "retry", &app.settings, true, &keys).1
+        codex::context(&b, &s, "retry", &app.settings, true, &keys, None).1
     };
     for id in ["failed", "cancelled", "success", "changed"] {
         let thread = if id == "changed" {
@@ -1583,4 +1584,340 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
         }
         assert_eq!(retry(thread).is_empty(), id == "success");
     }
+}
+
+// Reuse this test binary as a portable stdio child. No shell or external interpreter.
+#[test]
+fn plugin_stdio_child() {
+    use std::io::{BufRead, Write};
+    if std::env::var_os("SIETCH_TEST_CHILD").is_none() {
+        return;
+    }
+    let send = |v: Value| {
+        println!("\n{v}");
+        std::io::stdout().flush().unwrap();
+    };
+    let mut held = None;
+    for line in std::io::stdin().lock().lines() {
+        let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let p = &q["params"];
+        let result = match q["method"].as_str().unwrap() {
+            "plugin.describe" => {
+                assert_eq!(p["hostPlatform"], std::env::consts::OS);
+                assert!(Path::new("sietch-plugin.json").exists());
+                eprintln!("mock ready");
+                json!({"healthy":true,"doctor":[{"name":"mock","ok":true,"detail":"ok"}],"generators":[{"generatorId":"draw","label":"Mock Draw"}],"actions":[{"id":"echo","label":"Echo","description":"echo"}]})
+            }
+            "plugin.action" => match p["params"]["op"].as_str() {
+                Some("exit") => std::process::exit(17),
+                Some("hold") => {
+                    held = Some(q["id"].clone());
+                    continue;
+                }
+                Some("logs") => {
+                    for n in 0..240 {
+                        eprintln!("line {n}");
+                    }
+                    json!(true)
+                }
+                _ => p.clone(),
+            },
+            "plugin.cancel" => {
+                if let Some(id) = held.take() {
+                    send(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"cancelled"}}),
+                    );
+                }
+                json!({"cancelled":true})
+            }
+            "plugin.generate" => {
+                assert_eq!(p["generatorId"], "draw");
+                let dir = Path::new(p["outputDir"].as_str().unwrap());
+                assert!(dir.is_dir());
+                send(
+                    json!({"jsonrpc":"2.0","method":"plugin.progress","params":{"jobId":p["jobId"],"stage":"drawing","percent":42}}),
+                );
+                if p["params"]["hold"] == true {
+                    held = Some(q["id"].clone());
+                    continue;
+                }
+                let refs = p["references"].as_array().unwrap();
+                assert_eq!(refs[0]["mediaKind"], "video");
+                assert_eq!(refs[1]["mediaKind"], "image");
+                assert_eq!(refs[2]["mediaKind"], "mask");
+                assert_eq!(refs[2]["maskForId"], refs[1]["id"]);
+                std::fs::copy(refs[1]["path"].as_str().unwrap(), dir.join("result.png")).unwrap();
+                json!({"path":"result.png","mediaKind":"image","model":"draw-v2","label":"Result","method":"Mock process","summary":"Done","checkpoint":"weights","loras":[{"name":"style","strength":0.75}],"seed":99,"steps":8,"cfg":3.5,"params":p["params"],"command":"draw"})
+            }
+            _ => panic!(),
+        };
+        send(json!({"jsonrpc":"2.0","id":q["id"],"result":result}));
+    }
+    if std::env::var_os("SIETCH_TEST_HANG").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    }
+}
+fn mock_manifest(dir: &Path) -> Value {
+    let m = json!({"id":"mock_1-a","version":"1","name":"Mock","protocolVersion":1,"capabilities":["generate"],"platforms":[],"backend":{"type":"stdio-jsonrpc","command":{"default":std::env::current_exe().unwrap()},"args":["--exact","tests::plugin_stdio_child","--nocapture"],"env":{"SIETCH_TEST_CHILD":"1"}}});
+    std::fs::write(dir.join("sietch-plugin.json"), m.to_string()).unwrap();
+    m
+}
+const MOCK: &str = "mock_1-a";
+#[tokio::test]
+async fn plugin_registry_and_lifecycle() {
+    use plugins::PluginManager;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let manifest = mock_manifest(dir);
+    let path = dir.join("sietch-plugin.json");
+    let manager = || PluginManager::new(dir.join("settings"), Arc::new(|_| {}), Arc::new(|_| {}));
+    let host = manager();
+    for (key, bad) in [
+        ("id", json!("")),
+        ("id", json!("../bad")),
+        ("protocolVersion", json!(2)),
+        ("backend", json!({"type":"http","command":"foo"})),
+    ] {
+        let mut m = manifest.clone();
+        m[key] = bad;
+        std::fs::write(&path, m.to_string()).unwrap();
+        assert!(host.install(dir).await.is_err());
+    }
+    assert!(host.list().is_empty());
+    let mut other = manifest.clone();
+    other["platforms"] = json!(["other"]);
+    other["backend"]["command"] = json!("missing");
+    std::fs::write(&path, other.to_string()).unwrap();
+    let info = host.install(dir).await.unwrap();
+    assert_eq!(info.status, PluginStatus::Unsupported);
+    assert!(!info.supported);
+    assert!(host.prompt_summary().is_none());
+    mock_manifest(dir);
+    let info = host.reload(MOCK).await.unwrap();
+    assert_eq!(info.status, PluginStatus::Running, "{:?}", host.logs(MOCK));
+    assert!(info.healthy && info.doctor[0].ok);
+    let config = json!({"folder":"test"});
+    host.update_config(MOCK, config.clone()).await.unwrap();
+    assert_eq!(
+        host.run_action(MOCK, "echo", json!({}), None)
+            .await
+            .unwrap()["config"],
+        config
+    );
+    host.set_enabled(MOCK, false).await.unwrap();
+    assert!(host.prompt_summary().is_none());
+    let fresh = manager();
+    fresh.start_all().await;
+    let info = &fresh.list()[0];
+    assert_eq!(info.status, PluginStatus::Disabled);
+    assert_eq!(info.config, config);
+    fresh.set_enabled(MOCK, true).await.unwrap();
+    fresh.stop_all().await;
+    assert_eq!(fresh.list()[0].status, PluginStatus::Stopped);
+    fresh.start_all().await;
+    assert_eq!(fresh.list()[0].status, PluginStatus::Running);
+    fresh
+        .run_action(MOCK, "echo", json!({"op":"logs"}), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !fresh.logs(MOCK).unwrap().iter().any(|s| s == "line 239") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fresh.logs(MOCK).unwrap().len(), 200);
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            fresh.run_action(MOCK, "echo", json!({"op":"hold"}), None),
+            fresh.run_action(MOCK, "echo", json!({"op":"exit"}), None)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(fresh.list()[0].status, PluginStatus::Error);
+    fresh.remove(MOCK).await.unwrap();
+    assert!(path.exists() && fresh.list().is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(dir.join("settings/plugins.json")).unwrap())
+            .unwrap(),
+        json!([])
+    );
+}
+#[tokio::test]
+async fn plugin_bridge_generation_and_prompt() {
+    let (tmp, store, b, _) = fixture();
+    mock_manifest(tmp.path());
+    let d = &b.space_dir;
+    let src = Path::new(&b.scratch_dir).join("sample.png");
+    let image = store.file(d, &src, Import::default()).unwrap();
+    let mask = store
+        .file(
+            d,
+            &src,
+            Import {
+                media_kind: Some(MediaKind::Mask),
+                mask_for_id: Some(image.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let video = store
+        .commit(
+            d,
+            "ref.mp4".into(),
+            b"\0\0\0\x08ftyp\0\0\0\x08mdat\0\0\0\x08moov".to_vec(),
+            Import::default(),
+        )
+        .unwrap();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (ptx, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    let (changes, mut changed) = tokio::sync::mpsc::unbounded_channel();
+    let app = Backend::start_with_callbacks(
+        store,
+        Settings::new(tmp.path().into()),
+        Arc::new(move |e| tx.send(e).unwrap()),
+        Arc::new(move |e| changes.send(e).unwrap()),
+        Arc::new(move |e| ptx.send(e).unwrap()),
+    )
+    .await
+    .unwrap();
+    let s = SelectionSnapshot::default();
+    let keys = Default::default();
+    let prompt = |resume| {
+        codex::context(
+            &b,
+            &s,
+            "go",
+            &app.settings,
+            resume,
+            &keys,
+            Some(&app.plugins),
+        )
+        .0
+    };
+    assert_eq!(
+        prompt(false),
+        codex::context(&b, &s, "go", &app.settings, false, &keys, None).0
+    );
+    app.plugins.install(tmp.path()).await.unwrap();
+    assert_eq!(changed.try_recv().unwrap()[0].status, PluginStatus::Running);
+    assert!(prompt(false)
+        .contains("Active Sietch plugins: POST /generate with modelId [mock_1-a:draw]"));
+    assert!(prompt(false).contains("mock_1-a/echo"));
+    assert!(!prompt(true).contains("Active Sietch plugins"));
+    let (cancel, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "run".into(),
+            space_dir: d.clone(),
+            status: "running".into(),
+            ..Default::default()
+        },
+        cancel,
+    )
+    .unwrap();
+    let c = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("{}/plugins", app.url);
+    assert_eq!(c.get(&url).send().await.unwrap().status(), 401);
+    let list = c
+        .get(url)
+        .bearer_auth(&app.token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(list[0]["generators"][0]["modelId"], "mock_1-a:draw");
+    let post = |route: &str, v: Value| {
+        c.post(format!("{}/{route}", app.url))
+            .bearer_auth(&app.token)
+            .json(&v)
+            .send()
+    };
+    let echo = post(
+        "plugins/mock_1-a/echo",
+        json!({"runId":"run","params":{"value":5}}),
+    )
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(echo["spaceDir"], *d);
+    assert_eq!(echo["params"]["value"], 5);
+    let result=post("generate",json!({"modelId":"mock_1-a:draw","runId":"run","stage":"draft","prompt":"hello","aspectRatio":"3:2","imageSize":"2K","jobId":"job","params":{"foo":1},"parentIds":[video.id,image.id,mask.id]})).await.unwrap();
+    let text = result.text().await.unwrap();
+    let a: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{text}"));
+    let recipe = &a["recipe"];
+    assert_eq!(
+        recipe,
+        &json!({"provider":"plugin:mock_1-a","pluginId":MOCK,"model":"draw-v2","checkpoint":"weights","loras":[{"name":"style","strength":0.75}],"seed":99,"steps":8,"cfg":3.5,"params":{"foo":1},"command":"draw","method":"Mock process","summary":"Done","prompt":"hello","aspectRatio":"3:2","imageSize":"2K","createdBy":"agent","stage":"draft","runId":"run"})
+    );
+    assert!(Path::new(a["filePath"].as_str().unwrap()).is_file());
+    let e = progress.try_recv().unwrap();
+    assert_eq!(e.plugin_id, MOCK);
+    assert_eq!(e.job_id, "job");
+    assert_eq!(e.space_dir, *d);
+    assert_eq!(e.run_id.as_deref(), Some("run"));
+    assert_eq!(e.percent, Some(42.));
+    assert!(
+        matches!(events.try_recv().unwrap(),AgentEvent::ArtifactPending{pending_id,method,..} if Some(&pending_id)==e.pending_id.as_ref()&&method.as_deref()==Some("Mock Draw"))
+    );
+    let request = tokio::spawn(post(
+        "generate",
+        json!({"modelId":"mock_1-a:draw","spaceDir":d,"jobId":"waiting","prompt":"wait","params":{"hold":true}}),
+    ));
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), progress.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.plugins.cancel_job(MOCK, &event.job_id).await.unwrap();
+    assert!(request
+        .await
+        .unwrap()
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+        .contains("cancelled"));
+    app.plugins.stop_all().await;
+}
+
+#[tokio::test]
+async fn plugin_startup_isolates_failures_and_forces_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut m = mock_manifest(dir);
+    m["backend"]["env"]["SIETCH_TEST_HANG"] = json!("1");
+    std::fs::write(dir.join("sietch-plugin.json"), m.to_string()).unwrap();
+    let registry = json!([
+    {"id":"missing","path":dir.join("gone"),"enabled":true,"config":{}},
+    {"id":MOCK,"path":dir,"enabled":true,"config":{}}
+    ]);
+    std::fs::write(dir.join("plugins.json"), registry.to_string()).unwrap();
+    let host = plugins::PluginManager::new(dir.into(), Arc::new(|_| {}), Arc::new(|_| {}));
+    host.start_all().await;
+    let list = host.list();
+    assert_eq!(list.len(), 2);
+    assert!(list
+        .iter()
+        .any(|p| p.id == "missing" && p.status == PluginStatus::Error && p.error.is_some()));
+    assert!(host.find_generator("mock_1-a:draw").is_some());
+    tokio::time::timeout(std::time::Duration::from_secs(8), host.stop_all())
+        .await
+        .unwrap();
+    assert!(host
+        .logs(MOCK)
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("stopping process tree")));
+    assert!(host.find_generator("mock_1-a:draw").is_none());
 }

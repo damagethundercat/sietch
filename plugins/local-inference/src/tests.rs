@@ -1,0 +1,194 @@
+use super::*;
+fn request(p: V) -> Request {
+    serde_json::from_value(
+        json!({"generatorId":"sd-cpp","jobId":"j","prompt":"test","params":p,"outputDir":"out"}),
+    )
+    .unwrap()
+}
+fn paths() -> catalog::Paths {
+    catalog::Paths {
+        h3: Some("h3-studio".into()),
+        sd: Some("sd-cli".into()),
+        root: Some("models".into()),
+    }
+}
+fn has(plan: &Plan, k: &str, v: &str) -> bool {
+    plan.args.windows(2).any(|pair| pair == [k, v])
+}
+#[test]
+fn messages() {
+    let req = parse(r#"{"jsonrpc":"2.0","method":"plugin.describe","id":"a"}"#).unwrap();
+    let result = response(req["id"].clone(), Ok(json!({"healthy":true})), 0);
+    assert_eq!(
+        result,
+        json!({"jsonrpc":"2.0","id":"a","result":{"healthy":true}})
+    );
+    assert_eq!(parse("{").unwrap_err()["error"]["code"], -32700);
+    assert_eq!(parse("{}").unwrap_err()["error"]["code"], -32600);
+    let n = notification("j", "preview", Some(25.), "a\nb", Some(Path::new("x.png")));
+    assert_eq!(n.to_string().lines().count(), 1);
+    assert_eq!(
+        n,
+        json!({"jsonrpc":"2.0","method":"plugin.progress","params":{"jobId":"j","stage":"preview","percent":25.0,"message":"a\nb","previewPath":"x.png"}})
+    )
+}
+#[test]
+fn references() {
+    let tags = ["<Picture 1>".to_owned(), "<Video 1>".to_owned()];
+    assert_eq!(
+        h3::translate("장면 @2 @1, @10 @0", &tags),
+        "장면 <Video 1> <Picture 1>, @10 @0"
+    );
+    assert_eq!(h3::translate("<Video 1> @1", &tags), "<Video 1> @1");
+}
+#[test]
+fn h3_args() {
+    let mut r = request(
+        json!({"preset":"turbo4","frames":90,"size":"960x960","seed":42,"audio":"on","checkpoint":"dit","dryRun":true}),
+    );
+    r.prompt = "@1 @2 @3".into();
+    r.references=serde_json::from_value(json!([{"mediaKind":"video","path":"v"},{"mediaKind":"image","path":"p"},{"mediaKind":"video","path":"q"}])).unwrap();
+    let l = serde_json::from_value::<Vec<Lora>>(
+        json!([{"name":"a","strength":0.6,"mode":"fold"},{"name":"b","strength":1}]),
+    )
+    .unwrap();
+    let plan = h3::build(&r, &paths(), &l).unwrap();
+    for (k, v) in [
+        ("--prompt", "<Video 1> <Picture 1> <Video 2>"),
+        ("--preset", "turbo4"),
+        ("--frames", "90"),
+        ("--size", "960x960"),
+        ("--seed", "42"),
+        ("--lora", "a:0.6:fold"),
+        ("--lora", "b:1"),
+        ("--ref-video", "q"),
+        ("--ref-image", "p"),
+        ("--checkpoint", "dit"),
+        ("--audio", "generate"),
+        ("--dry-run", "--json"),
+    ] {
+        assert!(has(&plan, k, v), "{k} {v}")
+    }
+    assert!(has(
+        &plan,
+        "--save-preview",
+        r.output_dir.join("previews").to_str().unwrap()
+    ));
+}
+#[test]
+fn sd_models() {
+    for (name, flag) in [
+        ("checkpoints/s.ckpt", "-m"),
+        ("checkpoints/a.safetensors", "-m"),
+        ("unet/a.safetensors", "--diffusion-model"),
+        ("diffusion_models/a.safetensors", "--diffusion-model"),
+        ("x.gguf", "--diffusion-model"),
+    ] {
+        let plan = sdcpp::build(&request(json!({"checkpoint":name})), &paths(), &[]).unwrap();
+        assert!(has(
+            &plan,
+            flag,
+            Path::new("models").join(name).to_str().unwrap()
+        ));
+        assert!(plan.recipe["seed"].is_u64());
+    }
+}
+#[test]
+fn inpaint() {
+    let mut r = request(
+        json!({"checkpoint":"x.gguf","textEncoder":"t5xxl.gguf","vae":"v","width":1024,"height":1024}),
+    );
+    r.aspect_ratio = Some("16:9".into());
+    r.image_size = Some("2K".into());
+    r.references=serde_json::from_value(json!([{"mediaKind":"mask","path":"m","maskForId":"1"},{"mediaKind":"image","path":"i","id":"1"}])).unwrap();
+    let plan = sdcpp::build(
+        &r,
+        &paths(),
+        &[Lora {
+            name: "ink.safetensors".into(),
+            strength: 0.7,
+            mode: None,
+        }],
+    )
+    .unwrap();
+    for (k, v) in [
+        ("-i", "i"),
+        ("--mask", "m"),
+        ("-p", "test <lora:ink:0.7>"),
+        ("-W", "2048"),
+        ("-H", "1152"),
+    ] {
+        assert!(has(&plan, k, v))
+    }
+    for flag in ["--vae", "--t5xxl", "--lora-model-dir"] {
+        assert!(plan.args.iter().any(|a| a == flag))
+    }
+    r.params["width"] = json!(768);
+    assert!(has(&sdcpp::build(&r, &paths(), &[]).unwrap(), "-W", "768"));
+}
+#[test]
+fn progress_lines() {
+    assert_eq!(runner::percent("step 3/12"), Some(25.));
+    assert_eq!(runner::percent("render 47.5%"), Some(47.5));
+    assert_eq!(runner::percent("0/0"), None);
+}
+#[test]
+fn local_catalog() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/catalog-{}", std::process::id()));
+    fs::create_dir_all(root.join("loras/style")).unwrap();
+    for path in ["style/a.safetensors", "b.GGUF", "skip.txt", "c.ckpt"] {
+        fs::write(root.join("loras").join(path), []).unwrap()
+    }
+    let list = catalog::scan(Some(&root), &["loras"]);
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[2]["hint"], "loras/style");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cancels_descendants_holding_pipes() {
+    use std::time::{Duration, Instant};
+    const MODE: &str = "SIETCH_TEST_CHILD_DEPTH";
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = runner::command(&exe);
+    cmd.args([
+        "--exact",
+        "tests::cancels_descendants_holding_pipes",
+        "--nocapture",
+    ]);
+    match std::env::var(MODE).as_deref() {
+        Ok("2") => {
+            thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        Ok("1") => {
+            cmd.env(MODE, "2")
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit());
+            // Stay in the original child process group on Unix.
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let pgid = std::process::id() as i32;
+                cmd.process_group(pgid);
+            }
+            cmd.status().unwrap();
+            return;
+        }
+        _ => {}
+    }
+    cmd.env(MODE, "1");
+    let cancel = AtomicBool::new(false);
+    let plan = sdcpp::build(&request(json!({"checkpoint":"stub.ckpt"})), &paths(), &[]).unwrap();
+    let start = Instant::now();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(500));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let error = runner::run(cmd, "cancel-test", &cancel, &plan).unwrap_err();
+        assert_eq!(error.to_string(), "Cancelled");
+    });
+    assert!(start.elapsed() < Duration::from_secs(5));
+}

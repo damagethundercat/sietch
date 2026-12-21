@@ -30,8 +30,103 @@ pub(crate) fn method(model: Option<&str>) -> String {
     format!("API · {name}")
 }
 impl Backend {
+    pub(crate) fn generation_method(&self, model: Option<&str>) -> String {
+        model
+            .and_then(|m| self.plugins.find_generator(m))
+            .map(|(_, _, spec)| spec.label)
+            .unwrap_or_else(|| method(model))
+    }
+    async fn generate_plugin(
+        &self,
+        d: &str,
+        g: Generate,
+        agent: bool,
+        run_id: Option<String>,
+        pending_id: Option<String>,
+    ) -> Result<CanvasArtifact> {
+        let model = g.model_id.context("Missing model")?;
+        let (plugin, generator, spec) = self
+            .plugins
+            .find_generator(&model)
+            .context("Unknown or inactive plugin generator")?;
+        let board = self.store.board(d)?;
+        let parents = g.parent_ids.unwrap_or_default();
+        let mut references = Vec::new();
+        for id in &parents {
+            let a = board
+                .artifacts
+                .iter()
+                .find(|a| a.id == *id)
+                .context("Unknown reference")?;
+            references.push(json!({"id":a.id,"path":a.file_path,"mimeType":a.mime_type,"mediaKind":a.media_kind,"maskForId":a.mask_for_id}));
+        }
+        let job_id = g.job_id.unwrap_or_else(store::id);
+        ensure!(
+            !job_id.is_empty()
+                && job_id.len() <= 128
+                && job_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "Invalid job id"
+        );
+        let output_dir = std::path::Path::new(&board.scratch_dir)
+            .join(".plugin-jobs")
+            .join(&job_id);
+        fs::create_dir_all(&output_dir)?;
+        let req = plugins::PluginGenerateRequest {
+            job_id,
+            prompt: g.prompt.clone(),
+            references,
+            aspect_ratio: g.aspect_ratio.clone(),
+            image_size: g.image_size.clone(),
+            params: g.params.clone().unwrap_or_else(|| json!({})),
+            output_dir: output_dir.clone(),
+        };
+        let ctx = plugins::ProgressContext {
+            space_dir: board.space_dir,
+            run_id: run_id.clone(),
+            pending_id,
+        };
+        let out = self.plugins.generate(&plugin, &generator, req, ctx).await?;
+        let summary = out.summary.or(g.summary);
+        self.store.file(
+            d,
+            &output_dir.join(out.path),
+            Import {
+                x: g.target_x,
+                y: g.target_y,
+                parent_ids: Some(parents),
+                media_kind: out.media_kind,
+                label: out
+                    .label
+                    .or_else(|| bridge::label_from_summary(summary.as_deref())),
+                recipe: Some(ArtifactRecipe {
+                    provider: Some(format!("plugin:{plugin}")),
+                    plugin_id: Some(plugin),
+                    model: out.model.or(Some(model)),
+                    checkpoint: out.checkpoint,
+                    loras: out.loras,
+                    seed: out.seed,
+                    steps: out.steps,
+                    cfg: out.cfg,
+                    params: out.params.or(g.params),
+                    method: out.method.or(Some(spec.label)),
+                    summary,
+                    prompt: Some(g.prompt),
+                    aspect_ratio: g.aspect_ratio,
+                    image_size: g.image_size,
+                    command: out.command,
+                    run_id,
+                    stage: g.stage,
+                    created_by: if agent { "agent" } else { "user" }.into(),
+                }),
+                ..Default::default()
+            },
+        )
+    }
+
     pub async fn generate(&self, d: &str, g: Generate, agent: bool) -> Result<CanvasArtifact> {
-        self.generate_with_run(d, g, agent, None).await
+        self.generate_with_run(d, g, agent, None, None).await
     }
     pub(crate) async fn generate_with_run(
         &self,
@@ -39,7 +134,11 @@ impl Backend {
         g: Generate,
         agent: bool,
         run_id: Option<String>,
+        pending_id: Option<String>,
     ) -> Result<CanvasArtifact> {
+        if g.model_id.as_deref().is_some_and(|s| s.contains(':')) {
+            return self.generate_plugin(d, g, agent, run_id, pending_id).await;
+        }
         let method = method(g.model_id.as_deref());
         let model = g.model_id.unwrap_or_else(|| GEMINI.into());
         let google = model == GEMINI;
@@ -158,6 +257,7 @@ impl Backend {
                     summary: g.summary,
                     stage: g.stage,
                     run_id,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

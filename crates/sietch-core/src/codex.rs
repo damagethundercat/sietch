@@ -543,6 +543,7 @@ pub(crate) fn context(
     settings: &settings::Settings,
     resuming: bool,
     previously_attached: &HashSet<String>,
+    plugins: Option<&plugins::PluginManager>,
 ) -> (String, Vec<String>) {
     let mut images = vec![];
     let mut selected = vec![];
@@ -606,6 +607,10 @@ sh: curl -fsS "$SIETCH_API_URL/pending" -H "Authorization: Bearer $SIETCH_API_TO
         apis.join(", "),
         local_tools_hint()
     );
+    if let Some(summary) = plugins.and_then(plugins::PluginManager::prompt_summary) {
+        msg.push_str(&summary);
+        msg.push('\n');
+    }
     msg.push_str("\nUser request:\n");
     msg.push_str(prompt);
     (msg, images)
@@ -711,7 +716,15 @@ impl Backend {
         let previous = resume
             .and_then(|id| self.attached.lock().unwrap().get(id).cloned())
             .unwrap_or_default();
-        let (input, images) = context(&b, &s, &prompt, &self.settings, resume.is_some(), &previous);
+        let (input, images) = context(
+            &b,
+            &s,
+            &prompt,
+            &self.settings,
+            resume.is_some(),
+            &previous,
+            Some(&self.plugins),
+        );
         let (tx, rx) = oneshot::channel();
         let run_id = id();
         self.begin_run(
