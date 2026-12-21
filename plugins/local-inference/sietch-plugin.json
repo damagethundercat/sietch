@@ -3,6 +3,8 @@
   "id": "local-inference",
   "name": "로컬 추론 엔진",
   "version": "0.1.0",
+  "resourceGroup": "gpu-vram",
+  "idleTimeoutSecs": 180,
   "platforms": [
     "windows",
     "linux"

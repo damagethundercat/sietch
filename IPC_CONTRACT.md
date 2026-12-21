@@ -1,4 +1,4 @@
-# Sietch Desktop IPC Contract (v0.3)
+# Sietch Desktop IPC Contract (v0.4)
 
 Exact contract between `apps/desktop/src-tauri` (Rust) and `apps/desktop/web` (TypeScript).
 All JSON field names use `camelCase`.
@@ -81,6 +81,7 @@ export interface PluginFieldSchema {
 }
 
 export interface PluginGeneratorSpec {
+  resourceGroup?: string;
   /** Fully-qualified modelId used in generate_image & POST /generate: "<pluginId>:<generatorId>" */
   modelId: string;
   pluginId: string;
@@ -106,9 +107,11 @@ export interface PluginDoctorCheck {
   detail: string;
 }
 
-export type PluginStatus = "running" | "stopped" | "disabled" | "unsupported" | "error";
+export type PluginStatus = "idle" | "running" | "stopped" | "disabled" | "unsupported" | "error";
 
 export interface PluginInfo {
+  resourceGroup?: string;
+  idleTimeoutSecs?: number;
   id: string;
   name: string;
   version: string;
@@ -387,7 +390,7 @@ export type AgentEvent =
 - **`sietch:panel-window`**: payload `PanelWindowEvent` (emitted when a popped-out panel window opens or closes/destroys)
 - **`sietch:space-changed`**: payload `SpaceChangedEvent` (emitted on `broadcast_active_space`)
 - **`sietch:focus-artifact`**: payload `FocusArtifactEvent` (emitted on `broadcast_focus_artifact`)
-- **`sietch:plugins-changed`**: payload `PluginInfo[]` (broadcast whenever plugins are installed, removed, enabled/disabled, configured, or reloaded)
+- **`sietch:plugins-changed`**: payload `PluginInfo[]` (broadcast whenever plugins are installed, removed, enabled/disabled, configured, reloaded, suspended, or awakened)
 - **`sietch:plugin-progress`**: payload `PluginProgressEvent` (live generation progress from an active plugin job)
 
 ## Pop-out Window URL Convention
@@ -405,7 +408,10 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
 - `POST /note` (`{ spaceDir?, runId?, text, x?, y? }`) -> `CanvasNote`
 - `POST /generate` (`{ spaceDir?, runId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models)
-- `GET /plugins` -> `PluginInfo[]` (active/registered plugins and their generators/actions)
+- `GET /plugins` returns all registered plugins in compact form. `GET /plugins?full=true` returns full `PluginInfo[]`.
+- `GET /plugins/{pluginId}` returns one compact plugin. Append `?full=true` for full `PluginInfo`. Unknown IDs return 404.
+- Compact responses expose identity, description, status, health, optional resourceGroup, action IDs/labels/descriptions and generators. Generator fields with more than eight options replace `options` with `optionsCount` and `optionsPreview` (first three labels). Request full detail for option values, action schemas, settingsSchema, config, doctor and path.
+- Space usage is stored atomically in `<settings_dir>/plugin_usage.json` as `spaceDir -> pluginId -> lastUsedUnixSecs`. With history and more than two active plugins, the prompt names tools for up to three recently used plugins and lists other IDs for discovery.
 - `POST /plugins/{pluginId}/{action}` (`{ spaceDir?, runId?, params? }`) -> `unknown` (executes a plugin action)
 
 ## Stdio Plugin Protocol (`sietch-plugin.json` + JSON-RPC 2.0 NDJSON)
@@ -432,12 +438,15 @@ Manifest `<pluginDir>/sietch-plugin.json`:
   "settingsSchema": []
 }
 ```
+- Protocol v1 manifests may set `resourceGroup?: string` and `idleTimeoutSecs?: number`. Values returned by `plugin.describe` override the manifest. A generator's `resourceGroup` takes precedence over the plugin default. Generations within a group serialize and the host requests unload from the previous owner on handoff (5s timeout).
+- A positive idle timeout suspends healthy processes with no active jobs after that many seconds (absent or zero disables suspension). The host requests unload (2s timeout), stops the process and retains cached metadata. Status `"idle"` remains enabled and discoverable. Actions and generations automatically restart and describe the process.
 - `command` may be a string or an OS map (`windows` / `macos` / `linux` / `default`). Relative paths resolve against `<pluginDir>`.
 - One JSON-RPC 2.0 message per line over stdin/stdout; stderr lines are captured into plugin logs.
 - **Host → Plugin requests**:
-  - `plugin.describe`: `{ config, hostPlatform }` -> `{ generators, actions, settingsSchema?, doctor, healthy }`
+  - `plugin.describe`: `{ config, hostPlatform }` -> `{ generators, actions, settingsSchema?, doctor, healthy, resourceGroup?, idleTimeoutSecs? }`
   - `plugin.generate`: `{ jobId, generatorId, prompt, references: [{ id, path, mimeType, mediaKind, maskForId? }], aspectRatio?, imageSize?, params, outputDir, config }` -> `{ path, mediaKind?, mimeType?, label?, summary?, method?, model?, checkpoint?, loras?, seed?, steps?, cfg?, command?, params? }`
   - `plugin.action`: `{ action, params, spaceDir?, config }` -> `unknown`
+  - `plugin.unload` (optional): `{}` -> `{ unloaded: boolean }`. Release resident resources. Errors including method not found (-32601) are logged and do not block handoff or suspension.
   - `plugin.cancel`: `{ jobId }` -> `{ cancelled: boolean }`
 - **Plugin → Host notifications**:
   - `plugin.progress`: `{ jobId, percent?, stage?, message?, previewPath? }`

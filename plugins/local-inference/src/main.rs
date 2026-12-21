@@ -193,6 +193,11 @@ fn parse(line: &str) -> std::result::Result<V, V> {
     }
     Ok(v)
 }
+fn unload(active_jobs: usize) -> V {
+    eprintln!("plugin.unload: one-shot backends release VRAM on exit ({active_jobs} active jobs)");
+    json!({"unloaded":true,"activeJobs":active_jobs})
+}
+
 fn main() {
     let jobs = Arc::new(Mutex::new(HashMap::<String, Arc<AtomicBool>>::new()));
     let mut handles: Vec<thread::JoinHandle<()>> = vec![];
@@ -213,6 +218,10 @@ fn main() {
             }
         };
         match v["method"].as_str().unwrap() {
+            "plugin.unload" => {
+                let active_jobs = jobs.lock().unwrap().len();
+                reply(Ok(unload(active_jobs)), 0)
+            }
             "plugin.cancel" => {
                 let cancelled = field(p, "jobId").is_some_and(|id| {
                     jobs.lock()
@@ -271,7 +280,7 @@ fn main() {
                         "list_profiles" => profiles::list(&path),
                         "save_profile" => profiles::save(&path, &action_params),
                         "delete_profile" => profiles::delete(&path, &action_params),
-                        _ => catalog::query(&config, &action),
+                        _ => catalog::query(&config, &action, &action_params),
                     };
                     reply(res, -32602)
                 }));

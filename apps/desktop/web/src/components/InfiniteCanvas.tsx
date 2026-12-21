@@ -158,7 +158,7 @@ export function InfiniteCanvas({
   }, [menu]);
   const pendingPosRef = useRef(new Map<string, { x: number; y: number }>());
   const [jobs, setJobs] = useState<Pending[]>([]);
-  const generators = useMemo(() => plugins.filter(p => p.enabled && p.status === "running").flatMap(p => p.generators), [plugins]);
+  const generators = useMemo(() => plugins.filter(p => p.enabled && (p.status === "running" || p.status === "idle")).flatMap(p => p.generators), [plugins]);
   const pending = useMemo(() => jobs.filter((p) => p.spaceDir === board.spaceDir), [jobs, board.spaceDir]);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceRef = useRef({ held: false, used: false });

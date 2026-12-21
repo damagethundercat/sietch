@@ -87,6 +87,7 @@ impl Backend {
             run_id: run_id.clone(),
             pending_id,
         };
+        self.plugins.record_usage(d, &plugin);
         let out = self.plugins.generate(&plugin, &generator, req, ctx).await?;
         let summary = out.summary.or(g.summary);
         self.store.file(

@@ -7,6 +7,9 @@
 - **계약 문서**: [IPC_CONTRACT.md](file:///D:/Projects/sietch/IPC_CONTRACT.md)
 
 ## 핵심 구조
+- **Agent-First Tool-Plugin Creative ADE** — GUI는 최소한으로 유지하고 도메인 도구는 독립 플러그인으로 제공한다.
+- **Deferred-First** — 에이전트에는 Space별 최근 도구와 나머지 플러그인 ID만 우선 노출하고 상세 스키마는 브리지에서 필요할 때 조회한다.
+- 코어에 플러그인·모델·엔진별 분기를 하드코딩하지 않는다. 생성기와 자원 그룹, 유휴 정책은 manifest와 `plugin.describe`로 선언한다.
 - **`crates/sietch-core`**: Tauri 비의존 순수 Rust 코어.
   - **Space 저장소 (`store.rs`, `runs.rs`)**: `<space>/{scratch/, assets/, runs/<runId>.json, board.json, sessions.json}`
     - 모든 파일 쓰기는 원자적(`tempfile` + `persist`)이며 브리지 토큰은 저장 전 마스킹한다.

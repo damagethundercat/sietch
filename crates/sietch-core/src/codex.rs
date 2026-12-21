@@ -607,7 +607,9 @@ sh: curl -fsS "$SIETCH_API_URL/pending" -H "Authorization: Bearer $SIETCH_API_TO
         apis.join(", "),
         local_tools_hint()
     );
-    if let Some(summary) = plugins.and_then(plugins::PluginManager::prompt_summary) {
+    if let Some(summary) =
+        plugins.and_then(|plugins| plugins.prompt_summary_for_space(&b.space_dir))
+    {
         msg.push_str(&summary);
         msg.push('\n');
     }

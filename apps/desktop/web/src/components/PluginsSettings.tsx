@@ -8,7 +8,7 @@ type Values = Record<string, unknown>;
 const field = "h-8 min-w-0 rounded-[8px] border-[0.5px] border-line-2 bg-sheet px-2 text-[12px] text-fg outline-none! focus:border-line-3";
 const button = "btn h-8 shrink-0 rounded-[8px] text-[12px]";
 const card = "divide-y divide-line rounded-[12px] border-[0.5px] border-line bg-band/65 text-[12px] text-fg-soft";
-const statuses = { running: "실행 중", disabled: "비활성", unsupported: "미지원 OS", error: "오류", stopped: "중지" };
+const statuses = { idle: "대기 중", running: "실행 중", disabled: "비활성", unsupported: "미지원 OS", error: "오류", stopped: "중지" };
 
 export function schemaValues(schema: PluginFieldSchema[], saved: Values): Values {
   const result: Values = {};
