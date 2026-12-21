@@ -40,7 +40,12 @@ fn terminate(child: &mut Child, #[cfg(windows)] tree: &Option<windows::Job>) {
     let _ = child.kill();
     let _ = child.wait();
 }
-pub fn probe(mut cmd: Command) -> Result<String> {
+pub fn probe(cmd: Command) -> Result<String> {
+    // Diagnostics can return a useful report even on failure.
+    probe_with_status(cmd).map(|(_, data)| data)
+}
+
+pub fn probe_with_status(mut cmd: Command) -> Result<(std::process::ExitStatus, String)> {
     cmd.stderr(Stdio::null());
     let mut child = cmd.spawn()?;
     #[cfg(windows)]
@@ -51,7 +56,10 @@ pub fn probe(mut cmd: Command) -> Result<String> {
         stdout.read_to_string(&mut s).map(|_| s)
     });
     let start = Instant::now();
-    while child.try_wait()?.is_none() {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, data.join().unwrap()?));
+        }
         if start.elapsed() > Duration::from_secs(4) {
             terminate(
                 &mut child,
@@ -62,7 +70,6 @@ pub fn probe(mut cmd: Command) -> Result<String> {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    Ok(data.join().unwrap()?)
 }
 pub fn percent(line: &str) -> Option<f64> {
     for (i, c) in line.char_indices() {
@@ -106,11 +113,32 @@ impl Progress<'_> {
         progress(self.job, stage, Some(*last), message, preview);
     }
 }
-fn consume(stream: impl Read, tracker: &Progress<'_>, dry: bool) -> String {
+pub const LOG_LIMIT: usize = 2 * 1024 * 1024;
+struct JobLog {
+    file: fs::File,
+    remaining: usize,
+}
+impl JobLog {
+    fn append(&mut self, bytes: &[u8]) {
+        if self.remaining == 0 {
+            return;
+        }
+        let n = bytes.len().min(self.remaining);
+        if let Err(err) = self.file.write_all(&bytes[..n]) {
+            eprintln!("Cannot write job log: {err}");
+            self.remaining = 0;
+        } else {
+            self.remaining -= n;
+        }
+    }
+}
+
+fn consume(stream: impl Read, tracker: &Progress<'_>, dry: bool, log: &Mutex<JobLog>) -> String {
     let mut reader = io::BufReader::new(stream);
     let mut data = String::new();
     if dry {
         let _ = reader.read_to_string(&mut data);
+        log.lock().unwrap().append(data.as_bytes());
         return data;
     }
     let mut line = Vec::new();
@@ -120,12 +148,19 @@ fn consume(stream: impl Read, tracker: &Progress<'_>, dry: bool) -> String {
         .chain(std::iter::once(b'\n'))
     {
         if !matches!(byte, b'\n' | b'\r') {
+            line.push(byte);
             if line.len() < 4096 {
-                line.push(byte)
+                continue;
             }
-            continue;
         }
         if !line.is_empty() {
+            {
+                let mut log = log.lock().unwrap();
+                log.append(&line);
+                if matches!(byte, b'\n' | b'\r') {
+                    log.append(b"\n");
+                }
+            }
             let msg = String::from_utf8_lossy(&line);
             if let Some(p) = percent(&msg) {
                 tracker.emit("sampling", Some(p), &msg, None)
@@ -152,6 +187,15 @@ fn complete_png(path: &Path) -> io::Result<bool> {
     file.read_exact(&mut tail)?;
     Ok(&tail == b"IEND\xaeB\x60\x82")
 }
+pub fn preview_percent(name: &str, steps: f64) -> Option<f64> {
+    let name = name.to_ascii_lowercase();
+    if name.contains("done") {
+        return Some(100.);
+    }
+    let (_, step) = name.rsplit_once("step")?;
+    let n = step.parse::<u32>().ok()?;
+    (n > 0 && steps > 0.).then(|| (f64::from(n) * 100. / steps).min(100.))
+}
 fn previews(dir: &Path, seen: &mut HashSet<PathBuf>, tracker: &Progress<'_>, steps: f64) {
     let mut paths: Vec<_> = fs::read_dir(dir)
         .into_iter()
@@ -164,10 +208,7 @@ fn previews(dir: &Path, seen: &mut HashSet<PathBuf>, tracker: &Progress<'_>, ste
     for path in paths {
         if complete_png(&path).unwrap_or(false) {
             let name = path.file_stem().unwrap().to_string_lossy();
-            let pct = name
-                .rsplit_once("step")
-                .and_then(|(_, s)| s.parse::<f64>().ok())
-                .map(|n| (n * 100. / steps).min(100.));
+            let pct = preview_percent(&name, steps);
             tracker.emit("preview", pct, &name, Some(&path));
             seen.insert(path);
         }
@@ -175,6 +216,18 @@ fn previews(dir: &Path, seen: &mut HashSet<PathBuf>, tracker: &Progress<'_>, ste
 }
 pub fn run(mut cmd: Command, job: &str, cancel: &AtomicBool, plan: &Plan) -> Result<String> {
     ensure!(!cancel.load(Ordering::SeqCst), "Cancelled");
+    let dir = plan.output.parent().context("Missing output directory")?;
+    // Replace stale logs without truncating the target of a link.
+    let path = dir.join("run.log");
+    if let Err(err) = fs::remove_file(&path) {
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(err.into());
+        }
+    }
+    let log = Mutex::new(JobLog {
+        file: fs::File::create_new(path)?,
+        remaining: LOG_LIMIT,
+    });
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Cannot start {}", plan.exe.display()))?;
@@ -189,8 +242,8 @@ pub fn run(mut cmd: Command, job: &str, cancel: &AtomicBool, plan: &Plan) -> Res
         last: Mutex::new(0.),
     };
     thread::scope(|scope| {
-        let stdout = scope.spawn(|| consume(out, &tracker, plan.dry));
-        let stderr = scope.spawn(|| consume(err, &tracker, false));
+        let stdout = scope.spawn(|| consume(out, &tracker, plan.dry, &log));
+        let stderr = scope.spawn(|| consume(err, &tracker, false, &log));
         let status = loop {
             if cancel.load(Ordering::SeqCst) {
                 terminate(

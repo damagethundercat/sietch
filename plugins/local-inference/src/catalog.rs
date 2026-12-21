@@ -634,9 +634,9 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
     let h3 = json!([
     h3_profile_field,
     {"key":"preset","label":"프리셋","kind":"select","defaultValue":"pika","options":choices(&["pika","turbo4","quality"])},
-    {"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits},
+    {"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits,"description":"Optional; omitted uses h3-studio's preset-matched default"},
     {"key":"loras","label":"LoRAs","kind":"loras","options":h3_loras},
-    {"key":"frames","label":"프레임","kind":"number","defaultValue":73,"min":22,"max":175},
+    {"key":"frames","label":"프레임","kind":"number","defaultValue":73,"min":22,"max":175,"description":"24fps, 17k+5 grid (e.g. 73=3.0s, 124=5.2s, 175=7.3s); other values snap automatically"},
     {"key":"size","label":"크기","kind":"select","defaultValue":"736x1312","options":choices(&["736x1312","1312x736","960x960","0x0"])},
     {"key":"seed","label":"시드","kind":"number","defaultValue":0,"min":0},
     {"key":"audio","label":"오디오","kind":"select","defaultValue":"auto","options":choices(&["auto","on","off"])},

@@ -347,6 +347,9 @@ fn cancels_descendants_holding_pipes() {
     cmd.env(MODE, "1");
     let cancel = AtomicBool::new(false);
     let plan = sdcpp::build(&request(json!({"checkpoint":"stub.ckpt"})), &paths(), &[]).unwrap();
+    let mut plan = plan;
+    let dir = job_dir("cancel");
+    plan.output = dir.join("result");
     let start = Instant::now();
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -356,5 +359,100 @@ fn cancels_descendants_holding_pipes() {
         let error = runner::run(cmd, "cancel-test", &cancel, &plan).unwrap_err();
         assert_eq!(error.to_string(), "Cancelled");
     });
+    fs::remove_dir_all(dir).unwrap();
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn resolved_recipe() {
+    let mut recipe =
+        json!({"params":{"frames":169,"preset":"pika"},"loras":[{"name":"user","strength":1}]});
+    h3::enrich(&mut recipe, r#"{"resolved":{"loras":[]}}"#).unwrap();
+    assert_eq!(recipe["loras"][0]["name"], "user");
+    let before = recipe.clone();
+    assert!(h3::enrich(&mut recipe, "{}").is_err());
+    assert_eq!(recipe, before);
+    h3::enrich(
+        &mut recipe,
+        &json!({"resolved":{
+            "checkpoint":"dir/model.bin","frames":175,"width":1312,"height":736,
+            "loras":[{"path":"dir/adapter","strength":0.75,"mode":"branch","from_preset":true}],
+            "steps":8,"cfg":2.5,"text_encoder":"encoder","video_vae":"vae"
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(recipe["checkpoint"], "dir/model.bin");
+    assert_eq!(
+        recipe["loras"],
+        json!([{"name":"dir/adapter","strength":0.75,"mode":"branch"}])
+    );
+    assert_eq!(
+        recipe["summary"],
+        "H3 pika \u{b7} model.bin \u{b7} 175f \u{b7} 1312x736"
+    );
+    assert_eq!(recipe["steps"], 8);
+    assert_eq!(recipe["cfg"], 2.5);
+    assert_eq!(
+        recipe["params"],
+        json!({"frames":169,"preset":"pika","resolvedFrames":175,"resolvedSize":"1312x736","textEncoder":"encoder","videoVae":"vae"})
+    );
+}
+
+#[test]
+fn preview_progress() {
+    for file in [
+        "preview_done_step00.png",
+        "preview_decodeDONE_step00.png",
+        "preview_step00.png",
+        "preview_step03.png",
+    ] {
+        let stem = Path::new(file).file_stem().unwrap().to_str().unwrap();
+        let expected = match stem {
+            "preview_step00" => None,
+            "preview_step03" => Some(50.),
+            _ => Some(100.),
+        };
+        assert_eq!(runner::preview_percent(stem, 6.), expected);
+    }
+}
+
+fn job_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("job-{tag}-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn bounded_run_log() {
+    const CHILD: &str = "TEST_RUN_LOG_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        println!("stdout marker");
+        eprintln!("stderr marker");
+        if mode == "long" {
+            println!("{}", "x".repeat(runner::LOG_LIMIT + 1));
+        }
+        return;
+    }
+    let dir = job_dir("log");
+    let mut plan = sdcpp::build(&request(json!({"checkpoint":"stub"})), &paths(), &[]).unwrap();
+    plan.output = dir.join("result");
+    let log = dir.join("run.log");
+    for mode in ["long", "short"] {
+        let mut cmd = runner::command(&std::env::current_exe().unwrap());
+        cmd.args(["--exact", "tests::bounded_run_log", "--nocapture"])
+            .env(CHILD, mode);
+        runner::run(cmd, "log", &AtomicBool::new(false), &plan).unwrap();
+        let data = fs::read_to_string(&log).unwrap();
+        if mode == "long" {
+            assert_eq!(data.len(), runner::LOG_LIMIT);
+        } else {
+            assert!(
+                data.len() < 4096
+                    && data.contains("stdout marker")
+                    && data.contains("stderr marker")
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

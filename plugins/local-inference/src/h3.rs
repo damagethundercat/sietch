@@ -23,6 +23,97 @@ pub fn translate(prompt: &str, tags: &[String]) -> String {
     }
     result
 }
+
+#[derive(Deserialize)]
+struct Probe {
+    ok: Option<bool>,
+    resolved: Resolved,
+}
+#[derive(Deserialize)]
+struct Resolved {
+    checkpoint: Option<String>,
+    #[serde(default)]
+    loras: Vec<ResolvedLora>,
+    frames: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    text_encoder: Option<String>,
+    video_vae: Option<String>,
+    cfg: Option<f64>,
+    steps: Option<u32>,
+}
+#[derive(Deserialize)]
+struct ResolvedLora {
+    path: String,
+    strength: f64,
+    mode: Option<String>,
+}
+
+pub fn probe_plan(plan: &mut Plan) -> Result<()> {
+    let mut cmd = runner::command(&plan.exe);
+    cmd.args(&plan.args).args(["--dry-run", "--json"]);
+    let (status, data) = runner::probe_with_status(cmd)?;
+    ensure!(status.success(), "H3 probe exited with {status}");
+    enrich(&mut plan.recipe, &data)
+}
+
+pub fn enrich(recipe: &mut V, output: &str) -> Result<()> {
+    let Probe { ok, resolved: r } = serde_json::from_str(output)?;
+    ensure!(ok != Some(false), "H3 rejected the plan");
+    if let Some(cp) = r.checkpoint {
+        recipe["checkpoint"] = json!(cp);
+    }
+    if !r.loras.is_empty() {
+        recipe["loras"] = json!(r
+            .loras
+            .into_iter()
+            .map(|l| Lora {
+                name: l.path,
+                strength: l.strength,
+                mode: l.mode
+            })
+            .collect::<Vec<_>>());
+    }
+    if let Some(cfg) = r.cfg {
+        recipe["cfg"] = json!(cfg);
+    }
+    if let Some(steps) = r.steps {
+        recipe["steps"] = json!(steps);
+    }
+    let p = &mut recipe["params"];
+    if let Some(v) = r.text_encoder {
+        p["textEncoder"] = json!(v);
+    }
+    if let Some(v) = r.video_vae {
+        p["videoVae"] = json!(v);
+    }
+    if let Some(n) = r.frames {
+        p["resolvedFrames"] = json!(n);
+    }
+    if let (Some(w), Some(h)) = (r.width, r.height) {
+        p["resolvedSize"] = json!(format!("{w}x{h}"));
+    }
+    let p = &recipe["params"];
+    let frames = r
+        .frames
+        .map(i64::from)
+        .or_else(|| p["frames"].as_i64())
+        .unwrap_or(73);
+    let size = field(p, "resolvedSize")
+        .or_else(|| field(p, "size"))
+        .unwrap_or("736x1312");
+    let preset = field(p, "preset").unwrap_or("pika");
+    recipe["summary"] = json!(summary(preset, field(recipe, "checkpoint"), frames, size));
+    Ok(())
+}
+
+fn summary(preset: &str, checkpoint: Option<&str>, frames: i64, size: &str) -> String {
+    match checkpoint.and_then(|cp| cp.rsplit(['/', '\\']).next()) {
+        Some(name) => format!("H3 {preset} · {name} · {frames}f · {size}"),
+        None => format!("H3 {preset} · {frames} frames · {size}"),
+    }
+}
+
 pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan> {
     let exe = paths
         .h3
@@ -123,14 +214,7 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
     if dry {
         args.extend(["--dry-run".into(), "--json".into()])
     }
-    let cp_label = checkpoint
-        .as_deref()
-        .and_then(|c| Path::new(c).file_name())
-        .map(|n| n.to_string_lossy().into_owned());
-    let summary = match &cp_label {
-        Some(name) => format!("H3 {preset} · {name} · {frames}f · {size}"),
-        None => format!("H3 {preset} · {frames} frames · {size}"),
-    };
+    let summary = summary(preset, checkpoint.as_deref(), frames, size);
     Ok(Plan {
         exe,
         args,

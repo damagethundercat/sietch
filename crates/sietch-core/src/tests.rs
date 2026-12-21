@@ -2097,3 +2097,26 @@ async fn plugin_idle_wakes_for_actions_and_generation() {
     }
     host.stop_all().await;
 }
+
+#[test]
+fn plugin_job_cleanup_preserves_logs_and_external_files() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("job");
+    let previews = dir.join("previews");
+    fs::create_dir_all(&previews).unwrap();
+    fs::write(previews.join("frame.png"), b"preview").unwrap();
+    let media = dir.join("result.mp4");
+    fs::write(&media, b"duplicate").unwrap();
+    let log = dir.join("run.log");
+    fs::write(&log, b"diagnostics").unwrap();
+    generate::cleanup_plugin_job(&dir, &media);
+    assert!(!media.exists() && !previews.exists());
+    assert_eq!(fs::read(&log).unwrap(), b"diagnostics");
+    fs::remove_file(log).unwrap();
+    let outside = tmp.path().join("original.mp4");
+    fs::write(&outside, b"original").unwrap();
+    generate::cleanup_plugin_job(&dir, &dir.join("../original.mp4"));
+    assert!(outside.exists());
+    assert!(!dir.exists());
+}

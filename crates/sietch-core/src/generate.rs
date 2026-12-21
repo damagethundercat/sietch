@@ -3,7 +3,30 @@ use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
-use std::{fs, time::Duration};
+use std::{fs, path::Path, time::Duration};
+
+// Import already succeeded. Cleanup is best effort and must stay in this job.
+pub(crate) fn cleanup_plugin_job(dir: &Path, saved: &Path) {
+    let Ok(root) = dir.canonicalize() else { return };
+    // A job or its previews may have been replaced with a symlink or junction.
+    if dir.parent().and_then(|p| p.canonicalize().ok()).as_deref() != root.parent()
+        || dir.file_name() != root.file_name()
+        || dir.is_symlink()
+    {
+        return;
+    }
+    if let Ok(path) = saved.canonicalize() {
+        if path != root && path.starts_with(&root) && !saved.is_symlink() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let previews = root.join("previews");
+    if previews.canonicalize().is_ok_and(|path| path == previews) && !previews.is_symlink() {
+        let _ = fs::remove_dir_all(previews);
+    }
+    let _ = fs::remove_dir(root);
+}
+
 pub const GEMINI: &str = "gemini-nano-banana-3";
 fn size(r: &str, s: &str) -> Result<String> {
     if r == "auto" {
@@ -90,9 +113,10 @@ impl Backend {
         self.plugins.record_usage(d, &plugin);
         let out = self.plugins.generate(&plugin, &generator, req, ctx).await?;
         let summary = out.summary.or(g.summary);
-        self.store.file(
+        let saved_path = output_dir.join(out.path);
+        let artifact = self.store.file(
             d,
-            &output_dir.join(out.path),
+            &saved_path,
             Import {
                 x: g.target_x,
                 y: g.target_y,
@@ -123,7 +147,9 @@ impl Backend {
                 }),
                 ..Default::default()
             },
-        )
+        )?;
+        cleanup_plugin_job(&output_dir, &saved_path);
+        Ok(artifact)
     }
 
     pub async fn generate(&self, d: &str, g: Generate, agent: bool) -> Result<CanvasArtifact> {
