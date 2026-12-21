@@ -1,4 +1,4 @@
-// IPC_CONTRACT.md v0.2
+// IPC_CONTRACT.md v0.3
 
 export type MediaKind = "image" | "video" | "mask";
 
@@ -26,9 +26,22 @@ export interface WorkspaceFileEntry {
   modifiedAt: string;     // ISO-8601
 }
 
+export interface RecipeLora {
+  name: string;
+  strength: number;
+  mode?: string;
+}
+
 export interface ArtifactRecipe {
   model?: string;
   provider?: string;
+  pluginId?: string;
+  checkpoint?: string;
+  loras?: RecipeLora[];
+  seed?: number;
+  steps?: number;
+  cfg?: number;
+  params?: Record<string, unknown>;
   method?: string;
   summary?: string;
   prompt?: string;
@@ -38,6 +51,87 @@ export interface ArtifactRecipe {
   runId?: string;
   stage?: ArtifactStage;
   createdBy: "user" | "agent";
+}
+
+export type PluginFieldKind = "text" | "path" | "folder" | "number" | "boolean" | "select" | "loras";
+
+export interface PluginFieldOption {
+  value: string;
+  label: string;
+  hint?: string;
+}
+
+export interface PluginFieldSchema {
+  key: string;
+  label: string;
+  kind: PluginFieldKind;
+  description?: string;
+  defaultValue?: unknown;
+  required?: boolean;
+  min?: number;
+  max?: number;
+  step?: number;
+  placeholder?: string;
+  options?: PluginFieldOption[];
+}
+
+export interface PluginGeneratorSpec {
+  modelId: string;
+  pluginId: string;
+  generatorId: string;
+  label: string;
+  description?: string;
+  mediaKind: MediaKind;
+  supportsReferences: boolean;
+  supportsMask?: boolean;
+  paramsSchema: PluginFieldSchema[];
+}
+
+export interface PluginActionSpec {
+  id: string;
+  label: string;
+  description: string;
+  paramsSchema?: PluginFieldSchema[];
+}
+
+export interface PluginDoctorCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export type PluginStatus = "running" | "stopped" | "disabled" | "unsupported" | "error";
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  path: string;
+  enabled: boolean;
+  supported: boolean;
+  status: PluginStatus;
+  error?: string;
+  platforms: string[];
+  capabilities: string[];
+  settingsSchema: PluginFieldSchema[];
+  config: Record<string, unknown>;
+  generators: PluginGeneratorSpec[];
+  actions: PluginActionSpec[];
+  doctor: PluginDoctorCheck[];
+  healthy: boolean;
+}
+
+export interface PluginProgressEvent {
+  pluginId: string;
+  jobId: string;
+  runId?: string;
+  pendingId?: string;
+  spaceDir: string;
+  percent?: number;
+  stage?: string;
+  message?: string;
+  previewPath?: string;
 }
 
 export interface RunLogCommand {
@@ -252,7 +346,8 @@ export interface PanelWindowArgs {
   height?: number;
 }
 
-export type ImageModelId = "gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst";
+export type CloudImageModelId = "gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst";
+export type ImageModelId = CloudImageModelId | (string & {});
 export type ImageSize = "1K" | "2K" | "4K";
 
 export interface MoveSpec {
@@ -285,6 +380,8 @@ export interface GenerateImageArgs {
   parentIds?: string[];
   targetX?: number;
   targetY?: number;
+  params?: Record<string, unknown>;
+  jobId?: string;
 }
 
 export interface UpsertNoteArgs {
@@ -297,7 +394,7 @@ export interface UpsertNoteArgs {
   h?: number;
 }
 
-export const IMAGE_MODELS: { id: ImageModelId; label: string; provider: "gemini" | "openai" }[] = [
+export const IMAGE_MODELS: { id: CloudImageModelId; label: string; provider: "gemini" | "openai" }[] = [
   { id: "gemini-nano-banana-3", label: "Nano Banana 3", provider: "gemini" },
   { id: "gpt-image-2.6-flare", label: "GPT Image 2.6 Flare", provider: "openai" },
   { id: "gpt-image-2.6-sunburst", label: "GPT Image 2.6 Sunburst", provider: "openai" },

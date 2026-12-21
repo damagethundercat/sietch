@@ -440,6 +440,8 @@ async fn generate_image(
     parent_ids: Option<Vec<String>>,
     target_x: Option<f64>,
     target_y: Option<f64>,
+    params: Option<serde_json::Value>,
+    job_id: Option<String>,
 ) -> Result<CanvasArtifact, String> {
     async {
         app.generate(
@@ -452,6 +454,8 @@ async fn generate_image(
                 parent_ids,
                 target_x,
                 target_y,
+                params,
+                job_id,
                 stage: None,
                 summary: None,
             },
@@ -496,22 +500,118 @@ async fn cancel_agent(app: State<'_, Arc<Backend>>, run_id: String) -> Result<()
     .map_err(|e: anyhow::Error| e.to_string())
 }
 
+#[tauri::command]
+async fn list_plugins(app: State<'_, Arc<Backend>>) -> Result<Vec<PluginInfo>, String> {
+    Ok(app.plugins.list())
+}
+#[tauri::command]
+async fn install_plugin(app: State<'_, Arc<Backend>>, path: PathBuf) -> Result<PluginInfo, String> {
+    app.plugins.install(&path).await.map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn remove_plugin(app: State<'_, Arc<Backend>>, plugin_id: String) -> Result<(), String> {
+    app.plugins
+        .remove(&plugin_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn set_plugin_enabled(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+    enabled: bool,
+) -> Result<PluginInfo, String> {
+    app.plugins
+        .set_enabled(&plugin_id, enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn reload_plugin(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+) -> Result<PluginInfo, String> {
+    app.plugins
+        .reload(&plugin_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn update_plugin_config(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+    config: serde_json::Value,
+) -> Result<PluginInfo, String> {
+    app.plugins
+        .update_config(&plugin_id, config)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn get_plugin_logs(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+) -> Result<Vec<String>, String> {
+    app.plugins.logs(&plugin_id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn run_plugin_action(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+    action: String,
+    params: Option<serde_json::Value>,
+    space_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    app.plugins
+        .run_action(
+            &plugin_id,
+            &action,
+            params.unwrap_or_else(|| serde_json::json!({})),
+            space_dir,
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn cancel_plugin_job(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+    job_id: String,
+) -> Result<(), String> {
+    app.plugins
+        .cancel_job(&plugin_id, &job_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let board = app.handle().clone();
             let agent = board.clone();
+            let changes = board.clone();
+            let progress = board.clone();
             let store = Store::new(Arc::new(move |b| {
                 let _ = board.emit("sietch:board-changed", &b);
             }));
-            let backend = tauri::async_runtime::block_on(Backend::start(
+            let backend = tauri::async_runtime::block_on(Backend::start_with_callbacks(
                 store,
                 Settings::home()?,
                 Arc::new(move |e| {
                     let _ = agent.emit("sietch:agent-event", &e);
                 }),
+                Arc::new(move |list| {
+                    let _ = changes.emit("sietch:plugins-changed", list);
+                }),
+                Arc::new(move |event| {
+                    let _ = progress.emit("sietch:plugin-progress", event);
+                }),
             ))?;
+            let plugins = backend.plugins.clone();
+            tauri::async_runtime::spawn(async move {
+                plugins.start_all().await;
+            });
             app.manage(backend);
             let main = if let Some(win) = app.get_webview_window("main") {
                 Some(win)
@@ -542,6 +642,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            list_plugins,
+            install_plugin,
+            remove_plugin,
+            set_plugin_enabled,
+            reload_plugin,
+            update_plugin_config,
+            get_plugin_logs,
+            run_plugin_action,
+            cancel_plugin_job,
             get_provider_usage,
             repair_thumbnail,
             get_settings,
@@ -577,7 +686,9 @@ pub fn run() {
         .expect("Sietch startup failed")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                app.state::<Arc<Backend>>().cancel_all()
+                let backend = app.state::<Arc<Backend>>();
+                backend.cancel_all();
+                tauri::async_runtime::block_on(backend.plugins.stop_all());
             }
         });
 }

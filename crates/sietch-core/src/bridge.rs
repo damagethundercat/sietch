@@ -20,6 +20,7 @@ use std::{
 };
 
 pub struct Backend {
+    pub plugins: Arc<plugins::PluginManager>,
     pub store: Store,
     pub settings: Settings,
     pub url: String,
@@ -35,8 +36,23 @@ impl Backend {
         settings: Settings,
         emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
     ) -> anyhow::Result<App> {
+        Self::start_with_callbacks(store, settings, emit, Arc::new(|_| {}), Arc::new(|_| {})).await
+    }
+    pub async fn start_with_callbacks(
+        store: Store,
+        settings: Settings,
+        emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+        change: Arc<dyn Fn(Vec<PluginInfo>) + Send + Sync>,
+        progress: Arc<dyn Fn(PluginProgressEvent) + Send + Sync>,
+    ) -> anyhow::Result<App> {
+        let plugins = Arc::new(plugins::PluginManager::new(
+            settings.dir().into(),
+            change,
+            progress,
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let app = Arc::new(Self {
+            plugins,
             store,
             settings,
             emit,
@@ -46,6 +62,11 @@ impl Backend {
             runs: Default::default(),
         });
         let router = Router::new()
+            .route(
+                "/plugins",
+                get(|State(app): State<App>| async move { Json(app.plugins.list()) }),
+            )
+            .route("/plugins/{plugin_id}/{action}", post(plugin_action))
             .route("/context", get(context))
             .route("/pending", post(pending))
             .route("/commit", post(commit))
@@ -282,6 +303,29 @@ struct RequestImage {
     #[serde(flatten)]
     options: Generate,
 }
+#[derive(Deserialize)]
+struct ActionRequest {
+    #[serde(flatten)]
+    target: Target,
+    params: Option<Value>,
+}
+async fn plugin_action(
+    State(app): State<App>,
+    axum::extract::Path((id, action)): axum::extract::Path<(String, String)>,
+    Json(body): Json<ActionRequest>,
+) -> Reply<Value> {
+    let dir = body.target.dir(&app);
+    app.plugins
+        .run_action(
+            &id,
+            &action,
+            body.params.unwrap_or_else(|| json!({})),
+            (!dir.is_empty()).then_some(dir),
+        )
+        .await
+        .map(Json)
+        .map_err(bad)
+}
 async fn generate(State(app): State<App>, Json(g): Json<RequestImage>) -> Reply<CanvasArtifact> {
     let dir = g.target.dir(&app);
     let run = g.target.run_id;
@@ -294,13 +338,13 @@ async fn generate(State(app): State<App>, Json(g): Json<RequestImage>) -> Reply<
             &dir,
             opt.parent_ids.clone().unwrap_or_default(),
             opt.prompt.chars().take(80).collect(),
-            Some(generate::method(opt.model_id.as_deref())),
+            Some(app.generation_method(opt.model_id.as_deref())),
             opt.stage,
         );
         pid
     });
     match app
-        .generate_with_run(&dir, g.options, true, run.clone())
+        .generate_with_run(&dir, g.options, true, run.clone(), pid.clone())
         .await
     {
         Ok(a) => {

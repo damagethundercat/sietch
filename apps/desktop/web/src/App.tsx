@@ -7,13 +7,13 @@ import { FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDo
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAgentSession } from "./agentSession";
-import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, pickFolder, pickMediaFiles } from "./api";
+import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onPluginsChanged, pickFolder, pickMediaFiles } from "./api";
 import { AgentPanel, type AgentPanelHandle } from "./components/AgentPanel";
 import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
 import { LightboxModal } from "./components/LightboxModal";
 import { MaskEditorModal } from "./components/MaskEditorModal";
 import { SettingsModal } from "./components/SettingsModal";
-import type { SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
+import type { PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
 
 const LS_LAST_SPACE = "sietch.lastSpaceDir";
 const query = new URLSearchParams(window.location.search);
@@ -79,6 +79,20 @@ export default function App() {
     setToasts((t) => [...t.slice(-3), { id, msg, kind }]);
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 6000 : 2800);
   }, []);
+
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  useEffect(() => {
+    let live = true;
+    let changed = false;
+    const listener = onPluginsChanged(list => {
+      changed = true;
+      if (live) setPlugins(list);
+    }).catch(err => { if (live) toast(errorText(err), "error"); });
+    void listener.then(() => api.listPlugins()).then(list => {
+      if (live && !changed) setPlugins(list);
+    }).catch(err => { if (live) toast(errorText(err), "error"); });
+    return () => { live = false; void listener.then(stop => stop?.()); };
+  }, [toast]);
 
   const dock = useDock(popout ? undefined : board?.spaceDir, toast, session);
   useEffect(() => {
@@ -520,6 +534,7 @@ export default function App() {
 
   const canvas = board && (
     <InfiniteCanvas
+      plugins={plugins}
       ref={canvasRef}
       board={board}
       setBoard={setBoard}
@@ -901,7 +916,7 @@ export default function App() {
           }}
         />
       )}
-      {settingsOpen && <SettingsModal settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(false)} onToast={toast} />}
+      {settingsOpen && <SettingsModal plugins={plugins} settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(false)} onToast={toast} />}
     </div>
   );
 }

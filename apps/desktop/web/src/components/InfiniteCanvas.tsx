@@ -11,9 +11,9 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { api, errorText, onAgentEvent } from "../api";
+import { api, errorText, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
-import type { AppSettings, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
+import type { PluginInfo, PluginProgressEvent, AppSettings, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import { ArtifactCard, type ResizeCorner } from "./canvas/ArtifactCard";
 import { NoteCard } from "./canvas/NoteCard";
 import { QuickPopover, type QuickGenerateRequest } from "./canvas/QuickPopover";
@@ -31,6 +31,7 @@ interface Props {
   setBoard: (fn: (b: SpaceBoard) => SpaceBoard) => void;
   selection: SelectionSnapshot;
   setSelection: (s: SelectionSnapshot) => void;
+  plugins: PluginInfo[];
   settings: AppSettings | null;
   shortcutsEnabled: boolean;
   onImport: (world?: { x: number; y: number }) => void;
@@ -81,6 +82,10 @@ function artifactRect(d: Extract<Drag, { kind: "resize-artifact" }>, e: PointerE
 const GENERATION_WIDTH = 280;
 
 interface Pending {
+  pluginId?: string;
+  jobId?: string;
+  progress?: PluginProgressEvent;
+  cancelling?: boolean;
   runId?: string;
   method?: string;
   stage?: string;
@@ -112,6 +117,7 @@ export function InfiniteCanvas({
   setBoard,
   selection,
   setSelection,
+  plugins,
   settings,
   shortcutsEnabled,
   onImport,
@@ -152,6 +158,7 @@ export function InfiniteCanvas({
   }, [menu]);
   const pendingPosRef = useRef(new Map<string, { x: number; y: number }>());
   const [jobs, setJobs] = useState<Pending[]>([]);
+  const generators = useMemo(() => plugins.filter(p => p.enabled && p.status === "running").flatMap(p => p.generators), [plugins]);
   const pending = useMemo(() => jobs.filter((p) => p.spaceDir === board.spaceDir), [jobs, board.spaceDir]);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceRef = useRef({ held: false, used: false });
@@ -178,6 +185,27 @@ export function InfiniteCanvas({
   const agentJobs = useRef(new Map<string, Pending>());
   const toastRef = useRef(onToast);
   toastRef.current = onToast;
+
+  useEffect(() => {
+    const listener = onPluginProgress(e => {
+      setJobs(old => old.map(p => {
+        if (p.spaceDir !== e.spaceDir || (p.jobId !== e.jobId && p.id !== e.pendingId && p.id !== e.jobId)) return p;
+        return { ...p, pluginId: e.pluginId, jobId: e.jobId, progress: {
+          ...e, previewPath: e.previewPath ?? p.progress?.previewPath,
+          percent: e.percent ?? p.progress?.percent, stage: e.stage ?? p.progress?.stage,
+        } };
+      }));
+    }).catch(err => toastRef.current(errorText(err), "error"));
+    return () => { void listener.then(stop => stop?.()); };
+  }, []);
+
+  async function cancelJob(p: Pending) {
+    if (!p.pluginId || !p.jobId || p.cancelling) return;
+    const mark = (cancelling: boolean) => setJobs(old => old.map(j => j.id === p.id ? { ...j, cancelling } : j));
+    mark(true);
+    try { await api.cancelPluginJob(p.pluginId, p.jobId); }
+    catch (err) { mark(false); onToast(errorText(err), "error"); }
+  }
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
 
@@ -390,11 +418,13 @@ export function InfiniteCanvas({
       const y = Math.round(wy - h / 2);
       const pid = `pending-${Date.now()}`;
       pendingPosRef.current.set(pid, { x, y });
-      setJobs((p) => [...p, { id: pid, spaceDir, parentIds, x, y, w, h, prompt: req.prompt }]);
+      setJobs((p) => [...p, { id: pid, jobId: req.jobId, pluginId: req.pluginId, spaceDir, parentIds, x, y, w, h, prompt: req.prompt }]);
       try {
         const art = await api.generateImage({
           spaceDir,
           modelId: req.modelId,
+          params: req.params,
+          jobId: req.jobId,
           prompt: req.prompt,
           aspectRatio: req.aspectRatio,
           imageSize: req.imageSize,
@@ -418,7 +448,8 @@ export function InfiniteCanvas({
             onToast(`위치를 저장하지 못했습니다: ${errorText(err)}`, "error"));
         }
       } catch (err) {
-        onToast(`생성 실패: ${errorText(err)}`, "error");
+        if (jobsRef.current.find(j => j.id === pid)?.cancelling) onToast("생성을 취소했습니다.");
+        else onToast(`생성 실패: ${errorText(err)}`, "error");
       } finally {
         pendingPosRef.current.delete(pid);
         setJobs((p) => p.filter((x) => x.id !== pid));
@@ -962,7 +993,14 @@ export function InfiniteCanvas({
               beginDrag({ kind: "pending", id: p.id, offsetX: world.x - p.x, offsetY: world.y - p.y });
             }}
           >
-            <div className="absolute inset-x-0 bottom-0 p-2.5">
+            {p.progress?.previewPath && <img draggable={false} alt="생성 미리보기" src={mediaSrc(p.progress.previewPath)} className="size-full object-contain" />}
+            <div className={"absolute inset-x-0 bottom-0 p-2.5 " + (p.progress?.previewPath ? "bg-sheet/90" : "")}>
+              {p.pluginId && p.jobId && <div className="mb-1 flex items-center gap-2 text-xs text-fg">
+                {p.progress?.percent != null && <span className="tabular-nums">{Math.round(p.progress.percent)}%</span>}
+                <span className="line-clamp-2">{[p.progress?.stage, p.progress?.message].filter(Boolean).join(" · ")}</span>
+                <button className="btn ml-auto h-7 shrink-0 text-xs" disabled={p.cancelling}
+                  onPointerDown={e => e.stopPropagation()} onClick={() => cancelJob(p)}>{p.cancelling ? "취소 중…" : "취소"}</button>
+              </div>}
               <div className="mb-2 flex items-center gap-1">
                 {p.stage === "draft" && <span className="stage-pill">시안</span>}
                 {p.method && <span className="stage-pill truncate">{p.method}</span>}
@@ -1028,6 +1066,7 @@ export function InfiniteCanvas({
             spaceDir={board.spaceDir}
             left={popover.left}
             top={popover.top}
+            generators={generators}
             settings={settings}
             key={JSON.stringify([popover.generateOnly, popover.references.map((a) => a.id)])}
             references={popover.references}

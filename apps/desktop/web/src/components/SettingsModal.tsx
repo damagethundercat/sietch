@@ -2,15 +2,17 @@ import { accessOptions, agentOptions, modelUpdate, Picker } from "./AgentControl
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Info, Keyboard,
-  KeyRound, RefreshCw, RotateCcw, SlidersHorizontal, Terminal, X,
+  Puzzle, KeyRound, RefreshCw, RotateCcw, SlidersHorizontal, Terminal, X,
 } from "lucide-react";
 import { api, errorText, isTauri, mediaSrc, pickFolder, pickMediaFiles } from "../api";
-import type { AgentProvider, AppSettings, AppTheme, ProviderUsage, SettingsUpdate } from "../types";
+import { PluginsSettings } from "./PluginsSettings";
+import type { PluginInfo, AgentProvider, AppSettings, AppTheme, ProviderUsage, SettingsUpdate } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
 import { pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
 import { ModalSurface } from "./ModalSurface";
 
 interface Props {
+  plugins: PluginInfo[];
   settings: AppSettings | null;
   onChange: (s: AppSettings) => void;
   onClose: () => void;
@@ -18,7 +20,7 @@ interface Props {
 }
 
 const categories = [
-  ["일반", SlidersHorizontal], ["에이전트", Bot], ["이미지 API", KeyRound], ["단축키", Keyboard],
+  ["일반", SlidersHorizontal], ["에이전트", Bot], ["이미지 API", KeyRound], ["플러그인", Puzzle], ["단축키", Keyboard],
 ] as const;
 type Category = (typeof categories)[number][0];
 const effortNames: Record<string, string> = {
@@ -56,7 +58,7 @@ const button = "btn h-8 shrink-0 rounded-[8px] text-[12px]";
 const primary = (enabled: boolean) => enabled ? button + " btn-primary" : button;
 const keycap = "rounded-[5px] border-[0.5px] border-line-2 bg-layer-1 px-1.5 py-0.5 font-mono text-[11.5px] text-fg-soft";
 
-export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
+export function SettingsModal({ plugins, settings, onChange, onClose, onToast }: Props) {
   const [category, setCategory] = useState<Category>("일반");
   const [rootDraft, setRootDraft] = useState<string>();
   const [pathDraft, setPathDraft] = useState<string>();
@@ -168,7 +170,8 @@ export function SettingsModal({ settings, onChange, onClose, onToast }: Props) {
             </div>
           </header>
           <div key={category} className="scroll-thin @container flex-1 space-y-6 overflow-y-auto px-8 py-6 max-sm:px-4">
-            {!settings && category !== "단축키" && (
+            {category === "플러그인" && <PluginsSettings plugins={plugins} onToast={onToast} />}
+            {!settings && category !== "플러그인" && category !== "단축키" && (
               <Card><div className={row}>{locked ? "설정을 불러오는 중…" : "설정을 불러오지 못했습니다."}{retry}</div></Card>
             )}
             {category === "일반" && <Appearance onToast={onToast} />}

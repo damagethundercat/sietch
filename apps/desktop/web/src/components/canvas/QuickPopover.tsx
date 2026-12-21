@@ -1,4 +1,6 @@
 import { useArtifactSrc } from "../../lib/artifact";
+import { SchemaFields, schemaValid, schemaValues } from "../PluginsSettings";
+import type { PluginGeneratorSpec } from "../../types";
 import { Picker } from "../AgentControls";
 import { ArrowUp, FileUp, MessageSquare, StickyNote, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -10,9 +12,13 @@ export interface QuickGenerateRequest {
   referenceIds: string[];
   aspectRatio?: string;
   imageSize?: ImageSize;
+  params?: Record<string, unknown>;
+  jobId?: string;
+  pluginId?: string;
 }
 
 interface Props {
+  generators: PluginGeneratorSpec[];
   left: number;
   top: number;
   settings: AppSettings | null;
@@ -30,16 +36,28 @@ const LS_MODEL = "sietch.quick.model";
 const LS_RATIO = "sietch.quick.ratio";
 const LS_SIZE = "sietch.quick.size";
 
-export function QuickPopover({ left, top, settings, references, spaceDir, generateOnly, onGenerate, onAskAgent, onAddNote, onImport, onClose }: Props) {
+export function QuickPopover({ generators, left, top, settings, references, spaceDir, generateOnly, onGenerate, onAskAgent, onAddNote, onImport, onClose }: Props) {
   const available = useMemo(
     () =>
-      IMAGE_MODELS.filter((m) => (m.provider === "gemini" ? settings?.geminiApiKeyConfigured : settings?.openaiApiKeyConfigured)),
-    [settings],
+      [...IMAGE_MODELS.filter((m) => (m.provider === "gemini" ? settings?.geminiApiKeyConfigured : settings?.openaiApiKeyConfigured)),
+        ...generators.map(g => ({ id: g.modelId, label: g.label }))],
+    [settings, generators],
   );
-  const [modelId, setModelId] = useState<ImageModelId>(() => {
+  const [selected, setModelId] = useState<ImageModelId>(() => {
     const saved = localStorage.getItem(LS_MODEL) as ImageModelId | null;
     return saved && available.some((m) => m.id === saved) ? saved : (available[0]?.id ?? "gemini-nano-banana-3");
   });
+  const modelId = available.find(m => m.id === selected)?.id ?? available[0]?.id ?? "";
+  const generator = generators.find(g => g.modelId === modelId);
+  const storageKey = "sietch.quick.params." + modelId;
+  const [expanded, setExpanded] = useState(false);
+  const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
+  const savedParams = useMemo(() => {
+    try { return JSON.parse(localStorage.getItem(storageKey) ?? "{}") ?? {}; }
+    catch { return {}; }
+  }, [storageKey]);
+  const params = generator ? { ...schemaValues(generator.paramsSchema, savedParams), ...drafts[modelId] } : {};
+  const valid = !generator || schemaValid(generator.paramsSchema, params);
   const [ratio, setRatio] = useState<string>(() => localStorage.getItem(LS_RATIO) ?? "auto");
   const [size, setSize] = useState<ImageSize>(() => (localStorage.getItem(LS_SIZE) as ImageSize | null) ?? "1K");
   const [prompt, setPrompt] = useState("");
@@ -96,9 +114,20 @@ export function QuickPopover({ left, top, settings, references, spaceDir, genera
   const submit = () => {
     const p = prompt.trim();
     if (!p || !canGenerate) return;
-    localStorage.setItem(LS_MODEL, modelId);
-    localStorage.setItem(LS_RATIO, ratio);
-    localStorage.setItem(LS_SIZE, size);
+    if (!valid) { setExpanded(true); return; }
+    try {
+      localStorage.setItem(LS_MODEL, modelId);
+      if (generator) localStorage.setItem(storageKey, JSON.stringify(params));
+      else {
+        localStorage.setItem(LS_RATIO, ratio);
+        localStorage.setItem(LS_SIZE, size);
+      }
+    } catch { /* 저장 공간이 부족해도 생성은 계속합니다. */ }
+    if (generator) {
+      onGenerate({ referenceIds: refs.map(a => a.id), modelId, prompt: p, params,
+        pluginId: generator.pluginId, jobId: crypto.randomUUID() });
+      return;
+    }
     onGenerate({ referenceIds: refs.map((a) => a.id), modelId, prompt: p, aspectRatio: ratio === "auto" ? undefined : ratio, imageSize: size });
   };
 
@@ -108,7 +137,7 @@ export function QuickPopover({ left, top, settings, references, spaceDir, genera
       tabIndex={-1}
       role="group"
       aria-label="캔버스 작업"
-      className="menu pop-in absolute z-40 w-[360px] rounded-[10px]! bg-sheet! p-2! outline-none!"
+      className="menu pop-in absolute z-40 w-[360px] max-w-[calc(100%-16px)] max-h-[calc(100%-16px)] overflow-y-auto scroll-thin rounded-[10px]! bg-sheet! p-2! outline-none!"
       onPointerDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.stopPropagation()}
@@ -149,13 +178,21 @@ export function QuickPopover({ left, top, settings, references, spaceDir, genera
             placeholder="무엇을 만들까요?"
             className="scroll-thin block max-h-[200px] w-full resize-none bg-transparent px-3 pt-2.5 pb-2 text-[13.5px] leading-[22px] text-fg outline-none focus:outline-none focus-visible:outline-none! placeholder:text-fg-faint"
           />
+          {generator && expanded && <div className="scroll-thin mx-2 mb-2 max-h-60 overflow-y-auto border-y border-line py-1">
+            <SchemaFields schema={generator.paramsSchema} values={params} change={(key, value) =>
+              setDrafts(old => ({ ...old, [modelId]: { ...old[modelId], [key]: value } }))} />
+          </div>}
           <div className="flex items-center gap-0.5 px-2 pb-2 [&>.agent-picker]:px-2! [&>.agent-picker:first-child]:min-w-0 [&>.agent-picker:not(:first-child)]:shrink-0">
             <Picker title="이미지 모델" value={modelId} change={(v) => setModelId(v as ImageModelId)}
               options={available.map((m) => ({ value: m.id, label: m.label }))} />
+            {generator ? (generator.paramsSchema.length > 0 &&
+              <button className="btn h-7 shrink-0 text-xs" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>옵션{!valid && " *"}</button>
+            ) : <>
             <Picker title="화면 비율" value={ratio} change={setRatio}
               options={ASPECT_RATIOS.map((value) => ({ value, label: value === "auto" ? "Auto" : value }))} />
             <Picker title="이미지 크기" value={size} change={(v) => setSize(v as ImageSize)}
               options={["1K", "2K", "4K"].map((value) => ({ value, label: value }))} />
+            </>}
             <button className="send-btn ml-auto rounded-full" disabled={!prompt.trim()} onClick={submit} title="생성 (Enter)">
               <ArrowUp size={15} />
             </button>
@@ -175,7 +212,7 @@ export function QuickPopover({ left, top, settings, references, spaceDir, genera
           </button>
         </div>
       )}
-      {!canGenerate && <div className="px-2.5 pt-1.5 pb-1 text-[12px] leading-[18px] text-fg-muted">설정에서 이미지 API 키를 등록하면 여기서 바로 생성할 수 있어요.</div>}
+      {!canGenerate && <div className="px-2.5 pt-1.5 pb-1 text-[12px] leading-[18px] text-fg-muted">설정에서 이미지 API 키를 등록하거나 생성 플러그인을 활성화하면 여기서 바로 생성할 수 있어요.</div>}
     </div>
   );
 }

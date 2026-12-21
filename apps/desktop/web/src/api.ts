@@ -2,7 +2,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
-  AgentEvent, RunLogEntry,
+  PluginInfo, PluginProgressEvent, AgentEvent, RunLogEntry,
   AgentOptions,
   PanelWindowArgs,
   WorkspaceFileEntry,
@@ -57,6 +57,15 @@ export interface SietchApi {
   closePanelWindow(panelId: string): Promise<void>;
   broadcastActiveSpace(spaceDir: string): Promise<void>;
   broadcastFocusArtifact(spaceDir: string, artifactId: string): Promise<void>;
+  listPlugins(): Promise<PluginInfo[]>;
+  installPlugin(path: string): Promise<PluginInfo>;
+  removePlugin(pluginId: string): Promise<void>;
+  setPluginEnabled(pluginId: string, enabled: boolean): Promise<PluginInfo>;
+  reloadPlugin(pluginId: string): Promise<PluginInfo>;
+  updatePluginConfig(pluginId: string, config: Record<string, unknown>): Promise<PluginInfo>;
+  getPluginLogs(pluginId: string): Promise<string[]>;
+  runPluginAction(pluginId: string, action: string, params?: Record<string, unknown>, spaceDir?: string): Promise<unknown>;
+  cancelPluginJob(pluginId: string, jobId: string): Promise<void>;
   generateImage(args: GenerateImageArgs): Promise<CanvasArtifact>;
   runAgent(
     spaceDir: string,
@@ -97,6 +106,15 @@ const tauriApi: SietchApi = {
   closePanelWindow: (panelId) => invoke("close_panel_window", { panelId }),
   broadcastActiveSpace: (spaceDir) => invoke("broadcast_active_space", { spaceDir }),
   broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { spaceDir, artifactId }),
+  listPlugins: () => invoke("list_plugins"),
+  installPlugin: (path) => invoke("install_plugin", { path }),
+  removePlugin: (pluginId) => invoke("remove_plugin", { pluginId }),
+  setPluginEnabled: (pluginId, enabled) => invoke("set_plugin_enabled", { pluginId, enabled }),
+  reloadPlugin: (pluginId) => invoke("reload_plugin", { pluginId }),
+  updatePluginConfig: (pluginId, config) => invoke("update_plugin_config", { pluginId, config }),
+  getPluginLogs: (pluginId) => invoke("get_plugin_logs", { pluginId }),
+  runPluginAction: (pluginId, action, params, spaceDir) => invoke("run_plugin_action", { pluginId, action, params, spaceDir }),
+  cancelPluginJob: (pluginId, jobId) => invoke("cancel_plugin_job", { pluginId, jobId }),
   generateImage: (args) => invoke("generate_image", { ...args }),
   runAgent: (spaceDir, prompt, threadId, selection, options) => invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options, provider: options?.provider }),
   listRunLogs: (spaceDir) => invoke("list_run_logs", { spaceDir }),
@@ -112,6 +130,15 @@ function subscribe<T>(event: string) {
   return (cb: (payload: T) => void): Promise<UnlistenFn> =>
     isTauri ? listen<T>(event, (e) => cb(e.payload)) : Promise.resolve(mock.subscribe(event, cb as Listener));
 }
+export const onPluginsChanged = subscribe<PluginInfo[]>("sietch:plugins-changed");
+export const onPluginProgress = subscribe<PluginProgressEvent>("sietch:plugin-progress");
+
+export async function pickFile(title = "파일 선택"): Promise<string | null> {
+  if (!isTauri) return null;
+  const res = await openDialog({ directory: false, multiple: false, title });
+  return typeof res === "string" ? res : null;
+}
+
 export const onBoardChanged = subscribe<SpaceBoard>(BOARD_CHANGED_EVENT);
 export const onAgentEvent = subscribe<AgentEvent>(AGENT_EVENT);
 export const onSelectionChanged = subscribe<SelectionChangedEvent>("sietch:selection-changed");
@@ -371,7 +398,62 @@ class MockBackend {
     return structuredClone(art);
   }
 
+  private plugins = new Map<string, PluginInfo>();
+  private pluginJobs = new Map<string, string>();
+  private plugin(id: string) {
+    const plugin = this.plugins.get(id);
+    if (!plugin) throw new Error("등록되지 않은 플러그인입니다.");
+    return plugin;
+  }
+
+  private savePlugin(plugin: PluginInfo) {
+    this.plugins.set(plugin.id, plugin);
+    this.emit("sietch:plugins-changed", structuredClone([...this.plugins.values()]));
+    return structuredClone(plugin);
+  }
+
   api: SietchApi = {
+    listPlugins: async () => structuredClone([...this.plugins.values()]),
+    installPlugin: async (path) => {
+      const id = "preview-" + (path.split(/[\\/]/).filter(Boolean).pop() || "local");
+      const options = ["필름", "수채화", "연필"].map(value => ({ value, label: value }));
+      return this.savePlugin({
+        id, path, name: "로컬 생성기 · " + id, version: "1.0", description: "브라우저 미리보기용 모의 플러그인",
+        status: "running", supported: true, enabled: true, healthy: true, platforms: [], capabilities: ["generator"],
+        config: {}, settingsSchema: [
+          { key: "binary", kind: "path", label: "실행 파일" },
+          { key: "models", kind: "folder", label: "모델 폴더" },
+          { key: "gpu", kind: "boolean", label: "GPU 사용", defaultValue: true },
+        ],
+        doctor: [{ name: "실행 환경", ok: true, detail: "미리보기 모드" }],
+        actions: [{ id: "status", label: "상태 확인", description: "생성기 상태 확인" }],
+        generators: [{
+          modelId: id + ":image", pluginId: id, generatorId: "image", label: "로컬 이미지 · " + id,
+          mediaKind: "image", supportsReferences: true, paramsSchema: [
+            { key: "checkpoint", kind: "select", label: "체크포인트", options, defaultValue: "필름" },
+            { key: "steps", kind: "number", label: "스텝", min: 1, max: 100, step: 1, defaultValue: 20 },
+            { key: "negative", kind: "text", label: "제외할 요소" },
+            { key: "fast", kind: "boolean", label: "빠른 생성" },
+            { key: "loras", kind: "loras", label: "LoRA", options },
+          ],
+        }],
+      });
+    },
+    removePlugin: async id => {
+      this.plugins.delete(id);
+      this.emit("sietch:plugins-changed", await this.api.listPlugins());
+    },
+    setPluginEnabled: async (id, enabled) => this.savePlugin({ ...this.plugin(id), enabled, status: enabled ? "running" : "disabled" }),
+    reloadPlugin: async id => this.savePlugin(this.plugin(id)),
+    updatePluginConfig: async (id, config) => this.savePlugin({ ...this.plugin(id), config }),
+    getPluginLogs: async id => [this.plugin(id).name + " · " + (this.plugin(id).enabled ? "실행 중" : "비활성")],
+    runPluginAction: async (id, action) => {
+      if (action !== "status") throw new Error("지원하지 않는 작업입니다.");
+      return { status: this.plugin(id).status };
+    },
+    cancelPluginJob: async (id, jobId) => {
+      if (this.pluginJobs.get(jobId) === id) this.pluginJobs.delete(jobId);
+    },
     getSettings: async () => ({ ...this.settings }),
     updateSettings: async (u) => {
       const s = this.settings;
@@ -554,7 +636,24 @@ class MockBackend {
     broadcastActiveSpace: async (spaceDir) => this.emit("sietch:space-changed", { spaceDir }),
     broadcastFocusArtifact: async (spaceDir, artifactId) => this.emit("sietch:focus-artifact", { spaceDir, artifactId }),
     generateImage: async (a) => {
-      await new Promise((r) => setTimeout(r, 1400));
+      const pluginId = a.modelId.includes(":") ? a.modelId.split(":")[0] : undefined;
+      if (pluginId) {
+        const plugin = this.plugin(pluginId);
+        if (!plugin.enabled || !plugin.generators.some(g => g.modelId === a.modelId)) throw new Error("사용할 수 없는 생성기입니다.");
+        const jobId = a.jobId ?? crypto.randomUUID();
+        this.pluginJobs.set(jobId, pluginId);
+        try {
+          for (let percent = 0; percent <= 100; percent += 10) {
+            await new Promise(resolve => setTimeout(resolve, 250));
+            if (!this.pluginJobs.has(jobId)) throw new Error("생성을 취소했습니다.");
+            this.emit("sietch:plugin-progress", { pluginId, jobId, spaceDir: a.spaceDir, percent,
+              stage: "미리보기", message: "이미지 생성 중",
+              previewPath: percent === 40 ? placeholderSvg(a.prompt, "auto").url : undefined } satisfies PluginProgressEvent);
+          }
+        } finally {
+          this.pluginJobs.delete(jobId);
+        }
+      } else await new Promise((r) => setTimeout(r, 1400));
       const b = this.board(a.spaceDir);
       const ph = placeholderSvg(a.prompt, a.aspectRatio ?? "auto");
       return this.addArtifact(b, ph.url, "generated.svg", "image/svg+xml", "image", {
@@ -563,7 +662,10 @@ class MockBackend {
         parentIds: a.parentIds,
         width: ph.width,
         height: ph.height,
-        recipe: { createdBy: "user", model: a.modelId, prompt: a.prompt, aspectRatio: a.aspectRatio, imageSize: a.imageSize },
+        recipe: { createdBy: "user", model: a.modelId, pluginId, params: a.params,
+          checkpoint: typeof a.params?.checkpoint === "string" ? a.params.checkpoint : undefined,
+          steps: typeof a.params?.steps === "number" ? a.params.steps : undefined,
+          loras: Array.isArray(a.params?.loras) ? a.params.loras : undefined, prompt: a.prompt, aspectRatio: a.aspectRatio, imageSize: a.imageSize },
       });
     },
     listRunLogs: async (dir) => structuredClone([...this.logs.values()].filter(r => r.spaceDir === dir).reverse().slice(0, 50)),

@@ -63,6 +63,9 @@ pub struct Settings {
     agy_cache: tokio::sync::Mutex<Option<AgyCache>>,
 }
 impl Settings {
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
     pub fn home() -> Result<Self> {
         Ok(Self::new(
             env::home_dir().context("Missing home")?.join(".sietch"),
