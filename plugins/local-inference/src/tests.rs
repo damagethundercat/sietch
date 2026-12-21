@@ -147,6 +147,23 @@ fn local_catalog() {
 }
 
 #[test]
+fn portable_discovery_prefers_populated_models_dir() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/discover-{}", std::process::id()));
+    let empty_models = base.join("ComfyUI/models");
+    let full_models = base.join("ComfyUI-Easy-Install/ComfyUI/models");
+    fs::create_dir_all(empty_models.join("checkpoints")).unwrap();
+    fs::create_dir_all(empty_models.join("loras")).unwrap();
+    fs::create_dir_all(full_models.join("diffusion_models")).unwrap();
+    fs::write(full_models.join("diffusion_models/model.safetensors"), []).unwrap();
+
+    let picked = catalog::pick_best_models_dir(&[base.clone()]).unwrap();
+    assert_eq!(picked, full_models);
+    assert!(catalog::score_models_dir(&full_models) > catalog::score_models_dir(&empty_models));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn cancels_descendants_holding_pipes() {
     use std::time::{Duration, Instant};
     const MODE: &str = "SIETCH_TEST_CHILD_DEPTH";

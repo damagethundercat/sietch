@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 use std::env;
 
 pub struct Paths {
@@ -6,6 +7,175 @@ pub struct Paths {
     pub sd: Option<PathBuf>,
     pub root: Option<PathBuf>,
 }
+
+const MODEL_SUBDIRS: &[&str] = &[
+    "checkpoints",
+    "diffusion_models",
+    "unet",
+    "loras",
+    "vae",
+    "text_encoders",
+    "clip",
+];
+
+fn is_weight_file(path: &Path) -> bool {
+    path.is_file()
+        && path.extension().is_some_and(|ext| {
+            ["gguf", "safetensors", "ckpt"]
+                .iter()
+                .any(|s| ext.eq_ignore_ascii_case(s))
+        })
+}
+
+fn dir_has_weight(dir: &Path, depth: usize) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for e in entries.flatten().take(48) {
+        let Ok(ty) = e.file_type() else { continue };
+        let path = e.path();
+        if ty.is_file() && is_weight_file(&path) {
+            return true;
+        }
+        if ty.is_dir() && depth > 0 && dir_has_weight(&path, depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn score_models_dir(dir: &Path) -> usize {
+    if !dir.is_dir() {
+        return 0;
+    }
+    let mut subdirs = 0usize;
+    let mut populated = 0usize;
+    for sub in MODEL_SUBDIRS {
+        let p = dir.join(sub);
+        if p.is_dir() {
+            subdirs += 1;
+            if dir_has_weight(&p, 2) {
+                populated += 1;
+            }
+        }
+    }
+    if subdirs == 0 {
+        return 0;
+    }
+    // Strongly prefer directories that actually hold model weights over empty installs.
+    populated * 100 + subdirs
+}
+
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        out.push(seg);
+    }
+    out
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
+    if path.is_dir() && seen.insert(path.clone()) {
+        list.push(path);
+    }
+}
+
+fn base_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+        let home = PathBuf::from(home);
+        for rel in [
+            "",
+            "Projects",
+            "Projects/AI",
+            "AI",
+            "Documents",
+            "Downloads",
+            "tools",
+            "bin",
+            ".local/bin",
+        ] {
+            let p = if rel.is_empty() {
+                home.clone()
+            } else {
+                join_rel(&home, rel)
+            };
+            push_unique(&mut roots, &mut seen, p);
+        }
+    }
+    if let Some(local_app) = env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app);
+        push_unique(&mut roots, &mut seen, base.join("Programs"));
+        push_unique(&mut roots, &mut seen, base);
+    }
+    #[cfg(windows)]
+    {
+        for letter in b'C'..=b'Z' {
+            let drive = format!("{}:\\", letter as char);
+            let root = PathBuf::from(&drive);
+            if !root.is_dir() {
+                continue;
+            }
+            for rel in [
+                "Projects\\AI",
+                "Projects",
+                "AI",
+                "Models",
+                "tools",
+                "bin",
+                "ComfyUI",
+                "ComfyUI-Easy-Install",
+                "StableDiffusion",
+            ] {
+                push_unique(&mut roots, &mut seen, root.join(rel));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for abs in ["/opt", "/usr/local/bin", "/srv/ai"] {
+            push_unique(&mut roots, &mut seen, PathBuf::from(abs));
+        }
+    }
+    roots
+}
+
+pub(crate) fn pick_best_models_dir(bases: &[PathBuf]) -> Option<PathBuf> {
+    const MODEL_RELS: &[&str] = &[
+        "",
+        "models",
+        "Models",
+        "ComfyUI/models",
+        "ComfyUI-Easy-Install/ComfyUI/models",
+        "ComfyUI-Easy-Install/ComfyUI-Easy-Install/ComfyUI/models",
+        "stable-diffusion-webui/models",
+        "stable-diffusion-webui-forge/models",
+        "Forge/models",
+        "SwarmUI/Models",
+        "InvokeAI/models",
+    ];
+    let mut best: Option<(usize, PathBuf)> = None;
+    let mut seen = HashSet::new();
+    for base in bases {
+        for rel in MODEL_RELS {
+            let candidate = if rel.is_empty() {
+                base.clone()
+            } else {
+                join_rel(base, rel)
+            };
+            if !seen.insert(candidate.clone()) {
+                continue;
+            }
+            let score = score_models_dir(&candidate);
+            if score > 0 && best.as_ref().is_none_or(|(s, _)| score > *s) {
+                best = Some((score, candidate));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 fn binary(
     config: &V,
     key: &str,
@@ -26,31 +196,94 @@ fn binary(
         .chain(fallback)
         .find(|p| p.is_file())
 }
+
+fn discover_h3_fallbacks(bases: &[PathBuf]) -> Vec<PathBuf> {
+    let bin = format!("h3-studio{}", env::consts::EXE_SUFFIX);
+    let mut out = Vec::new();
+    for base in bases {
+        out.push(base.join(&bin));
+        out.push(base.join("h3-studio").join(&bin));
+        out.push(join_rel(base, "h3-studio/target/release").join(&bin));
+    }
+    out
+}
+
+fn discover_sd_fallbacks(bases: &[PathBuf]) -> Vec<PathBuf> {
+    let bins = [
+        format!("sd-cli{}", env::consts::EXE_SUFFIX),
+        format!("sd{}", env::consts::EXE_SUFFIX),
+    ];
+    let subdirs = [
+        "",
+        "sd-cpp",
+        "sd.cpp",
+        "stable-diffusion.cpp",
+        "stable-diffusion.cpp/build/bin",
+        "stable-diffusion.cpp/build/bin/Release",
+        "tools/sd-cpp",
+        "bin",
+    ];
+    let mut out = Vec::new();
+    for base in bases {
+        for sub in subdirs {
+            let dir = if sub.is_empty() {
+                base.clone()
+            } else {
+                join_rel(base, sub)
+            };
+            for bin in &bins {
+                out.push(dir.join(bin));
+            }
+        }
+    }
+    out
+}
+
+fn discover_h3_dll(bases: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(p) = env::var_os("H3_DLL_PATH").map(PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let dll = if cfg!(windows) { "h3.dll" } else { "libh3.so" };
+    for base in bases {
+        let tela = base.join("tela");
+        if !tela.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&tela).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("build") {
+                continue;
+            }
+            for cand in [p.join("Release").join(dll), p.join(dll)] {
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
 impl Paths {
     pub fn new(config: &V) -> Self {
-        let h3 = if cfg!(windows) {
-            PathBuf::from(r"D:\Projects\AI\h3-studio\target\release\h3-studio.exe")
-        } else {
-            PathBuf::from(env::var_os("HOME").unwrap_or_default())
-                .join("Projects/AI/h3-studio/target/release/h3-studio")
-        };
+        let bases = base_search_roots();
         let root = field(config, "modelsRoot")
             .map(PathBuf::from)
-            .into_iter()
-            .chain(
-                ["SIETCH_MODELS_DIR", "COMFYUI_MODELS"]
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                ["SIETCH_MODELS_DIR", "COMFYUI_MODELS", "SD_MODELS_DIR"]
                     .into_iter()
                     .filter_map(env::var_os)
-                    .map(PathBuf::from),
-            )
-            .chain(
-                [
-                    r"D:\Projects\AI\ComfyUI-Easy-Install\ComfyUI-Easy-Install\ComfyUI\models",
-                    r"D:\Projects\AI\ComfyUI\models",
-                ]
-                .map(PathBuf::from),
-            )
-            .find(|p| p.is_dir());
+                    .map(PathBuf::from)
+                    .find(|p| p.is_dir())
+            })
+            .or_else(|| pick_best_models_dir(&bases));
         Self {
             root,
             h3: binary(
@@ -58,17 +291,14 @@ impl Paths {
                 "h3StudioPath",
                 "H3_STUDIO_PATH",
                 &["h3-studio"],
-                vec![h3],
+                discover_h3_fallbacks(&bases),
             ),
             sd: binary(
                 config,
                 "sdCliPath",
                 "SD_CLI_PATH",
                 &["sd-cli", "sd"],
-                vec![
-                    r"D:\Projects\AI\tools\sd-cpp\sd-cli.exe".into(),
-                    r"D:\Projects\AI\bin\sd-cli.exe".into(),
-                ],
+                discover_sd_fallbacks(&bases),
             ),
         }
     }
@@ -165,7 +395,8 @@ pub fn query(config: &V, action: &str) -> Result<V> {
     let healthy = h3_ok || sd_ok;
     let h3_dll = field(&doctor["dll"], "path")
         .map(PathBuf::from)
-        .or_else(|| field(config, "h3DllPath").map(PathBuf::from));
+        .or_else(|| field(config, "h3DllPath").map(PathBuf::from))
+        .or_else(|| discover_h3_dll(&base_search_roots()));
     let h3_detail = {
         let mut parts = vec![paths
             .h3
