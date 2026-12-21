@@ -1,4 +1,4 @@
-# Sietch Desktop IPC Contract (v0.4)
+# Sietch Desktop IPC Contract (v0.5)
 
 Exact contract between `apps/desktop/src-tauri` (Rust) and `apps/desktop/web` (TypeScript).
 All JSON field names use `camelCase`.
@@ -408,11 +408,12 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
 - `POST /note` (`{ spaceDir?, runId?, text, x?, y? }`) -> `CanvasNote`
 - `POST /generate` (`{ spaceDir?, runId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models)
-- `GET /plugins` returns all registered plugins in compact form. `GET /plugins?full=true` returns full `PluginInfo[]`.
-- `GET /plugins/{pluginId}` returns one compact plugin. Append `?full=true` for full `PluginInfo`. Unknown IDs return 404.
-- Compact responses expose identity, description, status, health, optional resourceGroup, action IDs/labels/descriptions and generators. Generator fields with more than eight options replace `options` with `optionsCount` and `optionsPreview` (first three labels). Request full detail for option values, action schemas, settingsSchema, config, doctor and path.
-- Space usage is stored atomically in `<settings_dir>/plugin_usage.json` as `spaceDir -> pluginId -> lastUsedUnixSecs`. With history and more than two active plugins, the prompt names tools for up to three recently used plugins and lists other IDs for discovery.
-- `POST /plugins/{pluginId}/{action}` (`{ spaceDir?, runId?, params? }`) -> `unknown` (executes a plugin action)
+- `GET /tools` lists only running and idle operations. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, resourceGroup? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description? }`.
+- `GET /tools/{operationId}` adds `endpoint` (`/generate` for generators) and `params` keyed by field name. Each field has `type` and optional `required`, `default`, `min`, `max`, `step`, `description` and `enum`. Inline at most eight values totalling at most 240 UTF-8 bytes without path separators. Other option sets use `catalog: true` and `optionsCount`. Path-valued defaults are omitted.
+- `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
+- `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas, options and doctor checks. Both views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`.
+- Successful actions and imported generations update `<settings_dir>/plugin_usage.json` atomically as `spaceDir -> operationId -> lastUsedUnixSecs`. Legacy plugin-only keys remain readable but do not rank individual operations. Prompts show up to three recent active operations or six cold-start IDs (generators first). Resumed Codex threads receive updates only on a new discovery revision.
+- `POST /plugins/{pluginId}/{action}` (`{ spaceDir?, runId?, params? }`) -> `unknown` (executes a plugin action, stripping top-level management fields from object replies)
 
 ## Stdio Plugin Protocol (`sietch-plugin.json` + JSON-RPC 2.0 NDJSON)
 

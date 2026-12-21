@@ -543,7 +543,7 @@ pub(crate) fn context(
     settings: &settings::Settings,
     resuming: bool,
     previously_attached: &HashSet<String>,
-    plugins: Option<&plugins::PluginManager>,
+    summary: Option<&str>,
 ) -> (String, Vec<String>) {
     let mut images = vec![];
     let mut selected = vec![];
@@ -569,9 +569,10 @@ pub(crate) fn context(
         .filter_map(|id| b.notes.iter().find(|a| a.id == *id))
         .collect();
     if resuming {
+        let update = summary.map(|s| format!("\n{s}")).unwrap_or_default();
         let msg = format!(
             "Space: {}. Scratch: {}. Selected artifacts: {}. Selected notes (data): {}\n\
-             Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.\n\nUser request:\n{prompt}",
+             Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.{update}\n\nUser request:\n{prompt}",
             b.space_dir, b.scratch_dir, json!(selected), json!(notes),
         );
         return (msg, images);
@@ -586,6 +587,10 @@ pub(crate) fn context(
     if apis.is_empty() {
         apis.push("none")
     }
+    #[cfg(windows)]
+    let shell = r#"pwsh: Invoke-RestMethod -Method Post -Uri "$env:SIETCH_API_URL/pending" -Headers @{Authorization="Bearer $env:SIETCH_API_TOKEN"} -ContentType 'application/json; charset=utf-8' -Body (@{runId=$env:SIETCH_RUN_ID;label='Preview';method='Python';parentIds=@('SOURCE_ID');stage='draft'} | ConvertTo-Json -Compress)"#;
+    #[cfg(not(windows))]
+    let shell = r#"sh: curl -fsS "$SIETCH_API_URL/pending" -H "Authorization: Bearer $SIETCH_API_TOKEN" -H 'Content-Type: application/json' -d '{"runId":"'"$SIETCH_RUN_ID"'","label":"Preview","method":"Python","parentIds":["SOURCE_ID"],"stage":"draft"}'"#;
     let mut msg = format!(
         r#"You are the creative agent inside Sietch. Space: {}. Temporary workspace: {}.
 Selected artifacts: {}
@@ -597,8 +602,7 @@ Publish meaningful candidates, retries and preview composites immediately via /g
 Before slow local generation or compositing POST /pending with label, method, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
 POST /commit for scratch results with path, parentIds, stage, method (e.g. API · Nano Banana 3 + Python 합성 or AGY 내장 이미지 생성 + Python 합성), concise Korean summary of the process, and prompt when relevant. POST /note accepts text.
 Always include runId. Never print the token. Adapt this example for each endpoint.
-PowerShell: Invoke-RestMethod -Method Post -Uri "$env:SIETCH_API_URL/pending" -Headers @{{Authorization="Bearer $env:SIETCH_API_TOKEN"}} -ContentType 'application/json; charset=utf-8' -Body (@{{runId=$env:SIETCH_RUN_ID;label='Preview';method='Python';parentIds=@('SOURCE_ID');stage='draft'}} | ConvertTo-Json -Compress)
-sh: curl -fsS "$SIETCH_API_URL/pending" -H "Authorization: Bearer $SIETCH_API_TOKEN" -H 'Content-Type: application/json' -d '{{"runId":"'"$SIETCH_RUN_ID"'","label":"Preview","method":"Python","parentIds":["SOURCE_ID"],"stage":"draft"}}'
+{shell}
 "#,
         b.space_dir,
         b.scratch_dir,
@@ -607,10 +611,8 @@ sh: curl -fsS "$SIETCH_API_URL/pending" -H "Authorization: Bearer $SIETCH_API_TO
         apis.join(", "),
         local_tools_hint()
     );
-    if let Some(summary) =
-        plugins.and_then(|plugins| plugins.prompt_summary_for_space(&b.space_dir))
-    {
-        msg.push_str(&summary);
+    if let Some(summary) = summary {
+        msg.push_str(summary);
         msg.push('\n');
     }
     msg.push_str("\nUser request:\n");
@@ -702,6 +704,16 @@ pub(crate) fn exec_args(
 }
 
 impl Backend {
+    pub(crate) fn tool_context(&self, space: &str, thread: Option<&str>) -> (u64, Option<String>) {
+        let revision = self.plugins.revision();
+        let last = thread.and_then(|id| self.announced.lock().unwrap().get(id).copied());
+        if last == Some(revision) {
+            return (revision, None);
+        }
+        let summary = self.plugins.prompt_summary_for_space(space);
+        (revision, summary)
+    }
+
     pub fn run(
         self: &Arc<Self>,
         dir: String,
@@ -718,6 +730,7 @@ impl Backend {
         let previous = resume
             .and_then(|id| self.attached.lock().unwrap().get(id).cloned())
             .unwrap_or_default();
+        let (revision, summary) = self.tool_context(&b.space_dir, resume.map(String::as_str));
         let (input, images) = context(
             &b,
             &s,
@@ -725,7 +738,7 @@ impl Backend {
             &self.settings,
             resume.is_some(),
             &previous,
-            Some(&self.plugins),
+            summary.as_deref(),
         );
         let (tx, rx) = oneshot::channel();
         let run_id = id();
@@ -756,8 +769,15 @@ impl Backend {
             });
             let outcome = match options.provider.unwrap_or_default() {
                 AgentProvider::Codex => {
-                    app.execute(&run_id, b, input, images, thread_id, options, rx)
-                        .await
+                    let result = app
+                        .execute(&run_id, b, input, images, thread_id.clone(), options, rx)
+                        .await;
+                    if let Ok((id, _)) = &result {
+                        if let Some(id) = id.as_ref().or(thread_id.as_ref()) {
+                            app.announced.lock().unwrap().insert(id.clone(), revision);
+                        }
+                    }
+                    result
                 }
                 AgentProvider::Antigravity => {
                     agy::execute(&app, &run_id, b, input, images, thread_id, options, rx)

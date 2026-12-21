@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashSet};
 use std::env;
 
 pub struct Paths {
@@ -18,13 +18,12 @@ const MODEL_SUBDIRS: &[&str] = &[
     "clip",
 ];
 
-fn is_weight_file(path: &Path) -> bool {
-    path.is_file()
-        && path.extension().is_some_and(|ext| {
-            ["gguf", "safetensors", "ckpt"]
-                .iter()
-                .any(|s| ext.eq_ignore_ascii_case(s))
-        })
+fn has_weight_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["gguf", "safetensors", "ckpt"]
+            .iter()
+            .any(|s| ext.eq_ignore_ascii_case(s))
+    })
 }
 
 fn dir_has_weight(dir: &Path, depth: usize) -> bool {
@@ -34,7 +33,7 @@ fn dir_has_weight(dir: &Path, depth: usize) -> bool {
     for e in entries.flatten().take(48) {
         let Ok(ty) = e.file_type() else { continue };
         let path = e.path();
-        if ty.is_file() && is_weight_file(&path) {
+        if ty.is_file() && has_weight_extension(&path) {
             return true;
         }
         if ty.is_dir() && depth > 0 && dir_has_weight(&path, depth - 1) {
@@ -347,38 +346,69 @@ impl Paths {
         }
     }
 }
-fn walk(root: &Path, dir: &Path, out: &mut Vec<V>) {
+
+fn walk(dir: &Path, visit: &mut impl FnMut(PathBuf)) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(ty) = e.file_type() else { continue };
         let path = e.path();
         if ty.is_dir() {
-            walk(root, &path, out)
-        } else if ty.is_file()
-            && path.extension().is_some_and(|ext| {
-                ["gguf", "safetensors", "ckpt"]
-                    .iter()
-                    .any(|s| ext.eq_ignore_ascii_case(s))
-            })
-        {
+            walk(&path, visit);
+        } else if ty.is_file() && has_weight_extension(&path) {
+            visit(path);
+        }
+    }
+}
+
+fn scan_filtered(
+    root: Option<&Path>,
+    dirs: &[&str],
+    needle: &str,
+    limit: usize,
+) -> (Vec<V>, usize) {
+    let Some(root) = root else { return (vec![], 0) };
+    let mut total = 0;
+    let mut page = BinaryHeap::new();
+    for dir in dirs {
+        walk(&root.join(dir), &mut |path| {
             let label = path
                 .strip_prefix(root)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            out.push(json!({"label":label,"value":path,"hint":label.rsplit_once('/').unwrap().0}))
-        }
+            // The label includes the hint. Protocol v1 also searches the native path value.
+            if !needle.is_empty()
+                && !label.to_lowercase().contains(needle)
+                && !path.to_string_lossy().to_lowercase().contains(needle)
+            {
+                return;
+            }
+            total += 1;
+            // Directory order is unspecified. Keep only the smallest labels seen so far.
+            let candidate = (label, path);
+            if page.len() < limit {
+                page.push(candidate);
+            } else if let Some(mut last) = page.peek_mut() {
+                if candidate < *last {
+                    *last = candidate;
+                }
+            }
+        });
     }
+    let items = page
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(label, path)| {
+            let hint = label.rsplit_once('/').unwrap().0;
+            json!({"label":label,"value":path,"hint":hint})
+        })
+        .collect();
+    (items, total)
 }
+
 pub fn scan(root: Option<&Path>, dirs: &[&str]) -> Vec<V> {
-    let mut out = vec![];
-    if let Some(root) = root {
-        for dir in dirs {
-            walk(root, &root.join(dir), &mut out)
-        }
-    }
-    out.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
-    out
+    scan_filtered(root, dirs, "", usize::MAX).0
 }
+
 fn h3_json(paths: &Paths, config: &V, action: &str) -> Result<V> {
     let exe = paths
         .h3
@@ -463,23 +493,27 @@ pub(super) fn list_catalog(
         result["query"] = json!(q);
     }
     let needle = query.unwrap_or_default().to_lowercase();
-    let page = |mut items: Vec<V>| {
-        if !needle.is_empty() {
-            items.retain(|item| {
-                ["label", "value", "hint"].iter().any(|key| {
-                    item[*key]
-                        .as_str()
-                        .is_some_and(|s| s.to_lowercase().contains(&needle))
-                })
-            });
-        }
-        let total = items.len();
-        items.truncate(limit);
-        json!({"items":items,"total":total,"returned":items.len(),"truncated":total > limit})
+    let page = |items: Vec<V>, total: usize| {
+        let returned = items.len();
+        json!({"items":V::Array(items),"total":total,"returned":returned,"truncated":total > returned})
     };
     if kind != "sdcpp" {
         let models = load_h3();
-        let category = |key| page(options(&models, key));
+        let category = |key| {
+            let mut items = options(&models, key);
+            if !needle.is_empty() {
+                items.retain(|item| {
+                    ["label", "value", "hint"].iter().any(|key| {
+                        item[*key]
+                            .as_str()
+                            .is_some_and(|s| s.to_lowercase().contains(&needle))
+                    })
+                });
+            }
+            let total = items.len();
+            items.truncate(limit);
+            page(items, total)
+        };
         result["h3"] = if action == "list_loras" {
             category("loras")
         } else {
@@ -491,7 +525,10 @@ pub(super) fn list_catalog(
         };
     }
     if kind != "h3" {
-        let category = |dirs: &[&str]| page(scan(root, dirs));
+        let category = |dirs: &[&str]| {
+            let (items, total) = scan_filtered(root, dirs, &needle, limit);
+            page(items, total)
+        };
         result["sdCpp"] = if action == "list_loras" {
             category(&["loras"])
         } else {
@@ -634,9 +671,9 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
     let h3 = json!([
     h3_profile_field,
     {"key":"preset","label":"프리셋","kind":"select","defaultValue":"pika","options":choices(&["pika","turbo4","quality"])},
-    {"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits,"description":"Optional; omitted uses h3-studio's preset-matched default"},
+    {"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits,"description":"Auto if omitted"},
     {"key":"loras","label":"LoRAs","kind":"loras","options":h3_loras},
-    {"key":"frames","label":"프레임","kind":"number","defaultValue":73,"min":22,"max":175,"description":"24fps, 17k+5 grid (e.g. 73=3.0s, 124=5.2s, 175=7.3s); other values snap automatically"},
+    {"key":"frames","label":"프레임","kind":"number","defaultValue":73,"min":22,"max":175,"description":"24fps, 17k+5 grid"},
     {"key":"size","label":"크기","kind":"select","defaultValue":"736x1312","options":choices(&["736x1312","1312x736","960x960","0x0"])},
     {"key":"seed","label":"시드","kind":"number","defaultValue":0,"min":0},
     {"key":"audio","label":"오디오","kind":"select","defaultValue":"auto","options":choices(&["auto","on","off"])},
