@@ -108,6 +108,14 @@ fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
     if let Some(dir) = &plan.preview {
         fs::create_dir_all(dir)?;
     }
+    plan.recipe["params"] = r.params;
+    plan.recipe["loras"] = json!(loras);
+    let render_h3 = !plan.dry && r.generator_id == "h3-ref2va";
+    if render_h3 {
+        if let Err(err) = h3::probe_plan(&mut plan) {
+            eprintln!("H3 plan probe failed, using request recipe: {err:#}");
+        }
+    }
     let mut command = runner::command(&plan.exe);
     command.args(&plan.args);
     let cmd = format!("{command:?}");
@@ -137,11 +145,12 @@ fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
         "Backend produced no media at {}",
         plan.output.display()
     );
+    if render_h3 {
+        h3::apply_rendered_output(&mut plan.recipe, &output);
+    }
     let result = &mut plan.recipe;
     result["path"] = json!(plan.output);
     result["command"] = json!(cmd);
-    result["params"] = r.params;
-    result["loras"] = json!(loras);
     result["model"] = json!(r.generator_id);
     progress(&r.job_id, "done", Some(100.), "Complete", None);
     Ok(plan.recipe)

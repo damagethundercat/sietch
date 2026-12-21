@@ -128,7 +128,28 @@ fn inpaint() {
 }
 #[test]
 fn progress_lines() {
-    assert_eq!(runner::percent("step 3/12"), Some(25.));
+    for line in [
+        "dit_load resident=18/50",
+        "schedule shift=12/3",
+        "dit_stream resident=11/50 streamed=39/50",
+        "blocks 11/50",
+        "resident 18/50",
+        "12/3",
+        "3/6",
+    ] {
+        assert_eq!(runner::percent(line), None, "{line}");
+    }
+    for line in [
+        "step 3/6",
+        "steps 3/6",
+        "3/6 steps",
+        "| 3/6 [",
+        "sampling 3/6",
+        "iteration 3/6",
+        "resident=18/50 step 3/6",
+    ] {
+        assert_eq!(runner::percent(line), Some(50.), "{line}");
+    }
     assert_eq!(runner::percent("render 47.5%"), Some(47.5));
     assert_eq!(runner::percent("0/0"), None);
 }
@@ -313,6 +334,66 @@ fn declarative_profiles_lifecycle_and_override() {
 }
 
 #[test]
+fn probe_deadline_includes_inherited_stdout() {
+    use std::time::{Duration, Instant};
+    const MODE: &str = "TEST_PROBE_DEPTH";
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "--exact",
+        "tests::probe_deadline_includes_inherited_stdout",
+        "--nocapture",
+    ];
+    match std::env::var(MODE).as_deref() {
+        Ok("holder") => thread::sleep(Duration::from_secs(10)),
+        Ok("parent") => {
+            // Exit while the grandchild still owns the probe's stdout.
+            #[expect(
+                clippy::zombie_processes,
+                reason = "simulate an orphan holding the pipe"
+            )]
+            let _holder = std::process::Command::new(exe)
+                .args(args)
+                .env(MODE, "holder")
+                .spawn()
+                .unwrap();
+        }
+        _ => {
+            let mut cmd = runner::command(&exe);
+            cmd.args(args).env(MODE, "parent");
+            let start = Instant::now();
+            assert_eq!(
+                runner::probe(cmd).unwrap_err().to_string(),
+                "diagnostic timed out"
+            );
+            assert!(start.elapsed() < Duration::from_secs(6));
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn dropping_job_terminates_child() {
+    use std::time::{Duration, Instant};
+    const CHILD: &str = "TEST_JOB_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        thread::sleep(Duration::from_secs(10));
+        return;
+    }
+    let mut child = runner::command(&std::env::current_exe().unwrap())
+        .args(["--exact", "tests::dropping_job_terminates_child"])
+        .env(CHILD, "1")
+        .spawn()
+        .unwrap();
+    let job = windows::Job::attach(&child).unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    let start = Instant::now();
+    drop(job);
+    // Windows can report exit code zero for kill-on-close.
+    child.wait().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
 fn cancels_descendants_holding_pipes() {
     use std::time::{Duration, Instant};
     const MODE: &str = "SIETCH_TEST_CHILD_DEPTH";
@@ -347,6 +428,9 @@ fn cancels_descendants_holding_pipes() {
     cmd.env(MODE, "1");
     let cancel = AtomicBool::new(false);
     let plan = sdcpp::build(&request(json!({"checkpoint":"stub.ckpt"})), &paths(), &[]).unwrap();
+    let mut plan = plan;
+    let dir = job_dir("cancel");
+    plan.output = dir.join("result");
     let start = Instant::now();
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -356,5 +440,124 @@ fn cancels_descendants_holding_pipes() {
         let error = runner::run(cmd, "cancel-test", &cancel, &plan).unwrap_err();
         assert_eq!(error.to_string(), "Cancelled");
     });
+    fs::remove_dir_all(dir).unwrap();
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn resolved_recipe() {
+    let mut recipe =
+        json!({"params":{"frames":169,"preset":"pika"},"loras":[{"name":"user","strength":1}]});
+    h3::enrich(&mut recipe, r#"{"resolved":{"loras":[]}}"#).unwrap();
+    assert_eq!(recipe["loras"][0]["name"], "user");
+    let before = recipe.clone();
+    assert!(h3::enrich(&mut recipe, "{}").is_err());
+    assert_eq!(recipe, before);
+    h3::enrich(
+        &mut recipe,
+        &json!({"resolved":{
+            "checkpoint":"dir/model.bin","frames":175,"width":1312,"height":736,
+            "loras":[{"path":"dir/adapter","strength":0.75,"mode":"branch","from_preset":true}],
+            "steps":8,"cfg":2.5,"text_encoder":"encoder","video_vae":"vae"
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(recipe["checkpoint"], "dir/model.bin");
+    assert_eq!(
+        recipe["loras"],
+        json!([{"name":"dir/adapter","strength":0.75,"mode":"branch"}])
+    );
+    assert_eq!(
+        recipe["summary"],
+        "H3 pika \u{b7} model.bin \u{b7} 175f \u{b7} 1312x736"
+    );
+    assert_eq!(recipe["steps"], 8);
+    assert_eq!(recipe["cfg"], 2.5);
+    assert_eq!(
+        recipe["params"],
+        json!({"frames":169,"preset":"pika","resolvedFrames":175,"resolvedSize":"1312x736","textEncoder":"encoder","videoVae":"vae"})
+    );
+}
+
+#[test]
+fn preview_progress() {
+    for prefix in ["preview_tae", "preview_stepx0"] {
+        for (index, expected) in [17., 33., 50., 67., 83., 95.].into_iter().enumerate() {
+            assert_eq!(
+                runner::preview_percent(&format!("{prefix}_step{index:02}"), 6.),
+                Some(expected)
+            );
+        }
+    }
+    assert_eq!(
+        runner::preview_percent("preview_decodeDONE_step00", 6.),
+        Some(100.)
+    );
+}
+
+#[test]
+fn complete_webp_supersedes_png() {
+    let dir = job_dir("preview");
+    let mut previews = runner::Previews::default();
+    let png = b"\x89PNG\r\n\x1a\nIEND\xaeB\x60\x82";
+    let webp = b"RIFF\x08\0\0\0WEBPdata";
+    let still = dir.join("preview_stepx0_step00.png");
+    let moving = dir.join("preview_tae_step01.webp");
+    fs::write(&still, &png[..12]).unwrap();
+    fs::write(&moving, &webp[..15]).unwrap();
+    fs::write(dir.join("bad.webp"), png).unwrap();
+    fs::write(dir.join("preview.webp.tmp"), webp).unwrap();
+    previews.poll(&dir, |_, _| panic!("incomplete preview"));
+    fs::write(&still, png).unwrap();
+    fs::write(&moving, b"RIFF\x08\0\0\0WAVEdata").unwrap();
+    let mut events = Vec::new();
+    previews.poll(&dir, |_, path| events.push(path.map(Path::to_owned)));
+    fs::write(&moving, webp).unwrap();
+    previews.poll(&dir, |_, path| events.push(path.map(Path::to_owned)));
+    fs::write(dir.join("preview_stepx0_step02.png"), png).unwrap();
+    fs::write(dir.join("preview_done_step00.png"), png).unwrap();
+    previews.poll(&dir, |_, path| events.push(path.map(Path::to_owned)));
+    assert_eq!(events, vec![Some(still), Some(moving), None]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn job_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("job-{tag}-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn bounded_run_log() {
+    const CHILD: &str = "TEST_RUN_LOG_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        println!("stdout marker");
+        eprintln!("stderr marker");
+        if mode == "long" {
+            println!("{}", "x".repeat(runner::LOG_LIMIT + 1));
+        }
+        return;
+    }
+    let dir = job_dir("log");
+    let mut plan = sdcpp::build(&request(json!({"checkpoint":"stub"})), &paths(), &[]).unwrap();
+    plan.output = dir.join("result");
+    let log = dir.join("run.log");
+    for mode in ["long", "short"] {
+        let mut cmd = runner::command(&std::env::current_exe().unwrap());
+        cmd.args(["--exact", "tests::bounded_run_log", "--nocapture"])
+            .env(CHILD, mode);
+        runner::run(cmd, "log", &AtomicBool::new(false), &plan).unwrap();
+        let data = fs::read_to_string(&log).unwrap();
+        if mode == "long" {
+            assert_eq!(data.len(), runner::LOG_LIMIT);
+        } else {
+            assert!(
+                data.len() < 4096
+                    && data.contains("stdout marker")
+                    && data.contains("stderr marker")
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
