@@ -163,39 +163,49 @@ pub fn query(config: &V, action: &str) -> Result<V> {
     let sd_ok = paths.sd.is_some() && !checkpoints.is_empty();
     let h3_ok = doctor["ok"] == true;
     let healthy = h3_ok || sd_ok;
+    let h3_dll = field(&doctor["dll"], "path")
+        .map(PathBuf::from)
+        .or_else(|| field(config, "h3DllPath").map(PathBuf::from));
+    let h3_detail = {
+        let mut parts = vec![paths
+            .h3
+            .as_deref()
+            .unwrap_or(Path::new("H3 Studio"))
+            .display()
+            .to_string()];
+        if doctor["dll"]["loaded"] == true {
+            parts.push("DLL".into());
+        }
+        if doctor["ffmpeg"]["ok"] == true {
+            parts.push("FFmpeg".into());
+        }
+        if let Some(n) = doctor["catalog"]["dits"].as_u64() {
+            parts.push(format!("DiT {n}"));
+        }
+        if let Some(n) = doctor["catalog"]["loras"].as_u64() {
+            parts.push(format!("LoRA {n}"));
+        }
+        if let Some(err) = field(&doctor, "error").or_else(|| field(&doctor["dll"], "error")) {
+            parts.push(err.to_owned());
+        }
+        parts.join(" · ")
+    };
     let checks = json!([
-        check(
-            "H3 Studio",
-            h3_ok,
-            format!(
-                "{} · DLL {} · FFmpeg {} · DiTs {} · {}",
-                paths
-                    .h3
-                    .as_deref()
-                    .unwrap_or(Path::new("H3 Studio"))
-                    .display(),
-                doctor["dll"]["loaded"],
-                doctor["ffmpeg"]["ok"],
-                doctor["catalog"]["dits"],
-                field(&doctor, "error")
-                    .or_else(|| field(&doctor["dll"], "error"))
-                    .unwrap_or("")
-            )
-        ),
+        check("H3 Studio", h3_ok, h3_detail),
         check(
             "SD.cpp",
             sd_ok,
             paths
                 .sd
                 .as_ref()
-                .map(|p| format!("{} · {} checkpoints", p.display(), checkpoints.len()))
-                .unwrap_or("Install sd-cli or set sdCliPath".into())
+                .map(|p| format!("{} · 체크포인트 {}개", p.display(), checkpoints.len()))
+                .unwrap_or_else(|| "sd-cli 미설치 (경로 지정 또는 설치 필요)".into())
         ),
         check(
             "Models",
             root.is_some(),
             root.map(|p| p.display().to_string())
-                .unwrap_or("Set modelsRoot".into())
+                .unwrap_or_else(|| "로컬 모델 폴더를 지정해 주세요".into())
         )
     ]);
     if action == "doctor" {
@@ -221,6 +231,35 @@ pub fn query(config: &V, action: &str) -> Result<V> {
         return Ok(json!({"h3":h3_loras,"sdCpp":loras}));
     }
     let manifest: V = serde_json::from_str(include_str!("../sietch-plugin.json"))?;
+    let settings_schema = {
+        let mut items = manifest["settingsSchema"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let detected = |key: &str| -> Option<String> {
+            match key {
+                "modelsRoot" => paths.root.as_ref().map(|p| p.display().to_string()),
+                "h3StudioPath" => paths.h3.as_ref().map(|p| p.display().to_string()),
+                "h3DllPath" => h3_dll.as_ref().map(|p| p.display().to_string()),
+                "sdCliPath" => paths.sd.as_ref().map(|p| p.display().to_string()),
+                _ => None,
+            }
+        };
+        for item in &mut items {
+            let Some(key) = item["key"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(found) = detected(&key) {
+                item["defaultValue"] = json!(found);
+                item["placeholder"] = json!("자동 감지됨");
+            } else if key == "sdCliPath" {
+                item["placeholder"] = json!("미설치 · sd-cli 실행 파일 경로를 선택하세요");
+            } else {
+                item["placeholder"] = json!("경로를 선택하세요");
+            }
+        }
+        V::Array(items)
+    };
     let h3 = json!([
     {"key":"preset","label":"프리셋","kind":"select","defaultValue":"pika","options":choices(&["pika","turbo4","quality"])},
     {"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits},
@@ -244,7 +283,7 @@ pub fn query(config: &V, action: &str) -> Result<V> {
     {"key":"negativePrompt","label":"네거티브 프롬프트","kind":"text"}
     ]);
     Ok(
-        json!({"healthy":healthy,"doctor":checks,"settingsSchema":manifest["settingsSchema"],"actions":[
+        json!({"healthy":healthy,"doctor":checks,"settingsSchema":settings_schema,"actions":[
         {"id":"doctor","label":"환경 진단","description":"GPU, H3 Studio, Tela, FFmpeg 및 SD.cpp 진단"},
         {"id":"list_models","label":"모델 목록","description":"체크포인트, VAE 및 텍스트 인코더 조회"},
         {"id":"list_loras","label":"LoRA 목록","description":"하위 폴더별 LoRA 조회"}

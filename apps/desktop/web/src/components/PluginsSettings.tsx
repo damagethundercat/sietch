@@ -13,7 +13,10 @@ const statuses = { running: "실행 중", disabled: "비활성", unsupported: "�
 export function schemaValues(schema: PluginFieldSchema[], saved: Values): Values {
   const result: Values = {};
   for (const f of schema) {
-    let v = saved[f.key] ?? f.defaultValue;
+    const raw = saved[f.key];
+    let v = (raw === undefined || raw === null || ((f.kind === "path" || f.kind === "folder") && raw === ""))
+      ? f.defaultValue
+      : raw;
     if (f.kind === "boolean") v = v === true;
     if (f.kind === "select" && !f.options?.some(o => o.value === v))
       v = f.options?.find(o => o.value === f.defaultValue)?.value ?? (f.required ? f.options?.[0]?.value : undefined);
@@ -58,7 +61,7 @@ export function SchemaFields({ schema, values, change }: {
       };
       return <div key={f.key} className="space-y-1 py-1 text-[12px] text-fg-soft">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="break-all">{f.label}{f.required && " *"}</span>
+          <span className={(f.kind === "path" || f.kind === "folder") ? "w-48 shrink-0 break-keep" : "break-all"}>{f.label}{f.required && " *"}</span>
           {f.kind === "boolean" ?
             <button role="switch" aria-label={f.label} aria-checked={!!value} onClick={() => set(!value)}
               className="btn h-7 rounded-full px-3 aria-checked:bg-layer-1 aria-checked:text-fg">{value ? "켜짐" : "꺼짐"}</button>
@@ -177,7 +180,8 @@ function PluginCard({ plugin: p, run, saved }: { plugin: PluginInfo; run: Run; s
       <h4 className="font-medium text-fg">환경 진단</h4>
       {p.doctor.map((d, i) => <div className="flex items-baseline gap-2" key={i}>
         <span className={"size-1.5 shrink-0 rounded-full " + (d.ok ? "bg-fg" : "bg-fg-faint")} />
-        {d.ok ? "정상" : "확인 필요"} · {d.name} <span className="text-fg-muted">{d.detail}</span>
+        <span className="shrink-0 whitespace-nowrap">{d.ok ? "정상" : "확인 필요"} · {d.name}</span>
+        <span className="min-w-0 text-fg-muted">{d.detail}</span>
       </div>)}
     </div>}
     {!!p.settingsSchema.length && <div className="space-y-1 p-4">
