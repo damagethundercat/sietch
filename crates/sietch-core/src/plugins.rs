@@ -238,6 +238,10 @@ impl Drop for Job {
         a.last_activity = Instant::now();
     }
 }
+enum Dispatch {
+    Generate(Arc<Execution>, ProgressContext),
+    Cancel(Arc<Execution>),
+}
 struct Runtime {
     activity: Mutex<Activity>,
     rpc: Arc<Rpc>,
@@ -246,23 +250,26 @@ struct Runtime {
     task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl Runtime {
-    async fn unload(&self, logs: &Logs, secs: u64) {
+    async fn unload(self: &Arc<Self>, logs: &Logs, secs: u64) {
         match timeout(
             Duration::from_secs(secs),
             self.call("plugin.unload", json!({}), None),
         )
         .await
         {
+            Ok(Ok(v)) if v["unloaded"] == false => {
+                log(logs, "plugin.unload refused (unloaded=false)")
+            }
             Ok(Ok(v)) => log(logs, format!("plugin.unload: {v}")),
             Ok(Err(e)) => log(logs, format!("plugin.unload: {e}")),
             Err(_) => log(logs, "plugin.unload timed out"),
         }
     }
     async fn call(
-        &self,
+        self: &Arc<Self>,
         method: &str,
         params: Value,
-        job: Option<(String, ProgressContext)>,
+        job: Option<Dispatch>,
     ) -> Result<Value> {
         let id = self.rpc.sequence.fetch_add(1, Ordering::Relaxed);
         let mut line =
@@ -273,18 +280,36 @@ impl Runtime {
             id,
             job: None,
         };
-        if let Some((key, ctx)) = job {
+        if let Some(Dispatch::Generate(execution, ctx)) = &job {
+            let key = execution.job_id.clone();
             let mut jobs = self.rpc.jobs.lock().unwrap();
             ensure!(!jobs.contains_key(&key), "Job already active");
-            jobs.insert(key.clone(), ctx);
+            jobs.insert(key.clone(), ctx.clone());
             guard.job = Some(key);
         }
         let (tx, rx) = oneshot::channel();
         self.rpc.pending.lock().unwrap().insert(id, tx);
-        self.send
-            .send(line)
+        let permit = self
+            .send
+            .reserve()
             .await
             .map_err(|_| anyhow!("Plugin stopped"))?;
+        if let Some(Dispatch::Generate(execution, _)) = job {
+            // Publish Running atomically with enqueue so cancellation cannot overtake dispatch.
+            let mut state = execution.state.lock().unwrap();
+            ensure!(matches!(*state, ExecutionState::Starting), "Job cancelled");
+            permit.send(line);
+            *state = ExecutionState::Running(self.clone());
+        } else if let Some(Dispatch::Cancel(execution)) = job {
+            // Never send a delayed cancellation to a new job reusing the same ID.
+            let state = execution.state.lock().unwrap();
+            if !matches!(*state, ExecutionState::Cancelling) {
+                return Ok(json!({"cancelled":false}));
+            }
+            permit.send(line);
+        } else {
+            permit.send(line);
+        }
         rx.await.context("Plugin disconnected")?
     }
     async fn stop(&self) {
@@ -311,7 +336,13 @@ fn bridge_plugin_json(info: &PluginInfo, full: bool) -> Value {
     let actions: Vec<_> = info
         .actions
         .iter()
-        .map(|a| json!({"id":a.id,"label":a.label,"description":a.description}))
+        .map(|a| {
+            let mut action = json!({"id":a.id,"label":a.label,"description":a.description});
+            if let Some(group) = &a.resource_group {
+                action["resourceGroup"] = json!(group);
+            }
+            action
+        })
         .collect();
     // Fold before serialization so a large catalog never becomes a temporary JSON tree.
     let generators:Vec<_>=info.generators.iter().map(|g|{
@@ -444,6 +475,9 @@ impl Discovery {
                 if !a.description.is_empty() {
                     op["description"] = json!(a.description);
                 }
+                if let Some(group) = &a.resource_group {
+                    op["resourceGroup"] = json!(group);
+                }
                 add(op, &a.params_schema);
             }
         }
@@ -496,16 +530,89 @@ struct Usage {
     order: HashMap<String, HashMap<String, u64>>,
     sequence: u64,
 }
+type Gates = Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>;
+fn gate(locks: &Gates, key: &str) -> Arc<AsyncMutex<()>> {
+    locks.lock().unwrap().entry(key.into()).or_default().clone()
+}
+
+enum ExecutionState {
+    Starting,
+    Queued,
+    Running(Arc<Runtime>),
+    Cancelling,
+    Completed,
+    Cancelled,
+    Failed,
+}
+struct Execution {
+    plugin_id: String,
+    job_id: String,
+    run_id: Option<String>,
+    state: Mutex<ExecutionState>,
+    cancelled: tokio::sync::Notify,
+    host: tokio::runtime::Handle,
+}
+type Cancellation = tokio::task::JoinHandle<Result<bool>>;
+impl Execution {
+    fn cancel(self: &Arc<Self>) -> Option<Cancellation> {
+        use ExecutionState::*;
+        let mut state = self.state.lock().unwrap();
+        match &*state {
+            Starting | Queued => {
+                *state = Cancelled;
+                self.cancelled.notify_one();
+                None
+            }
+            Running(runtime) => {
+                let runtime = runtime.clone();
+                *state = Cancelling;
+                let execution = self.clone();
+                Some(self.host.spawn(async move {
+                    let result = async {
+                        let reply = timeout(
+                            Duration::from_secs(10),
+                            runtime.call(
+                                "plugin.cancel",
+                                json!({"jobId":execution.job_id}),
+                                Some(Dispatch::Cancel(execution.clone())),
+                            ),
+                        )
+                        .await??;
+                        Ok(reply["cancelled"] == true)
+                    }
+                    .await;
+                    if !matches!(result, Ok(true)) {
+                        let mut state = execution.state.lock().unwrap();
+                        if matches!(*state, Cancelling) {
+                            *state = Running(runtime);
+                        }
+                    }
+                    result
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+struct CancelOnDrop(Arc<Execution>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 #[derive(Clone)]
 pub struct PluginManager {
     cache: Arc<DiscoveryCache>,
     usage: Arc<Mutex<Usage>>,
     resource_owners: Arc<Mutex<HashMap<String, String>>>,
-    groups: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    groups: Gates,
     watcher: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     path: PathBuf,
     entries: Arc<Mutex<BTreeMap<String, Entry>>>,
-    lifecycle: Arc<AsyncMutex<()>>,
+    plugin_locks: Gates,
+    registry_lock: Arc<Mutex<()>>,
+    executions: Arc<Mutex<HashMap<(String, String), Arc<Execution>>>>,
     change: Change,
     progress: Progress,
 }
@@ -527,7 +634,9 @@ impl PluginManager {
             watcher: Default::default(),
             path: settings_dir.join("plugins.json"),
             entries: Default::default(),
-            lifecycle: Default::default(),
+            plugin_locks: Default::default(),
+            registry_lock: Default::default(),
+            executions: Default::default(),
             change: Arc::new(move |list| {
                 updates.invalidate();
                 on_change(list)
@@ -662,6 +771,14 @@ impl PluginManager {
             if !stdout.is_finished() {
                 stdout.abort();
             }
+            // Retain operation leases until the disconnected process has exited.
+            if timeout(Duration::from_millis(300), child.wait())
+                .await
+                .is_err()
+            {
+                log(&logs, "Plugin ignored EOF, stopping process tree");
+                codex::stop(&mut child).await;
+            }
             for (_, tx) in rpc.pending.lock().unwrap().drain() {
                 let _ = tx.send(Err(anyhow!("{reason}")));
             }
@@ -687,13 +804,6 @@ impl PluginManager {
                         change(list);
                     }
                 }
-            }
-            if timeout(Duration::from_millis(300), child.wait())
-                .await
-                .is_err()
-            {
-                log(&logs, "Plugin ignored EOF, stopping process tree");
-                codex::stop(&mut child).await;
             }
             stderr.abort();
         });
@@ -870,43 +980,59 @@ impl PluginManager {
         info
     }
     pub async fn start_all(&self) {
-        let _lock = self.lifecycle.lock().await;
         match self.registry() {
             Ok(items) => {
+                let mut tasks = tokio::task::JoinSet::new();
                 for r in items {
-                    self.activate(r).await;
+                    let manager = self.clone();
+                    tasks.spawn(async move {
+                        // Reload under the plugin lock to avoid resurrecting a removed registration.
+                        if let Err(e) = manager.reload(&r.id).await {
+                            eprintln!("Plugin startup: {e}");
+                        }
+                    });
+                }
+                while let Some(result) = tasks.join_next().await {
+                    result.expect("plugin startup");
                 }
             }
             Err(e) => eprintln!("Cannot read plugins.json: {e}"),
         }
     }
     pub async fn install(&self, path: &Path) -> Result<PluginInfo> {
-        let _lock = self.lifecycle.lock().await;
         let dir = normalize_plugin_dir(path)?;
         let manifest = Manifest::read(&dir)?;
-        let mut items = self.registry()?;
-        let mut r = Registration {
-            id: manifest.id,
-            path: dir.to_str().context("Invalid plugin path")?.into(),
-            enabled: true,
-            config: json!({}),
+        let _lock = gate(&self.plugin_locks, &manifest.id).lock_owned().await;
+        let r = {
+            let _registry = self.registry_lock.lock().unwrap();
+            let mut items = self.registry()?;
+            let mut r = Registration {
+                id: manifest.id,
+                path: dir.to_str().context("Invalid plugin path")?.into(),
+                enabled: true,
+                config: json!({}),
+            };
+            if let Some(old) = items.iter_mut().find(|item| item.id == r.id) {
+                r.config = old.config.clone();
+                *old = r.clone();
+            } else {
+                items.push(r.clone())
+            }
+            self.save(&items)?;
+            r
         };
-        if let Some(old) = items.iter_mut().find(|item| item.id == r.id) {
-            r.config = old.config.clone();
-            *old = r.clone();
-        } else {
-            items.push(r.clone())
-        }
-        self.save(&items)?;
         Ok(self.activate(r).await)
     }
     pub async fn remove(&self, id: &str) -> Result<()> {
-        let _lock = self.lifecycle.lock().await;
-        let mut items = self.registry()?;
-        let n = items.len();
-        items.retain(|r| r.id != id);
-        ensure!(items.len() != n, "Unknown plugin");
-        self.save(&items)?;
+        let _lock = gate(&self.plugin_locks, id).lock_owned().await;
+        {
+            let _registry = self.registry_lock.lock().unwrap();
+            let mut items = self.registry()?;
+            let n = items.len();
+            items.retain(|r| r.id != id);
+            ensure!(items.len() != n, "Unknown plugin");
+            self.save(&items)?;
+        }
         self.detach(id).await;
         self.changed();
         Ok(())
@@ -917,24 +1043,28 @@ impl PluginManager {
         enabled: Option<bool>,
         config: Option<Value>,
     ) -> Result<PluginInfo> {
-        let _lock = self.lifecycle.lock().await;
-        let mut items = self.registry()?;
-        let item = items
-            .iter_mut()
-            .find(|r| r.id == id)
-            .context("Unknown plugin")?;
-        let persist = enabled.is_some() || config.is_some();
-        if let Some(v) = enabled {
-            item.enabled = v;
-        }
-        if let Some(v) = config {
-            ensure!(v.is_object(), "Expected config object");
-            item.config = v;
-        }
-        let item = item.clone();
-        if persist {
-            self.save(&items)?;
-        }
+        let _lock = gate(&self.plugin_locks, id).lock_owned().await;
+        let item = {
+            let _registry = self.registry_lock.lock().unwrap();
+            let mut items = self.registry()?;
+            let item = items
+                .iter_mut()
+                .find(|r| r.id == id)
+                .context("Unknown plugin")?;
+            let persist = enabled.is_some() || config.is_some();
+            if let Some(v) = enabled {
+                item.enabled = v;
+            }
+            if let Some(v) = config {
+                ensure!(v.is_object(), "Expected config object");
+                item.config = v;
+            }
+            let item = item.clone();
+            if persist {
+                self.save(&items)?;
+            }
+            item
+        };
         Ok(self.activate(item).await)
     }
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<PluginInfo> {
@@ -976,7 +1106,7 @@ impl PluginManager {
             return;
         }
         let entries = Arc::downgrade(&self.entries);
-        let lifecycle = self.lifecycle.clone();
+        let locks = self.plugin_locks.clone();
         let owners = self.resource_owners.clone();
         let change = self.change.clone();
         *watcher = Some(tokio::spawn(async move {
@@ -987,7 +1117,9 @@ impl PluginManager {
                 };
                 let ids: Vec<_> = entries.lock().unwrap().keys().cloned().collect();
                 for id in ids {
-                    let _lock = lifecycle.lock().await;
+                    let Ok(_lock) = gate(&locks, &id).try_lock_owned() else {
+                        continue;
+                    };
                     let candidate = {
                         let map = entries.lock().unwrap();
                         let Some(e) = map.get(&id) else { continue };
@@ -1025,7 +1157,7 @@ impl PluginManager {
     }
     // Reserve the job before releasing the lifecycle lock so the reaper cannot race dispatch.
     async fn ensure_running(&self, id: &str) -> Result<(Job, PluginInfo)> {
-        let _lock = self.lifecycle.lock().await;
+        let _lock = gate(&self.plugin_locks, id).lock_owned().await;
         let idle = self
             .entries
             .lock()
@@ -1049,17 +1181,28 @@ impl PluginManager {
         id: &str,
         group: &str,
         job: &Job,
+        execution: Option<&Execution>,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         // Keep generations in one group serialized through completion, including handoff.
-        let gate = self
-            .groups
-            .lock()
-            .unwrap()
-            .entry(group.into())
-            .or_default()
-            .clone();
-        let guard = gate.lock_owned().await;
-        let _lock = self.lifecycle.lock().await;
+        let lock = gate(&self.groups, group).lock_owned();
+        let guard = if let Some(exec) = execution {
+            use ExecutionState::*;
+            {
+                let mut state = exec.state.lock().unwrap();
+                ensure!(matches!(*state, Starting), "Job cancelled");
+                *state = Queued;
+            }
+            let guard = tokio::select! {
+                _ = exec.cancelled.notified() => anyhow::bail!("Job cancelled"),
+                guard = lock => guard,
+            };
+            let mut state = exec.state.lock().unwrap();
+            ensure!(matches!(*state, Queued), "Job cancelled");
+            *state = Starting;
+            guard
+        } else {
+            lock.await
+        };
         ensure!(
             self.entries
                 .lock()
@@ -1071,6 +1214,7 @@ impl PluginManager {
         );
         let previous = self.resource_owners.lock().unwrap().get(group).cloned();
         if let Some(other) = previous.filter(|owner| owner != id) {
+            let _lock = gate(&self.plugin_locks, &other).lock_owned().await;
             let target = self
                 .entries
                 .lock()
@@ -1095,22 +1239,29 @@ impl PluginManager {
         space_dir: Option<String>,
     ) -> Result<Value> {
         let (job, info) = self.ensure_running(id).await?;
-        ensure!(
-            info.actions.iter().any(|a| a.id == action),
-            "Unknown plugin action"
-        );
-        let result = job
-            .0
-            .call(
-                "plugin.action",
-                json!({"action":action,"params":params,"spaceDir":space_dir,"config":info.config}),
-                None,
-            )
-            .await?;
-        if let Some(dir) = space_dir {
-            self.record_usage(&dir, &format!("{id}.{action}"));
-        }
-        Ok(result)
+        let spec = info
+            .actions
+            .iter()
+            .find(|a| a.id == action)
+            .context("Unknown plugin action")?;
+        let group = spec.resource_group.clone();
+        let manager = self.clone();
+        let id = id.to_owned();
+        let action = action.to_owned();
+        tokio::spawn(async move {
+            let _guard = match group {
+                Some(group) => Some(manager.acquire_group(&id, &group, &job, None).await?),
+                None => None,
+            };
+            let args =
+                json!({"action":action,"params":params,"spaceDir":space_dir,"config":info.config});
+            let result = job.0.call("plugin.action", args, None).await?;
+            if let Some(dir) = space_dir {
+                manager.record_usage(&dir, &format!("{id}.{action}"));
+            }
+            Ok(result)
+        })
+        .await?
     }
     pub async fn generate(
         &self,
@@ -1119,6 +1270,55 @@ impl PluginManager {
         req: PluginGenerateRequest,
         ctx: ProgressContext,
     ) -> Result<PluginGenerateResponse> {
+        let key = (id.to_owned(), req.job_id.clone());
+        let exec = Arc::new(Execution {
+            plugin_id: id.into(),
+            job_id: req.job_id.clone(),
+            run_id: ctx.run_id.clone(),
+            state: Mutex::new(ExecutionState::Starting),
+            cancelled: Default::default(),
+            host: tokio::runtime::Handle::current(),
+        });
+        {
+            let mut jobs = self.executions.lock().unwrap();
+            ensure!(!jobs.contains_key(&key), "Job already active");
+            jobs.insert(key.clone(), exec.clone());
+        }
+        let _cancel = CancelOnDrop(exec.clone());
+        let (tx, rx) = oneshot::channel();
+        let manager = self.clone();
+        let generator = generator.to_owned();
+        tokio::spawn(async move {
+            use ExecutionState::*;
+            let mut result = manager.execute(&exec, &generator, req, ctx).await;
+            {
+                let mut state = exec.state.lock().unwrap();
+                *state = if matches!(*state, Cancelling | Cancelled) {
+                    result = Err(anyhow!("Job cancelled"));
+                    Cancelled
+                } else if result.is_ok() {
+                    Completed
+                } else {
+                    Failed
+                };
+            }
+            manager.executions.lock().unwrap().remove(&key);
+            let _ = tx.send(result);
+        });
+        rx.await.context("Plugin execution stopped")?
+    }
+    async fn execute(
+        &self,
+        exec: &Arc<Execution>,
+        generator: &str,
+        req: PluginGenerateRequest,
+        ctx: ProgressContext,
+    ) -> Result<PluginGenerateResponse> {
+        let id = &exec.plugin_id;
+        ensure!(
+            matches!(*exec.state.lock().unwrap(), ExecutionState::Starting),
+            "Job cancelled"
+        );
         let (job, info) = self.ensure_running(id).await?;
         let spec = info
             .generators
@@ -1130,7 +1330,7 @@ impl PluginManager {
             .as_deref()
             .or(info.resource_group.as_deref())
         {
-            Some(group) => Some(self.acquire_group(id, group, &job).await?),
+            Some(group) => Some(self.acquire_group(id, group, &job, Some(exec)).await?),
             None => None,
         };
         let mut params = serde_json::to_value(&req)?;
@@ -1138,19 +1338,61 @@ impl PluginManager {
         params["config"] = info.config;
         Ok(serde_json::from_value(
             job.0
-                .call("plugin.generate", params, Some((req.job_id, ctx)))
+                .call(
+                    "plugin.generate",
+                    params,
+                    Some(Dispatch::Generate(exec.clone(), ctx)),
+                )
                 .await?,
         )?)
     }
-    pub async fn cancel_job(&self, id: &str, job: &str) -> Result<()> {
-        let (runtime, _) = self.running(id)?;
-        let reply = timeout(
-            Duration::from_secs(10),
-            runtime.call("plugin.cancel", json!({"jobId":job}), None),
-        )
-        .await??;
-        ensure!(reply["cancelled"] == true, "Job was not cancelled");
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn has_job_in_state(&self, id: &str, job: &str, expected: &str) -> bool {
+        self.executions
+            .lock()
+            .unwrap()
+            .get(&(id.into(), job.into()))
+            .is_some_and(|e| {
+                matches!(
+                    (&*e.state.lock().unwrap(), expected),
+                    (ExecutionState::Queued, "queued") | (ExecutionState::Starting, "starting")
+                )
+            })
+    }
+    pub async fn cancel_job(&self, id: &str, job: &str) -> Result<bool> {
+        let exec = self
+            .executions
+            .lock()
+            .unwrap()
+            .get(&(id.into(), job.into()))
+            .cloned();
+        let Some(exec) = exec else { return Ok(false) };
+        match exec.cancel() {
+            Some(task) => task.await?,
+            None => Ok(true),
+        }
+    }
+    // Mark queued jobs before signalling workers that could free their group.
+    // The synchronous Backend entry point may run outside a Tokio runtime.
+    pub(crate) fn request_run_cancel(&self, run_id: &str) -> Vec<Cancellation> {
+        let jobs = self.executions.lock().unwrap();
+        let mut active = Vec::new();
+        for exec in jobs
+            .values()
+            .filter(|e| e.run_id.as_deref() == Some(run_id))
+        {
+            if matches!(*exec.state.lock().unwrap(), ExecutionState::Running(_)) {
+                active.push(exec);
+            } else {
+                exec.cancel();
+            }
+        }
+        active.into_iter().filter_map(|e| e.cancel()).collect()
+    }
+    pub async fn cancel_run(&self, run_id: &str) {
+        for task in self.request_run_cancel(run_id) {
+            let _ = task.await;
+        }
     }
     pub fn find_generator(&self, model: &str) -> Option<(String, String, PluginGeneratorSpec)> {
         let (id, generator) = model.split_once(':')?;
@@ -1197,29 +1439,34 @@ impl PluginManager {
         Some(format!("Tools: {}{more}. GET /tools/<id> (options: GET /tools/<id>/options/<field>?q=); list: GET /tools.",shown.join(", ")))
     }
     pub async fn stop_all(&self) {
-        let _lock = self.lifecycle.lock().await;
         if let Some(watcher) = self.watcher.lock().unwrap().take() {
             watcher.abort();
         }
         self.resource_owners.lock().unwrap().clear();
-        let runtimes = {
-            let mut entries = self.entries.lock().unwrap();
-            entries
-                .values_mut()
-                .filter_map(|entry| {
-                    if entry.info.status == PluginStatus::Idle {
+        let mut tasks = tokio::task::JoinSet::new();
+        let ids: Vec<_> = self.plugin_locks.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            let manager = self.clone();
+            tasks.spawn(async move {
+                let _lock = gate(&manager.plugin_locks, &id).lock_owned().await;
+                let runtime = {
+                    let mut entries = manager.entries.lock().unwrap();
+                    let Some(entry) = entries.get_mut(&id) else {
+                        return;
+                    };
+                    if entry.info.status == PluginStatus::Idle || entry.runtime.is_some() {
                         entry.info.status = PluginStatus::Stopped;
                         entry.info.healthy = false;
                     }
-                    let runtime = entry.runtime.take()?;
-                    entry.info.status = PluginStatus::Stopped;
-                    entry.info.healthy = false;
-                    Some(runtime)
-                })
-                .collect::<Vec<_>>()
-        };
-        for runtime in runtimes {
-            runtime.stop().await;
+                    entry.runtime.take()
+                };
+                if let Some(runtime) = runtime {
+                    runtime.stop().await;
+                }
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.expect("plugin shutdown");
         }
         self.changed();
     }

@@ -33,6 +33,7 @@ export interface RecipeLora {
 }
 
 export interface ArtifactRecipe {
+  jobId?: string;
   model?: string;
   provider?: string;
   pluginId?: string;
@@ -89,6 +90,7 @@ export interface PluginGeneratorSpec {
 }
 
 export interface PluginActionSpec {
+  resourceGroup?: string;
   id: string;
   label: string;
   description: string;

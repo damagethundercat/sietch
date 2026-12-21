@@ -19,6 +19,8 @@ pub struct RecipeLora {
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactRecipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<ArtifactStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
@@ -555,6 +557,8 @@ pub struct PluginGeneratorSpec {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginActionSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_group: Option<String>,
     pub id: String,
     pub label: String,
     pub description: String,

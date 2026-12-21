@@ -35,25 +35,71 @@ pub fn store_path(config: &V) -> PathBuf {
     PathBuf::from("profiles.json")
 }
 
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_TEMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub fn load(path: &Path) -> Result<ProfileStore> {
-    if !path.is_file() {
-        return Ok(ProfileStore::default());
-    }
-    let bytes = fs::read(path)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let _guard = STORE_LOCK.lock().unwrap();
+    read_store(path)
 }
 
-pub fn write_atomic(path: &Path, store: &ProfileStore) -> Result<()> {
+fn read_store(path: &Path) -> Result<ProfileStore> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ProfileStore::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(windows)]
+fn replace(tmp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (from, to) = (wide(tmp), wide(path));
+    // SAFETY: both buffers are live, nul-terminated UTF-16 paths.
+    if unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn replace(tmp: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(tmp, path)
+}
+
+fn write_atomic(path: &Path, store: &ProfileStore) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
     let data = serde_json::to_vec_pretty(store)?;
-    fs::write(&tmp, data)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    let (tmp, mut file) = loop {
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp = PathBuf::from(name);
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let written = file.write_all(&data).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|_| replace(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(e.into());
     }
-    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -84,7 +130,8 @@ pub fn save(path: &Path, params: &V) -> Result<V> {
     let description = field(params, "description").map(str::to_owned);
     let set_default = params["setDefault"] == true;
 
-    let mut store = load(path)?;
+    let _guard = STORE_LOCK.lock().unwrap();
+    let mut store = read_store(path)?;
     let profile = Profile {
         name: name.to_owned(),
         generator_id: generator_id.to_owned(),
@@ -107,7 +154,8 @@ pub fn save(path: &Path, params: &V) -> Result<V> {
 
 pub fn delete(path: &Path, params: &V) -> Result<V> {
     let name = field(params, "name").context("Missing profile name")?;
-    let mut store = load(path)?;
+    let _guard = STORE_LOCK.lock().unwrap();
+    let mut store = read_store(path)?;
     let removed = store.profiles.remove(name).is_some();
     ensure!(removed, "Unknown profile '{name}'");
     store.defaults.retain(|_, v| v != name);
@@ -159,7 +207,7 @@ pub fn resolve_params(
     generator_id: &str,
     request_params: &V,
 ) -> Result<(V, Option<String>)> {
-    let store = load(path).unwrap_or_default();
+    let store = load(path)?;
     let requested = field(request_params, "profile");
     let chosen_name = match requested {
         Some(name) => {

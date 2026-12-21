@@ -204,7 +204,7 @@ fn parse(line: &str) -> std::result::Result<V, V> {
 }
 fn unload(active_jobs: usize) -> V {
     eprintln!("plugin.unload: one-shot backends release VRAM on exit ({active_jobs} active jobs)");
-    json!({"unloaded":true,"activeJobs":active_jobs})
+    json!({"unloaded":active_jobs == 0,"activeJobs":active_jobs})
 }
 
 fn main() {

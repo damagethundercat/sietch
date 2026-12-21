@@ -156,7 +156,10 @@ fn progress_lines() {
 #[test]
 fn unload_reports_active_jobs() {
     for count in [0, 2] {
-        assert_eq!(unload(count), json!({"unloaded":true,"activeJobs":count}));
+        assert_eq!(
+            unload(count),
+            json!({"unloaded":count == 0,"activeJobs":count})
+        );
     }
 }
 
@@ -585,6 +588,7 @@ fn bounded_run_log() {
         eprintln!("stderr marker");
         if mode == "long" {
             println!("{}", "x".repeat(runner::LOG_LIMIT + 1));
+            println!("final timing summary");
         }
         return;
     }
@@ -592,14 +596,25 @@ fn bounded_run_log() {
     let mut plan = sdcpp::build(&request(json!({"checkpoint":"stub"})), &paths(), &[]).unwrap();
     plan.output = dir.join("result");
     let log = dir.join("run.log");
-    for mode in ["long", "short"] {
+    for mode in ["long", "short", "blocked"] {
+        if mode == "blocked" {
+            fs::remove_file(&log).unwrap();
+            fs::create_dir(&log).unwrap();
+        }
         let mut cmd = runner::command(&std::env::current_exe().unwrap());
         cmd.args(["--exact", "tests::bounded_run_log", "--nocapture"])
             .env(CHILD, mode);
         runner::run(cmd, "log", &AtomicBool::new(false), &plan).unwrap();
+        if mode == "blocked" {
+            assert!(log.is_dir());
+            continue;
+        }
         let data = fs::read_to_string(&log).unwrap();
         if mode == "long" {
             assert_eq!(data.len(), runner::LOG_LIMIT);
+            assert!(data.contains("stdout marker"));
+            assert!(data.contains("[log truncated]"));
+            assert!(data.contains("final timing summary"));
         } else {
             assert!(
                 data.len() < 4096
@@ -608,5 +623,64 @@ fn bounded_run_log() {
             );
         }
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn concurrent_profile_updates() {
+    let dir = job_dir("concurrent");
+    let path = &dir.join("store");
+    let barrier = &std::sync::Barrier::new(12);
+    thread::scope(|scope| {
+        for i in 0..12 {
+            scope.spawn(move || {
+                let profile =
+                    |name| json!({"name":name,"generatorId":request(V::Null).generator_id});
+                let temp = profile(format!("temp{i}"));
+                barrier.wait();
+                profiles::save(path, &temp).unwrap();
+                profiles::save(path, &profile(format!("keep{i}"))).unwrap();
+                profiles::delete(path, &temp).unwrap();
+            });
+        }
+    });
+    let store = profiles::load(path).unwrap();
+    assert_eq!(store.profiles.len(), 12);
+    for i in 0..12 {
+        assert!(store.profiles.contains_key(&format!("keep{i}")));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn profile_resolution_rejects_corrupt_or_unreadable_store() {
+    let dir = job_dir("corrupt");
+    let path = dir.join("store");
+    let req = request(json!({}));
+    let resolve = |path: &Path| profiles::resolve_params(path, &req.generator_id, &req.params);
+    assert!(resolve(&path).is_ok());
+    fs::write(&path, "{").unwrap();
+    assert!(resolve(&path).is_err());
+    assert!(resolve(&dir).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn run_bounds_inherited_pipes() {
+    use std::time::{Duration, Instant};
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = runner::command(&exe);
+    cmd.args([
+        "--exact",
+        "tests::probe_deadline_includes_inherited_stdout",
+        "--nocapture",
+    ])
+    .env("TEST_PROBE_DEPTH", "parent");
+    let dir = job_dir("drain");
+    let mut plan = sdcpp::build(&request(json!({"checkpoint":"stub"})), &paths(), &[]).unwrap();
+    plan.output = dir.join("result");
+    let start = Instant::now();
+    runner::run(cmd, "drain", &AtomicBool::new(false), &plan).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
     fs::remove_dir_all(dir).unwrap();
 }

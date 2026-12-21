@@ -149,6 +149,7 @@ impl Backend {
         }
     }
     pub fn cancel(&self, id: &str) {
+        self.plugins.request_run_cancel(id);
         self.end_run(
             id,
             AgentEvent::Error {

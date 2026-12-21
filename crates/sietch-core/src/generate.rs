@@ -148,7 +148,7 @@ impl Backend {
         );
         let (jobs_root, output_dir) = allocate_plugin_job(Path::new(&board.scratch_dir))?;
         let req = plugins::PluginGenerateRequest {
-            job_id,
+            job_id: job_id.clone(),
             prompt: g.prompt.clone(),
             references,
             aspect_ratio: g.aspect_ratio.clone(),
@@ -178,6 +178,7 @@ impl Backend {
                 recipe: Some(ArtifactRecipe {
                     provider: Some(format!("plugin:{plugin}")),
                     plugin_id: Some(plugin),
+                    job_id: Some(job_id),
                     model: out.model.or(Some(model.clone())),
                     checkpoint: out.checkpoint,
                     loras: out.loras,
