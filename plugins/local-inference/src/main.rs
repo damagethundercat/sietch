@@ -108,6 +108,17 @@ fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
     if let Some(dir) = &plan.preview {
         fs::create_dir_all(dir)?;
     }
+    let batch = if r.generator_id == "sd-cpp" {
+        integer(&r.params, "batchCount", 1, 1, 8)?
+    } else {
+        1
+    };
+    if batch > 1 {
+        ensure!(
+            sdcpp::batch_files(&r.output_dir)?.is_empty(),
+            "Use a fresh batch outputDir"
+        );
+    }
     plan.recipe["params"] = r.params;
     plan.recipe["loras"] = json!(loras);
     let render_h3 = !plan.dry && r.generator_id == "h3-ref2va";
@@ -137,6 +148,19 @@ fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
         );
         bail!("H3 설정 검증 완료 · Dry run passed. Disable dryRun to render an MP4. Checkpoint {} · {}",
             report["resolved"]["checkpoint"], report["report"]);
+    }
+    if batch > 1 {
+        let files = sdcpp::batch_files(&r.output_dir)?;
+        ensure!(
+            files.len() == batch as usize
+                && files
+                    .iter()
+                    .all(|p| p.metadata().is_ok_and(|m| m.len() > 0)),
+            "Expected {batch} nonempty images, found {} files",
+            files.len()
+        );
+        plan.output = files[0].clone();
+        plan.recipe["extraPaths"] = json!(&files[1..]);
     }
     ensure!(
         plan.output

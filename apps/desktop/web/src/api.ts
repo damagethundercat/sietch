@@ -42,6 +42,7 @@ export interface SietchApi {
   createSpace(title: string, customDir?: string): Promise<SpaceBoard>;
   openSpace(spaceDir: string): Promise<SpaceBoard>;
   renameSpace(spaceDir: string, title: string): Promise<SpaceBoard>;
+  setSpaceLocalOnly(spaceDir: string, localOnly: boolean): Promise<SpaceBoard>;
   getBoard(spaceDir: string): Promise<SpaceBoard>;
   importFiles(spaceDir: string, paths: string[], x?: number, y?: number): Promise<CanvasArtifact[]>;
   importBytes(args: ImportBytesArgs): Promise<CanvasArtifact>;
@@ -91,6 +92,7 @@ const tauriApi: SietchApi = {
   createSpace: (title, customDir) => invoke("create_space", { title, customDir }),
   openSpace: (spaceDir) => invoke("open_space", { spaceDir }),
   renameSpace: (spaceDir, title) => invoke("rename_space", { spaceDir, title }),
+  setSpaceLocalOnly: (spaceDir, localOnly) => invoke("set_space_local_only", { spaceDir, localOnly }),
   getBoard: (spaceDir) => invoke("get_board", { spaceDir }),
   importFiles: (spaceDir, paths, x, y) => invoke("import_files", { spaceDir, paths, x, y }),
   importBytes: (args) => invoke("import_bytes", { ...args }),
@@ -513,6 +515,12 @@ class MockBackend {
       this.touch(b);
       return this.snapshot(b);
     },
+    setSpaceLocalOnly: async (spaceDir, localOnly) => {
+      const b = this.board(spaceDir);
+      b.localOnly = localOnly;
+      this.touch(b);
+      return this.snapshot(b);
+    },
     getBoard: async (spaceDir) => this.snapshot(this.board(spaceDir)),
     listWorkspaceFiles: async (dir) => {
       const b = this.board(dir);
@@ -636,6 +644,7 @@ class MockBackend {
     broadcastActiveSpace: async (spaceDir) => this.emit("sietch:space-changed", { spaceDir }),
     broadcastFocusArtifact: async (spaceDir, artifactId) => this.emit("sietch:focus-artifact", { spaceDir, artifactId }),
     generateImage: async (a) => {
+      if (this.board(a.spaceDir).localOnly && !a.modelId.includes(":")) throw new Error("로컬 전용 Space에서는 클라우드 모델을 사용할 수 없습니다");
       const pluginId = a.modelId.includes(":") ? a.modelId.split(":")[0] : undefined;
       if (pluginId) {
         const plugin = this.plugin(pluginId);
@@ -690,6 +699,7 @@ class MockBackend {
       }
     },
     runAgent: async (spaceDir, prompt, threadId, selection, options) => {
+      if (this.board(spaceDir).localOnly) throw new Error("로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다");
       const runId = uid("run");
       const thread = threadId ?? uid("thread");
       const log: RunLogEntry = {

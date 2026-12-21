@@ -24,6 +24,7 @@ interface Props {
   settings: AppSettings | null;
   references: CanvasArtifact[];
   spaceDir?: string;
+  localOnly?: boolean;
   generateOnly?: boolean;
   onGenerate: (req: QuickGenerateRequest) => void;
   onAskAgent: () => void;
@@ -36,18 +37,18 @@ const LS_MODEL = "sietch.quick.model";
 const LS_RATIO = "sietch.quick.ratio";
 const LS_SIZE = "sietch.quick.size";
 
-export function QuickPopover({ generators, left, top, settings, references, spaceDir, generateOnly, onGenerate, onAskAgent, onAddNote, onImport, onClose }: Props) {
+export function QuickPopover({ localOnly, generators, left, top, settings, references, spaceDir, generateOnly, onGenerate, onAskAgent, onAddNote, onImport, onClose }: Props) {
   const available = useMemo(
     () =>
-      [...IMAGE_MODELS.filter((m) => (m.provider === "gemini" ? settings?.geminiApiKeyConfigured : settings?.openaiApiKeyConfigured)),
+      [...IMAGE_MODELS.filter((m) => !localOnly && (m.provider === "gemini" ? settings?.geminiApiKeyConfigured : settings?.openaiApiKeyConfigured)),
         ...generators.map(g => ({ id: g.modelId, label: g.label }))],
-    [settings, generators],
+    [settings, generators, localOnly],
   );
   const [modelId, setModelId] = useState<ImageModelId>(() =>
     localStorage.getItem(LS_MODEL) || available[0]?.id || "");
   useEffect(() => {
-    if (!modelId && available.length) setModelId(available[0].id);
-  }, [available, modelId]);
+    if (!modelId || (localOnly && !available.some(m => m.id === modelId))) setModelId(available[0]?.id ?? "");
+  }, [available, modelId, localOnly]);
   const canGenerate = available.some(m => m.id === modelId);
   const unavailable = !!modelId && !canGenerate;
   const generator = generators.find(g => g.modelId === modelId);
@@ -173,6 +174,7 @@ export function QuickPopover({ generators, left, top, settings, references, spac
         if (e.key === "Escape" && !e.currentTarget.querySelector(":popover-open") && !e.nativeEvent.isComposing) onClose();
       }}
     >
+      {localOnly && !available.length && <p className="p-2 text-xs text-fg-muted">사용 가능한 로컬 생성기가 없습니다.</p>}
       {modelId ? (
         <div className="rounded-[10px] border-[0.5px] border-tint/10 bg-band transition-colors focus-within:border-tint/[0.18]">
           {unavailable && <p role="alert" className="px-3 pt-2 text-xs text-fg-soft">
@@ -246,9 +248,9 @@ export function QuickPopover({ generators, left, top, settings, references, spac
       ) : null}
       {!generateOnly && (
         <div className={modelId ? "mt-1.5" : ""}>
-          <button autoFocus={!modelId} className="menu-item" onClick={onAskAgent}>
+          {!localOnly && <button autoFocus={!modelId} className="menu-item" onClick={onAskAgent}>
             <MessageSquare size={15} className="text-fg-muted" /> 에이전트에게 지시하기
-          </button>
+          </button>}
           <button className="menu-item" onClick={onAddNote}>
             <StickyNote size={15} className="text-fg-muted" /> 메모 추가 <span className="kbd">T</span>
           </button>

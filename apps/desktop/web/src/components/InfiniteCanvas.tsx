@@ -432,20 +432,31 @@ export function InfiniteCanvas({
           targetX: x,
           targetY: y,
         });
+        const snapshot = req.pluginId && req.jobId
+          ? await api.getBoard(spaceDir).catch(err => {
+              onToast(errorText(err), "error");
+              return undefined;
+            })
+          : undefined;
+        const batch = [art, ...(snapshot?.artifacts.filter(a => a.id !== art.id && a.recipe?.jobId === req.jobId) ?? [])];
         const latest = pendingPosRef.current.get(pid) ?? { x, y };
         const moved = latest.x !== x || latest.y !== y;
-        // A board event can deliver the artifact before the IPC response.
-        setBoard((b) => {
+        const results = batch.map(a => moved ? { ...a, x: a.x + latest.x - x, y: a.y + latest.y - y } : a);
+        // Board events can arrive before the response. Preserve unrelated edits.
+        setBoard(b => {
           if (b.spaceDir !== spaceDir) return b;
-          if (b.artifacts.some((a) => a.id === art.id)) {
-            return moved ? { ...b, artifacts: b.artifacts.map((a) => a.id === art.id ? { ...a, ...latest } : a) } : b;
-          }
-          return { ...b, artifacts: [...b.artifacts, moved ? { ...art, ...latest } : art] };
+          const missing = new Map(results.map(a => [a.id, a]));
+          const artifacts = b.artifacts.map(a => {
+            const result = missing.get(a.id);
+            missing.delete(a.id);
+            return moved && result ? { ...a, x: result.x, y: result.y } : a;
+          });
+          return { ...b, artifacts: [...artifacts, ...missing.values()] };
         });
-        if (boardRef.current.spaceDir === spaceDir) setSelection({ artifactIds: [art.id], noteIds: [] });
+        if (boardRef.current.spaceDir === spaceDir) setSelection({ artifactIds: results.map(a => a.id), noteIds: [] });
         if (moved) {
-          void api.moveArtifacts(spaceDir, [{ id: art.id, ...latest }]).catch((err) =>
-            onToast(`위치를 저장하지 못했습니다: ${errorText(err)}`, "error"));
+          void api.moveArtifacts(spaceDir, results.map(({ id, x, y }) => ({ id, x, y }))).catch((err) =>
+            onToast("위치를 저장하지 못했습니다. " + errorText(err), "error"));
         }
       } catch (err) {
         if (jobsRef.current.find(j => j.id === pid)?.cancelling) onToast("생성을 취소했습니다.");
@@ -1075,6 +1086,7 @@ export function InfiniteCanvas({
       {popover && (
         <div data-overlay>
           <QuickPopover
+            localOnly={board.localOnly}
             spaceDir={board.spaceDir}
             left={popover.left}
             top={popover.top}

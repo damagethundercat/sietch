@@ -104,6 +104,16 @@ async fn rename_space(
     .map_err(|e: anyhow::Error| e.to_string())
 }
 #[tauri::command]
+async fn set_space_local_only(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    local_only: bool,
+) -> Result<SpaceBoard, String> {
+    app.store
+        .set_local_only(&space_dir, local_only)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn get_board(app: State<'_, Arc<Backend>>, space_dir: String) -> Result<SpaceBoard, String> {
     async { app.store.board(&space_dir) }
         .await
@@ -660,6 +670,7 @@ pub fn run() {
             create_space,
             open_space,
             rename_space,
+            set_space_local_only,
             get_board,
             import_files,
             import_bytes,

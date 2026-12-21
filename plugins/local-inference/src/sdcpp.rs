@@ -62,21 +62,52 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
         let te_path = resolve(root, te);
         let flag = match field(p, "textEncoderFlag") {
             Some(f @ ("--clip_l" | "--t5xxl" | "--llm")) => f,
-            _ => {
-                let name = te_path.to_string_lossy().to_lowercase();
-                if name.contains("t5") {
-                    "--t5xxl"
-                } else if ["llm", "qwen", "gemma", "mistral", "llama"]
-                    .iter()
-                    .any(|k| name.contains(k))
-                {
-                    "--llm"
-                } else {
-                    "--clip_l"
-                }
-            }
+            Some(_) => bail!("Invalid textEncoderFlag"),
+            None => "--llm",
         };
         arg(&mut args, flag, te_path.display())
+    }
+    for (key, flag) in [
+        ("clipL", "--clip_l"),
+        ("t5xxl", "--t5xxl"),
+        ("uncondModel", "--uncond-diffusion-model"),
+    ] {
+        if let Some(value) = field(p, key) {
+            ensure!(
+                !args.iter().any(|s| s == flag),
+                "Duplicate encoder slot {flag}"
+            );
+            arg(&mut args, flag, resolve(root, value).display());
+        }
+    }
+    for (key, flag, omit) in [
+        ("sampler", "--sampling-method", ""),
+        ("scheduler", "--scheduler", ""),
+        ("sigmas", "--sigmas", ""),
+        ("cacheMode", "--cache-mode", "none"),
+        ("cacheOption", "--cache-option", ""),
+        ("attnType", "--attn-type", "auto"),
+    ] {
+        if let Some(value) = field(p, key).filter(|v| *v != omit) {
+            arg(&mut args, flag, value);
+        }
+    }
+    for (key, flag) in [("guidance", "--guidance"), ("flowShift", "--flow-shift")] {
+        if !p[key].is_null() {
+            let value = p[key]
+                .as_f64()
+                .filter(|v| (0.0..=20.0).contains(v))
+                .with_context(|| format!("Invalid {key}"))?;
+            arg(&mut args, flag, value);
+        }
+    }
+    for (key, flag) in [
+        ("offloadToCpu", "--offload-to-cpu"),
+        ("vaeTiling", "--vae-tiling"),
+    ] {
+        if p[key] == true {
+            args.push(flag.into());
+        }
     }
     let mut prompt = r.prompt.clone();
     if !loras.is_empty() {
@@ -110,33 +141,62 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
             ))
         }
     }
-    let image = r.references.iter().find(|x| x.media_kind == "image");
-    let mask = r.references.iter().find(|x| x.media_kind == "mask");
-    ensure!(
-        r.references.len() == usize::from(image.is_some()) + usize::from(mask.is_some()),
-        "SD.cpp accepts one image and one mask"
-    );
-    if let Some(i) = image {
-        arg(&mut args, "-i", &i.path)
-    }
-    if let Some(m) = mask {
-        let i = image.context("A mask needs an input image")?;
-        ensure!(
-            m.mask_for_id.is_none() || m.mask_for_id == i.id,
-            "Mask does not match input image"
-        );
-        arg(&mut args, "--mask", &m.path)
+    match field(p, "referenceMode").unwrap_or("init") {
+        "ref" => {
+            ensure!(r.references.len() <= 8, "At most eight references");
+            for image in &r.references {
+                ensure!(
+                    image.media_kind == "image",
+                    "Reference mode accepts only images"
+                );
+                arg(&mut args, "-r", &image.path);
+            }
+        }
+        "init" => {
+            let image = r.references.iter().find(|x| x.media_kind == "image");
+            let mask = r.references.iter().find(|x| x.media_kind == "mask");
+            ensure!(
+                r.references.len() == usize::from(image.is_some()) + usize::from(mask.is_some()),
+                "SD.cpp accepts one image and one mask"
+            );
+            if let Some(i) = image {
+                arg(&mut args, "-i", &i.path)
+            }
+            if let Some(m) = mask {
+                let i = image.context("A mask needs an input image")?;
+                ensure!(
+                    m.mask_for_id.is_none() || m.mask_for_id == i.id,
+                    "Mask does not match input image"
+                );
+                arg(&mut args, "--mask", &m.path)
+            }
+        }
+        _ => bail!("Invalid referenceMode"),
     }
     let (w, h) = dimensions(r)?;
     let steps = integer(p, "steps", 20, 1, 100)?;
     let cfg = p["cfg"].as_f64().unwrap_or(4.5);
-    ensure!((1.0..=20.0).contains(&cfg), "Invalid cfg");
+    ensure!((0.0..=20.0).contains(&cfg), "Invalid cfg");
     let mut seed = integer(p, "seed", -1, -1, i64::MAX)?;
     if seed == -1 {
         use std::hash::{BuildHasher, RandomState};
         seed = (RandomState::new().hash_one(&r.job_id) & 0x7fffffff) as i64;
     }
-    let output = r.output_dir.join("sd_output.png");
+    let count = integer(p, "batchCount", 1, 1, 8)?;
+    let output = r.output_dir.join(if count == 1 {
+        "sd_output.png"
+    } else {
+        "sd_output_%03d.png"
+    });
+    arg(&mut args, "-b", count);
+    let preview = r.output_dir.join("previews");
+    arg(&mut args, "--preview", "proj");
+    arg(
+        &mut args,
+        "--preview-path",
+        preview.join("preview_step%03d.png").display(),
+    );
+    arg(&mut args, "--preview-interval", 2);
     arg(&mut args, "-p", prompt);
     if let Some(neg) = field(p, "negativePrompt") {
         arg(&mut args, "-n", neg)
@@ -151,11 +211,26 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
         exe,
         args,
         output,
-        preview: None,
+        preview: Some(preview),
         dry: false,
         recipe: json!({
  "mediaKind":"image","mimeType":"image/png","label":"SD.cpp (로컬 이미지)",
  "summary":format!("SD.cpp · {w}×{h} · {steps} steps"),"method":"Local · SD.cpp",
  "checkpoint":checkpoint,"seed":seed,"steps":steps,"cfg":cfg}),
     })
+}
+
+pub fn batch_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("sd_output_") && name.ends_with(".png") && entry.file_type()?.is_file()
+        {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
 }

@@ -1,0 +1,24 @@
+{
+  "protocolVersion": 1,
+  "id": "comfyui-headless",
+  "name": "ComfyUI 헤드리스",
+  "version": "0.1.0",
+  "resourceGroup": "gpu-vram",
+  "idleTimeoutSecs": 300,
+  "platforms": ["windows", "linux", "macos"],
+  "capabilities": ["generate", "action"],
+  "backend": {
+    "type": "stdio-jsonrpc",
+    "command": {
+      "windows": "target/release/sietch-plugin-comfyui-headless.exe",
+      "default": "target/release/sietch-plugin-comfyui-headless"
+    }
+  },
+  "settingsSchema": [
+    {"key":"serverUrl","kind":"text","label":"ComfyUI 서버 URL","defaultValue":"http://127.0.0.1:8188"},
+    {"key":"comfyDir","kind":"folder","label":"ComfyUI 폴더"},
+    {"key":"pythonPath","kind":"path","label":"Python 실행 파일"},
+    {"key":"autoStart","kind":"boolean","label":"필요 시 자동 기동","defaultValue":true},
+    {"key":"extraArgs","kind":"text","label":"추가 실행 인자 (선택)","placeholder":"예: --lowvram"}
+  ]
+}

@@ -236,6 +236,7 @@ export interface CanvasNote {
 }
 
 export interface SpaceBoard {
+  localOnly?: boolean;
   id: string;
   title: string;
   spaceDir: string;          // Absolute path to space folder

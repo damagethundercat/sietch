@@ -205,6 +205,13 @@ impl Store {
     pub fn board(&self, d: &str) -> Result<SpaceBoard> {
         read(&absolute(Path::new(d))?)
     }
+    pub fn set_local_only(&self, dir: &str, local_only: bool) -> Result<SpaceBoard> {
+        self.update(dir, |b| {
+            b.local_only = local_only;
+            Ok(b.clone())
+        })
+    }
+
     pub fn update<T>(&self, d: &str, f: impl FnOnce(&mut SpaceBoard) -> Result<T>) -> Result<T> {
         let d = absolute(Path::new(d))?;
         let session = self.session(&d);

@@ -97,6 +97,8 @@ pub struct CanvasNote {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpaceBoard {
+    #[serde(default)]
+    pub local_only: bool,
     pub id: String,
     pub title: String,
     pub space_dir: String,
