@@ -1,5 +1,6 @@
 mod catalog;
 mod h3;
+mod profiles;
 mod runner;
 mod sdcpp;
 #[cfg(test)]
@@ -81,8 +82,12 @@ struct Plan {
 fn arg(args: &mut Vec<String>, flag: &str, value: impl ToString) {
     args.extend([flag.to_owned(), value.to_string()])
 }
-fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
+fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
     let paths = catalog::Paths::new(&r.config);
+    let profile_path = profiles::store_path(&r.config);
+    let (merged, used_profile) =
+        profiles::resolve_params(&profile_path, &r.generator_id, &r.params)?;
+    r.params = merged;
     let loras: Vec<Lora> =
         serde_json::from_value(r.params.get("loras").cloned().unwrap_or(json!([])))?;
     let mut plan = match r.generator_id.as_str() {
@@ -90,6 +95,11 @@ fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         "sd-cpp" => sdcpp::build(&r, &paths, &loras)?,
         _ => bail!("Unknown generatorId"),
     };
+    if let Some(name) = used_profile {
+        if let Some(obj) = r.params.as_object_mut() {
+            obj.insert("profile".into(), json!(name));
+        }
+    }
     fs::create_dir_all(&r.output_dir)?;
     ensure!(
         plan.dry || !plan.output.exists(),
@@ -254,8 +264,16 @@ fn main() {
                 }
                 .to_owned();
                 let config = p["config"].clone();
+                let action_params = p["params"].clone();
                 handles.push(thread::spawn(move || {
-                    reply(catalog::query(&config, &action), -32602)
+                    let path = profiles::store_path(&config);
+                    let res = match action.as_str() {
+                        "list_profiles" => profiles::list(&path),
+                        "save_profile" => profiles::save(&path, &action_params),
+                        "delete_profile" => profiles::delete(&path, &action_params),
+                        _ => catalog::query(&config, &action),
+                    };
+                    reply(res, -32602)
                 }));
             }
             _ => reply(Err(anyhow::anyhow!("Method not found")), -32601),

@@ -117,17 +117,7 @@ fn base_search_roots() -> Vec<PathBuf> {
             if !root.is_dir() {
                 continue;
             }
-            for rel in [
-                "Projects\\AI",
-                "Projects",
-                "AI",
-                "Models",
-                "tools",
-                "bin",
-                "ComfyUI",
-                "ComfyUI-Easy-Install",
-                "StableDiffusion",
-            ] {
+            for rel in ["Projects\\AI", "Projects", "AI", "Models", "tools", "bin"] {
                 push_unique(&mut roots, &mut seen, root.join(rel));
             }
         }
@@ -141,37 +131,91 @@ fn base_search_roots() -> Vec<PathBuf> {
     roots
 }
 
+fn skip_scan_dir(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with('.')
+        || matches!(
+            low.as_str(),
+            "node_modules"
+                | "target"
+                | "venv"
+                | "__pycache__"
+                | "site-packages"
+                | "python_embeded"
+                | "python_embedded"
+                | "custom_nodes"
+                | "src"
+                | "docs"
+                | "tests"
+                | "scripts"
+                | "assets"
+                | "output"
+                | "outputs"
+                | "input"
+                | "inputs"
+                | "temp"
+                | "cache"
+                | "logs"
+                | "lib"
+                | "include"
+                | "windows"
+                | "program files"
+                | "program files (x86)"
+                | "$recycle.bin"
+                | "system volume information"
+        )
+        || MODEL_SUBDIRS.contains(&low.as_str())
+}
+
+fn scan_models_bfs(
+    root: &Path,
+    max_depth: usize,
+    max_visits: usize,
+    seen: &mut HashSet<PathBuf>,
+    best: &mut Option<(usize, PathBuf)>,
+) {
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+    let mut visits = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if visits >= max_visits || !seen.insert(dir.clone()) {
+            continue;
+        }
+        visits += 1;
+        let score = score_models_dir(&dir);
+        if score > 0 && best.as_ref().is_none_or(|(s, _)| score > *s) {
+            *best = Some((score, dir.clone()));
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let Ok(ty) = e.file_type() else { continue };
+            if !ty.is_dir() {
+                continue;
+            }
+            let name = e.file_name();
+            let name_str = name.to_string_lossy();
+            if skip_scan_dir(&name_str) {
+                continue;
+            }
+            if name_str.to_ascii_lowercase().contains("model") {
+                queue.push_front((e.path(), depth + 1));
+            } else {
+                queue.push_back((e.path(), depth + 1));
+            }
+        }
+    }
+}
+
 pub(crate) fn pick_best_models_dir(bases: &[PathBuf]) -> Option<PathBuf> {
-    const MODEL_RELS: &[&str] = &[
-        "",
-        "models",
-        "Models",
-        "ComfyUI/models",
-        "ComfyUI-Easy-Install/ComfyUI/models",
-        "ComfyUI-Easy-Install/ComfyUI-Easy-Install/ComfyUI/models",
-        "stable-diffusion-webui/models",
-        "stable-diffusion-webui-forge/models",
-        "Forge/models",
-        "SwarmUI/Models",
-        "InvokeAI/models",
-    ];
     let mut best: Option<(usize, PathBuf)> = None;
     let mut seen = HashSet::new();
     for base in bases {
-        for rel in MODEL_RELS {
-            let candidate = if rel.is_empty() {
-                base.clone()
-            } else {
-                join_rel(base, rel)
-            };
-            if !seen.insert(candidate.clone()) {
-                continue;
-            }
-            let score = score_models_dir(&candidate);
-            if score > 0 && best.as_ref().is_none_or(|(s, _)| score > *s) {
-                best = Some((score, candidate));
-            }
-        }
+        scan_models_bfs(base, 4, 1500, &mut seen, &mut best);
     }
     best.map(|(_, p)| p)
 }
@@ -352,65 +396,21 @@ fn h3_json(paths: &Paths, config: &V, action: &str) -> Result<V> {
     }
     Ok(serde_json::from_str(&runner::probe(cmd)?)?)
 }
-pub fn is_pika_flex_baked(path_or_name: &str) -> bool {
-    let low = path_or_name.to_ascii_lowercase();
-    low.contains("pikaflex") || low.contains("pika_flex") || low.contains("pika-flex")
-}
-
-pub fn pick_best_h3_dit(models: &V) -> Option<String> {
-    let dits = models["dits"].as_array()?;
-    let mut best: Option<(i32, String)> = None;
-    for d in dits {
-        let Some(path) = d["path"].as_str() else {
-            continue;
-        };
-        let modality = d["modality"].as_str().unwrap_or("");
-        if !matches!(modality, "ref2va" | "hybrid") {
-            continue;
+/// Structured `baked_lora` lookup from `h3-studio models --json` (no filename guessing).
+pub fn baked_lora_for(paths: &Paths, config: &V, checkpoint: &str) -> Option<String> {
+    let models = h3_json(paths, config, "models").ok()?;
+    let target = Path::new(checkpoint);
+    let target_name = target.file_name();
+    models["dits"].as_array()?.iter().find_map(|d| {
+        let p = d["path"].as_str()?;
+        let matches = Path::new(p) == target
+            || target_name.is_some_and(|n| Path::new(p).file_name() == Some(n));
+        if matches {
+            d["baked_lora"].as_str().map(str::to_owned)
+        } else {
+            None
         }
-        let name = d["file_name"].as_str().unwrap_or(path).to_ascii_lowercase();
-        let quant = d["quant"].as_str().unwrap_or("");
-        let mut score = if modality == "ref2va" { 100 } else { 20 };
-        if d["baked_lora"].as_str() == Some("pika_flex") || is_pika_flex_baked(&name) {
-            score += 200;
-        }
-        if name.contains("prism2")
-            || name.contains("singularityv2")
-            || name.contains("singularity_v2")
-        {
-            score += 100;
-        } else if name.contains("prism") || name.contains("singularity") {
-            score += 40;
-        }
-        if name.contains("int8hq") || name.contains("_hq") {
-            score += 20;
-        }
-        if quant == "int8_conv_rot" {
-            score += 30;
-        } else if quant == "nvfp4" {
-            score -= 1000;
-        } else if quant == "bf16" {
-            score -= 10;
-        }
-        if best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, path.to_owned()));
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-pub fn default_h3_checkpoint(paths: &Paths, config: &V) -> Option<String> {
-    if let Some(configured) = field(config, "h3DefaultCheckpoint") {
-        if Path::new(configured).is_file() {
-            return Some(configured.to_owned());
-        }
-    }
-    if let Ok(models) = h3_json(paths, config, "models") {
-        if let Some(best) = pick_best_h3_dit(&models) {
-            return Some(best);
-        }
-    }
-    None
+    })
 }
 
 fn options(models: &V, key: &str) -> Vec<V> {
@@ -421,13 +421,9 @@ fn options(models: &V, key: &str) -> Vec<V> {
         .filter_map(|m| {
             let path = Path::new(m["path"].as_str()?);
             let folder = path.parent()?.file_name()?.to_string_lossy();
-            let hint = if key == "dits"
-                && (m["baked_lora"].as_str() == Some("pika_flex")
-                    || m["file_name"].as_str().is_some_and(is_pika_flex_baked))
-            {
-                format!("{folder} · PikaFlex 내장")
-            } else {
-                folder.into_owned()
+            let hint = match (key, m["baked_lora"].as_str()) {
+                ("dits", Some(baked)) => format!("{folder} · baked:{baked}"),
+                _ => folder.into_owned(),
             };
             Some(json!({"label":m["file_name"],"value":path,"hint":hint}))
         })
@@ -537,11 +533,9 @@ pub fn query(config: &V, action: &str) -> Result<V> {
         return Ok(json!({"h3":h3_loras,"sdCpp":loras}));
     }
     let manifest: V = serde_json::from_str(include_str!("../sietch-plugin.json"))?;
-    let best_h3 = pick_best_h3_dit(&models);
-    let effective_h3 = field(config, "h3DefaultCheckpoint")
-        .filter(|p| Path::new(p).is_file())
-        .map(str::to_owned)
-        .or_else(|| best_h3.clone());
+    let profile_store = profiles::load(&profiles::store_path(config)).unwrap_or_default();
+    let (h3_profiles, h3_default_profile) = profiles::options_for(&profile_store, "h3-ref2va");
+    let (sd_profiles, sd_default_profile) = profiles::options_for(&profile_store, "sd-cpp");
     let settings_schema = {
         let mut items = manifest["settingsSchema"]
             .as_array()
@@ -553,7 +547,6 @@ pub fn query(config: &V, action: &str) -> Result<V> {
                 "h3StudioPath" => paths.h3.as_ref().map(|p| p.display().to_string()),
                 "h3DllPath" => h3_dll.as_ref().map(|p| p.display().to_string()),
                 "sdCliPath" => paths.sd.as_ref().map(|p| p.display().to_string()),
-                "h3DefaultCheckpoint" => best_h3.clone(),
                 _ => None,
             }
         };
@@ -561,13 +554,6 @@ pub fn query(config: &V, action: &str) -> Result<V> {
             let Some(key) = item["key"].as_str().map(str::to_owned) else {
                 continue;
             };
-            if key == "h3DefaultCheckpoint" {
-                item["options"] = json!(dits);
-                if let Some(found) = detected(&key) {
-                    item["defaultValue"] = json!(found);
-                }
-                continue;
-            }
             if let Some(found) = detected(&key) {
                 item["defaultValue"] = json!(found);
                 item["placeholder"] = json!("자동 감지됨");
@@ -579,25 +565,32 @@ pub fn query(config: &V, action: &str) -> Result<V> {
         }
         V::Array(items)
     };
-    let mut h3_checkpoint_field =
-        json!({"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits});
-    if let Some(def) = &effective_h3 {
-        h3_checkpoint_field["defaultValue"] = json!(def);
+    let mut h3_profile_field =
+        json!({"key":"profile","label":"프로파일","kind":"select","options":h3_profiles});
+    if let Some(def) = &h3_default_profile {
+        h3_profile_field["defaultValue"] = json!(def);
     }
     let h3 = json!([
+    h3_profile_field,
     {"key":"preset","label":"프리셋","kind":"select","defaultValue":"pika","options":choices(&["pika","turbo4","quality"])},
-    h3_checkpoint_field,
+    {"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits},
     {"key":"loras","label":"LoRAs","kind":"loras","options":h3_loras},
     {"key":"frames","label":"프레임","kind":"number","defaultValue":73,"min":22,"max":175},
     {"key":"size","label":"크기","kind":"select","defaultValue":"736x1312","options":choices(&["736x1312","1312x736","960x960","0x0"])},
     {"key":"seed","label":"시드","kind":"number","defaultValue":0,"min":0},
     {"key":"audio","label":"오디오","kind":"select","defaultValue":"auto","options":choices(&["auto","on","off"])},
     {"key":"teacache","label":"TeaCache 가속","kind":"boolean","defaultValue":false},
-    {"key":"skipPresetLora","label":"프리셋 LoRA 끄기","kind":"boolean","defaultValue":false,"description":"PikaFlex 내장 모델은 자동으로 꺼집니다."},
+    {"key":"skipPresetLora","label":"프리셋 LoRA 끄기","kind":"boolean","defaultValue":false},
     {"key":"dryRun","label":"설정 검증만","kind":"boolean","defaultValue":false}
     ]);
+    let mut sd_profile_field =
+        json!({"key":"profile","label":"프로파일","kind":"select","options":sd_profiles});
+    if let Some(def) = &sd_default_profile {
+        sd_profile_field["defaultValue"] = json!(def);
+    }
     let sd = json!([
-    {"key":"checkpoint","label":"체크포인트","kind":"select","required":true,"options":checkpoints},
+    sd_profile_field,
+    {"key":"checkpoint","label":"체크포인트","kind":"select","required":sd_default_profile.is_none(),"options":checkpoints},
     {"key":"vae","label":"VAE","kind":"select","options":vaes},
     {"key":"textEncoder","label":"텍스트 인코더","kind":"select","options":encoders},
     {"key":"loras","label":"LoRAs","kind":"loras","options":loras},
@@ -612,7 +605,10 @@ pub fn query(config: &V, action: &str) -> Result<V> {
         json!({"healthy":healthy,"doctor":checks,"settingsSchema":settings_schema,"actions":[
         {"id":"doctor","label":"환경 진단","description":"GPU, H3 Studio, Tela, FFmpeg 및 SD.cpp 진단"},
         {"id":"list_models","label":"모델 목록","description":"체크포인트, VAE 및 텍스트 인코더 조회"},
-        {"id":"list_loras","label":"LoRA 목록","description":"하위 폴더별 LoRA 조회"}
+        {"id":"list_loras","label":"LoRA 목록","description":"하위 폴더별 LoRA 조회"},
+        {"id":"list_profiles","label":"프로파일 목록","description":"저장된 로컬 생성 프로파일 및 기본값 조회"},
+        {"id":"save_profile","label":"프로파일 저장","description":"이름, generatorId(h3-ref2va|sd-cpp), params, setDefault로 재사용 프로파일 저장"},
+        {"id":"delete_profile","label":"프로파일 삭제","description":"이름으로 저장된 프로파일 삭제"}
         ],"generators":[
         {"modelId":"local-inference:h3-ref2va","generatorId":"h3-ref2va","pluginId":"local-inference","label":"H3 Ref2VA (로컬 영상)","mediaKind":"video","supportsReferences":true,"supportsMask":false,"paramsSchema":h3},
         {"modelId":"local-inference:sd-cpp","generatorId":"sd-cpp","pluginId":"local-inference","label":"SD.cpp (로컬 이미지)","mediaKind":"image","supportsReferences":true,"supportsMask":true,"paramsSchema":sd}

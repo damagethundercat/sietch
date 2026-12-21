@@ -30,23 +30,6 @@ fn resolve(root: Option<&Path>, value: &str) -> PathBuf {
     }
     root.map_or_else(|| path.clone(), |root| root.join(&path))
 }
-fn auto_pair(root: Option<&Path>, dirs: &[&str], needles: &[&str]) -> Option<PathBuf> {
-    let items = catalog::scan(root, dirs);
-    for needle in needles {
-        let n = needle.to_ascii_lowercase();
-        if let Some(hit) = items.iter().find(|v| {
-            v["label"]
-                .as_str()
-                .is_some_and(|l| l.to_ascii_lowercase().contains(&n))
-        }) {
-            if let Some(path) = hit["value"].as_str() {
-                return Some(PathBuf::from(path));
-            }
-        }
-    }
-    None
-}
-
 pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan> {
     let exe=paths.sd.clone().context("sd-cli 실행 파일이 없습니다. Install stable-diffusion.cpp and set sdCliPath or SD_CLI_PATH.")?;
     let root = paths.root.as_deref();
@@ -54,7 +37,6 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
     let checkpoint =
         field(p, "checkpoint").context("체크포인트를 선택하세요. Select a checkpoint.")?;
     let model = resolve(root, checkpoint);
-    let model_low = model.to_string_lossy().to_ascii_lowercase();
     let diffusion = model
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
@@ -73,57 +55,26 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
         if diffusion { "--diffusion-model" } else { "-m" },
         model.display(),
     );
-    let auto_vae = if field(p, "vae").is_none() && diffusion {
-        if model_low.contains("qwen_image_2.1") || model_low.contains("qwen-image-2.1") {
-            auto_pair(root, &["vae"], &["qwen_image_2.1_vae", "qwen_image_vae"])
-        } else if model_low.contains("qwen") {
-            auto_pair(root, &["vae"], &["qwen_image_vae", "qwen_image_2.1_vae"])
-        } else if model_low.contains("flux2") {
-            auto_pair(root, &["vae"], &["flux2-vae", "flux_vae"])
-        } else if model_low.contains("flux") {
-            auto_pair(root, &["vae"], &["flux_vae", "flux2-vae"])
-        } else if model_low.contains("anima") {
-            auto_pair(root, &["vae"], &["qwen_image_vae", "sdxlvae"])
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some(vae) = field(p, "vae").map(|v| resolve(root, v)).or(auto_vae) {
-        arg(&mut args, "--vae", vae.display())
+    if let Some(vae) = field(p, "vae") {
+        arg(&mut args, "--vae", resolve(root, vae).display())
     }
-    let auto_te = if field(p, "textEncoder").is_none() && diffusion {
-        if model_low.contains("qwen_image") || model_low.contains("qwen-image") {
-            auto_pair(
-                root,
-                &["clip", "text_encoders"],
-                &["qwen_2.5_vl_7b", "qwen2.5-vl-7b"],
-            )
-        } else if model_low.contains("anima") {
-            auto_pair(root, &["text_encoders", "clip"], &["qwen_3_06b", "qwen3"])
-        } else if model_low.contains("flux") {
-            auto_pair(root, &["clip", "text_encoders"], &["clip_l"])
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some(te_path) = field(p, "textEncoder")
-        .map(|v| resolve(root, v))
-        .or(auto_te)
-    {
-        let name = te_path.to_string_lossy().to_lowercase();
-        let flag = if name.contains("t5") {
-            "--t5xxl"
-        } else if ["llm", "qwen", "gemma", "mistral", "llama"]
-            .iter()
-            .any(|k| name.contains(k))
-        {
-            "--llm"
-        } else {
-            "--clip_l"
+    if let Some(te) = field(p, "textEncoder") {
+        let te_path = resolve(root, te);
+        let flag = match field(p, "textEncoderFlag") {
+            Some(f @ ("--clip_l" | "--t5xxl" | "--llm")) => f,
+            _ => {
+                let name = te_path.to_string_lossy().to_lowercase();
+                if name.contains("t5") {
+                    "--t5xxl"
+                } else if ["llm", "qwen", "gemma", "mistral", "llama"]
+                    .iter()
+                    .any(|k| name.contains(k))
+                {
+                    "--llm"
+                } else {
+                    "--clip_l"
+                }
+            }
         };
         arg(&mut args, flag, te_path.display())
     }

@@ -74,17 +74,18 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
     arg(&mut args, "--frames", frames);
     arg(&mut args, "--size", size);
     arg(&mut args, "--seed", seed);
-    let checkpoint = field(p, "checkpoint")
-        .map(str::to_owned)
-        .or_else(|| field(&r.config, "h3DefaultCheckpoint").map(str::to_owned))
-        .or_else(|| catalog::default_h3_checkpoint(paths, &r.config));
+    let checkpoint = field(p, "checkpoint").map(str::to_owned);
     if let Some(value) = &checkpoint {
         arg(&mut args, "--checkpoint", value)
     }
-    let baked_pika = checkpoint
+    let baked_matches_preset = checkpoint
         .as_deref()
-        .is_some_and(catalog::is_pika_flex_baked);
-    let skip_preset_lora = p["skipPresetLora"] == true || (preset == "pika" && baked_pika);
+        .and_then(|cp| catalog::baked_lora_for(paths, &r.config, cp))
+        .is_some_and(|baked| preset == "pika" && baked == "pika_flex");
+    let skip_preset_lora = match p.get("skipPresetLora").and_then(V::as_bool) {
+        Some(explicit) => explicit,
+        None => baked_matches_preset,
+    };
     if skip_preset_lora {
         arg(&mut args, "--lora", "none");
     }
@@ -127,9 +128,6 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
         .and_then(|c| Path::new(c).file_name())
         .map(|n| n.to_string_lossy().into_owned());
     let summary = match &cp_label {
-        Some(name) if baked_pika => {
-            format!("H3 {preset} · {name} (내장 LoRA) · {frames}f · {size}")
-        }
         Some(name) => format!("H3 {preset} · {name} · {frames}f · {size}"),
         None => format!("H3 {preset} · {frames} frames · {size}"),
     };

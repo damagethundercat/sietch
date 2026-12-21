@@ -157,33 +157,57 @@ fn portable_discovery_prefers_populated_models_dir() {
     fs::create_dir_all(full_models.join("diffusion_models")).unwrap();
     fs::write(full_models.join("diffusion_models/model.safetensors"), []).unwrap();
 
-    let picked = catalog::pick_best_models_dir(&[base.clone()]).unwrap();
+    let picked = catalog::pick_best_models_dir(std::slice::from_ref(&base)).unwrap();
     assert_eq!(picked, full_models);
     assert!(catalog::score_models_dir(&full_models) > catalog::score_models_dir(&empty_models));
     fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
-fn h3_auto_picks_baked_prism2_and_avoids_double_lora() {
-    let models = json!({
-        "dits": [
-            {"path": "D:/m/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "file_name": "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "modality": "ref2va", "quant": "int8_conv_rot", "baked_lora": null},
-            {"path": "D:/m/10Eros_Max_SingularityV2_PRISM2_PikaFlex_0.85_int8HQ.safetensors", "file_name": "10Eros_Max_SingularityV2_PRISM2_PikaFlex_0.85_int8HQ.safetensors", "modality": "ref2va", "quant": "int8_conv_rot", "baked_lora": "pika_flex"},
-            {"path": "D:/m/minimax_h3_image_pruned_int8_convrot.safetensors", "file_name": "minimax_h3_image_pruned_int8_convrot.safetensors", "modality": "image", "quant": "int8_conv_rot", "baked_lora": null}
-        ]
-    });
-    let best = catalog::pick_best_h3_dit(&models).unwrap();
-    assert!(best.contains("PRISM2_PikaFlex"));
+fn declarative_profiles_lifecycle_and_override() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/profiles-{}.json", std::process::id()));
+    let _ = fs::remove_file(&path);
 
-    let mut r = request(json!({"preset": "pika", "teacache": true}));
-    r.config = json!({"h3DefaultCheckpoint": best});
+    let saved = profiles::save(
+        &path,
+        &json!({
+            "name": "main-h3",
+            "generatorId": "h3-ref2va",
+            "description": "Primary Ref2VA profile",
+            "setDefault": true,
+            "params": {
+                "preset": "pika",
+                "checkpoint": "D:/models/custom_baked.safetensors",
+                "skipPresetLora": true,
+                "frames": 120
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(saved["defaults"]["h3-ref2va"], "main-h3");
+
+    let (merged, used) =
+        profiles::resolve_params(&path, "h3-ref2va", &json!({"seed": 42, "teacache": true}))
+            .unwrap();
+    assert_eq!(used.as_deref(), Some("main-h3"));
+    assert_eq!(merged["checkpoint"], "D:/models/custom_baked.safetensors");
+    assert_eq!(merged["frames"], 120);
+    assert_eq!(merged["seed"], 42);
+    assert_eq!(merged["skipPresetLora"], true);
+
+    let r = request(merged);
     let extra = [Lora {
         name: "style.safetensors".into(),
         strength: 0.6,
         mode: Some("fold".into()),
     }];
     let plan = h3::build(&r, &paths(), &extra).unwrap();
-    assert!(has(&plan, "--checkpoint", &best));
+    assert!(has(
+        &plan,
+        "--checkpoint",
+        "D:/models/custom_baked.safetensors"
+    ));
     assert!(has(&plan, "--teacache", "on"));
     let lora_vals: Vec<&str> = plan
         .args
@@ -192,6 +216,13 @@ fn h3_auto_picks_baked_prism2_and_avoids_double_lora() {
         .map(|w| w[1].as_str())
         .collect();
     assert_eq!(lora_vals, vec!["none", "style.safetensors:0.6:fold"]);
+
+    let listed = profiles::list(&path).unwrap();
+    assert_eq!(listed["profiles"].as_array().unwrap().len(), 1);
+
+    profiles::delete(&path, &json!({"name": "main-h3"})).unwrap();
+    assert!(profiles::load(&path).unwrap().profiles.is_empty());
+    let _ = fs::remove_file(&path);
 }
 
 #[test]

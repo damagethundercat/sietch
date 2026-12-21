@@ -36,7 +36,7 @@ Send one UTF-8 JSON object per line. Match replies by ID. Generation, discovery 
 {"jsonrpc":"2.0","id":4,"method":"plugin.cancel","params":{"jobId":"demo"}}
 ```
 
-The other actions are `list_models` and `list_loras`. Use each option's `value` for model parameters and LoRA names. LoRA entries take the form `{"name":"...","strength":0.8}`. H3 also accepts `mode` set to `fold` or `branch`.
+The other actions are `list_models`, `list_loras`, `list_profiles`, `save_profile`, and `delete_profile`. Saved profiles live in `~/.sietch/plugins-data/local-inference/profiles.json` and merge underneath per-request `params` when selected via `profile` or marked `setDefault: true` for a generator. Use each option's `value` for model parameters and LoRA names. LoRA entries take the form `{"name":"...","strength":0.8}`. H3 also accepts `mode` set to `fold` or `branch`.
 
 ### H3 Ref2VA
 

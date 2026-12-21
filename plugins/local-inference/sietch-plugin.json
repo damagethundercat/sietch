@@ -41,12 +41,6 @@
       "key": "sdCliPath",
       "kind": "path",
       "label": "stable-diffusion.cpp 실행 파일 (sd-cli)"
-    },
-    {
-      "key": "h3DefaultCheckpoint",
-      "kind": "select",
-      "label": "기본 H3 체크포인트",
-      "description": "비워두면 PikaFlex 내장 최신 Ref2VA 모델을 자동으로 선택합니다."
     }
   ]
 }
