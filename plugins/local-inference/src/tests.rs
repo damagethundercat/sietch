@@ -128,7 +128,28 @@ fn inpaint() {
 }
 #[test]
 fn progress_lines() {
-    assert_eq!(runner::percent("step 3/12"), Some(25.));
+    for line in [
+        "dit_load resident=18/50",
+        "schedule shift=12/3",
+        "dit_stream resident=11/50 streamed=39/50",
+        "blocks 11/50",
+        "resident 18/50",
+        "12/3",
+        "3/6",
+    ] {
+        assert_eq!(runner::percent(line), None, "{line}");
+    }
+    for line in [
+        "step 3/6",
+        "steps 3/6",
+        "3/6 steps",
+        "| 3/6 [",
+        "sampling 3/6",
+        "iteration 3/6",
+        "resident=18/50 step 3/6",
+    ] {
+        assert_eq!(runner::percent(line), Some(50.), "{line}");
+    }
     assert_eq!(runner::percent("render 47.5%"), Some(47.5));
     assert_eq!(runner::percent("0/0"), None);
 }
@@ -313,6 +334,66 @@ fn declarative_profiles_lifecycle_and_override() {
 }
 
 #[test]
+fn probe_deadline_includes_inherited_stdout() {
+    use std::time::{Duration, Instant};
+    const MODE: &str = "TEST_PROBE_DEPTH";
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "--exact",
+        "tests::probe_deadline_includes_inherited_stdout",
+        "--nocapture",
+    ];
+    match std::env::var(MODE).as_deref() {
+        Ok("holder") => thread::sleep(Duration::from_secs(10)),
+        Ok("parent") => {
+            // Exit while the grandchild still owns the probe's stdout.
+            #[expect(
+                clippy::zombie_processes,
+                reason = "simulate an orphan holding the pipe"
+            )]
+            let _holder = std::process::Command::new(exe)
+                .args(args)
+                .env(MODE, "holder")
+                .spawn()
+                .unwrap();
+        }
+        _ => {
+            let mut cmd = runner::command(&exe);
+            cmd.args(args).env(MODE, "parent");
+            let start = Instant::now();
+            assert_eq!(
+                runner::probe(cmd).unwrap_err().to_string(),
+                "diagnostic timed out"
+            );
+            assert!(start.elapsed() < Duration::from_secs(6));
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn dropping_job_terminates_child() {
+    use std::time::{Duration, Instant};
+    const CHILD: &str = "TEST_JOB_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        thread::sleep(Duration::from_secs(10));
+        return;
+    }
+    let mut child = runner::command(&std::env::current_exe().unwrap())
+        .args(["--exact", "tests::dropping_job_terminates_child"])
+        .env(CHILD, "1")
+        .spawn()
+        .unwrap();
+    let job = windows::Job::attach(&child).unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    let start = Instant::now();
+    drop(job);
+    // Windows can report exit code zero for kill-on-close.
+    child.wait().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
 fn cancels_descendants_holding_pipes() {
     use std::time::{Duration, Instant};
     const MODE: &str = "SIETCH_TEST_CHILD_DEPTH";
@@ -401,20 +482,44 @@ fn resolved_recipe() {
 
 #[test]
 fn preview_progress() {
-    for file in [
-        "preview_done_step00.png",
-        "preview_decodeDONE_step00.png",
-        "preview_step00.png",
-        "preview_step03.png",
-    ] {
-        let stem = Path::new(file).file_stem().unwrap().to_str().unwrap();
-        let expected = match stem {
-            "preview_step00" => None,
-            "preview_step03" => Some(50.),
-            _ => Some(100.),
-        };
-        assert_eq!(runner::preview_percent(stem, 6.), expected);
+    for prefix in ["preview_tae", "preview_stepx0"] {
+        for (index, expected) in [17., 33., 50., 67., 83., 95.].into_iter().enumerate() {
+            assert_eq!(
+                runner::preview_percent(&format!("{prefix}_step{index:02}"), 6.),
+                Some(expected)
+            );
+        }
     }
+    assert_eq!(
+        runner::preview_percent("preview_decodeDONE_step00", 6.),
+        Some(100.)
+    );
+}
+
+#[test]
+fn complete_webp_supersedes_png() {
+    let dir = job_dir("preview");
+    let mut previews = runner::Previews::default();
+    let png = b"\x89PNG\r\n\x1a\nIEND\xaeB\x60\x82";
+    let webp = b"RIFF\x08\0\0\0WEBPdata";
+    let still = dir.join("preview_stepx0_step00.png");
+    let moving = dir.join("preview_tae_step01.webp");
+    fs::write(&still, &png[..12]).unwrap();
+    fs::write(&moving, &webp[..15]).unwrap();
+    fs::write(dir.join("bad.webp"), png).unwrap();
+    fs::write(dir.join("preview.webp.tmp"), webp).unwrap();
+    previews.poll(&dir, |_, _| panic!("incomplete preview"));
+    fs::write(&still, png).unwrap();
+    fs::write(&moving, b"RIFF\x08\0\0\0WAVEdata").unwrap();
+    let mut events = Vec::new();
+    previews.poll(&dir, |_, path| events.push(path.map(Path::to_owned)));
+    fs::write(&moving, webp).unwrap();
+    previews.poll(&dir, |_, path| events.push(path.map(Path::to_owned)));
+    fs::write(dir.join("preview_stepx0_step02.png"), png).unwrap();
+    fs::write(dir.join("preview_done_step00.png"), png).unwrap();
+    previews.poll(&dir, |_, path| events.push(path.map(Path::to_owned)));
+    assert_eq!(events, vec![Some(still), Some(moving), None]);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 fn job_dir(tag: &str) -> PathBuf {

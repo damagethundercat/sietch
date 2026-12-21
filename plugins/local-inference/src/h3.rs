@@ -90,13 +90,44 @@ pub fn enrich(recipe: &mut V, output: &str) -> Result<()> {
     if let Some(n) = r.frames {
         p["resolvedFrames"] = json!(n);
     }
-    if let (Some(w), Some(h)) = (r.width, r.height) {
+    if r.width == Some(0) || r.height == Some(0) {
+        p["resolvedSize"] = json!("auto");
+    } else if let (Some(w), Some(h)) = (r.width, r.height) {
         p["resolvedSize"] = json!(format!("{w}x{h}"));
     }
+    refresh_summary(recipe);
+    Ok(())
+}
+
+fn rendered_dimensions(line: &str) -> Option<(u32, u32, u32)> {
+    // H3 appends optional audio and timing details after the frame rate.
+    let mut words = line.split_whitespace();
+    let frames = words.next()?.parse::<u32>().ok()?;
+    if words.next()? != "frames" {
+        return None;
+    }
+    let (w, h) = words.next()?.split_once('x')?;
+    let width = w.parse::<u32>().ok()?;
+    let height = h.parse::<u32>().ok()?;
+    if words.next()? != "@" || words.next()?.parse::<f64>().ok()? <= 0. {
+        return None;
+    }
+    (words.next()?.trim_end_matches(',') == "fps" && frames > 0 && width > 0 && height > 0)
+        .then_some((frames, width, height))
+}
+
+pub fn apply_rendered_output(recipe: &mut V, stdout: &str) {
+    if let Some((frames, w, h)) = stdout.lines().rev().find_map(rendered_dimensions) {
+        recipe["params"]["resolvedFrames"] = json!(frames);
+        recipe["params"]["resolvedSize"] = json!(format!("{w}x{h}"));
+        refresh_summary(recipe);
+    }
+}
+
+fn refresh_summary(recipe: &mut V) {
     let p = &recipe["params"];
-    let frames = r
-        .frames
-        .map(i64::from)
+    let frames = p["resolvedFrames"]
+        .as_i64()
         .or_else(|| p["frames"].as_i64())
         .unwrap_or(73);
     let size = field(p, "resolvedSize")
@@ -104,7 +135,6 @@ pub fn enrich(recipe: &mut V, output: &str) -> Result<()> {
         .unwrap_or("736x1312");
     let preset = field(p, "preset").unwrap_or("pika");
     recipe["summary"] = json!(summary(preset, field(recipe, "checkpoint"), frames, size));
-    Ok(())
 }
 
 fn summary(preset: &str, checkpoint: Option<&str>, frames: i64, size: &str) -> String {
@@ -226,4 +256,26 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
  "summary":summary,"method":"Local · H3 Ref2VA",
  "checkpoint":checkpoint,"seed":seed,"steps":steps,"cfg":cfg}),
     })
+}
+
+#[test]
+fn auto_size_resolves_from_render_summary() {
+    let mut recipe = json!({"params":{"preset":"test","size":"auto"},"checkpoint":"dir/example"});
+    for (width, height) in [(0, 0), (0, 864), (1120, 0)] {
+        let probe = json!({"resolved":{"frames":169,"width":width,"height":height}});
+        enrich(&mut recipe, &probe.to_string()).unwrap();
+        assert_eq!(recipe["params"]["resolvedSize"], "auto");
+        assert_eq!(recipe["summary"], "H3 test · example · 169f · auto");
+    }
+    let before = recipe.clone();
+    apply_rendered_output(&mut recipe, "175 frames 0x0 @ 24 fps");
+    assert_eq!(recipe, before);
+    apply_rendered_output(
+        &mut recipe,
+        "saved output\n175 frames 1120x864 @ 24 fps, audio 48000 Hz | encode 20 ms\n",
+    );
+    assert_eq!(recipe["params"]["resolvedFrames"], 175);
+    assert_eq!(recipe["params"]["resolvedSize"], "1120x864");
+    assert_eq!(recipe["params"]["size"], "auto");
+    assert_eq!(recipe["summary"], "H3 test · example · 175f · 1120x864");
 }

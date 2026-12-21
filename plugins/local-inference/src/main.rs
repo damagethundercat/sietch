@@ -110,7 +110,8 @@ fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
     }
     plan.recipe["params"] = r.params;
     plan.recipe["loras"] = json!(loras);
-    if !plan.dry && r.generator_id == "h3-ref2va" {
+    let render_h3 = !plan.dry && r.generator_id == "h3-ref2va";
+    if render_h3 {
         if let Err(err) = h3::probe_plan(&mut plan) {
             eprintln!("H3 plan probe failed, using request recipe: {err:#}");
         }
@@ -144,6 +145,9 @@ fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
         "Backend produced no media at {}",
         plan.output.display()
     );
+    if render_h3 {
+        h3::apply_rendered_output(&mut plan.recipe, &output);
+    }
     let result = &mut plan.recipe;
     result["path"] = json!(plan.output);
     result["command"] = json!(cmd);

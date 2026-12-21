@@ -1649,6 +1649,14 @@ fn plugin_stdio_child() {
                     send(json!({"jsonrpc":"2.0","id":q["id"],"result":{"path":"probe.png"}}));
                     continue;
                 }
+                if let Some(marker) = p["params"]["invalid"].as_str() {
+                    std::fs::create_dir(dir.join("previews")).unwrap();
+                    for name in ["run.log", "previews/frame.png", "bad.png"] {
+                        std::fs::write(dir.join(name), marker).unwrap();
+                    }
+                    send(json!({"jsonrpc":"2.0","id":q["id"],"result":{"path":"bad.png"}}));
+                    continue;
+                }
                 let refs = p["references"].as_array().unwrap();
                 assert_eq!(refs[0]["mediaKind"], "video");
                 assert_eq!(refs[1]["mediaKind"], "image");
@@ -2102,7 +2110,8 @@ async fn plugin_idle_wakes_for_actions_and_generation() {
 fn plugin_job_cleanup_preserves_logs_and_external_files() {
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("job");
+    let jobs = tmp.path().canonicalize().unwrap();
+    let dir = jobs.join("job");
     let previews = dir.join("previews");
     fs::create_dir_all(&previews).unwrap();
     fs::write(previews.join("frame.png"), b"preview").unwrap();
@@ -2110,13 +2119,80 @@ fn plugin_job_cleanup_preserves_logs_and_external_files() {
     fs::write(&media, b"duplicate").unwrap();
     let log = dir.join("run.log");
     fs::write(&log, b"diagnostics").unwrap();
-    generate::cleanup_plugin_job(&dir, &media);
+    generate::cleanup_plugin_job(&jobs, &dir, &media);
     assert!(!media.exists() && !previews.exists());
     assert_eq!(fs::read(&log).unwrap(), b"diagnostics");
+    generate::cleanup_plugin_job(&jobs, &dir, &log);
     fs::remove_file(log).unwrap();
-    let outside = tmp.path().join("original.mp4");
+    let outside = jobs.join("original.mp4");
     fs::write(&outside, b"original").unwrap();
-    generate::cleanup_plugin_job(&dir, &dir.join("../original.mp4"));
+    generate::cleanup_plugin_job(&jobs, &dir, &dir.join("../original.mp4"));
     assert!(outside.exists());
     assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn reused_plugin_job_id_retains_failed_import_diagnostics() {
+    use std::fs;
+    let (tmp, store, board, _) = fixture();
+    mock_manifest(tmp.path());
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    app.plugins.install(tmp.path()).await.unwrap();
+    for marker in ["first", "second"] {
+        let req = serde_json::from_value(json!({"modelId":"mock_1-a:draw","jobId":"repeat","prompt":"test","params":{"invalid":marker}})).unwrap();
+        assert!(app.generate(&board.space_dir, req, false).await.is_err());
+    }
+    app.plugins.stop_all().await;
+    let jobs = Path::new(&board.scratch_dir).join(".plugin-jobs");
+    let mut markers = Vec::new();
+    for entry in fs::read_dir(jobs).unwrap() {
+        let dir = entry.unwrap().path();
+        assert_ne!(dir.file_name().unwrap(), "repeat");
+        let log = fs::read_to_string(dir.join("run.log")).unwrap();
+        for name in ["bad.png", "previews/frame.png"] {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), log);
+        }
+        markers.push(log);
+    }
+    markers.sort();
+    assert_eq!(markers, ["first", "second"]);
+}
+
+#[test]
+fn redirected_plugin_job_paths_are_rejected() {
+    use std::fs;
+    for component in ["scratch", ".plugin-jobs", "execution", "previews"] {
+        let (tmp, _, board, _) = fixture();
+        let scratch = Path::new(&board.scratch_dir);
+        let (jobs, dir) = generate::allocate_plugin_job(scratch).unwrap();
+        let previews = dir.join("previews");
+        fs::create_dir(&previews).unwrap();
+        let media = previews.join("result.png");
+        fs::write(&media, b"original").unwrap();
+        let link = match component {
+            "scratch" => scratch,
+            ".plugin-jobs" => &jobs,
+            "execution" => &dir,
+            _ => &previews,
+        };
+        let outside = tmp.path().join("outside");
+        fs::rename(link, &outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(&outside)
+            .status()
+            .unwrap()
+            .success());
+        if matches!(component, "scratch" | ".plugin-jobs") {
+            assert!(generate::allocate_plugin_job(scratch).is_err());
+        }
+        generate::cleanup_plugin_job(&jobs, &dir, &media);
+        assert_eq!(fs::read(media).unwrap(), b"original");
+    }
 }

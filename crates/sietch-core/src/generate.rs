@@ -3,25 +3,79 @@ use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+
+fn unlinked(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(!meta.is_symlink(), "Linked job path");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "Reparse point in job path"
+        );
+    }
+    Ok(meta)
+}
+
+fn check_job_dir(dir: &Path) -> Result<()> {
+    ensure!(dir.is_absolute(), "Expected absolute job path");
+    let mut path = PathBuf::new();
+    for component in dir.components() {
+        path.push(component);
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
+        ensure!(
+            component != Component::ParentDir && unlinked(&path)?.is_dir(),
+            "Unsafe job directory"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn allocate_plugin_job(scratch: &Path) -> Result<(PathBuf, PathBuf)> {
+    check_job_dir(scratch)?;
+    let jobs = scratch.join(".plugin-jobs");
+    match fs::create_dir(&jobs) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        result => result?,
+    }
+    check_job_dir(&jobs)?;
+    // A caller's correlation ID may be reused. Never open an existing execution.
+    let dir = jobs.join(store::id());
+    fs::create_dir(&dir)?;
+    check_job_dir(&dir)?;
+    Ok((jobs, dir))
+}
 
 // Import already succeeded. Cleanup is best effort and must stay in this job.
-pub(crate) fn cleanup_plugin_job(dir: &Path, saved: &Path) {
-    let Ok(root) = dir.canonicalize() else { return };
-    // A job or its previews may have been replaced with a symlink or junction.
-    if dir.parent().and_then(|p| p.canonicalize().ok()).as_deref() != root.parent()
-        || dir.file_name() != root.file_name()
-        || dir.is_symlink()
-    {
+pub(crate) fn cleanup_plugin_job(jobs: &Path, dir: &Path, saved: &Path) {
+    if dir.parent() != Some(jobs) || check_job_dir(dir).is_err() {
         return;
     }
-    if let Ok(path) = saved.canonicalize() {
-        if path != root && path.starts_with(&root) && !saved.is_symlink() {
-            let _ = fs::remove_file(path);
-        }
+    let Ok(root) = dir.canonicalize() else { return };
+    if saved.starts_with(dir)
+        && saved != dir
+        && saved.parent().is_some_and(|p| check_job_dir(p).is_ok())
+        && unlinked(saved).is_ok_and(|m| m.is_file())
+        && saved.canonicalize().is_ok_and(|p| {
+            p.starts_with(&root)
+                && p.file_name()
+                    .is_some_and(|n| !n.eq_ignore_ascii_case("run.log"))
+        })
+    {
+        let _ = fs::remove_file(saved);
     }
     let previews = root.join("previews");
-    if previews.canonicalize().is_ok_and(|path| path == previews) && !previews.is_symlink() {
+    if check_job_dir(&previews).is_ok()
+        && previews.canonicalize().is_ok_and(|path| path == previews)
+    {
         let _ = fs::remove_dir_all(previews);
     }
     let _ = fs::remove_dir(root);
@@ -92,10 +146,7 @@ impl Backend {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
             "Invalid job id"
         );
-        let output_dir = std::path::Path::new(&board.scratch_dir)
-            .join(".plugin-jobs")
-            .join(&job_id);
-        fs::create_dir_all(&output_dir)?;
+        let (jobs_root, output_dir) = allocate_plugin_job(Path::new(&board.scratch_dir))?;
         let req = plugins::PluginGenerateRequest {
             job_id,
             prompt: g.prompt.clone(),
@@ -148,7 +199,7 @@ impl Backend {
                 ..Default::default()
             },
         )?;
-        cleanup_plugin_job(&output_dir, &saved_path);
+        cleanup_plugin_job(&jobs_root, &output_dir, &saved_path);
         Ok(artifact)
     }
 

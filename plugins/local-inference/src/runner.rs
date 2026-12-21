@@ -24,18 +24,17 @@ pub fn command(exe: &Path) -> Command {
     cmd
 }
 fn terminate(child: &mut Child, #[cfg(windows)] tree: &Option<windows::Job>) {
-    let pid = child.id().to_string();
-    #[cfg(windows)]
-    let _ = command(Path::new("taskkill.exe"))
-        .args(["/PID", &pid, "/T", "/F"])
-        .output();
     #[cfg(windows)]
     if let Some(job) = tree {
         job.terminate();
+    } else if matches!(child.try_wait(), Ok(None)) {
+        let _ = command(Path::new("taskkill.exe"))
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .output();
     }
     #[cfg(unix)]
     let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
+        .args(["-KILL", "--", &format!("-{}", child.id())])
         .output();
     let _ = child.kill();
     let _ = child.wait();
@@ -51,25 +50,37 @@ pub fn probe_with_status(mut cmd: Command) -> Result<(std::process::ExitStatus, 
     #[cfg(windows)]
     let tree = windows::Job::attach(&child);
     let mut stdout = child.stdout.take().unwrap();
-    let data = thread::spawn(move || {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
         let mut s = String::new();
-        stdout.read_to_string(&mut s).map(|_| s)
+        let _ = tx.send(stdout.read_to_string(&mut s).map(|_| s));
     });
-    let start = Instant::now();
-    loop {
+    while Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
-            return Ok((status, data.join().unwrap()?));
+            // A descendant can keep stdout open after the probe exits.
+            if let Ok(data) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                return Ok((status, data?));
+            }
+            break;
         }
-        if start.elapsed() > Duration::from_secs(4) {
-            terminate(
-                &mut child,
-                #[cfg(windows)]
-                &tree,
-            );
-            bail!("diagnostic timed out")
-        }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
+    terminate(
+        &mut child,
+        #[cfg(windows)]
+        &tree,
+    );
+    bail!("diagnostic timed out")
+}
+
+fn progress_unit(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "step" | "steps" | "iteration" | "iterations" | "sampling"
+    )
 }
 pub fn percent(line: &str) -> Option<f64> {
     for (i, c) in line.char_indices() {
@@ -86,10 +97,23 @@ pub fn percent(line: &str) -> Option<f64> {
         if c == '%' {
             return Some(n.min(100.));
         }
-        let after = line[i + 1..]
-            .trim_start()
-            .split(|x: char| !x.is_ascii_digit())
-            .next()?;
+        let right = line[i + 1..].trim_start();
+        let after = right.split(|x: char| !x.is_ascii_digit()).next()?;
+        let left = line[..i].trim_end().strip_suffix(before)?.trim_end();
+        let suffix = &right[after.len()..];
+        let prefix = left
+            .trim_end_matches(':')
+            .split_whitespace()
+            .next_back()
+            .unwrap_or("");
+        let unit = suffix.split_whitespace().next().unwrap_or("");
+        if left.ends_with('=')
+            || !(progress_unit(prefix)
+                || (suffix.starts_with(char::is_whitespace) && progress_unit(unit))
+                || (left.ends_with('|') && suffix.trim_start().starts_with('[')))
+        {
+            continue;
+        }
         if let Ok(total) = after.parse::<f64>() {
             if total > 0. && n <= total {
                 return Some(n * 100. / total);
@@ -180,8 +204,22 @@ fn consume(stream: impl Read, tracker: &Progress<'_>, dry: bool, log: &Mutex<Job
     }
     data
 }
-fn complete_png(path: &Path) -> io::Result<bool> {
+fn complete_preview(path: &Path, webp: bool) -> io::Result<bool> {
     let mut file = fs::File::open(path)?;
+    if webp {
+        let mut header = [0; 12];
+        file.read_exact(&mut header)?;
+        let size = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        return Ok(&header[..4] == b"RIFF"
+            && &header[8..] == b"WEBP"
+            && size >= 4
+            && file.metadata()?.len() >= 8 + u64::from(size));
+    }
+    let mut signature = [0; 8];
+    file.read_exact(&mut signature)?;
+    if &signature != b"\x89PNG\r\n\x1a\n" {
+        return Ok(false);
+    }
     file.seek(SeekFrom::End(-8))?;
     let mut tail = [0; 8];
     file.read_exact(&mut tail)?;
@@ -194,23 +232,38 @@ pub fn preview_percent(name: &str, steps: f64) -> Option<f64> {
     }
     let (_, step) = name.rsplit_once("step")?;
     let n = step.parse::<u32>().ok()?;
-    (n > 0 && steps > 0.).then(|| (f64::from(n) * 100. / steps).min(100.))
+    (steps > 0.).then(|| ((f64::from(n) + 1.) * 100. / steps).round().min(95.))
 }
-fn previews(dir: &Path, seen: &mut HashSet<PathBuf>, tracker: &Progress<'_>, steps: f64) {
-    let mut paths: Vec<_> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|s| s == "png") && !seen.contains(p))
-        .collect();
-    paths.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
-    for path in paths {
-        if complete_png(&path).unwrap_or(false) {
-            let name = path.file_stem().unwrap().to_string_lossy();
-            let pct = preview_percent(&name, steps);
-            tracker.emit("preview", pct, &name, Some(&path));
-            seen.insert(path);
+#[derive(Default)]
+pub(super) struct Previews {
+    seen: HashSet<PathBuf>,
+    has_animated: bool,
+}
+impl Previews {
+    pub(super) fn poll(&mut self, dir: &Path, mut emit: impl FnMut(&str, Option<&Path>)) {
+        let mut paths: Vec<_> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|s| s == "png" || s == "webp") && !self.seen.contains(p)
+            })
+            .collect();
+        paths.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+        for path in paths {
+            let webp = path.extension().is_some_and(|s| s == "webp");
+            if complete_preview(&path, webp).unwrap_or(false) {
+                let name = path.file_stem().unwrap().to_string_lossy();
+                if webp || !self.has_animated {
+                    emit(&name, Some(&path));
+                    self.has_animated |= webp;
+                } else if name.to_ascii_lowercase().contains("done") {
+                    emit(&name, None);
+                }
+                self.seen.insert(path);
+            }
         }
     }
 }
@@ -236,7 +289,8 @@ pub fn run(mut cmd: Command, job: &str, cancel: &AtomicBool, plan: &Plan) -> Res
     progress(job, "starting", Some(0.), "Starting inference", None);
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
-    let mut seen = HashSet::new();
+    let mut previews = Previews::default();
+    let steps = plan.recipe["steps"].as_f64().unwrap_or_default();
     let tracker = Progress {
         job,
         last: Mutex::new(0.),
@@ -255,12 +309,9 @@ pub fn run(mut cmd: Command, job: &str, cancel: &AtomicBool, plan: &Plan) -> Res
             }
             let status = child.try_wait()?;
             if let Some(dir) = &plan.preview {
-                previews(
-                    dir,
-                    &mut seen,
-                    &tracker,
-                    plan.recipe["steps"].as_f64().unwrap_or(1.),
-                )
+                previews.poll(dir, |name, path| {
+                    tracker.emit("preview", preview_percent(name, steps), name, path);
+                });
             }
             if let Some(s) = status {
                 break s;

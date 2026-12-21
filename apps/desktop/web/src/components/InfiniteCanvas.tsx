@@ -982,7 +982,7 @@ export function InfiniteCanvas({
 
         {pending.map((p) => (
           <div key={p.id} data-item="pending"
-            className="shimmer absolute cursor-grab touch-none overflow-hidden rounded-[10px] border border-line-2 active:cursor-grabbing"
+            className={`absolute cursor-grab touch-none overflow-hidden rounded-[10px] border-[0.5px] border-line-2 active:cursor-grabbing ${p.progress?.previewPath ? "bg-sheet" : "shimmer"}`}
             style={{ left: p.x, top: p.y, width: p.w, height: p.h }}
             onPointerDown={(e) => {
               if (e.button !== 0 || spaceRef.current.held) return;
@@ -994,23 +994,35 @@ export function InfiniteCanvas({
             }}
           >
             {p.progress?.previewPath && <img draggable={false} alt="생성 미리보기" src={mediaSrc(p.progress.previewPath)} className="size-full object-contain" />}
-            <div className={"absolute inset-x-0 bottom-0 p-2.5 " + (p.progress?.previewPath ? "bg-sheet/90" : "")}>
-              {p.pluginId && p.jobId && <div className="mb-1 flex items-center gap-2 text-xs text-fg">
-                {p.progress?.percent != null && <span className="tabular-nums">{Math.round(p.progress.percent)}%</span>}
-                <span className="line-clamp-2">{[p.progress?.stage, p.progress?.message].filter(Boolean).join(" · ")}</span>
-                <button className="btn ml-auto h-7 shrink-0 text-xs" disabled={p.cancelling}
-                  onPointerDown={e => e.stopPropagation()} onClick={() => cancelJob(p)}>{p.cancelling ? "취소 중…" : "취소"}</button>
-              </div>}
-              <div className="mb-2 flex items-center gap-1">
-                {p.stage === "draft" && <span className="stage-pill">시안</span>}
-                {p.method && <span className="stage-pill truncate">{p.method}</span>}
-              </div>
-              <div className="flex items-center gap-1.5 text-[12px] text-fg-soft">
-                <Loader2 size={13} className="shrink-0 animate-spin" />
-                <span className="line-clamp-2">{p.runId ? p.prompt : "생성 중…"}</span>
-              </div>
-              {!p.runId && <div className="line-clamp-2 text-[12px] text-fg-muted">{p.prompt}</div>}
+            <div className={`absolute inset-x-0 top-0 flex items-center gap-1.5 px-2.5 py-2 text-xs ${p.progress?.previewPath ? "bg-gradient-to-b from-black/65 to-transparent text-white" : "text-fg"}`}>
+              {p.stage === "draft" && <span className="stage-pill shrink-0">시안</span>}
+              {p.method && <span className="stage-pill truncate">{p.method}</span>}
+              <span className="ml-auto shrink-0 tabular-nums">{p.progress?.percent != null && `${Math.round(p.progress.percent)}%`}</span>
+              {p.pluginId && p.jobId && (
+                <button className="shrink-0 cursor-pointer rounded-md border-[0.5px] border-current/30 bg-sheet/50 px-1.5 py-0.5 text-[11px] hover:bg-sheet disabled:opacity-60"
+                  disabled={p.cancelling} onPointerDown={e => e.stopPropagation()} onClick={() => cancelJob(p)}>
+                  {p.cancelling ? "취소 중…" : "취소"}
+                </button>
+              )}
             </div>
+            {p.progress?.previewPath ? (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/35 to-transparent px-2.5 pb-2 pt-5 text-white">
+                {p.progress.percent != null && (
+                  <div className="mb-1 h-[2px] overflow-hidden rounded-full bg-white/25">
+                    <div className="h-full bg-white/90" style={{ width: `${Math.max(0, Math.min(100, p.progress.percent))}%` }} />
+                  </div>
+                )}
+                <div className="truncate text-[11px]">{[p.progress.stage, p.progress.message].filter(Boolean).join(" · ") || p.prompt}</div>
+              </div>
+            ) : (
+              <div className="absolute inset-x-0 bottom-0 p-2.5">
+                <div className="flex items-center gap-1.5 text-[12px] text-fg-soft">
+                  <Loader2 size={13} className="shrink-0 animate-spin" />
+                  <span className="line-clamp-2">{[p.progress?.stage, p.progress?.message].filter(Boolean).join(" · ") || (p.runId ? p.prompt : "생성 중…")}</span>
+                </div>
+                {!p.runId && <div className="line-clamp-2 text-[12px] text-fg-muted">{p.prompt}</div>}
+              </div>
+            )}
           </div>
         ))}
 
