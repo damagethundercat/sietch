@@ -313,6 +313,7 @@ fn run_mock(mode: &'static str) -> Result<()> {
             v["metadata"],
             json!({"outputCount":2,"promptId":"pid","sampler":"s","scheduler":"t","recipe":"a"})
         );
+        assert_eq!(v["jobId"], "job");
         assert_eq!(v["model"], "comfyui-headless:workflow (a)");
         assert_eq!(v["checkpoint"], "base");
         assert_eq!(v["loras"], json!([{"name":"a.pt","strength":0.25}]));
@@ -409,7 +410,7 @@ fn lora_catalog_and_studio() -> Result<()> {
     let folder = Path::new("sub").join("nested");
     assert_eq!(
         list,
-        json!({"items":[{"name":folder.join("a.safetensors"),"folder":folder,"label":"a.safetensors"}],"returned":1,"total":2,"truncated":true})
+        json!({"items":[{"name":folder.join("a.safetensors"),"folder":"sub","label":"a.safetensors","trainedWords":[],"hasPreview":false,"modelName":null,"baseModel":null}],"folders":["sub"],"baseModels":[],"returned":1,"total":2,"truncated":true})
     );
     let d = catalog::query(&c, "describe", &V::Null)?;
     assert_eq!(
@@ -496,4 +497,205 @@ fn lora_chain_and_provenance() -> Result<()> {
         json!(["12", 1])
     );
     Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn portable_python_arguments() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path();
+    for name in ["comfy", "custom_nodes", "PyThOn_EmBeDeD"] {
+        fs::create_dir(dir.join(name))?;
+    }
+    fs::write(dir.join("main.py"), "")?;
+    let python = dir.join("PyThOn_EmBeDeD/python.exe");
+    fs::write(&python, "")?;
+    for extra in ["", "--windows-standalone-build"] {
+        let config = json!({"comfyDir":dir,"pythonPath":python,"extraArgs":extra});
+        let cmd = server::command(&config)?;
+        let args = cmd
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(&args[..4], ["-I", "-W", "ignore::FutureWarning", "main.py"]);
+        assert_eq!(
+            args.iter()
+                .filter(|&&s| s == "--windows-standalone-build")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tag_ranking_quotes_and_refresh() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("tags.csv");
+    let data="name,category,post_count,description\r\nlong_hair,0,12,\"긴머리, \"\"머리\"\"\"\r\nlong_hair_blue,4,50,blue\r\nvery_long_hair,0,90,hair\r\nsky,1,100,\"long hair\r\nblue\"\r\n";
+    fs::write(&path, data)?;
+    let c = json!({"tagsPath":path});
+    let search = |q: &str| tags::search(&c, &json!({"query":q}));
+    assert_eq!(search("")?["items"][0]["name"], "sky");
+    let r = search("LONG HAIR")?;
+    assert_eq!(r["total"], 4);
+    assert_eq!(
+        r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["long_hair", "long_hair_blue", "very_long_hair", "sky"]
+    );
+    assert_eq!(
+        search("긴머리")?["items"][0]["description"],
+        "긴머리, \"머리\""
+    );
+    fs::write(&path, format!("{data}new,1,200,added\n"))?;
+    assert_eq!(search("")?["items"][0]["postCount"], 200);
+    Ok(())
+}
+
+#[test]
+fn sidecar_and_preview_boundary() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path();
+    for sub in [
+        "comfy",
+        "custom_nodes",
+        "models/loras/group/sub",
+        "models/checkpoints/nested",
+        "models/diffusion_models",
+        "user/default/workflows/dir",
+    ] {
+        fs::create_dir_all(dir.join(sub))?
+    }
+    fs::write(dir.join("main.py"), "")?;
+    let model = dir.join("models/loras/group/sub/test.pt");
+    fs::write(&model, "")?;
+    fs::write(
+        model.with_extension("metadata.json"),
+        r#"{"model_name":"label","civitai":{"baseModel":"Family","trainedWords":["trigger",1]}}"#,
+    )?;
+    fs::write(model.with_extension("preview.jpg"), [1, 2, 3])?;
+    let c = json!({"comfyDir":dir});
+    let r = catalog::query(
+        &c,
+        "list_loras",
+        &json!({"folder":"group","query":"TRIG","baseModel":"family"}),
+    )?;
+    assert_eq!(r["total"], 1);
+    let item = &r["items"][0];
+    assert_eq!(item["trainedWords"], json!(["trigger"]));
+    assert_eq!(item["modelName"], "label");
+    assert_eq!(item["hasPreview"], true);
+    let preview = |name: &V| catalog::query(&c, "lora_preview", &json!({"name":name}));
+    assert_eq!(
+        preview(&item["name"])?["dataUrl"],
+        "data:image/jpeg;base64,AQID"
+    );
+    assert!(preview(&json!("../test.pt")).is_err());
+    assert!(preview(&json!("group\\..\\test.pt")).is_err());
+    assert!(preview(&json!(model)).is_err());
+    fs::write(model.with_extension("preview.jpg"), vec![0; 1048577])?;
+    assert!(preview(&item["name"])?["dataUrl"].is_null());
+    let outside = dir.join("outside.png");
+    fs::write(&outside, "data")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, model.with_extension("png"))?;
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(&outside, model.with_extension("png"));
+    assert!(preview(&item["name"])?["dataUrl"].is_null());
+    for p in [
+        "models/checkpoints/nested/a.ckpt",
+        "models/diffusion_models/b.gguf",
+        "user/default/workflows/dir/work.json",
+    ] {
+        fs::write(dir.join(p), "")?
+    }
+    let models = catalog::query(&c, "list_models", &V::Null)?;
+    assert_eq!(
+        models["checkpoints"][0],
+        json!(Path::new("nested").join("a.ckpt"))
+    );
+    assert_eq!(models["diffusionModels"][0], "b.gguf");
+    assert_eq!(
+        catalog::query(&c, "list_workflows", &V::Null)?["items"][0]["name"],
+        "dir/work.json"
+    );
+    Ok(())
+}
+
+#[test]
+fn controls_and_shared_upscale() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("store");
+    let mut raw = json!({"name":"test","mediaKind":"image","bindings":{},"workflow":{
+    "a":{"class_type":"Loader","inputs":{"ckpt_name":"original"}},
+    "b":{"class_type":"Sampler","inputs":{"steps":16,"cfg":5,"sampler_name":"s","scheduler":"t"}},
+    "c":{"class_type":"Latent","inputs":{"width":512,"height":768,"batch_size":2}},
+    "d":{"class_type":"ImageScaleBy","inputs":{"image":["b",1]}},
+    "e":{"class_type":"SaveImage","inputs":{"images":["d",0]}},
+    "f":{"class_type":"PreviewImage","inputs":{"images":["d",0]}}
+    }});
+    recipes::action(&path, "save_recipe", &raw)?;
+    let listing = recipes::action(&path, "list_recipes", &V::Null)?;
+    assert_eq!(
+        listing["recipes"][0]["controls"],
+        json!({"checkpoint":"original","checkpointKind":"checkpoint","steps":16,"cfg":5,"sampler":"s","scheduler":"t","width":512,"height":768,"batchCount":2,"hasUpscale":true})
+    );
+    let run = |r: &V, p: V| {
+        recipes::apply_bindings(&serde_json::from_value(r.clone())?, "", &p, &V::Null, 0)
+    };
+    assert_eq!(
+        run(&raw, json!({"steps":null,"upscaleEnabled":true}))?.0,
+        raw["workflow"]
+    );
+    let (graph, _) = run(
+        &raw,
+        json!({"checkpoint":"other","steps":32,"cfg":2.5,"sampler":"p","scheduler":"q","width":640,"upscaleEnabled":false}),
+    )?;
+    assert_eq!(graph["a"]["inputs"]["ckpt_name"], "other");
+    assert_eq!(
+        graph["b"]["inputs"],
+        json!({"steps":32,"cfg":2.5,"sampler_name":"p","scheduler":"q"})
+    );
+    assert_eq!(graph["c"]["inputs"]["width"], 640);
+    assert!(graph.get("d").is_none());
+    for id in ["e", "f"] {
+        assert_eq!(graph[id]["inputs"]["images"], json!(["b", 1]));
+    }
+    raw["workflow"]["g"] = json!({"class_type":"Other","inputs":{"link":["d",0]}});
+    assert!(run(&raw, json!({"upscaleEnabled":false}))?
+        .0
+        .get("d")
+        .is_some());
+    Ok(())
+}
+
+#[test]
+fn external_server_lifecycle() -> Result<()> {
+    let _guard = NETWORK.lock().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let config = json!({"serverUrl":format!("http://{}",listener.local_addr()?),"autoStart":false});
+    let mock = thread::spawn(move || -> Result<()> {
+        http(listener.accept()?.0, "GET /system_stats", "{}")?;
+        for _ in 0..2 {
+            let request = http(listener.accept()?.0, "POST /free", "{}")?;
+            assert!(
+                request.contains("\"free_memory\":true")
+                    && request.contains("\"unload_models\":true")
+            );
+        }
+        http(listener.accept()?.0, "GET /system_stats", "{}")?;
+        Ok(())
+    });
+    let call = |a| catalog::query(&config, a, &V::Null);
+    let started = call("start_server")?;
+    assert_eq!(started["managed"], false);
+    assert_eq!(started["online"], true);
+    assert_eq!(call("free_vram")?, json!({"freed":true}));
+    assert_eq!(call("stop_server")?, json!({"stopped":true,"online":true}));
+    mock.join().unwrap()
 }

@@ -555,8 +555,13 @@ export default function App() {
       {...{ panel, plugin, board, selection, theme, toast, focusArtifact }}
       generate={async req => {
         if (canvasRef.current) return canvasRef.current.generate(req);
-        await api.generateImage({ spaceDir: board.spaceDir, modelId: req.modelId, prompt: req.prompt,
-          jobId: req.jobId, params: req.params, parentIds: req.referenceIds });
+        try {
+          await api.generateImage({ spaceDir: board.spaceDir, modelId: req.modelId, prompt: req.prompt,
+            jobId: req.jobId, params: req.params, parentIds: req.referenceIds });
+        } catch (err) {
+          toast(`생성 실패: ${errorText(err)}`, "error");
+          throw err;
+        }
       }} />;
   };
   const canvas = board && (

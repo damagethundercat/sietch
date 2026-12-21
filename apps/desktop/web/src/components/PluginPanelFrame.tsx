@@ -52,7 +52,15 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
     if (!ready) return;
     const selected = selection.artifactIds.flatMap(id => {
       const a = board.artifacts.find(item => item.id === id);
-      return a ? [{ id, label: a.label, mediaKind: a.mediaKind, width: a.width, height: a.height, maskForId: a.maskForId }] : [];
+      if (!a) return [];
+      const r = a.recipe;
+      return [{
+        id, label: a.label, mediaKind: a.mediaKind, width: a.width, height: a.height, maskForId: a.maskForId,
+        recipe: r ? {
+          prompt: r.prompt, seed: r.seed, steps: r.steps, cfg: r.cfg,
+          checkpoint: r.checkpoint, loras: r.loras, method: r.method, metadata: r.metadata,
+        } : undefined,
+      }];
     });
     frame.current?.contentWindow?.postMessage({
       type: "sietch:context", spaceDir: board.spaceDir, spaceTitle: board.title,
@@ -84,12 +92,24 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
         if (msg.type === "sietch:action") {
           if (typeof msg.action !== "string") throw new Error("잘못된 액션입니다.");
           result = await api.invokePluginAction(plugin.id, msg.action, msg.params ?? {}, board.spaceDir);
+        } else if (msg.type === "sietch:cancel") {
+          if (typeof msg.jobId !== "string" || !msg.jobId.trim()) throw new Error("작업 ID를 확인하세요.");
+          await api.cancelPluginJob(plugin.id, msg.jobId);
+          result = { cancelled: true };
         } else if (msg.type === "sietch:generate") {
           if (typeof msg.prompt !== "string" || !plugin.generators.some(g => g.generatorId === msg.generatorId))
             throw new Error("생성 요청을 확인하세요.");
           const jobId = crypto.randomUUID();
-          await generate({ jobId, modelId: plugin.id + ":" + msg.generatorId, pluginId: plugin.id,
-            prompt: msg.prompt, params: msg.params, referenceIds: msg.referenceIds ?? [] });
+          source.postMessage({
+            type: "sietch:progress",
+            event: { pluginId: plugin.id, jobId, stage: "queued", message: "생성 요청됨" },
+          }, origin);
+          try {
+            await generate({ jobId, modelId: plugin.id + ":" + msg.generatorId, pluginId: plugin.id,
+              prompt: msg.prompt, params: msg.params, referenceIds: msg.referenceIds ?? [] });
+          } catch (e) {
+            return source.postMessage({ ...response, ok: false, error: errorText(e), toasted: true }, origin);
+          }
           result = { jobId };
         } else return;
         source.postMessage({ ...response, ok: true, result }, origin);

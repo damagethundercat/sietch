@@ -235,7 +235,8 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         seed = rand::random_range(0..=9_007_199_254_740_991)
     }
     let base = server::base(&r.config);
-    server::ready(&r.config, cancel)?;
+    progress(&r.job_id, "preparing", None, "생성 준비 중…", None);
+    server::ready(&r.config, cancel, Some(&r.job_id))?;
     fs::create_dir_all(&r.output_dir)?;
     let mut refs = json!({});
     for reference in &r.references {
@@ -269,7 +270,7 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
     let outputs = wait(&r, id, ws, cancel)?;
     let paths = download(&r, id, outputs, cancel)?;
     let mime = mime_guess::from_path(&paths[0]).first_or_octet_stream();
-    let mut result = json!({"path":paths[0],"mediaKind":recipe.media_kind,"mimeType":mime.essence_str(),"label":name,"summary":format!("{name} · {} outputs",paths.len()),"method":"Local · ComfyUI","seed":seed,"metadata":{"recipe":name,"promptId":id,"outputCount":paths.len()}});
+    let mut result = json!({"jobId":r.job_id,"path":paths[0],"mediaKind":recipe.media_kind,"mimeType":mime.essence_str(),"label":name,"summary":format!("{name} · {} outputs",paths.len()),"method":"Local · ComfyUI","seed":seed,"metadata":{"recipe":name,"promptId":id,"outputCount":paths.len()}});
     result["model"] = json!(format!("comfyui-headless:workflow ({name})"));
     for (key, value) in extract_provenance(&graph, &injected).as_object().unwrap() {
         if matches!(key.as_str(), "scheduler" | "sampler") {
@@ -281,6 +282,7 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
     if paths.len() > 1 {
         result["extraPaths"] = json!(paths[1..])
     }
+    progress(&r.job_id, "seed", None, &seed.to_string(), None);
     Ok(result)
 }
 

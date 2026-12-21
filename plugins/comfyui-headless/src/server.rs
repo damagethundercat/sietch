@@ -29,6 +29,9 @@ pub fn reachable(base: &str) -> bool {
 }
 struct Managed {
     child: Child,
+    url: String,
+    log: Arc<Mutex<Tail>>,
+    drained: std::sync::mpsc::Receiver<()>,
     #[cfg(windows)]
     job: windows::Job,
 }
@@ -100,7 +103,15 @@ pub(super) fn command(c: &V) -> Result<Command> {
     );
     let dir = discovery::dir(c).context("ComfyUI not found")?;
     let python = discovery::python(c, Some(&dir)).context("Python not found")?;
+    let portable = cfg!(windows)
+        && python
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("python_embeded");
     let mut cmd = Command::new(std::path::absolute(python)?);
+    if portable {
+        cmd.args(["-I", "-W", "ignore::FutureWarning"]);
+    }
     cmd.current_dir(dir)
         .arg("main.py")
         .args([
@@ -110,7 +121,12 @@ pub(super) fn command(c: &V) -> Result<Command> {
             &url.port_or_known_default().unwrap().to_string(),
             "--disable-auto-launch",
         ])
+        .args(
+            (portable && !args.iter().any(|a| a == "--windows-standalone-build"))
+                .then_some("--windows-standalone-build"),
+        )
         .args(args)
+        .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     #[cfg(windows)]
@@ -131,13 +147,111 @@ fn spawn(c: &V) -> Result<Managed> {
         let _ = child.wait();
         bail!("Cannot attach Windows Job Object")
     };
+    let mut child = child;
+    let stderr = child.stderr.take().unwrap();
+    let log = Arc::new(Mutex::new(Tail::default()));
+    let writer = log.clone();
+    let (done, drained) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        use io::Read;
+        let mut reader = io::BufReader::new(stderr);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            if reader
+                .by_ref()
+                .take(8192)
+                .read_until(b'\n', &mut buf)
+                .unwrap_or(0)
+                == 0
+            {
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            writer.lock().unwrap().push(line.trim());
+            eprintln!("{}", line.trim_end());
+        }
+        let _ = done.send(());
+    });
     Ok(Managed {
+        url: base(c).into(),
+        log,
+        drained,
         child,
         #[cfg(windows)]
         job,
     })
 }
-pub fn ready(c: &V, cancel: &AtomicBool) -> Result<()> {
+
+#[derive(Default)]
+struct Tail {
+    lines: std::collections::VecDeque<String>,
+    bytes: usize,
+}
+impl Tail {
+    fn push(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let mut start = s.len().saturating_sub(8191);
+        while !s.is_char_boundary(start) {
+            start += 1
+        }
+        let s = &s[start..];
+        self.bytes += s.len() + 1;
+        self.lines.push_back(s.into());
+        while self.lines.len() > 40 || self.bytes > 8192 {
+            self.bytes -= self.lines.pop_front().unwrap().len() + 1;
+        }
+    }
+}
+fn failure(child: Managed, reason: String) -> anyhow::Error {
+    let _ = child.drained.recv_timeout(Duration::from_millis(200));
+    let tail = child
+        .log
+        .lock()
+        .unwrap()
+        .lines
+        .iter()
+        .rev()
+        .take(8)
+        .rev()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    anyhow::anyhow!("{reason}\n{tail}")
+}
+pub fn lifecycle(c: &V, action: &str) -> Result<V> {
+    let url = base(c);
+    if action == "start_server" {
+        let start = Instant::now();
+        let mut config = c.clone();
+        if config.is_null() {
+            config = json!({})
+        }
+        config
+            .as_object_mut()
+            .context("Invalid config")?
+            .insert("autoStart".into(), json!(true));
+        ready(&config, &AtomicBool::new(false), None)?;
+        let managed = CHILD.lock().unwrap().as_ref().is_some_and(|m| m.url == url);
+        return Ok(
+            json!({"online":true,"url":url,"managed":managed,"elapsedSecs":start.elapsed().as_secs_f64()}),
+        );
+    }
+    let mut child = CHILD.lock().unwrap();
+    if action == "stop_server" && child.as_ref().is_some_and(|m| m.url == url) {
+        child.take();
+    } else {
+        request("POST", url, "free", 5000)
+            .send_json(json!({"unload_models":true,"free_memory":true}))?;
+        if action == "free_vram" {
+            return Ok(json!({"freed":true}));
+        }
+    }
+    Ok(json!({"online":reachable(url),"stopped":true}))
+}
+pub fn ready(c: &V, cancel: &AtomicBool, job_id: Option<&str>) -> Result<()> {
     remember(c);
     let url = base(c);
     if reachable(url) {
@@ -151,19 +265,72 @@ pub fn ready(c: &V, cancel: &AtomicBool) -> Result<()> {
     }
     *child = None;
     *child = Some(spawn(c)?);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+    let timeout = c["startupTimeoutSecs"]
+        .as_f64()
+        .unwrap_or(240.)
+        .clamp(30., 600.) as u64;
+    // Windows can block in connect beyond the HTTP timeout. One probe worker
+    // keeps process checks and cancellation independent of that socket.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let endpoint = url.to_owned();
+    let interval = Duration::from_millis(250);
+    thread::spawn(move || loop {
+        let start = Instant::now();
+        let online = probe(&endpoint, 240);
+        if tx.send(online).is_err() || online {
+            break;
+        }
+        thread::sleep(interval.saturating_sub(start.elapsed()));
+    });
+    let boot = Instant::now();
+    let mut next = 2;
+    while !cancel.load(Ordering::Relaxed) {
         let start = Instant::now();
         if let Some(status) = child.as_mut().unwrap().child.try_wait()? {
-            *child = None;
-            bail!("ComfyUI exited {status}")
+            return Err(failure(
+                child.take().unwrap(),
+                format!("ComfyUI exited {status}"),
+            ));
         }
-        if probe(url, 240) {
+        let secs = boot.elapsed().as_secs();
+        if secs >= timeout {
+            return Err(failure(
+                child.take().unwrap(),
+                format!("ComfyUI startup timeout ({secs}s)"),
+            ));
+        }
+        if secs >= next {
+            if let Some(id) = job_id {
+                progress(
+                    id,
+                    "starting",
+                    None,
+                    &format!("ComfyUI 서버 기동 중… ({secs}s)"),
+                    None,
+                )
+            }
+            next = secs + 2;
+        }
+        if rx.try_iter().any(|online| online) {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(250).saturating_sub(start.elapsed()))
+        thread::sleep(interval.saturating_sub(start.elapsed()))
     }
     *child = None;
-    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-    bail!("ComfyUI startup timeout")
+    bail!("Cancelled")
+}
+
+#[test]
+fn tail_is_bounded() {
+    let mut tail = Tail::default();
+    for i in 0..60 {
+        tail.push(&i.to_string())
+    }
+    assert_eq!(tail.lines.len(), 40);
+    assert_eq!(tail.lines[0], "20");
+    tail.push(&"확인".repeat(3000));
+    tail.push("");
+    assert_eq!(tail.lines.len(), 1);
+    assert!(tail.bytes <= 8192);
+    assert!(tail.lines[0].ends_with("확인"));
 }

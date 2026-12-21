@@ -4,7 +4,7 @@
   "name": "ComfyUI 헤드리스",
   "version": "0.1.0",
   "resourceGroup": "gpu-vram",
-  "idleTimeoutSecs": 300,
+  "idleTimeoutSecs": 600,
   "platforms": ["windows", "linux", "macos"],
   "capabilities": ["generate", "action"],
   "panels": [
@@ -22,6 +22,8 @@
     {"key":"comfyDir","kind":"folder","label":"ComfyUI 폴더"},
     {"key":"pythonPath","kind":"path","label":"Python 실행 파일"},
     {"key":"autoStart","kind":"boolean","label":"필요 시 자동 기동","defaultValue":true},
+    {"key":"startupTimeoutSecs","kind":"number","label":"서버 기동 제한 시간 (초)","min":30,"max":600,"defaultValue":240},
+    {"key":"tagsPath","kind":"path","label":"태그 CSV (선택)"},
     {"key":"extraArgs","kind":"text","label":"추가 실행 인자 (선택)","placeholder":"예: --lowvram"}
   ]
 }
