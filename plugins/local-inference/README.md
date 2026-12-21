@@ -25,6 +25,18 @@ Register this directory in Sietch's plugin settings. The manifest expects the bi
 
 Use absolute paths. Set `sdCliPath` explicitly if another program named `sd` is on PATH. Reload the plugin after changing model files. H3 Studio supplies its catalog through `models --json`. SD.cpp options come from recursive folder scans for GGUF, safetensors and CKPT files. A file match does not guarantee model compatibility. The plugin reports healthy when H3's doctor passes or SD.cpp has an executable and at least one checkpoint candidate.
 
+## GPU lifecycle and catalog queries
+
+The manifest and both generators share `resourceGroup` of `gpu-vram`. The manifest requests a 180-second idle timeout (`idleTimeoutSecs`). `plugin.unload` immediately returns `{"unloaded":true,"activeJobs":0}` with the current job count. Active jobs continue and each child releases its VRAM on exit.
+
+For `list_models` and `list_loras`, pass optional filters in the action's nested `params` object.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"plugin.action","params":{"action":"list_loras","params":{"query":"blue","kind":"all","limit":5}}}
+```
+
+`query` matches a substring of the label, value or hint. Both search and `kind` (`h3`, `sdCpp`, default `all`) ignore case. The response echoes the supplied query and effective `limit` (default 30, clamped to 1-500). Each selected backend returns a page for LoRAs or one page per model category. Each page includes `items`, matching `total` before limiting, `returned` and `truncated`.
+
 ## Stdio
 
 Send one UTF-8 JSON object per line. Match replies by ID. Generation, discovery and actions may finish out of order. Progress events carry the job ID. Use a fresh output directory per job. Only send trusted paths and prompts, as the recorded command includes the prompt and local file names.

@@ -534,6 +534,8 @@ pub struct PluginFieldSchema {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginGeneratorSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_group: Option<String>,
     pub model_id: String,
     pub plugin_id: String,
     pub generator_id: String,
@@ -571,6 +573,7 @@ pub struct PluginDoctorCheck {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PluginStatus {
+    Idle,
     Running,
     #[default]
     Stopped,
@@ -582,6 +585,10 @@ pub enum PluginStatus {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
     pub id: String,
     pub name: String,
     pub version: String,

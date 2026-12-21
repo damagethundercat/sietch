@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -40,6 +40,8 @@ struct Manifest {
     platforms: Vec<String>,
     #[serde(default)]
     capabilities: Vec<String>,
+    resource_group: Option<String>,
+    idle_timeout_secs: Option<u64>,
     backend: BackendSpec,
     #[serde(default)]
     settings_schema: Vec<PluginFieldSchema>,
@@ -223,13 +225,38 @@ impl Rpc {
         }
     }
 }
+struct Activity {
+    active: usize,
+    last_activity: Instant,
+}
+struct Job(Arc<Runtime>);
+impl Drop for Job {
+    fn drop(&mut self) {
+        let mut a = self.0.activity.lock().unwrap();
+        a.active -= 1;
+        a.last_activity = Instant::now();
+    }
+}
 struct Runtime {
+    activity: Mutex<Activity>,
     rpc: Arc<Rpc>,
     send: mpsc::Sender<Vec<u8>>,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl Runtime {
+    async fn unload(&self, logs: &Logs, secs: u64) {
+        match timeout(
+            Duration::from_secs(secs),
+            self.call("plugin.unload", json!({}), None),
+        )
+        .await
+        {
+            Ok(Ok(v)) => log(logs, format!("plugin.unload: {v}")),
+            Ok(Err(e)) => log(logs, format!("plugin.unload: {e}")),
+            Err(_) => log(logs, "plugin.unload timed out"),
+        }
+    }
     async fn call(
         &self,
         method: &str,
@@ -273,8 +300,58 @@ struct Entry {
     logs: Logs,
     runtime: Option<Arc<Runtime>>,
 }
+pub fn compact_plugin_json(info: &PluginInfo) -> Value {
+    let actions: Vec<_> = info
+        .actions
+        .iter()
+        .map(|a| json!({"id":a.id,"label":a.label,"description":a.description}))
+        .collect();
+    // Fold before serialization so a large catalog never becomes a temporary JSON tree.
+    let generators:Vec<_>=info.generators.iter().map(|g|{
+        let fields:Vec<_>=g.params_schema.iter().map(|f|{
+            if f.options.len()<=8 {return json!(f);}
+            let mut field=json!({
+                "key":f.key,"label":f.label,"kind":f.kind,"description":f.description,
+                "required":f.required,"min":f.min,"max":f.max,"step":f.step,"placeholder":f.placeholder,
+                "optionsCount":f.options.len(),
+                "optionsPreview":f.options.iter().take(3).map(|o|&o.label).collect::<Vec<_>>()
+            });
+            field.as_object_mut().unwrap().retain(|_,v|!v.is_null());
+            if let Some(default)=&f.default_value {field["defaultValue"]=default.clone();}
+            field
+        }).collect();
+        let mut generator=json!({
+            "modelId":g.model_id,"pluginId":g.plugin_id,"generatorId":g.generator_id,
+            "label":g.label,"description":g.description,"mediaKind":g.media_kind,
+            "supportsReferences":g.supports_references,"supportsMask":g.supports_mask,
+            "resourceGroup":g.resource_group
+        });
+        generator.as_object_mut().unwrap().retain(|_,v|!v.is_null());
+        generator["paramsSchema"]=Value::Array(fields);
+        generator
+    }).collect();
+    let mut view = json!({"id":info.id,"name":info.name,"version":info.version,"description":info.description,
+        "status":info.status,"healthy":info.healthy,"actions":actions});
+    view["generators"] = Value::Array(generators);
+    if let Some(group) = &info.resource_group {
+        view["resourceGroup"] = json!(group);
+    }
+    view
+}
+
+#[derive(Default)]
+struct Usage {
+    timestamps: HashMap<String, HashMap<String, u64>>,
+    // Break same-second ties without changing the persisted Unix seconds format.
+    order: HashMap<String, HashMap<String, u64>>,
+    sequence: u64,
+}
 #[derive(Clone)]
 pub struct PluginManager {
+    usage: Arc<Mutex<Usage>>,
+    resource_owners: Arc<Mutex<HashMap<String, String>>>,
+    groups: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    watcher: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     path: PathBuf,
     entries: Arc<Mutex<BTreeMap<String, Entry>>>,
     lifecycle: Arc<AsyncMutex<()>>,
@@ -284,6 +361,16 @@ pub struct PluginManager {
 impl PluginManager {
     pub fn new(settings_dir: PathBuf, on_change: Change, on_progress: Progress) -> Self {
         Self {
+            usage: Arc::new(Mutex::new(Usage {
+                timestamps: fs::read(settings_dir.join("plugin_usage.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default(),
+                ..Default::default()
+            })),
+            resource_owners: Default::default(),
+            groups: Default::default(),
+            watcher: Default::default(),
             path: settings_dir.join("plugins.json"),
             entries: Default::default(),
             lifecycle: Default::default(),
@@ -298,6 +385,45 @@ impl PluginManager {
             .values()
             .map(|v| v.info.clone())
             .collect()
+    }
+    pub fn info(&self, id: &str) -> Option<PluginInfo> {
+        self.entries.lock().unwrap().get(id).map(|e| e.info.clone())
+    }
+    pub fn compact_list(&self) -> Vec<Value> {
+        self.entries
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| compact_plugin_json(&e.info))
+            .collect()
+    }
+    pub fn record_usage(&self, space_dir: &str, plugin_id: &str) {
+        if space_dir.is_empty() {
+            return;
+        }
+        let mut usage = self.usage.lock().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        usage.sequence += 1;
+        let sequence = usage.sequence;
+        usage
+            .order
+            .entry(space_dir.into())
+            .or_default()
+            .insert(plugin_id.into(), sequence);
+        usage
+            .timestamps
+            .entry(space_dir.into())
+            .or_default()
+            .insert(plugin_id.into(), now);
+        if let Err(e) = store::atomic(
+            &self.path.with_file_name("plugin_usage.json"),
+            &serde_json::to_vec(&usage.timestamps).unwrap(),
+        ) {
+            eprintln!("Cannot save plugin usage: {e}");
+        }
     }
     fn changed(&self) {
         (self.change)(self.list())
@@ -324,6 +450,10 @@ impl PluginManager {
         let (shutdown, mut stop) = oneshot::channel();
         let rpc = Arc::new(Rpc::default());
         let runtime = Arc::new(Runtime {
+            activity: Mutex::new(Activity {
+                active: 0,
+                last_activity: Instant::now(),
+            }),
             rpc: rpc.clone(),
             send,
             shutdown: Mutex::new(Some(shutdown)),
@@ -422,6 +552,10 @@ impl PluginManager {
         store::atomic(&self.path, &serde_json::to_vec_pretty(items)?)
     }
     async fn detach(&self, id: &str) -> Logs {
+        self.resource_owners
+            .lock()
+            .unwrap()
+            .retain(|_, owner| owner != id);
         let old = self.entries.lock().unwrap().remove(id);
         if let Some(entry) = old {
             if let Some(runtime) = entry.runtime {
@@ -446,6 +580,8 @@ impl PluginManager {
             let dir = Path::new(&r.path);
             let m = Manifest::read(dir)?;
             ensure!(m.id == r.id, "Manifest id changed");
+            info.resource_group = m.resource_group.clone();
+            info.idle_timeout_secs = m.idle_timeout_secs;
             info.supported = m.supported();
             info.name = m.name.clone();
             info.version = m.version.clone();
@@ -506,6 +642,8 @@ impl PluginManager {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct Description {
+                resource_group: Option<String>,
+                idle_timeout_secs: Option<u64>,
                 #[serde(default)]
                 generators: Vec<PluginGeneratorSpec>,
                 #[serde(default)]
@@ -516,6 +654,9 @@ impl PluginManager {
                 healthy: bool,
             }
             let desc: Description = serde_json::from_value(description)?;
+            info.resource_group = desc.resource_group.or(info.resource_group.take());
+            info.idle_timeout_secs = desc.idle_timeout_secs.or(info.idle_timeout_secs);
+            runtime.activity.lock().unwrap().last_activity = Instant::now();
             info.generators = desc.generators;
             info.actions = desc.actions;
             info.doctor = desc.doctor;
@@ -549,6 +690,9 @@ impl PluginManager {
             } else {
                 entry.info = info.clone();
             }
+        }
+        if info.status == PluginStatus::Running && info.idle_timeout_secs.unwrap_or_default() > 0 {
+            self.start_watcher();
         }
         self.changed();
         info
@@ -654,6 +798,123 @@ impl PluginManager {
             entry.info.clone(),
         ))
     }
+    fn start_watcher(&self) {
+        let mut watcher = self.watcher.lock().unwrap();
+        if watcher.is_some() {
+            return;
+        }
+        let entries = Arc::downgrade(&self.entries);
+        let lifecycle = self.lifecycle.clone();
+        let owners = self.resource_owners.clone();
+        let change = self.change.clone();
+        *watcher = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let Some(entries) = entries.upgrade() else {
+                    break;
+                };
+                let ids: Vec<_> = entries.lock().unwrap().keys().cloned().collect();
+                for id in ids {
+                    let _lock = lifecycle.lock().await;
+                    let candidate = {
+                        let map = entries.lock().unwrap();
+                        let Some(e) = map.get(&id) else { continue };
+                        let Some(secs) = e.info.idle_timeout_secs.filter(|s| *s > 0) else {
+                            continue;
+                        };
+                        if e.info.status != PluginStatus::Running || !e.info.healthy {
+                            continue;
+                        }
+                        let Some(runtime) = &e.runtime else { continue };
+                        let a = runtime.activity.lock().unwrap();
+                        if a.active != 0 || a.last_activity.elapsed() < Duration::from_secs(secs) {
+                            continue;
+                        }
+                        (runtime.clone(), e.logs.clone())
+                    };
+                    let (runtime, logs) = candidate;
+                    runtime.unload(&logs, 2).await;
+                    runtime.stop().await;
+                    owners.lock().unwrap().retain(|_, owner| owner != &id);
+                    let snapshot = {
+                        let mut map = entries.lock().unwrap();
+                        let e = map.get_mut(&id).unwrap();
+                        e.runtime = None;
+                        if e.info.status != PluginStatus::Running {
+                            continue;
+                        }
+                        e.info.status = PluginStatus::Idle;
+                        map.values().map(|e| e.info.clone()).collect()
+                    };
+                    change(snapshot);
+                }
+            }
+        }));
+    }
+    // Reserve the job before releasing the lifecycle lock so the reaper cannot race dispatch.
+    async fn ensure_running(&self, id: &str) -> Result<(Job, PluginInfo)> {
+        let _lock = self.lifecycle.lock().await;
+        let idle = self
+            .entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|e| e.info.status == PluginStatus::Idle);
+        if idle {
+            let r = self
+                .registry()?
+                .into_iter()
+                .find(|r| r.id == id)
+                .context("Unknown plugin")?;
+            self.activate(r).await;
+        }
+        let (runtime, info) = self.running(id)?;
+        runtime.activity.lock().unwrap().active += 1;
+        Ok((Job(runtime), info))
+    }
+    async fn acquire_group(
+        &self,
+        id: &str,
+        group: &str,
+        job: &Job,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        // Keep generations in one group serialized through completion, including handoff.
+        let gate = self
+            .groups
+            .lock()
+            .unwrap()
+            .entry(group.into())
+            .or_default()
+            .clone();
+        let guard = gate.lock_owned().await;
+        let _lock = self.lifecycle.lock().await;
+        ensure!(
+            self.entries
+                .lock()
+                .unwrap()
+                .get(id)
+                .and_then(|e| e.runtime.as_ref())
+                .is_some_and(|r| Arc::ptr_eq(r, &job.0)),
+            "Plugin stopped"
+        );
+        let previous = self.resource_owners.lock().unwrap().get(group).cloned();
+        if let Some(other) = previous.filter(|owner| owner != id) {
+            let target = self
+                .entries
+                .lock()
+                .unwrap()
+                .get(&other)
+                .and_then(|e| Some((e.runtime.clone()?, e.logs.clone())));
+            if let Some((runtime, logs)) = target {
+                runtime.unload(&logs, 5).await;
+            }
+        }
+        self.resource_owners
+            .lock()
+            .unwrap()
+            .insert(group.into(), id.into());
+        Ok(guard)
+    }
     pub async fn run_action(
         &self,
         id: &str,
@@ -661,12 +922,15 @@ impl PluginManager {
         params: Value,
         space_dir: Option<String>,
     ) -> Result<Value> {
-        let (runtime, info) = self.running(id)?;
+        let (job, info) = self.ensure_running(id).await?;
         ensure!(
             info.actions.iter().any(|a| a.id == action),
             "Unknown plugin action"
         );
-        runtime
+        if let Some(dir) = &space_dir {
+            self.record_usage(dir, id);
+        }
+        job.0
             .call(
                 "plugin.action",
                 json!({"action":action,"params":params,"spaceDir":space_dir,"config":info.config}),
@@ -681,16 +945,25 @@ impl PluginManager {
         req: PluginGenerateRequest,
         ctx: ProgressContext,
     ) -> Result<PluginGenerateResponse> {
-        let (runtime, info) = self.running(id)?;
-        ensure!(
-            info.generators.iter().any(|g| g.generator_id == generator),
-            "Unknown plugin generator"
-        );
+        let (job, info) = self.ensure_running(id).await?;
+        let spec = info
+            .generators
+            .iter()
+            .find(|g| g.generator_id == generator)
+            .context("Unknown plugin generator")?;
+        let _group = match spec
+            .resource_group
+            .as_deref()
+            .or(info.resource_group.as_deref())
+        {
+            Some(group) => Some(self.acquire_group(id, group, &job).await?),
+            None => None,
+        };
         let mut params = serde_json::to_value(&req)?;
         params["generatorId"] = json!(generator);
         params["config"] = info.config;
         Ok(serde_json::from_value(
-            runtime
+            job.0
                 .call("plugin.generate", params, Some((req.job_id, ctx)))
                 .await?,
         )?)
@@ -707,7 +980,9 @@ impl PluginManager {
     }
     pub fn find_generator(&self, model: &str) -> Option<(String, String, PluginGeneratorSpec)> {
         let (id, generator) = model.split_once(':')?;
-        let (_, info) = self.running(id).ok()?;
+        let info = self
+            .info(id)
+            .filter(|p| matches!(p.status, PluginStatus::Running | PluginStatus::Idle))?;
         let spec = info
             .generators
             .into_iter()
@@ -715,32 +990,73 @@ impl PluginManager {
         Some((id.into(), generator.into(), spec))
     }
     pub fn prompt_summary(&self) -> Option<String> {
-        let mut models = vec![];
-        let mut actions = vec![];
-        for info in self
-            .list()
-            .into_iter()
-            .filter(|p| p.status == PluginStatus::Running)
-        {
-            models.extend(info.generators.into_iter().map(|g| g.model_id));
-            actions.extend(
-                info.actions
-                    .into_iter()
-                    .map(|a| format!("{}/{}", info.id, a.id)),
-            );
-        }
-        if models.is_empty() && actions.is_empty() {
+        self.prompt_summary_for_space("")
+    }
+    pub fn prompt_summary_for_space(&self, space_dir: &str) -> Option<String> {
+        let entries = self.entries.lock().unwrap();
+        let mut active: Vec<_> = entries
+            .values()
+            .map(|e| &e.info)
+            .filter(|p| matches!(p.status, PluginStatus::Running | PluginStatus::Idle))
+            .collect();
+        if active.is_empty() {
             return None;
         }
-        Some(format!("Active Sietch plugins: POST /generate with modelId [{}] and params; POST /plugins/<id>/<action> [{}] with params. GET /plugins for schemas.",models.join(", "),actions.join(", ")))
+        let mut deferred = vec![];
+        let usage = self.usage.lock().unwrap();
+        if let Some(history) = usage
+            .timestamps
+            .get(space_dir)
+            .filter(|h| !h.is_empty() && active.len() > 2)
+        {
+            active.sort_by_key(|p| {
+                std::cmp::Reverse((
+                    history.get(&p.id),
+                    usage.order.get(space_dir).and_then(|o| o.get(&p.id)),
+                ))
+            });
+            let count = active
+                .iter()
+                .take(3)
+                .take_while(|p| history.contains_key(&p.id))
+                .count();
+            if count > 0 {
+                deferred.extend(active.drain(count..).map(|p| p.id.as_str()));
+            }
+        }
+        let mut models = vec![];
+        let mut actions = vec![];
+        for info in active {
+            models.extend(info.generators.iter().map(|g| g.model_id.as_str()));
+            actions.extend(info.actions.iter().map(|a| format!("{}/{}", info.id, a.id)));
+            if info.generators.is_empty() && info.actions.is_empty() {
+                deferred.push(&info.id);
+            }
+        }
+        let mut summary=format!("Active Sietch plugins: POST /generate with modelId [{}] and params; POST /plugins/<id>/<action> [{}] with params. GET /plugins (compact; ?full=true) or GET /plugins/<id>.",models.join(", "),actions.join(", "));
+        if !deferred.is_empty() {
+            summary.push_str(&format!(
+                " Other plugins (inspect via GET /plugins/<id>): {}",
+                deferred.join(", ")
+            ));
+        }
+        Some(summary)
     }
     pub async fn stop_all(&self) {
         let _lock = self.lifecycle.lock().await;
+        if let Some(watcher) = self.watcher.lock().unwrap().take() {
+            watcher.abort();
+        }
+        self.resource_owners.lock().unwrap().clear();
         let runtimes = {
             let mut entries = self.entries.lock().unwrap();
             entries
                 .values_mut()
                 .filter_map(|entry| {
+                    if entry.info.status == PluginStatus::Idle {
+                        entry.info.status = PluginStatus::Stopped;
+                        entry.info.healthy = false;
+                    }
                     let runtime = entry.runtime.take()?;
                     entry.info.status = PluginStatus::Stopped;
                     entry.info.healthy = false;

@@ -133,6 +133,93 @@ fn progress_lines() {
     assert_eq!(runner::percent("0/0"), None);
 }
 #[test]
+fn unload_reports_active_jobs() {
+    for count in [0, 2] {
+        assert_eq!(unload(count), json!({"unloaded":true,"activeJobs":count}));
+    }
+}
+
+#[test]
+fn filtered_loras() {
+    let models = || {
+        json!({"loras":[
+            {"file_name":"Blue","path":"dir/a"},
+            {"file_name":"b","path":"Blue/dir/b"},
+            {"file_name":"c","path":"dir/c"}
+        ]})
+    };
+    let result = catalog::list_catalog(
+        "list_loras",
+        &json!({"query":"bLuE","kind":"H3","limit":1}),
+        None,
+        models,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        json!({"query":"bLuE","limit":1,"h3":{
+            "items":[{"label":"Blue","value":"dir/a","hint":"dir"}],
+            "total":2,"returned":1,"truncated":true
+        }})
+    );
+    let all = catalog::list_catalog("list_loras", &V::Null, None, models).unwrap();
+    assert_eq!(all["limit"], 30);
+    assert!(all.get("query").is_none());
+    assert_eq!(all["h3"]["returned"], 3);
+    assert_eq!(
+        all["sdCpp"],
+        json!({"items":[],"total":0,"returned":0,"truncated":false})
+    );
+}
+
+#[test]
+fn filtered_models() {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/list-{}", std::process::id()));
+    for path in [
+        "checkpoints/Red-sample.gguf",
+        "checkpoints/red-sample2.ckpt",
+        "checkpoints/other.ckpt",
+        "vae/RED-sample.ckpt",
+    ] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, []).unwrap();
+    }
+    let result = catalog::query(
+        &json!({"modelsRoot":root}),
+        "list_models",
+        &json!({"kind":"SDcpp","query":"rEd-sample","limit":-1}),
+    )
+    .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(result["limit"], 1);
+    assert!(result.get("h3").is_none());
+    let sd = &result["sdCpp"];
+    for (key, total) in [("checkpoints", 2), ("vaes", 1), ("textEncoders", 0)] {
+        let page = &sd[key];
+        assert_eq!(page["total"], total);
+        assert_eq!(page["returned"], total.min(1));
+        assert_eq!(page["items"].as_array().unwrap().len(), total.min(1));
+        assert_eq!(page["truncated"], total > 1);
+    }
+    let result = catalog::list_catalog(
+        "list_models",
+        &json!({"query":"BLUE","kind":"h3","limit":501}),
+        None,
+        || {
+            json!({"dits":[
+                {"file_name":"a","path":"dir/a","baked_lora":"blue"}
+            ]})
+        },
+    )
+    .unwrap();
+    assert_eq!(result["limit"], 500);
+    assert_eq!(result["h3"]["checkpoints"]["returned"], 1);
+    assert!(result.get("sdCpp").is_none());
+}
+
+#[test]
 fn local_catalog() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("target/catalog-{}", std::process::id()));

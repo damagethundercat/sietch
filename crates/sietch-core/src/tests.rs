@@ -1606,7 +1606,11 @@ fn plugin_stdio_child() {
                 assert_eq!(p["hostPlatform"], std::env::consts::OS);
                 assert!(Path::new("sietch-plugin.json").exists());
                 eprintln!("mock ready");
-                json!({"healthy":true,"doctor":[{"name":"mock","ok":true,"detail":"ok"}],"generators":[{"generatorId":"draw","label":"Mock Draw"}],"actions":[{"id":"echo","label":"Echo","description":"echo"}]})
+                json!({"healthy":true,"doctor":[{"name":"mock","ok":true,"detail":"ok"}],"generators":[{"generatorId":"draw","label":"Mock Draw","paramsSchema":[{"key":"choice","kind":"select","label":"Choice","defaultValue":"0","options":(0..9).map(|n|json!({"value":n.to_string(),"label":format!("Item {n}")})).collect::<Vec<_>>()}]}],"actions":[{"id":"echo","label":"Echo","description":"echo"}]})
+            }
+            "plugin.unload" => {
+                std::fs::write("unloaded", "yes").unwrap();
+                json!({"unloaded":true})
             }
             "plugin.action" => match p["params"]["op"].as_str() {
                 Some("exit") => std::process::exit(17),
@@ -1639,6 +1643,10 @@ fn plugin_stdio_child() {
                 );
                 if p["params"]["hold"] == true {
                     held = Some(q["id"].clone());
+                    continue;
+                }
+                if p["params"]["probe"] == true {
+                    send(json!({"jsonrpc":"2.0","id":q["id"],"result":{"path":"probe.png"}}));
                     continue;
                 }
                 let refs = p["references"].as_array().unwrap();
@@ -1836,6 +1844,47 @@ async fn plugin_bridge_generation_and_prompt() {
         .await
         .unwrap();
     assert_eq!(list[0]["generators"][0]["modelId"], "mock_1-a:draw");
+    for suffix in ["", "/mock_1-a"] {
+        for full in [false, true] {
+            let response = c
+                .get(format!(
+                    "{}/plugins{suffix}{}",
+                    app.url,
+                    if full { "?full=true" } else { "" }
+                ))
+                .bearer_auth(&app.token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let data = response.json::<Value>().await.unwrap();
+            let item = if suffix.is_empty() { &data[0] } else { &data };
+            for key in ["config", "doctor", "settingsSchema", "path"] {
+                assert_eq!(item.get(key).is_some(), full);
+            }
+            let field = &item["generators"][0]["paramsSchema"][0];
+            assert_eq!(field["defaultValue"], "0");
+            if full {
+                assert_eq!(field["options"].as_array().unwrap().len(), 9);
+            } else {
+                assert!(field.get("options").is_none());
+                assert_eq!(field["optionsCount"], 9);
+                assert_eq!(
+                    field["optionsPreview"],
+                    json!(["Item 0", "Item 1", "Item 2"])
+                );
+            }
+        }
+    }
+    assert_eq!(
+        c.get(format!("{}/plugins/missing", app.url))
+            .bearer_auth(&app.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     let post = |route: &str, v: Value| {
         c.post(format!("{}/{route}", app.url))
             .bearer_auth(&app.token)
@@ -1920,4 +1969,131 @@ async fn plugin_startup_isolates_failures_and_forces_shutdown() {
         .iter()
         .any(|line| line.contains("stopping process tree")));
     assert!(host.find_generator("mock_1-a:draw").is_none());
+}
+
+fn test_manager(dir: &Path) -> plugins::PluginManager {
+    plugins::PluginManager::new(dir.into(), Arc::new(|_| {}), Arc::new(|_| {}))
+}
+async fn install_probe(host: &plugins::PluginManager, root: &Path, id: &str, idle: u64) {
+    let dir = root.join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut m = mock_manifest(&dir);
+    m["id"] = json!(id);
+    m["resourceGroup"] = json!("gpu-vram");
+    m["idleTimeoutSecs"] = json!(idle);
+    std::fs::write(dir.join("sietch-plugin.json"), m.to_string()).unwrap();
+    assert_eq!(
+        host.install(&dir).await.unwrap().status,
+        PluginStatus::Running
+    );
+}
+async fn generate_probe(host: &plugins::PluginManager, root: &Path, id: &str) {
+    host.generate(
+        id,
+        "draw",
+        plugins::PluginGenerateRequest {
+            job_id: "probe".into(),
+            prompt: String::new(),
+            references: vec![],
+            aspect_ratio: None,
+            image_size: None,
+            params: json!({"probe":true}),
+            output_dir: root.into(),
+        },
+        plugins::ProgressContext {
+            space_dir: String::new(),
+            run_id: None,
+            pending_id: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn plugin_space_pruning_and_promotion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = test_manager(tmp.path());
+    for id in ["a", "b", "c", "d"] {
+        install_probe(&host, tmp.path(), id, 0).await;
+    }
+    assert!(host
+        .prompt_summary_for_space("one")
+        .unwrap()
+        .contains("b:draw"));
+    host.record_usage("stale", "removed");
+    assert_eq!(
+        host.prompt_summary_for_space("stale"),
+        host.prompt_summary()
+    );
+    host.record_usage("one", "a");
+    let summary = host.prompt_summary_for_space("one").unwrap();
+    assert!(summary.contains("Other plugins (inspect via GET /plugins/<id>): b, c, d"));
+    assert!(!summary.contains("b:draw"));
+    assert!(host
+        .prompt_summary_for_space("two")
+        .unwrap()
+        .contains("b:draw"));
+    for id in ["b", "c", "d"] {
+        host.run_action(id, "echo", json!({}), Some("one".into()))
+            .await
+            .unwrap();
+        assert!(host
+            .prompt_summary_for_space("one")
+            .unwrap()
+            .contains(&format!("{id}/echo")));
+    }
+    host.stop_all().await;
+    let fresh = test_manager(tmp.path());
+    fresh.start_all().await;
+    assert_eq!(
+        fresh
+            .prompt_summary_for_space("one")
+            .unwrap()
+            .matches(":draw")
+            .count(),
+        3
+    );
+    fresh.stop_all().await;
+}
+#[tokio::test]
+async fn plugin_resource_handoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = test_manager(tmp.path());
+    for id in ["a", "b"] {
+        install_probe(&host, tmp.path(), id, 0).await;
+    }
+    let marker = tmp.path().join("a/unloaded");
+    generate_probe(&host, tmp.path(), "a").await;
+    generate_probe(&host, tmp.path(), "a").await;
+    assert!(!marker.exists());
+    generate_probe(&host, tmp.path(), "b").await;
+    assert!(marker.exists());
+    host.stop_all().await;
+}
+#[tokio::test]
+async fn plugin_idle_wakes_for_actions_and_generation() {
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let host = test_manager(tmp.path());
+    install_probe(&host, tmp.path(), "a", 1).await;
+    for action in [true, false] {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while host.list()[0].status != PluginStatus::Idle {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(tmp.path().join("a/unloaded").exists());
+        assert!(host.find_generator("a:draw").is_some());
+        assert!(host.prompt_summary().unwrap().contains("a/echo"));
+        assert!(host.list()[0].healthy && !host.list()[0].doctor.is_empty());
+        if action {
+            host.run_action("a", "echo", json!({}), None).await.unwrap();
+        } else {
+            generate_probe(&host, tmp.path(), "a").await;
+        }
+        assert_eq!(host.list()[0].status, PluginStatus::Running);
+    }
+    host.stop_all().await;
 }

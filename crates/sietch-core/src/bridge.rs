@@ -62,10 +62,8 @@ impl Backend {
             runs: Default::default(),
         });
         let router = Router::new()
-            .route(
-                "/plugins",
-                get(|State(app): State<App>| async move { Json(app.plugins.list()) }),
-            )
+            .route("/plugins", get(plugin_list))
+            .route("/plugins/{plugin_id}", get(plugin_detail))
             .route("/plugins/{plugin_id}/{action}", post(plugin_action))
             .route("/context", get(context))
             .route("/pending", post(pending))
@@ -308,6 +306,30 @@ struct ActionRequest {
     #[serde(flatten)]
     target: Target,
     params: Option<Value>,
+}
+#[derive(Deserialize)]
+struct PluginQuery {
+    #[serde(default)]
+    full: bool,
+}
+async fn plugin_list(State(app): State<App>, Query(q): Query<PluginQuery>) -> Json<Value> {
+    Json(if q.full {
+        json!(app.plugins.list())
+    } else {
+        Value::Array(app.plugins.compact_list())
+    })
+}
+async fn plugin_detail(
+    State(app): State<App>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Query(q): Query<PluginQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    let info = app.plugins.info(&id).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(if q.full {
+        json!(info)
+    } else {
+        plugins::compact_plugin_json(&info)
+    }))
 }
 async fn plugin_action(
     State(app): State<App>,

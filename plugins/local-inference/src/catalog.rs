@@ -435,32 +435,101 @@ fn choices(names: &[&str]) -> Vec<V> {
 fn check(name: &str, ok: bool, detail: impl ToString) -> V {
     json!({"name":name,"ok":ok,"detail":detail.to_string()})
 }
-pub fn query(config: &V, action: &str) -> Result<V> {
+const CHECKPOINT_DIRS: &[&str] = &["checkpoints", "diffusion_models", "unet"];
+const ENCODER_DIRS: &[&str] = &["clip", "text_encoders"];
+
+pub(super) fn list_catalog(
+    action: &str,
+    params: &V,
+    root: Option<&Path>,
+    load_h3: impl FnOnce() -> V,
+) -> Result<V> {
+    let kind = params["kind"]
+        .as_str()
+        .unwrap_or("all")
+        .to_ascii_lowercase();
+    ensure!(
+        matches!(kind.as_str(), "all" | "h3" | "sdcpp"),
+        "Expected kind h3, sdCpp or all"
+    );
+    let limit = match &params["limit"] {
+        V::Null => 30,
+        V::Number(n) if n.is_i64() || n.is_u64() => n.as_u64().unwrap_or(0).clamp(1, 500) as usize,
+        _ => anyhow::bail!("Expected integer limit"),
+    };
+    let mut result = json!({"limit":limit});
+    let query = params["query"].as_str();
+    if let Some(q) = query {
+        result["query"] = json!(q);
+    }
+    let needle = query.unwrap_or_default().to_lowercase();
+    let page = |mut items: Vec<V>| {
+        if !needle.is_empty() {
+            items.retain(|item| {
+                ["label", "value", "hint"].iter().any(|key| {
+                    item[*key]
+                        .as_str()
+                        .is_some_and(|s| s.to_lowercase().contains(&needle))
+                })
+            });
+        }
+        let total = items.len();
+        items.truncate(limit);
+        json!({"items":items,"total":total,"returned":items.len(),"truncated":total > limit})
+    };
+    if kind != "sdcpp" {
+        let models = load_h3();
+        let category = |key| page(options(&models, key));
+        result["h3"] = if action == "list_loras" {
+            category("loras")
+        } else {
+            json!({
+                "checkpoints":category("dits"), "textEncoders":category("text_encoders"),
+                "videoVaes":category("video_vaes"), "audioVaes":category("audio_vaes"),
+                "imageVaes":category("image_vaes")
+            })
+        };
+    }
+    if kind != "h3" {
+        let category = |dirs: &[&str]| page(scan(root, dirs));
+        result["sdCpp"] = if action == "list_loras" {
+            category(&["loras"])
+        } else {
+            json!({"checkpoints":category(CHECKPOINT_DIRS),"vaes":category(&["vae"]),
+                   "textEncoders":category(ENCODER_DIRS)})
+        };
+    }
+    Ok(result)
+}
+
+pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
     ensure!(
         matches!(action, "describe" | "doctor" | "list_models" | "list_loras"),
         "Unknown action"
     );
     let paths = Paths::new(config);
     let root = paths.root.as_deref();
+    let load_h3 = || {
+        h3_json(&paths, config, "models").unwrap_or_else(|e| {
+            eprintln!("H3 models: {e}");
+            V::Null
+        })
+    };
+    if matches!(action, "list_models" | "list_loras") {
+        return list_catalog(action, params, root, load_h3);
+    }
     let (doctor, models) = thread::scope(|scope| {
         let diagnostic = scope.spawn(|| {
-            if matches!(action, "describe" | "doctor") {
-                h3_json(&paths, config, "doctor").unwrap_or_else(|e| json!({"error":e.to_string()}))
-            } else {
-                V::Null
-            }
+            h3_json(&paths, config, "doctor").unwrap_or_else(|e| json!({"error":e.to_string()}))
         });
-        let models = if action != "doctor" {
-            h3_json(&paths, config, "models").unwrap_or_else(|e| {
-                eprintln!("H3 models: {e}");
-                V::Null
-            })
-        } else {
+        let models = if action == "doctor" {
             V::Null
+        } else {
+            load_h3()
         };
         (diagnostic.join().unwrap(), models)
     });
-    let checkpoints = scan(root, &["checkpoints", "diffusion_models", "unet"]);
+    let checkpoints = scan(root, CHECKPOINT_DIRS);
     let sd_ok = paths.sd.is_some() && !checkpoints.is_empty();
     let h3_ok = doctor["ok"] == true;
     let healthy = h3_ok || sd_ok;
@@ -521,17 +590,9 @@ pub fn query(config: &V, action: &str) -> Result<V> {
     }
     let dits = options(&models, "dits");
     let vaes = scan(root, &["vae"]);
-    let encoders = scan(root, &["clip", "text_encoders"]);
-    if action == "list_models" {
-        return Ok(
-            json!({"h3":{"checkpoints":dits,"textEncoders":options(&models,"text_encoders"),"videoVaes":options(&models,"video_vaes"),"audioVaes":options(&models,"audio_vaes"),"imageVaes":options(&models,"image_vaes")},"sdCpp":{"checkpoints":checkpoints,"vaes":vaes,"textEncoders":encoders}}),
-        );
-    }
+    let encoders = scan(root, ENCODER_DIRS);
     let loras = scan(root, &["loras"]);
     let h3_loras = options(&models, "loras");
-    if action == "list_loras" {
-        return Ok(json!({"h3":h3_loras,"sdCpp":loras}));
-    }
     let manifest: V = serde_json::from_str(include_str!("../sietch-plugin.json"))?;
     let profile_store = profiles::load(&profiles::store_path(config)).unwrap_or_default();
     let (h3_profiles, h3_default_profile) = profiles::options_for(&profile_store, "h3-ref2va");
@@ -604,14 +665,14 @@ pub fn query(config: &V, action: &str) -> Result<V> {
     Ok(
         json!({"healthy":healthy,"doctor":checks,"settingsSchema":settings_schema,"actions":[
         {"id":"doctor","label":"환경 진단","description":"GPU, H3 Studio, Tela, FFmpeg 및 SD.cpp 진단"},
-        {"id":"list_models","label":"모델 목록","description":"체크포인트, VAE 및 텍스트 인코더 조회"},
-        {"id":"list_loras","label":"LoRA 목록","description":"하위 폴더별 LoRA 조회"},
+        {"id":"list_models","label":"모델 목록","description":"체크포인트, VAE 및 텍스트 인코더 조회 (optional { query?, kind?, limit? }, kind: h3|sdCpp|all, limit: 30)"},
+        {"id":"list_loras","label":"LoRA 목록","description":"하위 폴더별 LoRA 조회 (optional { query?, kind?, limit? }, kind: h3|sdCpp|all, limit: 30)"},
         {"id":"list_profiles","label":"프로파일 목록","description":"저장된 로컬 생성 프로파일 및 기본값 조회"},
         {"id":"save_profile","label":"프로파일 저장","description":"이름, generatorId(h3-ref2va|sd-cpp), params, setDefault로 재사용 프로파일 저장"},
         {"id":"delete_profile","label":"프로파일 삭제","description":"이름으로 저장된 프로파일 삭제"}
         ],"generators":[
-        {"modelId":"local-inference:h3-ref2va","generatorId":"h3-ref2va","pluginId":"local-inference","label":"H3 Ref2VA (로컬 영상)","mediaKind":"video","supportsReferences":true,"supportsMask":false,"paramsSchema":h3},
-        {"modelId":"local-inference:sd-cpp","generatorId":"sd-cpp","pluginId":"local-inference","label":"SD.cpp (로컬 이미지)","mediaKind":"image","supportsReferences":true,"supportsMask":true,"paramsSchema":sd}
+        {"modelId":"local-inference:h3-ref2va","generatorId":"h3-ref2va","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"H3 Ref2VA (로컬 영상)","mediaKind":"video","supportsReferences":true,"supportsMask":false,"paramsSchema":h3},
+        {"modelId":"local-inference:sd-cpp","generatorId":"sd-cpp","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"SD.cpp (로컬 이미지)","mediaKind":"image","supportsReferences":true,"supportsMask":true,"paramsSchema":sd}
         ]}),
     )
 }

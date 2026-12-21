@@ -76,6 +76,7 @@ export interface PluginFieldSchema {
 }
 
 export interface PluginGeneratorSpec {
+  resourceGroup?: string;
   modelId: string;
   pluginId: string;
   generatorId: string;
@@ -100,9 +101,11 @@ export interface PluginDoctorCheck {
   detail: string;
 }
 
-export type PluginStatus = "running" | "stopped" | "disabled" | "unsupported" | "error";
+export type PluginStatus = "idle" | "running" | "stopped" | "disabled" | "unsupported" | "error";
 
 export interface PluginInfo {
+  resourceGroup?: string;
+  idleTimeoutSecs?: number;
   id: string;
   name: string;
   version: string;
