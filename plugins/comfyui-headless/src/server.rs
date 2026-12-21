@@ -136,7 +136,12 @@ pub(super) fn command(c: &V) -> Result<Command> {
     Ok(cmd)
 }
 fn spawn(c: &V) -> Result<Managed> {
-    let child = command(c)?.spawn()?;
+    let mut cmd = command(c)?;
+    let child = {
+        #[cfg(windows)]
+        let _guard = windows::ErrorModeGuard::suppress_dialogs();
+        cmd.spawn()?
+    };
     #[cfg(windows)]
     let job = windows::Job::attach(&child);
     #[cfg(windows)]

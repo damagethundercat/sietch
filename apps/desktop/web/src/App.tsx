@@ -913,11 +913,11 @@ export default function App() {
           )}
 
           {/* Toasts */}
-          <div className="pointer-events-none absolute right-4 bottom-4 z-50 flex flex-col items-end gap-2">
+          <div className="pointer-events-none absolute right-4 bottom-4 z-50 flex max-w-[min(420px,calc(100%_-_2rem))] flex-col items-end gap-2">
             {toasts.map((t) => (
               <div
                 key={t.id}
-                className={`glass-panel pop-in max-w-[380px] rounded-[10px] px-3.5 py-2 text-[13px] shadow-[0_12px_28px_rgba(0,0,0,0.38)] ${
+                className={`glass-panel pop-in scroll-thin pointer-events-auto max-h-[160px] max-w-full overflow-y-auto rounded-[10px] px-3.5 py-2 text-[13px] whitespace-pre-wrap [overflow-wrap:anywhere] shadow-[0_12px_28px_rgba(0,0,0,0.38)] ${
                   t.kind === "error" ? "border border-danger/30 bg-danger-bg text-fg" : "border-[0.5px] border-line-2 bg-base text-fg"
                 }`}
               >

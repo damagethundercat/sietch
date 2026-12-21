@@ -62,7 +62,77 @@ fn socket(base: &str, id: &str) -> Option<WebSocket<TcpStream>> {
         .ok()?;
     Some(ws)
 }
-fn event(r: &Request, id: &str, msg: Message, step: &mut usize) -> Result<bool> {
+pub(super) fn format_comfy_error(payload: &V) -> String {
+    eprintln!("ComfyUI execution error: {payload}");
+    let d = payload["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|m| m[0] == "execution_error" || m[0] == "execution_interrupted")
+        .map_or(payload, |m| &m[1]);
+    let mut summary = String::from("ComfyUI");
+    if let Some(node) = field(d, "node_type") {
+        summary.push(' ');
+        summary.push_str(node);
+    }
+    if let Some(id) = field(d, "node_id")
+        .map(str::to_owned)
+        .or_else(|| d["node_id"].as_u64().map(|n| n.to_string()))
+    {
+        summary.push_str(&format!("(#{id})"));
+    }
+    let details = [field(d, "exception_type"), field(d, "exception_message")]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(": ");
+    summary.push_str(": ");
+    summary.push_str(if details.is_empty() {
+        "Execution failed"
+    } else {
+        &details
+    });
+    let mut line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = line.char_indices().nth(279) {
+        if line[end..].chars().nth(1).is_some() {
+            line.truncate(end);
+            line.push('…');
+        }
+    }
+    line
+}
+
+struct BatchProgress {
+    index: u64,
+    count: u64,
+    preview_step: usize,
+}
+
+impl BatchProgress {
+    fn report(
+        &self,
+        r: &Request,
+        stage: &str,
+        pct: Option<f64>,
+        message: &str,
+        preview: Option<&Path>,
+    ) {
+        let percent = pct.map(|p| (self.index as f64 + p / 100.) / self.count as f64 * 100.);
+        let label;
+        let message = if self.count > 1 {
+            let detail = if message.is_empty() { stage } else { message };
+            label = format!("[{}/{}] {detail}", self.index + 1, self.count);
+            &label
+        } else {
+            message
+        };
+        progress(&r.job_id, stage, percent, message, preview)
+    }
+}
+
+fn event(r: &Request, id: &str, msg: Message, batch: &mut BatchProgress) -> Result<bool> {
     match msg {
         Message::Text(s) => {
             let v: V = serde_json::from_str(&s)?;
@@ -74,8 +144,8 @@ fn event(r: &Request, id: &str, msg: Message, step: &mut usize) -> Result<bool> 
                 Some("progress") => {
                     if let (Some(n), Some(max)) = (d["value"].as_f64(), d["max"].as_f64()) {
                         if max > 0. {
-                            progress(
-                                &r.job_id,
+                            batch.report(
+                                r,
                                 "sampling",
                                 Some((n * 100. / max).clamp(0., 100.)),
                                 "",
@@ -86,12 +156,14 @@ fn event(r: &Request, id: &str, msg: Message, step: &mut usize) -> Result<bool> 
                 }
                 Some("executing") => {
                     if let Some(node) = field(d, "node") {
-                        progress(&r.job_id, "executing", None, node, None)
+                        batch.report(r, "executing", None, node, None)
                     } else if d.get("node") == Some(&V::Null) && d["prompt_id"] == id {
                         return Ok(true);
                     }
                 }
-                Some("execution_error" | "execution_interrupted") => bail!("ComfyUI: {d}"),
+                Some("execution_error" | "execution_interrupted") => {
+                    bail!("{}", format_comfy_error(d))
+                }
                 _ => {}
             }
         }
@@ -101,13 +173,14 @@ fn event(r: &Request, id: &str, msg: Message, step: &mut usize) -> Result<bool> 
                 [0, 0, 0, 2] => "png",
                 _ => return Ok(false),
             };
-            *step += 1;
+            batch.preview_step += 1;
+            let step = batch.preview_step;
             let path = r
                 .output_dir
                 .join("previews")
                 .join(format!("preview_step{step:03}.{ext}"));
             recipes::write_atomic(&path, &b[8..])?;
-            progress(&r.job_id, "preview", None, "", Some(&path))
+            batch.report(r, "preview", None, "", Some(&path))
         }
         _ => {}
     }
@@ -125,11 +198,11 @@ fn wait(
     r: &Request,
     id: &str,
     mut ws: Option<WebSocket<TcpStream>>,
+    batch: &mut BatchProgress,
     cancel: &AtomicBool,
 ) -> Result<V> {
     let base = server::base(&r.config);
     let mut next = Instant::now() + Duration::from_secs(1);
-    let mut step = 0;
     loop {
         check_cancel(base, id, cancel)?;
         if let Some(s) = &mut ws {
@@ -139,7 +212,7 @@ fn wait(
                     next = Instant::now()
                 }
                 Ok(m) => {
-                    if event(r, id, m, &mut step)? {
+                    if event(r, id, m, batch)? {
                         ws = None;
                         next = Instant::now()
                     }
@@ -162,8 +235,8 @@ fn wait(
             if let Some(record) = h.get_mut(id) {
                 ensure!(
                     record["status"]["status_str"] != "error",
-                    "ComfyUI: {}",
-                    record["status"]
+                    "{}",
+                    format_comfy_error(&record["status"])
                 );
                 if record["outputs"].is_object() {
                     return Ok(record["outputs"].take());
@@ -191,8 +264,14 @@ pub(super) fn output_candidates(outputs: &V) -> Result<Vec<&V>> {
     Ok(if saved.is_empty() { previews } else { saved })
 }
 
-fn download(r: &Request, id: &str, outputs: V, cancel: &AtomicBool) -> Result<Vec<PathBuf>> {
-    let mut paths = vec![];
+fn download(
+    r: &Request,
+    id: &str,
+    outputs: V,
+    cancel: &AtomicBool,
+    paths: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let start = paths.len();
     let base = server::base(&r.config);
     for file in output_candidates(&outputs)? {
         check_cancel(base, id, cancel)?;
@@ -215,8 +294,8 @@ fn download(r: &Request, id: &str, outputs: V, cancel: &AtomicBool) -> Result<Ve
         paths.push(path);
     }
     check_cancel(base, id, cancel)?;
-    ensure!(!paths.is_empty(), "No ComfyUI outputs");
-    Ok(paths)
+    ensure!(paths.len() > start, "No ComfyUI outputs");
+    Ok(())
 }
 pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
     ensure!(r.generator_id == "workflow", "Unknown generator");
@@ -225,6 +304,17 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         .or(store.default.as_deref())
         .context("Save a recipe first")?;
     let recipe = store.recipes.get(name).context("Unknown recipe")?;
+    let batch_count = r
+        .params
+        .get("batchCount")
+        .or(recipe.defaults.get("batchCount"))
+        .and_then(V::as_u64)
+        .unwrap_or(1);
+    ensure!((1..=8).contains(&batch_count), "Invalid batchCount");
+    let mut params = r.params.clone();
+    ensure!(params.is_null() || params.is_object(), "Invalid params");
+    params["batchCount"] = json!(1);
+    const SEED_RANGE: i64 = 1 << 53;
     let mut seed = r
         .params
         .get("seed")
@@ -232,7 +322,9 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         .and_then(V::as_i64)
         .unwrap_or(-1);
     if seed < 0 {
-        seed = rand::random_range(0..=9_007_199_254_740_991)
+        seed = rand::random_range(0..SEED_RANGE)
+    } else {
+        seed %= SEED_RANGE;
     }
     let base = server::base(&r.config);
     progress(&r.job_id, "preparing", None, "생성 준비 중…", None);
@@ -254,25 +346,51 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         }
         refs[key] = json!(upload(base, reference)?)
     }
-    let (graph, injected) = recipes::apply_bindings(recipe, &r.prompt, &r.params, &refs, seed)?;
-    let ws = socket(base, &r.job_id);
-    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-    let submitted = response(
-        request("POST", base, "prompt", 30000)
-            .send_json(json!({"prompt":graph,"client_id":r.job_id})),
-    )?;
-    let id = field(&submitted, "prompt_id").context("Missing prompt_id")?;
-    ensure!(
-        id.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-        "Invalid prompt ID"
-    );
-    let outputs = wait(&r, id, ws, cancel)?;
-    let paths = download(&r, id, outputs, cancel)?;
+    let mut paths = Vec::new();
+    let mut provenance = V::Null;
+    let mut first_id = String::new();
+    let mut batch = BatchProgress {
+        index: 0,
+        count: batch_count,
+        preview_step: 0,
+    };
+    for idx in 0..batch_count {
+        ensure!(!cancel.load(Ordering::SeqCst), "Cancelled");
+        batch.index = idx;
+        let iter_seed = seed.saturating_add(idx as i64) % SEED_RANGE;
+        let (graph, injected) =
+            recipes::apply_bindings(recipe, &r.prompt, &params, &refs, iter_seed)?;
+        if idx == 0 {
+            provenance = extract_provenance(&graph, &injected);
+        }
+        if batch_count > 1 {
+            batch.report(&r, "executing", Some(0.), "", None);
+        }
+        let ws = socket(base, &r.job_id);
+        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        let submitted = response(
+            request("POST", base, "prompt", 30000)
+                .send_json(json!({"prompt":graph,"client_id":r.job_id})),
+        )?;
+        let id = field(&submitted, "prompt_id").context("Missing prompt_id")?;
+        ensure!(
+            id.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "Invalid prompt ID"
+        );
+        if idx == 0 {
+            first_id = id.to_owned();
+        }
+        let outputs = wait(&r, id, ws, &mut batch, cancel)?;
+        download(&r, id, outputs, cancel, &mut paths)?;
+        if batch_count > 1 {
+            batch.report(&r, "executing", Some(100.), "", None);
+        }
+    }
     let mime = mime_guess::from_path(&paths[0]).first_or_octet_stream();
-    let mut result = json!({"jobId":r.job_id,"path":paths[0],"mediaKind":recipe.media_kind,"mimeType":mime.essence_str(),"label":name,"summary":format!("{name} · {} outputs",paths.len()),"method":"Local · ComfyUI","seed":seed,"metadata":{"recipe":name,"promptId":id,"outputCount":paths.len()}});
+    let mut result = json!({"jobId":r.job_id,"path":paths[0],"mediaKind":recipe.media_kind,"mimeType":mime.essence_str(),"label":name,"summary":format!("{name} · {} outputs",paths.len()),"method":"Local · ComfyUI","seed":seed,"metadata":{"recipe":name,"promptId":first_id,"outputCount":paths.len()}});
     result["model"] = json!(format!("comfyui-headless:workflow ({name})"));
-    for (key, value) in extract_provenance(&graph, &injected).as_object().unwrap() {
+    for (key, value) in provenance.as_object().unwrap() {
         if matches!(key.as_str(), "scheduler" | "sampler") {
             result["metadata"][key] = value.clone()
         } else {
