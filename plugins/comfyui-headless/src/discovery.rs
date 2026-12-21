@@ -61,6 +61,11 @@ pub fn dir(c: &V) -> Option<PathBuf> {
     if let Some(p) = configured(c, "comfyDir", "COMFYUI_DIR") {
         return valid(&p).then_some(p);
     }
+    static FOUND: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let mut cached = FOUND.lock().unwrap();
+    if let Some(p) = cached.as_ref().filter(|p| valid(p)) {
+        return Some(p.clone());
+    }
     let mut roots = vec![];
     for p in [
         env::current_dir().ok(),
@@ -77,7 +82,8 @@ pub fn dir(c: &V) -> Option<PathBuf> {
                 .map(Path::to_owned),
         )
     }
-    scan(roots)
+    *cached = scan(roots);
+    cached.clone()
 }
 pub fn python(c: &V, dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = configured(c, "pythonPath", "COMFYUI_PYTHON") {
@@ -132,8 +138,7 @@ pub fn is_lora(path: &Path) -> bool {
     })
 }
 
-pub fn loras(dir: &Path) -> Vec<V> {
-    let root = dir.join("models/loras");
+fn files(root: &Path, accept: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut pending = vec![PathBuf::new()];
     let mut remaining = 50_000;
     let mut paths = vec![];
@@ -152,11 +157,182 @@ pub fn loras(dir: &Path) -> Vec<V> {
             let rel = folder.join(e.file_name());
             if kind.is_dir() && rel.components().count() <= 32 {
                 pending.push(rel)
-            } else if kind.is_file() && is_lora(&rel) && rel.to_str().is_some() {
+            } else if kind.is_file() && accept(&rel) && rel.to_str().is_some() {
                 paths.push(rel)
             }
         }
     }
     paths.sort();
-    paths.into_iter().map(|p|json!({"name":p,"label":p.file_name().unwrap().to_string_lossy(),"folder":p.parent()})).collect()
+
+    paths
+}
+
+pub fn loras(dir: &Path) -> Vec<V> {
+    files(&dir.join("models/loras"),is_lora).into_iter().map(|p|json!({"name":p,"label":p.file_name().unwrap().to_string_lossy(),"folder":p.parent()})).collect()
+}
+
+fn sibling(root: &Path, file: &Path, extensions: &[&str]) -> Option<PathBuf> {
+    extensions
+        .iter()
+        .map(|ext| file.with_extension(ext))
+        .find(|p| p.is_file() && p.canonicalize().is_ok_and(|v| v.starts_with(root)))
+}
+const IMAGES: &[&str] = &[
+    "jpeg",
+    "jpg",
+    "png",
+    "webp",
+    "preview.png",
+    "preview.jpg",
+    "preview.webp",
+];
+fn preview(root: &Path, name: &str) -> Result<V> {
+    use base64::Engine;
+    use io::Read;
+    let rel = Path::new(name);
+    ensure!(
+        is_lora(rel)
+            && !name.contains(':')
+            && !name.split(['\\', '/']).any(|s| s == "..")
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "Invalid LoRA path"
+    );
+    let file = root.join(rel);
+    if file.is_file() {
+        ensure!(
+            file.canonicalize().is_ok_and(|p| p.starts_with(root)),
+            "Outside LoRA folder"
+        );
+        if let Some(path) = sibling(root, &file, IMAGES) {
+            let mut data = vec![];
+            fs::File::open(&path)?
+                .take(1048577)
+                .read_to_end(&mut data)?;
+            if !data.is_empty() && data.len() <= 1048576 {
+                let mime = mime_guess::from_path(path).first().unwrap();
+                let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+                return Ok(json!({"dataUrl":format!("data:{mime};base64,{b64}")}));
+            }
+        }
+    }
+    Ok(json!({"dataUrl":null}))
+}
+fn enrich(root: &Path, rel: PathBuf) -> V {
+    let path = root.join(&rel);
+    let info = sibling(root, &path, &["metadata.json", "civitai.info"])
+        .and_then(|p| fs::File::open(p).ok())
+        .and_then(|f| serde_json::from_reader::<_, V>(io::BufReader::new(f)).ok())
+        .unwrap_or_default();
+    let civ = info
+        .get("civitai")
+        .filter(|v| v.is_object())
+        .unwrap_or(&info);
+    let words = civ["trainedWords"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(V::as_str)
+        .filter(|w| !w.trim().is_empty())
+        .take(12)
+        .collect::<Vec<_>>();
+    let folder = rel
+        .parent()
+        .and_then(|p| p.iter().next())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    json!({"name":rel,"label":rel.file_name().unwrap().to_string_lossy(),"folder":folder,
+ "baseModel":field(&info,"base_model").or_else(||field(civ,"baseModel")),
+ "modelName":field(&info,"model_name").or_else(||field(&civ["model"],"name")),
+ "trainedWords":words,"hasPreview":sibling(root,&path,IMAGES).is_some()})
+}
+pub fn local(c: &V, action: &str, p: &V) -> Result<V> {
+    use std::collections::BTreeSet;
+    let dir = dir(c);
+    let q = field(p, "query").unwrap_or("").trim().to_lowercase();
+    let limit = p["limit"]
+        .as_i64()
+        .unwrap_or(if action == "list_loras" { 50 } else { 200 })
+        .clamp(1, 200) as usize;
+    if matches!(action, "list_loras" | "lora_preview") {
+        let root = dir.and_then(|d| d.join("models/loras").canonicalize().ok());
+        if action == "lora_preview" {
+            return match root {
+                Some(root) => preview(&root, field(p, "name").context("Missing name")?),
+                None => Ok(json!({"dataUrl":null})),
+            };
+        }
+        let mut folders = BTreeSet::new();
+        let mut bases = BTreeSet::new();
+        let mut items = vec![];
+        let mut total = 0;
+        if let Some(root) = root {
+            for rel in files(&root, is_lora) {
+                let item = enrich(&root, rel);
+                if let Some(f) = field(&item, "folder") {
+                    folders.insert(f.to_owned());
+                }
+                if let Some(b) = field(&item, "baseModel") {
+                    bases.insert(b.to_owned());
+                }
+                if ["folder", "baseModel"].iter().any(|k| {
+                    field(p, k).is_some_and(|s| {
+                        field(&item, k).unwrap_or("").to_lowercase() != s.to_lowercase()
+                    })
+                }) {
+                    continue;
+                }
+                if !["name", "label", "modelName"]
+                    .iter()
+                    .filter_map(|k| field(&item, k))
+                    .chain(
+                        item["trainedWords"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter_map(V::as_str),
+                    )
+                    .any(|s| s.to_lowercase().contains(&q))
+                {
+                    continue;
+                }
+                total += 1;
+                if items.len() < limit {
+                    items.push(item)
+                }
+            }
+        }
+        return Ok(
+            json!({"items":items,"folders":folders,"baseModels":bases,"total":total,"returned":items.len(),"truncated":total>items.len()}),
+        );
+    }
+    let list = |folder: &str, extensions: &[&str]| -> Vec<V> {
+        let Some(root) = dir.as_ref().map(|d| d.join(folder)) else {
+            return vec![];
+        };
+        files(&root, |p| {
+            p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| extensions.contains(&s.to_ascii_lowercase().as_str()))
+        })
+        .into_iter()
+        .filter(|p| p.to_string_lossy().to_lowercase().contains(&q))
+        .take(limit)
+        .map(|p| {
+            if action == "list_workflows" {
+                json!({"name":p.to_string_lossy().replace('\\',"/"),"path":root.join(&p)})
+            } else {
+                json!(p)
+            }
+        })
+        .collect()
+    };
+    if action == "list_workflows" {
+        return Ok(json!({"items":list("user/default/workflows",&["json"])}));
+    }
+    let extensions = ["safetensors", "gguf", "ckpt"];
+    Ok(
+        json!({"diffusionModels":list("models/diffusion_models",&extensions),"checkpoints":list("models/checkpoints",&extensions)}),
+    )
 }

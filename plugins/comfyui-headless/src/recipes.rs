@@ -116,6 +116,126 @@ pub fn validate_graph(graph: &V) -> Result<()> {
     }
     Ok(())
 }
+
+// Keep introspection and application on exactly the same input sockets.
+fn sockets(r: &Recipe) -> BTreeMap<&'static str, (&str, &str)> {
+    let mut out = BTreeMap::new();
+    let Some(nodes) = r.workflow.as_object() else {
+        return out;
+    };
+    for (id, node) in nodes {
+        let inputs = &node["inputs"];
+        for k in ["unet_name", "ckpt_name", "diffusion_model"] {
+            if field(inputs, k).is_some() {
+                out.entry("checkpoint").or_insert((id.as_str(), k));
+            }
+        }
+    }
+    if let Some((id, node)) = nodes.iter().find(|(_, n)| {
+        let i = &n["inputs"];
+        i.get("steps").is_some() && (i.get("sampler_name").is_some() || i.get("cfg").is_some())
+    }) {
+        for (key, k) in [
+            ("steps", "steps"),
+            ("cfg", "cfg"),
+            ("sampler", "sampler_name"),
+            ("scheduler", "scheduler"),
+        ] {
+            if node["inputs"][k].is_number() || node["inputs"][k].is_string() {
+                out.insert(key, (id, k));
+            }
+        }
+    }
+    let latent = nodes.iter().find(|(_, n)| {
+        let i = &n["inputs"];
+        i["width"].is_number()
+            && i["height"].is_number()
+            && (i["batch_size"].is_number()
+                || field(n, "class_type")
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("latent"))
+    });
+    for (key, k) in [
+        ("width", "width"),
+        ("height", "height"),
+        ("batchCount", "batch_size"),
+    ] {
+        if let Some((id, n)) = latent {
+            if n["inputs"][k].is_number() {
+                out.insert(key, (id, k));
+            }
+        }
+    }
+    for key in [
+        "width",
+        "height",
+        "batchCount",
+        "steps",
+        "cfg",
+        "sampler",
+        "scheduler",
+        "checkpoint",
+    ] {
+        if let Some(b) = r.bindings.get(key) {
+            out.insert(key, (&b.node, &b.input));
+        }
+    }
+    out
+}
+fn source(link: &V) -> Option<&str> {
+    let a = link.as_array()?;
+    if a.len() != 2 || !a[1].is_u64() {
+        return None;
+    }
+    a[0].as_str()
+}
+fn upscales(graph: &V) -> Vec<(String, String, V)> {
+    graph
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, n)| {
+            if !matches!(
+                field(n, "class_type"),
+                Some("SaveImage" | "PreviewImage" | "VHS_VideoCombine")
+            ) {
+                return None;
+            }
+            let from = source(&n["inputs"]["images"])?;
+            let up = &graph[from];
+            let kind = field(up, "class_type")?.to_ascii_lowercase();
+            if !kind.contains("upscale") && !kind.contains("imagescale") {
+                return None;
+            }
+            let link = ["image", "images"]
+                .iter()
+                .map(|k| &up["inputs"][k])
+                .find(|l| source(l).is_some())?;
+            Some((id.clone(), from.to_owned(), link.clone()))
+        })
+        .collect()
+}
+fn controls(r: &Recipe) -> V {
+    let mut c = json!({"hasUpscale":!upscales(&r.workflow).is_empty()});
+    for (key, (node, input)) in sockets(r) {
+        let value = &r.workflow[node]["inputs"][input];
+        c[key] = r
+            .defaults
+            .get(key)
+            .filter(|_| r.bindings.contains_key(key))
+            .unwrap_or(value)
+            .clone();
+        if key == "checkpoint" {
+            c["checkpointKind"] = json!(if input == "ckpt_name" {
+                "checkpoint"
+            } else {
+                "unet"
+            });
+        }
+    }
+    c
+}
 pub fn apply_bindings(
     r: &Recipe,
     prompt: &str,
@@ -127,7 +247,10 @@ pub fn apply_bindings(
     validate_graph(&graph)?;
     let mut values = V::Object(r.defaults.clone());
     if let Some(obj) = params.as_object() {
-        values.as_object_mut().unwrap().extend(obj.clone())
+        values
+            .as_object_mut()
+            .unwrap()
+            .extend(obj.clone().into_iter().filter(|(_, v)| !v.is_null()))
     }
     values["prompt"] = json!(prompt);
     values["seed"] = json!(seed);
@@ -158,6 +281,27 @@ pub fn apply_bindings(
         ensure!(!b.input.is_empty(), "Empty input");
         if let Some(v) = values.get(key) {
             node["inputs"][&b.input] = v.clone()
+        }
+    }
+
+    for (key, (node, input)) in sockets(r) {
+        if !params[key].is_null() && !r.bindings.contains_key(key) {
+            graph[node]["inputs"][input] = params[key].clone();
+        }
+    }
+    if params["upscaleEnabled"] == false {
+        for (id, from, link) in upscales(&graph) {
+            graph[id]["inputs"]["images"] = link;
+            let nodes = graph.as_object_mut().unwrap();
+            if !nodes.values().any(|n| {
+                n["inputs"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .any(|v| source(v) == Some(&from))
+            }) {
+                nodes.remove(&from);
+            }
         }
     }
     let loras = effective_loras(r, params)?;
@@ -365,6 +509,7 @@ fn list_entry(recipe: &Recipe) -> V {
         }
     }
     let mut entry = json!(recipe);
+    entry["controls"] = controls(recipe);
     entry["embeddedLoras"] = json!(names);
     entry["defaultLoras"] = recipe.defaults.get("loras").cloned().unwrap_or(json!([]));
     entry

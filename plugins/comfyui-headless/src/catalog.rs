@@ -12,7 +12,7 @@ fn import(p: &V) -> Result<V> {
 }
 
 fn inspect(c: &V, p: &V) -> Result<V> {
-    server::ready(c, &AtomicBool::new(false))?;
+    server::ready(c, &AtomicBool::new(false), None)?;
     let data: V = serde_json::from_reader(
         server::request("GET", server::base(c), "object_info", 30000)
             .call()?
@@ -49,26 +49,11 @@ fn inspect(c: &V, p: &V) -> Result<V> {
 pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     let path = recipes::store_path(c);
     match action {
-        "list_loras" => {
-            let query = field(p, "query").unwrap_or_default().trim().to_lowercase();
-            let limit = p["limit"].as_i64().unwrap_or(50).clamp(1, 200) as usize;
-            let mut items = discovery::dir(c)
-                .as_deref()
-                .map(discovery::loras)
-                .unwrap_or_default();
-            items.retain(|item| {
-                item["name"]
-                    .as_str()
-                    .unwrap()
-                    .to_lowercase()
-                    .contains(&query)
-            });
-            let total = items.len();
-            items.truncate(limit);
-            return Ok(
-                json!({"items":items,"total":total,"returned":items.len(),"truncated":total>items.len()}),
-            );
+        "list_loras" | "lora_preview" | "list_models" | "list_workflows" => {
+            return discovery::local(c, action, p)
         }
+        "start_server" | "stop_server" | "free_vram" => return server::lifecycle(c, action),
+        "search_tags" => return tags::search(c, p),
         "import_workflow" => return import(p),
         "inspect_nodes" => return inspect(c, p),
         "describe" | "doctor" => {}
@@ -134,8 +119,16 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         .iter()
         .map(|l| json!({"value":l["name"],"label":l["label"],"hint":l["folder"]}))
         .collect::<Vec<_>>();
+    let filters = json!([{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","min":1,"max":200,"label":"개수"}]);
     let actions = json!([
-    {"id":"list_loras","label":"LoRA 검색","description":"Search LoRA relative paths","paramsSchema":[{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","min":1,"max":200,"defaultValue":50}]},
+    {"id":"start_server","resourceGroup":"gpu-vram","label":"서버 시작","description":"Start local ComfyUI"},
+    {"id":"stop_server","label":"서버 중지","description":"Stop managed server or unload external models"},
+    {"id":"free_vram","label":"VRAM 해제","description":"Unload models without stopping"},
+    {"id":"lora_preview","label":"LoRA 미리보기","description":"Read sibling thumbnail","paramsSchema":[{"key":"name","kind":"text","label":"LoRA","required":true}]},
+    {"id":"search_tags","label":"태그 검색","description":"Search offline tag CSV","paramsSchema":[{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","max":50,"min":1,"defaultValue":20}]},
+    {"id":"list_models","label":"모델 목록","description":"Search local models","paramsSchema":filters},
+    {"id":"list_workflows","label":"워크플로 목록","description":"Search local workflows","paramsSchema":filters},
+    {"id":"list_loras","label":"LoRA 검색","description":"Search LoRA relative paths","paramsSchema":[{"key":"folder","kind":"text","label":"폴더"},{"key":"baseModel","kind":"text","label":"기반 모델"},{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","min":1,"max":200,"defaultValue":50}]},
     {"id":"doctor","label":"진단","description":"Probe installation and server without launching"},
     {"id":"list_recipes","label":"레시피 목록","description":"Read saved recipes and default"},
     {"id":"save_recipe","label":"레시피 저장","description":"Save API workflow with name, mediaKind, bindings and optional defaults","paramsSchema":[{"key":"recipe","kind":"text","label":"Recipe JSON","required":true},{"key":"setDefault","kind":"boolean","label":"기본값"}]},
@@ -154,7 +147,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     {"key":"overrides","kind":"text","label":"추가 바인딩 JSON"}
     ]);
     Ok(
-        json!({"panels":manifest["panels"],"healthy":healthy,"doctor":doctor,"settingsSchema":settings,"actions":actions,"resourceGroup":"gpu-vram","idleTimeoutSecs":300,
+        json!({"panels":manifest["panels"],"healthy":healthy,"doctor":doctor,"settingsSchema":settings,"actions":actions,"resourceGroup":"gpu-vram","idleTimeoutSecs":manifest["idleTimeoutSecs"],
 "generators":[{"modelId":"comfyui-headless:workflow","pluginId":"comfyui-headless","generatorId":"workflow","label":"ComfyUI 워크플로","mediaKind":"image","available":available,"resourceGroup":"gpu-vram","supportsReferences":true,"supportsMask":true,"acceptedReferenceKinds":["image","mask","video"],"paramsSchema":schema}]}),
     )
 }

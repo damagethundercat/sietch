@@ -3,6 +3,7 @@ mod client;
 mod discovery;
 mod recipes;
 mod server;
+mod tags;
 use client::generate;
 #[cfg(test)]
 mod tests;
