@@ -1,5 +1,5 @@
 import { Check, ChevronDown, Shield } from "lucide-react";
-import { useId, useRef, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import type { AgentAccessMode, AgentOptions, AgentProvider, AppSettings, SettingsUpdate } from "../types";
 
 const effortLabels: Record<string, string> = {
@@ -48,7 +48,7 @@ export function modelUpdate(settings: AppSettings, provider: AgentProvider, slug
 }
 
 // Native popovers live in the top layer, outside the tile's clipping boundaries.
-export function Menu({ title, trigger, children, below = false }: { title: string; trigger: ReactNode; children: ReactNode; below?: boolean }) {
+export function Menu({ title, trigger, children, below = false, onClose }: { onClose?: () => void; title: string; trigger: ReactNode; children: ReactNode; below?: boolean }) {
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   return (
@@ -64,10 +64,11 @@ export function Menu({ title, trigger, children, below = false }: { title: strin
         onToggle={(e) => {
           if (e.newState === "open") {
             const el = e.currentTarget;
-            (el.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? el.querySelector("button"))?.focus();
-          }
+            (el.querySelector("input") ?? el.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? el.querySelector("button"))?.focus();
+          } else onClose?.();
         }}
         onKeyDown={(e) => {
+          if (e.target instanceof HTMLInputElement && ["Home", "End"].includes(e.key)) return;
           if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
           const items = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
           if (!items.length) return;
@@ -111,9 +112,14 @@ export function Picker({
   change: (value: string) => void;
   shield?: boolean;
 }) {
+  const [query, setQuery] = useState("");
+  const search = options.length > 10;
+  const filtered = search && query ? options.filter(o =>
+    [o.label, o.value, o.desc].some(v => v?.toLowerCase().includes(query.trim().toLowerCase()))) : options;
   const selected = options.find((o) => o.value === value);
   return (
     <Menu
+      onClose={() => setQuery("")}
       title={selected ? `${title} · ${selected.label}` : title}
       trigger={
         <>
@@ -123,8 +129,12 @@ export function Picker({
       }
     >
       <div className="px-2 py-1 text-[12px] text-fg-muted">{title}</div>
-      {options.map((o) => (
-        <button key={o.value} aria-pressed={value === o.value} className="menu-item" onClick={() => change(o.value)}>
+      {search && <input aria-label={title + " 검색"} placeholder="검색" value={query}
+        onClick={e => e.stopPropagation()} onChange={e => setQuery(e.target.value)}
+        className="sticky top-0 z-10 w-full rounded-md bg-sheet px-2 py-1.5 text-xs text-fg outline-none focus:outline-none" />}
+      {!filtered.length && <div className="p-2 text-xs text-fg-muted">검색 결과 없음</div>}
+      {filtered.map((o) => (
+        <button key={o.value} aria-pressed={value === o.value} className="menu-item" onClick={() => { setQuery(""); change(o.value); }}>
           <span>
             {o.label}
             {o.desc && <small className="block text-fg-muted">{o.desc}</small>}

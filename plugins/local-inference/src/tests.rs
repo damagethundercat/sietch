@@ -393,7 +393,9 @@ fn declarative_profiles_lifecycle_and_override() {
     let listed = profiles::list(&path).unwrap();
     assert_eq!(listed["profiles"].as_array().unwrap().len(), 1);
 
-    profiles::delete(&path, &json!({"name": "main-h3"})).unwrap();
+    assert_eq!(saved["refreshDescribe"], true);
+    let deleted = profiles::delete(&path, &json!({"name": "main-h3"})).unwrap();
+    assert_eq!(deleted["refreshDescribe"], true);
     assert!(profiles::load(&path).unwrap().profiles.is_empty());
     let _ = fs::remove_file(&path);
 }

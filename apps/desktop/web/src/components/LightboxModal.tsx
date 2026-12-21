@@ -107,6 +107,11 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
     ["해상도", [dims.w && dims.h ? `${dims.w} × ${dims.h}` : undefined, a.recipe?.imageSize].filter(Boolean).join(" · ")],
     ["파일", a.filename],
     ["명령", a.recipe?.command],
+    ...Object.entries(a.recipe?.metadata ?? {}).flatMap(([key, value]): [string, string][] => {
+      if (!["string", "number", "boolean"].includes(typeof value) || !String(value).trim()) return [];
+      const label = key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]/g, " ");
+      return [[label.charAt(0).toUpperCase() + label.slice(1), String(value)]];
+    }),
   ];
 
   return (

@@ -25,6 +25,7 @@ pub struct Backend {
     pub settings: Settings,
     pub url: String,
     pub token: String,
+    ui_nonce: String,
     pub(crate) emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
     pub(crate) announced: Mutex<HashMap<String, u64>>,
     pub(crate) attached: Mutex<HashMap<String, HashSet<String>>>,
@@ -59,6 +60,7 @@ impl Backend {
             emit,
             url: format!("http://{}", listener.local_addr()?),
             token: id(),
+            ui_nonce: id(),
             announced: Default::default(),
             attached: Default::default(),
             runs: Default::default(),
@@ -77,12 +79,43 @@ impl Backend {
             .route("/generate", post(generate))
             .layer(middleware::from_fn(utf8_json))
             .layer(middleware::from_fn_with_state(app.clone(), auth))
+            .route(
+                "/plugin-ui/{nonce}/{plugin_id}/{panel_id}",
+                get(panel_entry),
+            )
+            .route(
+                "/plugin-ui/{nonce}/{plugin_id}/{panel_id}/{*asset}",
+                get(panel_asset),
+            )
             .with_state(app.clone());
         tokio::task::spawn_blocking(crate::codex::warm_local_tools);
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok(app)
+    }
+    fn panel(&self, plugin: &str, panel: &str) -> Option<(PathBuf, PathBuf)> {
+        let info = self
+            .plugins
+            .info(plugin)
+            .filter(|i| i.enabled && i.supported)?;
+        let spec = info.panels.iter().find(|p| p.panel_id == panel)?;
+        Some((info.path.into(), PathBuf::from(&spec.entry)))
+    }
+    pub fn panel_url(&self, plugin: &str, panel: &str) -> Result<String, String> {
+        let (_, entry) = self.panel(plugin, panel).ok_or("Unavailable panel")?;
+        let mut url = reqwest::Url::parse(&self.url).unwrap();
+        url.path_segments_mut().unwrap().extend([
+            "plugin-ui",
+            &self.ui_nonce,
+            plugin,
+            panel,
+            entry
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("Invalid entry")?,
+        ]);
+        Ok(url.into())
     }
     fn notify(&self, run: Option<String>, pid: Option<String>, a: &CanvasArtifact) {
         if let Some(run_id) = run {
@@ -215,6 +248,15 @@ async fn pending(State(app): State<App>, Json(p): Json<Pending>) -> Reply<Value>
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Commit {
+    checkpoint: Option<String>,
+    loras: Option<Vec<RecipeLora>>,
+    seed: Option<u64>,
+    steps: Option<u32>,
+    cfg: Option<f64>,
+    params: Option<Value>,
+    metadata: Option<Value>,
+    plugin_id: Option<String>,
+    job_id: Option<String>,
     pending_id: Option<String>,
     method: Option<String>,
     summary: Option<String>,
@@ -244,6 +286,7 @@ async fn commit(State(app): State<App>, Json(mut c): Json<Commit>) -> Reply<Canv
             .into()
         })
     });
+    let explicit_label = c.options.label.clone();
     if c.options
         .label
         .as_deref()
@@ -256,6 +299,15 @@ async fn commit(State(app): State<App>, Json(mut c): Json<Commit>) -> Reply<Canv
     c.options.recipe = Some(ArtifactRecipe {
         created_by: "agent".into(),
         model: c.model,
+        checkpoint: c.checkpoint,
+        loras: c.loras,
+        seed: c.seed,
+        steps: c.steps,
+        cfg: c.cfg,
+        params: c.params,
+        metadata: c.metadata,
+        plugin_id: c.plugin_id,
+        job_id: c.job_id,
         provider,
         method: c.method,
         summary: c.summary,
@@ -267,7 +319,12 @@ async fn commit(State(app): State<App>, Json(mut c): Json<Commit>) -> Reply<Canv
     });
     let a = app
         .store
-        .file(&d, &PathBuf::from(&d).join(c.path), c.options)
+        .agent_file(
+            &d,
+            &PathBuf::from(&d).join(c.path),
+            c.options,
+            explicit_label,
+        )
         .map_err(|e| {
             if let (Some(run), Some(pid)) = (&c.target.run_id, &c.pending_id) {
                 app.finish_pending(run, pid, None)
@@ -430,4 +487,88 @@ async fn generate(State(app): State<App>, Json(g): Json<RequestImage>) -> Reply<
             Err(bad(e))
         }
     }
+}
+
+async fn panel_entry(
+    State(app): State<App>,
+    axum::extract::Path((nonce, plugin, panel)): axum::extract::Path<(String, String, String)>,
+) -> Result<axum::response::Redirect, StatusCode> {
+    if nonce != app.ui_nonce {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(axum::response::Redirect::temporary(
+        &app.panel_url(&plugin, &panel)
+            .map_err(|_| StatusCode::NOT_FOUND)?,
+    ))
+}
+async fn panel_asset(
+    State(app): State<App>,
+    axum::extract::Path((nonce, plugin, panel, asset)): axum::extract::Path<(
+        String,
+        String,
+        String,
+        String,
+    )>,
+) -> Result<Response, StatusCode> {
+    let missing = StatusCode::NOT_FOUND;
+    if nonce != app.ui_nonce || !plugins::safe_asset(&asset) {
+        return Err(missing);
+    }
+    let (dir, entry) = app.panel(&plugin, &panel).ok_or(missing)?;
+    let dir = dir.canonicalize().map_err(|_| missing)?;
+    let root = dir
+        .join(entry.parent().ok_or(missing)?)
+        .canonicalize()
+        .map_err(|_| missing)?;
+    if !root.starts_with(&dir) {
+        return Err(missing);
+    }
+    let file = root.join(&asset).canonicalize().map_err(|_| missing)?;
+    if !file.starts_with(&root) || !file.is_file() {
+        return Err(missing);
+    }
+    let mime = match file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "json" => "application/json",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    let data = tokio::fs::read(file).await.map_err(|_| missing)?;
+    let csp = concat!(
+        "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; ",
+        "script-src 'self' 'unsafe-inline'; connect-src 'none'; ",
+        "form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none';"
+    );
+    Ok((
+        [
+            ("Content-Type", mime),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Content-Security-Policy", csp),
+        ],
+        data,
+    )
+        .into_response())
 }

@@ -319,6 +319,97 @@ impl Store {
         ensure!(media(&bytes)?.0 == mime, "MIME type mismatch");
         self.commit(d, name, bytes, opt)
     }
+    pub(crate) fn agent_file(
+        &self,
+        d: &str,
+        path: &Path,
+        mut opt: Import,
+        explicit_label: Option<String>,
+    ) -> Result<CanvasArtifact> {
+        let Some(ids) = opt.parent_ids.as_ref().filter(|v| !v.is_empty()) else {
+            return self.file(d, path, opt);
+        };
+        let board = self.board(d)?;
+        let parents: Vec<_> = ids
+            .iter()
+            .filter_map(|id| board.artifacts.iter().find(|a| a.id == *id))
+            .collect();
+        let recipe = opt.recipe.as_mut().context("Missing commit recipe")?;
+        ensure!(path.is_file(), "Expected an existing media file");
+        let data = fs::read(path)?;
+        if matches!(recipe.stage, Some(ArtifactStage::Final)) {
+            for parent in &parents {
+                if fs::metadata(&parent.file_path)
+                    .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+                    && fs::read(&parent.file_path).is_ok_and(|bytes| bytes == data)
+                {
+                    return self.update(d, |b| {
+                        let a = b
+                            .artifacts
+                            .iter_mut()
+                            .find(|a| a.id == parent.id)
+                            .context("Parent removed")?;
+                        let current = a.recipe.get_or_insert_with(|| recipe.clone());
+                        current.stage = Some(ArtifactStage::Final);
+                        if let Some(v) = explicit_label.filter(|s| !s.trim().is_empty()) {
+                            a.label = Some(v)
+                        }
+                        if let Some(v) = recipe.summary.clone().filter(|s| !s.trim().is_empty()) {
+                            current.summary = Some(v)
+                        }
+                        if let Some(v) = recipe.method.clone().filter(|s| !s.trim().is_empty()) {
+                            current.method = Some(v)
+                        }
+                        Ok(a.clone())
+                    });
+                }
+            }
+        }
+        let mut sources: Vec<_> = parents.iter().filter_map(|a| a.recipe.as_ref()).collect();
+        sources.sort_by_key(|p| {
+            ![&p.checkpoint, &p.model, &p.plugin_id]
+                .iter()
+                .any(|v| v.as_ref().is_some_and(|s| !s.trim().is_empty()))
+        });
+        for p in sources {
+            for (field, source) in [
+                (&mut recipe.plugin_id, &p.plugin_id),
+                (&mut recipe.model, &p.model),
+                (&mut recipe.checkpoint, &p.checkpoint),
+                (&mut recipe.prompt, &p.prompt),
+                (&mut recipe.job_id, &p.job_id),
+            ] {
+                if field.as_ref().is_none_or(|s| s.trim().is_empty()) {
+                    *field = source.clone();
+                }
+            }
+            recipe.seed = recipe.seed.or(p.seed);
+            recipe.steps = recipe.steps.or(p.steps);
+            recipe.cfg = recipe.cfg.or(p.cfg);
+            if recipe.loras.as_ref().is_none_or(Vec::is_empty) {
+                recipe.loras = p.loras.clone()
+            }
+            for (field, source) in [
+                (&mut recipe.params, &p.params),
+                (&mut recipe.metadata, &p.metadata),
+            ] {
+                if field.as_ref().is_none_or(|v| {
+                    v.is_null()
+                        || v.as_object().is_some_and(|o| o.is_empty())
+                        || v.as_array().is_some_and(Vec::is_empty)
+                        || v.as_str().is_some_and(|s| s.trim().is_empty())
+                }) {
+                    *field = source.clone()
+                }
+            }
+        }
+        self.commit(
+            d,
+            path.file_name().unwrap().to_string_lossy().into(),
+            data,
+            opt,
+        )
+    }
     pub fn file(&self, d: &str, path: &Path, opt: Import) -> Result<CanvasArtifact> {
         ensure!(path.is_file(), "Expected an existing media file");
         self.commit(

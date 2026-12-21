@@ -93,6 +93,8 @@ pub struct Recipe {
     description: Option<String>,
     pub media_kind: String,
     workflow: V,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora_hook: Option<LoraHook>,
     bindings: BTreeMap<String, Binding>,
     #[serde(default)]
     pub defaults: serde_json::Map<String, V>,
@@ -114,7 +116,13 @@ pub fn validate_graph(graph: &V) -> Result<()> {
     }
     Ok(())
 }
-pub fn apply_bindings(r: &Recipe, prompt: &str, params: &V, refs: &V, seed: i64) -> Result<V> {
+pub fn apply_bindings(
+    r: &Recipe,
+    prompt: &str,
+    params: &V,
+    refs: &V,
+    seed: i64,
+) -> Result<(V, Vec<LoraSpec>)> {
     let mut graph = r.workflow.clone();
     validate_graph(&graph)?;
     let mut values = V::Object(r.defaults.clone());
@@ -152,7 +160,11 @@ pub fn apply_bindings(r: &Recipe, prompt: &str, params: &V, refs: &V, seed: i64)
             node["inputs"][&b.input] = v.clone()
         }
     }
-    Ok(graph)
+    let loras = effective_loras(r, params)?;
+    if !loras.is_empty() {
+        splice(&mut graph, r.lora_hook.clone(), &loras)?
+    }
+    Ok((graph, loras))
 }
 pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
     let _guard = STORE_LOCK.lock().unwrap();
@@ -160,7 +172,7 @@ pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
     let name = match action {
         "list_recipes" => {
             return Ok(
-                json!({"default":store.default,"recipes":store.recipes.values().collect::<Vec<_>>()}),
+                json!({"default":store.default,"recipes":store.recipes.values().map(list_entry).collect::<Vec<_>>()}),
             )
         }
         "save_recipe" => {
@@ -193,5 +205,167 @@ pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
         _ => bail!("Unknown action"),
     };
     write_atomic(path, &serde_json::to_vec_pretty(&store)?)?;
-    Ok(json!({"name":name,"default":store.default,"count":store.recipes.len()}))
+    Ok(
+        json!({"refreshDescribe":true,"name":name,"default":store.default,"count":store.recipes.len()}),
+    )
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LoraHook {
+    pub model: (String, u32),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<(String, u32)>,
+}
+
+#[derive(Clone, Serialize, PartialEq)]
+pub struct LoraSpec {
+    pub name: String,
+    pub strength: f64,
+}
+
+pub fn effective_loras(recipe: &Recipe, params: &V) -> Result<Vec<LoraSpec>> {
+    let Some(raw) = params.get("loras").or_else(|| recipe.defaults.get("loras")) else {
+        return Ok(vec![]);
+    };
+    let mut stack = vec![];
+    for item in raw.as_array().context("Expected loras array")? {
+        if let Some(enabled) = item.get("enabled") {
+            if !enabled
+                .as_bool()
+                .context("Expected boolean loras.enabled")?
+            {
+                continue;
+            }
+        }
+        let name = field(item, "name").context("Missing LoRA name")?.to_owned();
+        let strength = item["strength"]
+            .as_f64()
+            .filter(|v| (-5.0..=5.0).contains(v))
+            .context("Expected LoRA strength between -5 and 5")?;
+        stack.push(LoraSpec { name, strength });
+    }
+    Ok(stack)
+}
+
+fn detect(graph: &V) -> Result<LoraHook> {
+    let unique = |classes: &[&str]| {
+        let mut found = graph
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, n)| classes.contains(&field(n, "class_type").unwrap_or_default()));
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    };
+    let (id, node) = unique(&[
+        "UNETLoader",
+        "CheckpointLoaderSimple",
+        "CheckpointLoader",
+        "DiffusionModelLoader",
+    ])
+    .context("No unique model loader. Set recipe.loraHook to inject LoRAs")?;
+    let clip = if matches!(
+        field(node, "class_type"),
+        Some("CheckpointLoaderSimple" | "CheckpointLoader")
+    ) {
+        Some((id.clone(), 1))
+    } else {
+        unique(&["CLIPLoader", "DualCLIPLoader", "TripleCLIPLoader"]).map(|(id, _)| (id.clone(), 0))
+    };
+    Ok(LoraHook {
+        model: (id.clone(), 0),
+        clip,
+    })
+}
+
+fn splice(graph: &mut V, hook: Option<LoraHook>, stack: &[LoraSpec]) -> Result<()> {
+    let hook = match hook {
+        Some(h) => h,
+        None => detect(graph)?,
+    };
+    ensure!(
+        hook.clip.as_ref() != Some(&hook.model),
+        "Identical model and clip hooks"
+    );
+    for (source, _) in std::iter::once(&hook.model).chain(&hook.clip) {
+        ensure!(
+            graph.get(source).is_some(),
+            "Unknown loraHook node {source}"
+        );
+    }
+    let nodes = graph.as_object_mut().unwrap();
+    let mut next = nodes
+        .keys()
+        .filter_map(|s| s.parse::<u64>().ok())
+        .max()
+        .unwrap_or_default();
+    let original = json!(hook.model);
+    let original_clip = hook.clip.map(|c| json!(c));
+    let mut model = original.clone();
+    let mut clip = original_clip.clone();
+    let mut chain = vec![];
+    for lora in stack {
+        next = next.checked_add(1).context("No free numeric node IDs")?;
+        let id = next.to_string();
+        let mut inputs =
+            json!({"model":model,"lora_name":lora.name,"strength_model":lora.strength});
+        let class = if let Some(source) = clip.take() {
+            inputs["clip"] = source;
+            inputs["strength_clip"] = json!(lora.strength);
+            clip = Some(json!([id, 1]));
+            "LoraLoader"
+        } else {
+            "LoraLoaderModelOnly"
+        };
+        model = json!([id, 0]);
+        chain.push((id, json!({"class_type":class,"inputs":inputs})));
+    }
+    // Add the chain after rewiring so its first input still points at the source.
+    for node in nodes.values_mut() {
+        for input in node["inputs"].as_object_mut().unwrap().values_mut() {
+            if *input == original {
+                *input = model.clone()
+            } else if original_clip.as_ref() == Some(input) {
+                *input = clip.clone().unwrap()
+            }
+        }
+    }
+    nodes.extend(chain);
+    Ok(())
+}
+
+fn list_entry(recipe: &Recipe) -> V {
+    use std::collections::BTreeSet;
+    fn collect(value: &V, names: &mut BTreeSet<String>) {
+        match value {
+            V::String(s) if discovery::is_lora(Path::new(s)) => {
+                names.insert(s.clone());
+            }
+            V::Array(a) => a.iter().for_each(|v| collect(v, names)),
+            V::Object(o) => o.values().for_each(|v| collect(v, names)),
+            _ => {}
+        }
+    }
+    let mut names = BTreeSet::new();
+    for node in recipe
+        .workflow
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+    {
+        for (key, value) in node["inputs"].as_object().into_iter().flatten() {
+            if key == "lora_name" {
+                collect(value, &mut names)
+            }
+            if let Some(s) = value.as_str() {
+                if let Ok(parsed) = serde_json::from_str::<V>(s) {
+                    collect(&parsed, &mut names)
+                }
+            }
+        }
+    }
+    let mut entry = json!(recipe);
+    entry["embeddedLoras"] = json!(names);
+    entry["defaultLoras"] = recipe.defaults.get("loras").cloned().unwrap_or(json!([]));
+    entry
 }

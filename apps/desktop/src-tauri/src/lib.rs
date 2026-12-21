@@ -306,6 +306,16 @@ async fn list_workspace_files(
 }
 
 fn panel_label(id: &str) -> Result<String, String> {
+    if let Some(rest) = id.strip_prefix("plugin:") {
+        let (plugin, panel) = rest.split_once(':').ok_or("Invalid panel ID")?;
+        if [plugin, panel].iter().all(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }) {
+            return Ok(format!("panel-plugin:{plugin}:{panel}"));
+        }
+    }
     if id.is_empty()
         || !id
             .bytes()
@@ -368,7 +378,7 @@ async fn open_panel_window(
     } else {
         let path = format!(
             "index.html?popout={}&space={}",
-            event.panel_id,
+            encode_space(&event.panel_id),
             encode_space(&space_dir)
         );
         let mut builder = apply_platform_chrome(
@@ -511,7 +521,20 @@ async fn cancel_agent(app: State<'_, Arc<Backend>>, run_id: String) -> Result<()
 }
 
 #[tauri::command]
-async fn list_plugins(app: State<'_, Arc<Backend>>) -> Result<Vec<PluginInfo>, String> {
+fn get_plugin_panel_url(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+    panel_id: String,
+) -> Result<String, String> {
+    app.panel_url(&plugin_id, &panel_id)
+}
+#[tauri::command]
+async fn list_plugins(
+    app: State<'_, Arc<Backend>>,
+    startup: State<'_, Arc<tauri::async_runtime::Mutex<()>>>,
+) -> Result<Vec<PluginInfo>, String> {
+    // The initial snapshot authorizes the dock to discard unavailable saved tiles.
+    let _ready = startup.lock().await;
     Ok(app.plugins.list())
 }
 #[tauri::command]
@@ -620,8 +643,12 @@ pub fn run() {
                 }),
             ))?;
             let plugins = backend.plugins.clone();
+            let startup = Arc::new(tauri::async_runtime::Mutex::new(()));
+            let starting = startup.clone().try_lock_owned().unwrap();
+            app.manage(startup);
             tauri::async_runtime::spawn(async move {
                 plugins.start_all().await;
+                drop(starting);
             });
             app.manage(backend);
             let main = if let Some(win) = app.get_webview_window("main") {
@@ -653,6 +680,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_plugin_panel_url,
             list_plugins,
             install_plugin,
             remove_plugin,
@@ -708,7 +736,20 @@ pub fn run() {
 #[test]
 fn panel_identifiers_and_paths() {
     assert_eq!(panel_label("a-B_2").unwrap(), "panel-a-B_2");
-    for bad in ["", "a&b", "a/b", "a.b", "a?"] {
+    assert_eq!(
+        panel_label("plugin:a-B_2:ui").unwrap(),
+        "panel-plugin:a-B_2:ui"
+    );
+    for bad in [
+        "plugin:a:",
+        "plugin::ui",
+        "plugin:a:b:c",
+        "",
+        "a&b",
+        "a/b",
+        "a.b",
+        "a?",
+    ] {
         assert!(panel_label(bad).is_err());
     }
     assert_eq!(

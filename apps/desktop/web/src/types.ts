@@ -109,7 +109,17 @@ export interface PluginDoctorCheck {
 
 export type PluginStatus = "idle" | "running" | "stopped" | "disabled" | "unsupported" | "error";
 
+export interface PluginPanelSpec {
+  id: string;
+  pluginId: string;
+  panelId: string;
+  title: string;
+  entry: string;
+  minWidth?: number | null;
+  minHeight?: number | null;
+}
 export interface PluginInfo {
+  panels: PluginPanelSpec[];
   resourceGroup?: string;
   idleTimeoutSecs?: number;
   id: string;

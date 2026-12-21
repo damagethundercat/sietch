@@ -1,4 +1,5 @@
 use super::*;
+use recipes::LoraSpec;
 use server::request;
 use std::{
     net::TcpStream,
@@ -252,7 +253,7 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         }
         refs[key] = json!(upload(base, reference)?)
     }
-    let graph = recipes::apply_bindings(recipe, &r.prompt, &r.params, &refs, seed)?;
+    let (graph, injected) = recipes::apply_bindings(recipe, &r.prompt, &r.params, &refs, seed)?;
     let ws = socket(base, &r.job_id);
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     let submitted = response(
@@ -269,8 +270,68 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
     let paths = download(&r, id, outputs, cancel)?;
     let mime = mime_guess::from_path(&paths[0]).first_or_octet_stream();
     let mut result = json!({"path":paths[0],"mediaKind":recipe.media_kind,"mimeType":mime.essence_str(),"label":name,"summary":format!("{name} · {} outputs",paths.len()),"method":"Local · ComfyUI","seed":seed,"metadata":{"recipe":name,"promptId":id,"outputCount":paths.len()}});
+    result["model"] = json!(format!("comfyui-headless:workflow ({name})"));
+    for (key, value) in extract_provenance(&graph, &injected).as_object().unwrap() {
+        if matches!(key.as_str(), "scheduler" | "sampler") {
+            result["metadata"][key] = value.clone()
+        } else {
+            result[key] = value.clone()
+        }
+    }
     if paths.len() > 1 {
         result["extraPaths"] = json!(paths[1..])
     }
     Ok(result)
+}
+
+pub(super) fn extract_provenance(graph: &V, injected_loras: &[LoraSpec]) -> V {
+    let mut out = json!({});
+    let mut loras = vec![];
+    let mut add = |l: LoraSpec| {
+        if !loras.contains(&l) {
+            loras.push(l)
+        }
+    };
+    injected_loras.iter().cloned().for_each(&mut add);
+    for node in graph.as_object().into_iter().flat_map(|m| m.values()) {
+        let inputs = &node["inputs"];
+        if out.get("checkpoint").is_none() {
+            if let Some(name) = ["unet_name", "ckpt_name", "diffusion_model"]
+                .iter()
+                .find_map(|k| field(inputs, k))
+            {
+                out["checkpoint"] = json!(name);
+            }
+        }
+        if matches!(
+            field(node, "class_type"),
+            Some("LoraLoader" | "LoraLoaderModelOnly")
+        ) {
+            if let (Some(name), Some(strength)) = (
+                field(inputs, "lora_name"),
+                inputs["strength_model"].as_f64(),
+            ) {
+                add(LoraSpec {
+                    name: name.into(),
+                    strength,
+                });
+            }
+        }
+        if inputs.get("sampler_name").is_some()
+            || (inputs.get("cfg").is_some() && inputs.get("steps").is_some())
+        {
+            for (key, value) in [
+                ("steps", inputs["steps"].as_u64().map(V::from)),
+                ("cfg", inputs["cfg"].as_f64().map(V::from)),
+                ("sampler", field(inputs, "sampler_name").map(V::from)),
+                ("scheduler", field(inputs, "scheduler").map(V::from)),
+            ] {
+                if let Some(v) = value {
+                    out.as_object_mut().unwrap().entry(key).or_insert(v);
+                }
+            }
+        }
+    }
+    out["loras"] = json!(loras);
+    out
 }

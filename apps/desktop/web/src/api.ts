@@ -58,6 +58,8 @@ export interface SietchApi {
   closePanelWindow(panelId: string): Promise<void>;
   broadcastActiveSpace(spaceDir: string): Promise<void>;
   broadcastFocusArtifact(spaceDir: string, artifactId: string): Promise<void>;
+  getPluginPanelUrl(pluginId: string, panelId: string): Promise<string>;
+  invokePluginAction: SietchApi["runPluginAction"];
   listPlugins(): Promise<PluginInfo[]>;
   installPlugin(path: string): Promise<PluginInfo>;
   removePlugin(pluginId: string): Promise<void>;
@@ -108,6 +110,8 @@ const tauriApi: SietchApi = {
   closePanelWindow: (panelId) => invoke("close_panel_window", { panelId }),
   broadcastActiveSpace: (spaceDir) => invoke("broadcast_active_space", { spaceDir }),
   broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { spaceDir, artifactId }),
+  getPluginPanelUrl: (pluginId, panelId) => invoke("get_plugin_panel_url", { pluginId, panelId }),
+  invokePluginAction: (...args) => tauriApi.runPluginAction(...args),
   listPlugins: () => invoke("list_plugins"),
   installPlugin: (path) => invoke("install_plugin", { path }),
   removePlugin: (pluginId) => invoke("remove_plugin", { pluginId }),
@@ -415,12 +419,14 @@ class MockBackend {
   }
 
   api: SietchApi = {
+    getPluginPanelUrl: async (plugin, panel) => new URL(`/plugin-ui/mock/${plugin}/${panel}/index.html`, location.origin).href,
+    invokePluginAction: (...args) => this.api.runPluginAction(...args),
     listPlugins: async () => structuredClone([...this.plugins.values()]),
     installPlugin: async (path) => {
       const id = "preview-" + (path.split(/[\\/]/).filter(Boolean).pop() || "local");
       const options = ["필름", "수채화", "연필"].map(value => ({ value, label: value }));
       return this.savePlugin({
-        id, path, name: "로컬 생성기 · " + id, version: "1.0", description: "브라우저 미리보기용 모의 플러그인",
+        id, path, panels: [], name: "로컬 생성기 · " + id, version: "1.0", description: "브라우저 미리보기용 모의 플러그인",
         status: "running", supported: true, enabled: true, healthy: true, platforms: [], capabilities: ["generator"],
         config: {}, settingsSchema: [
           { key: "binary", kind: "path", label: "실행 파일" },

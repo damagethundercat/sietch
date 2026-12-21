@@ -122,3 +122,41 @@ pub fn count(dir: &Path) -> Result<usize> {
         })
         .count())
 }
+
+pub fn is_lora(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "safetensors" | "pt" | "ckpt"
+        )
+    })
+}
+
+pub fn loras(dir: &Path) -> Vec<V> {
+    let root = dir.join("models/loras");
+    let mut pending = vec![PathBuf::new()];
+    let mut remaining = 50_000;
+    let mut paths = vec![];
+    while let Some(folder) = pending.pop() {
+        if remaining == 0 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(root.join(&folder)) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.take(remaining).flatten().collect();
+        remaining -= entries.len();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let Ok(kind) = e.file_type() else { continue };
+            let rel = folder.join(e.file_name());
+            if kind.is_dir() && rel.components().count() <= 32 {
+                pending.push(rel)
+            } else if kind.is_file() && is_lora(&rel) && rel.to_str().is_some() {
+                paths.push(rel)
+            }
+        }
+    }
+    paths.sort();
+    paths.into_iter().map(|p|json!({"name":p,"label":p.file_name().unwrap().to_string_lossy(),"folder":p.parent()})).collect()
+}
