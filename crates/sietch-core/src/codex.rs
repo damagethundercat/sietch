@@ -723,6 +723,10 @@ impl Backend {
         options: AgentRunOptions,
     ) -> Result<String> {
         let b = self.store.board(&dir)?;
+        anyhow::ensure!(
+            !b.local_only,
+            "로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다"
+        );
         self.store.select(&dir, s.clone())?;
         let resume = thread_id
             .as_ref()

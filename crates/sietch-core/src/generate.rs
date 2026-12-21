@@ -55,22 +55,24 @@ pub(crate) fn allocate_plugin_job(scratch: &Path) -> Result<(PathBuf, PathBuf)> 
 }
 
 // Import already succeeded. Cleanup is best effort and must stay in this job.
-pub(crate) fn cleanup_plugin_job(jobs: &Path, dir: &Path, saved: &Path) {
+pub(crate) fn cleanup_plugin_job(jobs: &Path, dir: &Path, outputs: &[PathBuf]) {
     if dir.parent() != Some(jobs) || check_job_dir(dir).is_err() {
         return;
     }
     let Ok(root) = dir.canonicalize() else { return };
-    if saved.starts_with(dir)
-        && saved != dir
-        && saved.parent().is_some_and(|p| check_job_dir(p).is_ok())
-        && unlinked(saved).is_ok_and(|m| m.is_file())
-        && saved.canonicalize().is_ok_and(|p| {
-            p.starts_with(&root)
-                && p.file_name()
-                    .is_some_and(|n| !n.eq_ignore_ascii_case("run.log"))
-        })
-    {
-        let _ = fs::remove_file(saved);
+    for saved in outputs {
+        if saved.starts_with(dir)
+            && saved != dir
+            && saved.parent().is_some_and(|p| check_job_dir(p).is_ok())
+            && unlinked(saved).is_ok_and(|m| m.is_file())
+            && saved.canonicalize().is_ok_and(|p| {
+                p.starts_with(&root)
+                    && p.file_name()
+                        .is_some_and(|n| !n.eq_ignore_ascii_case("run.log"))
+            })
+        {
+            let _ = fs::remove_file(saved);
+        }
     }
     let previews = root.join("previews");
     if check_job_dir(&previews).is_ok()
@@ -184,46 +186,72 @@ impl Backend {
         };
         let out = self.plugins.generate(&plugin, &generator, req, ctx).await?;
         let summary = out.summary.or(g.summary);
-        let saved_path = output_dir.join(out.path);
-        let artifact = self.store.file(
-            d,
-            &saved_path,
-            Import {
-                x: g.target_x,
-                y: g.target_y,
-                parent_ids: Some(parents),
-                media_kind: out.media_kind,
-                label: out
-                    .label
-                    .or_else(|| bridge::label_from_summary(summary.as_deref())),
-                recipe: Some(ArtifactRecipe {
-                    provider: Some(format!("plugin:{plugin}")),
-                    plugin_id: Some(plugin),
-                    job_id: Some(job_id),
-                    model: out.model.or(Some(model.clone())),
-                    checkpoint: out.checkpoint,
-                    loras: out.loras,
-                    seed: out.seed,
-                    steps: out.steps,
-                    cfg: out.cfg,
-                    params: out.params.or(g.params),
-                    metadata: out.metadata,
-                    method: out.method.or(Some(spec.label)),
-                    summary,
-                    prompt: Some(g.prompt),
-                    aspect_ratio: g.aspect_ratio,
-                    image_size: g.image_size,
-                    command: out.command,
-                    run_id,
-                    stage: g.stage,
-                    created_by: if agent { "agent" } else { "user" }.into(),
-                }),
-                ..Default::default()
-            },
-        )?;
+        let paths = std::iter::once(out.path)
+            .chain(out.extra_paths.into_iter().map(PathBuf::from))
+            .map(|path| output_dir.join(path))
+            .collect::<Vec<_>>();
+        let mut import = Import {
+            x: g.target_x,
+            y: g.target_y,
+            parent_ids: Some(parents),
+            media_kind: out.media_kind,
+            label: out
+                .label
+                .or_else(|| bridge::label_from_summary(summary.as_deref())),
+            recipe: Some(ArtifactRecipe {
+                provider: Some(format!("plugin:{plugin}")),
+                plugin_id: Some(plugin),
+                job_id: Some(job_id),
+                model: out.model.or(Some(model.clone())),
+                checkpoint: out.checkpoint,
+                loras: out.loras,
+                seed: out.seed,
+                steps: out.steps,
+                cfg: out.cfg,
+                params: out.params.or(g.params),
+                metadata: out.metadata,
+                method: out.method.or(Some(spec.label)),
+                summary,
+                prompt: Some(g.prompt),
+                aspect_ratio: g.aspect_ratio,
+                image_size: g.image_size,
+                command: out.command,
+                run_id: run_id.clone(),
+                stage: g.stage,
+                created_by: if agent { "agent" } else { "user" }.into(),
+            }),
+            ..Default::default()
+        };
+        let mut primary = None;
+        for (index, path) in paths.iter().enumerate() {
+            if paths.len() > 1 {
+                let metadata = import
+                    .recipe
+                    .as_mut()
+                    .unwrap()
+                    .metadata
+                    .get_or_insert_with(|| json!({}));
+                if let Some(fields) = metadata.as_object_mut() {
+                    fields.insert("batchIndex".into(), json!(index));
+                    fields.insert("batchCount".into(), json!(paths.len()));
+                }
+            }
+            let art = self.store.file(d, path, import.clone())?;
+            import.x = Some(art.x + art.w + 24.);
+            import.y = Some(art.y);
+            if index == 0 {
+                primary = Some(art);
+            } else if let Some(id) = &run_id {
+                self.emit_event(AgentEvent::ArtifactCommitted {
+                    run_id: id.clone(),
+                    pending_id: None,
+                    artifact: art,
+                });
+            }
+        }
         self.plugins.record_usage(d, &model);
-        cleanup_plugin_job(&jobs_root, &output_dir, &saved_path);
-        Ok(artifact)
+        cleanup_plugin_job(&jobs_root, &output_dir, &paths);
+        primary.context("Missing primary output")
     }
 
     pub async fn generate(&self, d: &str, g: Generate, agent: bool) -> Result<CanvasArtifact> {
@@ -240,6 +268,11 @@ impl Backend {
         if g.model_id.as_deref().is_some_and(|s| s.contains(':')) {
             return self.generate_plugin(d, g, agent, run_id, pending_id).await;
         }
+        let board = self.store.board(d)?;
+        ensure!(
+            !board.local_only,
+            "로컬 전용 Space에서는 클라우드 모델을 사용할 수 없습니다"
+        );
         let method = method(g.model_id.as_deref());
         let model = g.model_id.unwrap_or_else(|| GEMINI.into());
         let google = model == GEMINI;
@@ -262,7 +295,6 @@ impl Backend {
             "Invalid imageSize"
         );
         let dims = size(&ratio, &res)?;
-        let board = self.store.board(d)?;
         let parents = g.parent_ids.unwrap_or_default();
         let mut refs = vec![];
         for id in &parents {

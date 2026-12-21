@@ -3,7 +3,7 @@ import { WorkspaceDock, useDock, isPanel, panelTitle } from "./components/Worksp
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Pencil, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
+import { Lock, FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Pencil, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAgentSession } from "./agentSession";
@@ -638,6 +638,19 @@ export default function App() {
                   {board.title}
                 </span>
               ))}
+            {board && (
+              <button
+                data-tauri-drag-region="false"
+                aria-pressed={!!board.localOnly}
+                title="외부 에이전트 및 클라우드 이미지 생성 차단"
+                className="flex shrink-0 items-center gap-1 rounded-full border-[0.5px] border-tint/10 px-2 py-1 text-xs text-fg-muted outline-none hover:bg-hover focus-visible:border-tint/40 aria-pressed:bg-base aria-pressed:text-fg"
+                onClick={() => void api.setSpaceLocalOnly(board.spaceDir, !board.localOnly)
+                  .then(next => setBoard(b => b.spaceDir === next.spaceDir && b.seq <= next.seq ? { ...b, localOnly: next.localOnly } : b))
+                  .catch(err => toast(errorText(err), "error"))}
+              >
+                <Lock size={12} /> 로컬 전용
+              </button>
+            )}
           </div>
         )}
         <div className="h-full min-w-0 flex-1" data-tauri-drag-region />

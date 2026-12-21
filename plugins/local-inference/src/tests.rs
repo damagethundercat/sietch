@@ -96,7 +96,7 @@ fn sd_models() {
 #[test]
 fn inpaint() {
     let mut r = request(
-        json!({"checkpoint":"x.gguf","textEncoder":"t5xxl.gguf","vae":"v","width":1024,"height":1024}),
+        json!({"checkpoint":"x.gguf","textEncoder":"encoder.gguf","textEncoderFlag":"--t5xxl","vae":"v","width":1024,"height":1024}),
     );
     r.aspect_ratio = Some("16:9".into());
     r.image_size = Some("2K".into());
@@ -704,7 +704,7 @@ fn describe_reports_generator_capabilities() {
     let generators = desc["generators"].as_array().unwrap();
     for (index, id, kinds, limit) in [
         (0, "h3-ref2va", json!(["image", "video"]), None),
-        (1, "sd-cpp", json!(["image", "mask"]), Some(json!(2))),
+        (1, "sd-cpp", json!(["image", "mask"]), Some(json!(8))),
     ] {
         let spec = generators.iter().find(|g| g["generatorId"] == id).unwrap();
         assert!(spec["available"].is_boolean());
@@ -712,4 +712,88 @@ fn describe_reports_generator_capabilities() {
         assert_eq!(spec["acceptedReferenceKinds"], kinds);
         assert_eq!(spec.get("maxReferences"), limit.as_ref());
     }
+}
+
+#[test]
+fn sd_batch_controls_and_previews() {
+    let mut r = request(
+        json!({"checkpoint":"x","batchCount":4,"cfg":1.0,"referenceMode":"ref",
+        "sampler":"er_sde","scheduler":"simple","sigmas":"1,0","guidance":0.5,"flowShift":2,
+        "cacheMode":"spectrum","cacheOption":"a=1","attnType":"flash","offloadToCpu":true,"vaeTiling":true,
+        "textEncoder":"encoder","clipL":"a","t5xxl":"b","uncondModel":"c"}),
+    );
+    r.references = serde_json::from_value(
+        json!([{"mediaKind":"image","path":"one"},{"mediaKind":"image","path":"two"}]),
+    )
+    .unwrap();
+    let plan = sdcpp::build(&r, &paths(), &[]).unwrap();
+    for (flag, value) in [
+        ("-b", "4"),
+        ("-r", "one"),
+        ("-r", "two"),
+        ("--cfg-scale", "1"),
+        ("--sampling-method", "er_sde"),
+        ("--scheduler", "simple"),
+        ("--guidance", "0.5"),
+        ("--flow-shift", "2"),
+        ("--sigmas", "1,0"),
+        ("--cache-mode", "spectrum"),
+        ("--cache-option", "a=1"),
+        ("--attn-type", "flash"),
+        ("--preview", "proj"),
+        ("--preview-interval", "2"),
+    ] {
+        assert!(has(&plan, flag, value), "{flag}");
+    }
+    for flag in [
+        "--llm",
+        "--clip_l",
+        "--t5xxl",
+        "--uncond-diffusion-model",
+        "--offload-to-cpu",
+        "--vae-tiling",
+    ] {
+        assert!(plan.args.iter().any(|x| x == flag));
+    }
+    assert!(!plan.args.iter().any(|x| x == "-i"));
+    assert!(plan.output.ends_with("sd_output_%03d.png"));
+    let dir = r.output_dir.join("previews");
+    assert_eq!(plan.preview.as_ref(), Some(&dir));
+    assert!(has(
+        &plan,
+        "--preview-path",
+        dir.join("preview_step%03d.png").to_str().unwrap()
+    ));
+    for n in [0, 9] {
+        r.params["batchCount"] = json!(n);
+        assert!(sdcpp::build(&r, &paths(), &[]).is_err());
+    }
+    r.params = json!({"checkpoint":"x","cfg":0,"cacheMode":"none","attnType":"auto"});
+    assert!(sdcpp::build(&r, &paths(), &[]).is_err());
+    r.references.clear();
+    let plan = sdcpp::build(&r, &paths(), &[]).unwrap();
+    assert!(plan.output.ends_with("sd_output.png"));
+    assert!(!plan
+        .args
+        .iter()
+        .any(|x| x == "--cache-mode" || x == "--attn-type"));
+}
+
+#[test]
+fn sorted_batch_outputs_only() {
+    let dir = job_dir("batch");
+    for name in [
+        "sd_output_002.png",
+        "sd_output_001.png",
+        "run.log",
+        "sd_output.png",
+        "sd_output_001.png.tmp",
+    ] {
+        fs::write(dir.join(name), "data").unwrap();
+    }
+    assert_eq!(
+        sdcpp::batch_files(&dir).unwrap(),
+        [dir.join("sd_output_001.png"), dir.join("sd_output_002.png")]
+    );
+    fs::remove_dir_all(dir).unwrap();
 }

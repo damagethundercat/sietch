@@ -691,9 +691,25 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
     {"key":"checkpoint","label":"체크포인트","kind":"select","required":sd_default_profile.is_none(),"options":checkpoints},
     {"key":"vae","label":"VAE","kind":"select","options":vaes},
     {"key":"textEncoder","label":"텍스트 인코더","kind":"select","options":encoders},
+    {"key":"textEncoderFlag","label":"인코더 슬롯","kind":"select","defaultValue":"--llm","options":choices(&["--llm","--clip_l","--t5xxl"])},
+    {"key":"clipL","label":"CLIP-L","kind":"select","options":encoders},
+    {"key":"t5xxl","label":"T5 XXL","kind":"select","options":encoders},
+    {"key":"uncondModel","label":"Uncond","kind":"select","options":checkpoints},
+    {"key":"referenceMode","label":"참조 방식","kind":"select","options":choices(&["init","ref"]),"defaultValue":"init"},
+    {"key":"batchCount","label":"생성 수","kind":"number","min":1,"max":8,"step":1,"defaultValue":1},
+    {"key":"sampler","label":"샘플러","kind":"select","options":choices(&["euler","euler_a","er_sde","dpm++2m","dpm++2m_sde","lcm","res_multistep","res_2s","heun","tcd","ddim_trailing"])},
+    {"key":"scheduler","label":"스케줄러","kind":"select","options":choices(&["discrete","karras","sgm_uniform","simple","smoothstep","beta","flux","flux2","lcm","bong_tangent","ays"])},
+    {"key":"sigmas","label":"Sigmas","kind":"text"},
+    {"key":"guidance","label":"Guidance","kind":"number","min":0,"max":20,"step":0.5},
+    {"key":"flowShift","label":"Flow shift","kind":"number","min":0,"max":20,"step":0.5},
+    {"key":"cacheMode","label":"캐시","kind":"select","options":choices(&["none","spectrum","easycache","dbcache","taylorseer","ucache"])},
+    {"key":"cacheOption","label":"캐시 옵션","kind":"text"},
+    {"key":"attnType","label":"Attention","kind":"select","options":choices(&["auto","flash","sage","sage2","sage2++","int8","off"])},
+    {"key":"offloadToCpu","label":"CPU 오프로드","kind":"boolean"},
+    {"key":"vaeTiling","label":"VAE 타일링","kind":"boolean"},
     {"key":"loras","label":"LoRAs","kind":"loras","options":loras},
     {"key":"steps","label":"스텝","kind":"number","min":1,"max":100,"defaultValue":20},
-    {"key":"cfg","label":"CFG","kind":"number","min":1.0,"max":20.0,"step":0.5,"defaultValue":4.5},
+    {"key":"cfg","label":"CFG","kind":"number","min":0.0,"max":20.0,"step":0.5,"defaultValue":4.5},
     {"key":"width","label":"너비","kind":"number","defaultValue":1024},
     {"key":"height","label":"높이","kind":"number","defaultValue":1024},
     {"key":"seed","label":"시드","kind":"number","defaultValue":-1},
@@ -709,7 +725,7 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
         {"id":"delete_profile","label":"프로파일 삭제","description":"이름으로 저장된 프로파일 삭제"}
         ],"generators":[
         {"modelId":"local-inference:h3-ref2va","generatorId":"h3-ref2va","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"H3 Ref2VA (로컬 영상)","mediaKind":"video","supportsReferences":true,"supportsMask":false,"available":h3_ok,"acceptedReferenceKinds":["image","video"],"paramsSchema":h3},
-        {"modelId":"local-inference:sd-cpp","generatorId":"sd-cpp","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"SD.cpp (로컬 이미지)","mediaKind":"image","supportsReferences":true,"supportsMask":true,"available":sd_ok,"acceptedReferenceKinds":["image","mask"],"maxReferences":2,"paramsSchema":sd}
+        {"modelId":"local-inference:sd-cpp","generatorId":"sd-cpp","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"SD.cpp (로컬 이미지)","mediaKind":"image","supportsReferences":true,"supportsMask":true,"available":sd_ok,"acceptedReferenceKinds":["image","mask"],"maxReferences":8,"paramsSchema":sd}
         ]}),
     )
 }

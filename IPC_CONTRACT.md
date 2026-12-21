@@ -243,6 +243,7 @@ export interface CanvasNote {
 }
 
 export interface SpaceBoard {
+  localOnly?: boolean;
   id: string;
   title: string;
   spaceDir: string;          // Absolute path to space folder
@@ -354,6 +355,7 @@ export type AgentEvent =
 4. **`create_space`** `({ title: string, customDir?: string })` -> `SpaceBoard`
 5. **`open_space`** `({ spaceDir: string })` -> `SpaceBoard`
 6. **`rename_space`** `({ spaceDir: string, title: string })` -> `SpaceBoard`
+6a. **`set_space_local_only`** `({ spaceDir: string, localOnly: boolean })` -> `SpaceBoard`. Defaults to false. Blocks new external agent runs and built-in cloud generation. Plugins remain trusted local executables.
 7. **`get_board`** `({ spaceDir: string })` -> `SpaceBoard`
 8. **`import_files`** `({ spaceDir: string, paths: string[], x?: number, y?: number })` -> `CanvasArtifact[]`
 9. **`import_bytes`** `({ spaceDir: string, filename: string, mimeType: string, bytesBase64: string, x?: number, y?: number, mediaKind?: MediaKind, parentIds?: string[], maskForId?: string, label?: string })` -> `CanvasArtifact`
@@ -455,7 +457,7 @@ Manifest `<pluginDir>/sietch-plugin.json`:
 - One JSON-RPC 2.0 message per line over stdin/stdout; stderr lines are captured into plugin logs.
 - **Host → Plugin requests**:
   - `plugin.describe`: `{ config, hostPlatform }` -> `{ generators, actions, settingsSchema?, doctor, healthy, resourceGroup?, idleTimeoutSecs? }`
-  - `plugin.generate`: `{ jobId, generatorId, prompt, references: [{ id, path, mimeType, mediaKind, maskForId? }], aspectRatio?, imageSize?, params, outputDir, config }` -> `{ path, mediaKind?, mimeType?, label?, summary?, method?, model?, checkpoint?, loras?, seed?, steps?, cfg?, command?, params?, metadata?: Record<string, unknown> }`. Optional plugin-defined provenance metadata is stored unchanged in `ArtifactRecipe.metadata`.
+  - `plugin.generate`: `{ jobId, generatorId, prompt, references: [{ id, path, mimeType, mediaKind, maskForId? }], aspectRatio?, imageSize?, params, outputDir, config }` -> `{ path, extraPaths?: string[], mediaKind?, mimeType?, label?, summary?, method?, model?, checkpoint?, loras?, seed?, steps?, cfg?, command?, params?, metadata?: Record<string, unknown> }`. The primary artifact is returned. Extra outputs follow horizontally in order. Batch recipes extend metadata with zero-based batchIndex and total batchCount.
   - `plugin.action`: `{ action, params, spaceDir?, config }` -> `unknown`
   - `plugin.unload` (optional): `{}` -> `{ unloaded: boolean }`. Release resident resources. Errors including method not found (-32601) are logged and do not block handoff or suspension.
   - `plugin.cancel`: `{ jobId }` -> `{ cancelled: boolean }`

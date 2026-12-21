@@ -1687,6 +1687,16 @@ fn plugin_stdio_child() {
                     held = Some(q["id"].clone());
                     continue;
                 }
+                if p["params"]["batchCount"] == 3 {
+                    for name in ["a.png", "b.png", "c.png"] {
+                        image::RgbaImage::new(4, 2).save(dir.join(name)).unwrap();
+                    }
+                    std::fs::write(dir.join("run.log"), "kept").unwrap();
+                    send(
+                        json!({"jsonrpc":"2.0","id":q["id"],"result":{"path":"a.png","extraPaths":["b.png","c.png"],"metadata":{"tag":"ok"}}}),
+                    );
+                    continue;
+                }
                 if p["params"]["probe"] == true {
                     send(json!({"jsonrpc":"2.0","id":q["id"],"result":{"path":"probe.png"}}));
                     continue;
@@ -2205,14 +2215,14 @@ fn plugin_job_cleanup_preserves_logs_and_external_files() {
     fs::write(&media, b"duplicate").unwrap();
     let log = dir.join("run.log");
     fs::write(&log, b"diagnostics").unwrap();
-    generate::cleanup_plugin_job(&jobs, &dir, &media);
+    generate::cleanup_plugin_job(&jobs, &dir, std::slice::from_ref(&media));
     assert!(!media.exists() && !previews.exists());
     assert_eq!(fs::read(&log).unwrap(), b"diagnostics");
-    generate::cleanup_plugin_job(&jobs, &dir, &log);
+    generate::cleanup_plugin_job(&jobs, &dir, std::slice::from_ref(&log));
     fs::remove_file(log).unwrap();
     let outside = jobs.join("original.mp4");
     fs::write(&outside, b"original").unwrap();
-    generate::cleanup_plugin_job(&jobs, &dir, &dir.join("../original.mp4"));
+    generate::cleanup_plugin_job(&jobs, &dir, &[dir.join("../original.mp4")]);
     assert!(outside.exists());
     assert!(!dir.exists());
 }
@@ -2279,7 +2289,7 @@ fn redirected_plugin_job_paths_are_rejected() {
         if matches!(component, "scratch" | ".plugin-jobs") {
             assert!(generate::allocate_plugin_job(scratch).is_err());
         }
-        generate::cleanup_plugin_job(&jobs, &dir, &media);
+        generate::cleanup_plugin_job(&jobs, &dir, std::slice::from_ref(&media));
         assert_eq!(fs::read(media).unwrap(), b"original");
     }
 }
@@ -2665,4 +2675,77 @@ async fn plugin_reference_limits_before_dispatch() {
         assert_eq!(error.to_string(), message);
     }
     app.plugins.remove(MOCK).await.unwrap();
+}
+
+#[tokio::test]
+async fn local_only_persists_and_blocks_external_requests() {
+    let (tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    assert!(!b.local_only);
+    store.set_local_only(d, true).unwrap();
+    assert!(store.open(Path::new(d), None).unwrap().local_only);
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(
+        app.generate(d, Generate::default(), false)
+            .await
+            .err()
+            .unwrap()
+            .to_string(),
+        "로컬 전용 Space에서는 클라우드 모델을 사용할 수 없습니다"
+    );
+    assert_eq!(
+        app.run(
+            d.clone(),
+            "test".into(),
+            None,
+            Default::default(),
+            Default::default()
+        )
+        .unwrap_err()
+        .to_string(),
+        "로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다"
+    );
+    assert!(!app.store.set_local_only(d, false).unwrap().local_only);
+}
+
+#[tokio::test]
+async fn plugin_batch_import_and_cleanup() {
+    let (tmp, store, b, _) = fixture();
+    mock_manifest(tmp.path());
+    let d = &b.space_dir;
+    store.set_local_only(d, true).unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    app.plugins.install(tmp.path()).await.unwrap();
+    let req = serde_json::from_value(
+        json!({"modelId":"mock_1-a:draw","prompt":"test","params":{"batchCount":3}}),
+    )
+    .unwrap();
+    let first = app.generate(d, req, false).await.unwrap();
+    app.plugins.stop_all().await;
+    let arts = app.store.board(d).unwrap().artifacts;
+    assert_eq!(arts.len(), 3);
+    assert_eq!(arts[0].id, first.id);
+    for (i, a) in arts.iter().enumerate() {
+        assert_eq!(a.y, first.y);
+        if i > 0 {
+            assert_eq!(a.x, arts[i - 1].x + arts[i - 1].w + 24.);
+        }
+        assert_eq!(
+            a.recipe.as_ref().unwrap().metadata,
+            Some(json!({"tag":"ok","batchIndex":i,"batchCount":3}))
+        );
+        assert!(Path::new(&a.file_path).is_file());
+    }
+    let dir = std::fs::read_dir(Path::new(&b.scratch_dir).join(".plugin-jobs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(dir.join("run.log").is_file());
 }

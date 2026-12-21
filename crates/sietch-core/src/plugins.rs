@@ -141,6 +141,8 @@ pub struct PluginGenerateRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginGenerateResponse {
+    #[serde(default)]
+    pub extra_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
     pub path: PathBuf,

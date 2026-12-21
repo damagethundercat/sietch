@@ -111,7 +111,7 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
 
   const send = () => {
     const text = input.trim();
-    if (!text || !board || running || loading) return;
+    if (!text || !board || board.localOnly || running || loading) return;
     const refs: TurnRef[] = chips.map((c) => ({ index: c.index, kind: c.kind, artifactId: c.artifact?.id, noteId: c.note?.id }));
     setInput("");
     stickRef.current = true;
@@ -135,7 +135,7 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
   const quotaTitle = providerUsage?.windows
     .map((w) => [`${w.label} · 남음 ${pct(w.remainingPct)}`, resetClock(w.resetsAt), resetIn(w.resetsAt)].filter(Boolean).join(" · "))
     .join("\n");
-  const canSend = !!input.trim() && !!board && !loading;
+  const canSend = !!input.trim() && !!board && !board.localOnly && !loading;
 
   return (
     <div className="agent-panel flex h-full min-w-0 flex-col bg-sheet">
@@ -196,7 +196,13 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
               ))}
             </div>
           )}
+          {board?.localOnly && (
+            <p className="px-3 py-2 text-xs leading-relaxed text-fg-soft" role="status">
+              로컬 전용 모드 — 외부 프론티어 모델 전송이 차단되었습니다. 캔버스에서 로컬 엔진과 프로파일로 직접 생성하세요.
+            </p>
+          )}
           <textarea
+            disabled={!!board?.localOnly}
             ref={taRef}
             aria-label="에이전트 메시지"
             value={input}
