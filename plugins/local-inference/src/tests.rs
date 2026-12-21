@@ -340,6 +340,7 @@ fn declarative_profiles_lifecycle_and_override() {
                 "preset": "pika",
                 "checkpoint": "D:/models/custom_baked.safetensors",
                 "skipPresetLora": true,
+                "loras": [{"name":"saved","strength":0.5}],
                 "frames": 120
             }
         }),
@@ -353,6 +354,18 @@ fn declarative_profiles_lifecycle_and_override() {
     assert_eq!(used.as_deref(), Some("main-h3"));
     assert_eq!(merged["checkpoint"], "D:/models/custom_baked.safetensors");
     assert_eq!(merged["frames"], 120);
+    assert_eq!(merged["loras"][0]["name"], "saved");
+    let (explicit, _) = profiles::resolve_params(
+        &path,
+        "h3-ref2va",
+        &json!({"loras":[],"checkpoint":null,"skipPresetLora":false,"preset":"","frames":0}),
+    )
+    .unwrap();
+    assert_eq!(explicit["loras"], json!([]));
+    assert_eq!(explicit.get("checkpoint"), Some(&V::Null));
+    assert_eq!(explicit["skipPresetLora"], false);
+    assert_eq!(explicit["preset"], "");
+    assert_eq!(explicit["frames"], 0);
     assert_eq!(merged["seed"], 42);
     assert_eq!(merged["skipPresetLora"], true);
 
@@ -683,4 +696,20 @@ fn run_bounds_inherited_pipes() {
     runner::run(cmd, "drain", &AtomicBool::new(false), &plan).unwrap();
     assert!(start.elapsed() < Duration::from_secs(5));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn describe_reports_generator_capabilities() {
+    let desc = catalog::query(&json!({}), "describe", &V::Null).unwrap();
+    let generators = desc["generators"].as_array().unwrap();
+    for (index, id, kinds, limit) in [
+        (0, "h3-ref2va", json!(["image", "video"]), None),
+        (1, "sd-cpp", json!(["image", "mask"]), Some(json!(2))),
+    ] {
+        let spec = generators.iter().find(|g| g["generatorId"] == id).unwrap();
+        assert!(spec["available"].is_boolean());
+        assert_eq!(spec["available"], desc["doctor"][index]["ok"]);
+        assert_eq!(spec["acceptedReferenceKinds"], kinds);
+        assert_eq!(spec.get("maxReferences"), limit.as_ref());
+    }
 }

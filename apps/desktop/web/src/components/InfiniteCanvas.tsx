@@ -158,7 +158,7 @@ export function InfiniteCanvas({
   }, [menu]);
   const pendingPosRef = useRef(new Map<string, { x: number; y: number }>());
   const [jobs, setJobs] = useState<Pending[]>([]);
-  const generators = useMemo(() => plugins.filter(p => p.enabled && (p.status === "running" || p.status === "idle")).flatMap(p => p.generators), [plugins]);
+  const generators = useMemo(() => plugins.filter(p => p.enabled && (p.status === "running" || p.status === "idle")).flatMap(p => p.generators.filter(g => g.available !== false)), [plugins]);
   const pending = useMemo(() => jobs.filter((p) => p.spaceDir === board.spaceDir), [jobs, board.spaceDir]);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceRef = useRef({ held: false, used: false });
@@ -670,13 +670,13 @@ export function InfiniteCanvas({
     };
   };
 
-  const imagesById = useMemo(() => new Map(board.artifacts.filter((a) => a.mediaKind === "image").map((a) => [a.id, a])), [board.artifacts]);
-  const selectedImages = useMemo(() => selection.artifactIds.map((id) => imagesById.get(id))
-    .filter((a): a is CanvasArtifact => !!a), [selection.artifactIds, imagesById]);
+  const artifactsById = useMemo(() => new Map(board.artifacts.map((a) => [a.id, a])), [board.artifacts]);
+  const selectedArtifacts = useMemo(() => selection.artifactIds.map((id) => artifactsById.get(id))
+    .filter((a): a is CanvasArtifact => !!a), [selection.artifactIds, artifactsById]);
 
   const generateFromRef = useCallback((id?: string) => {
-    const image = id ? imagesById.get(id) : undefined;
-    const references = image && !selection.artifactIds.includes(image.id) ? [image] : selectedImages;
+    const artifact = id ? artifactsById.get(id) : undefined;
+    const references = artifact && !selection.artifactIds.includes(artifact.id) ? [artifact] : selectedArtifacts;
     const bounds = boundsOf(references);
     const el = containerRef.current;
     if (!bounds || !el) return;
@@ -691,14 +691,14 @@ export function InfiniteCanvas({
       left: left + 368 > el.clientWidth && alternate >= 8 ? alternate : left,
       top: v.y + wy * v.z - 80,
     });
-  }, [imagesById, selectedImages, selection.artifactIds]);
+  }, [artifactsById, selectedArtifacts, selection.artifactIds]);
 
   const onCanvasDoubleClick = (e: RMouseEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest("[data-item],[data-overlay]")) return;
     const w = screenToWorld(e.clientX, e.clientY);
     const pos = localPoint(e.clientX, e.clientY, 360, 220);
     setMenu(null);
-    setPopover({ ...pos, wx: w.x, wy: w.y, references: selectedImages });
+    setPopover({ ...pos, wx: w.x, wy: w.y, references: selectedArtifacts });
   };
 
   const onCanvasContextMenu = (e: RMouseEvent<HTMLDivElement>) => {
@@ -1141,11 +1141,9 @@ export function InfiniteCanvas({
                   onFocusAgent();
                 }}
               />
-              {board.artifacts.find((a) => a.id === menu.id)?.mediaKind === "image" && (
-                <>
-                  <MenuItem icon={<Wand2 size={15} />} label="레퍼런스로 이어서 생성" onClick={() => generateFromRef(menu.id)} />
-                  <MenuItem icon={<Brush size={15} />} label="브러시 마스크 그리기" onClick={() => (setMenu(null), onOpenMask(menu.id))} />
-                </>
+              <MenuItem icon={<Wand2 size={15} />} label="레퍼런스로 이어서 생성" onClick={() => generateFromRef(menu.id)} />
+              {artifactsById.get(menu.id)?.mediaKind === "image" && (
+                <MenuItem icon={<Brush size={15} />} label="브러시 마스크 그리기" onClick={() => (setMenu(null), onOpenMask(menu.id))} />
               )}
               <MenuItem icon={<Maximize2 size={15} />} label="크게 보기" kbd="Space" onClick={() => (setMenu(null), onOpenLightbox(menu.id))} />
               <div className="menu-sep" />
@@ -1189,7 +1187,7 @@ export function InfiniteCanvas({
           >
             <MessageSquare size={14} /> <span>에이전트에 첨부됨</span>
           </button>
-          {selectedImages.length > 0 && (
+          {selectedArtifacts.length > 0 && (
             <button className="pill-btn" title="레퍼런스로 생성" aria-label="레퍼런스로 생성" onClick={() => generateFromRef()}>
               <Wand2 size={14} /> <span>레퍼런스로 생성</span>
             </button>

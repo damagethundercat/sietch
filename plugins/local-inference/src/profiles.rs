@@ -244,15 +244,7 @@ pub fn resolve_params(
     }
     if let Some(obj) = request_params.as_object() {
         for (k, v) in obj {
-            if k == "profile" || v.is_null() {
-                continue;
-            }
-            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
-                continue;
-            }
-            // Empty loras array from UI default should not erase a profile's loras unless explicit.
-            if k == "loras" && v.as_array().is_some_and(|a| a.is_empty()) && merged.contains_key(k)
-            {
+            if k == "profile" {
                 continue;
             }
             merged.insert(k.clone(), v.clone());
