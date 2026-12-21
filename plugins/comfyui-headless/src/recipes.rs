@@ -266,7 +266,10 @@ pub fn apply_bindings(
     for (k, v) in overrides.as_object().context("Expected overrides object")? {
         ensure!(r.bindings.contains_key(k), "Unknown binding {k}");
         ensure!(k != "seed", "Use params.seed for seed");
-        values[k] = v.clone()
+        // Never let a workflow override undo the per-prompt batch size.
+        if k != "batchCount" {
+            values[k] = v.clone()
+        }
     }
     if let Some(v) = values.get("batchCount") {
         ensure!(

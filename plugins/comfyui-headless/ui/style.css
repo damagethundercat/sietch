@@ -199,6 +199,7 @@ svg {
 }
 #title,
 #stage {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -267,13 +268,15 @@ svg {
 .fields button {
   height: 35px;
 }
-#presets {
+#presets,
+#batch {
+  flex-wrap: wrap;
   gap: 4px;
 }
 #presets button {
   white-space: nowrap;
   gap: 3px;
-  flex: 1;
+  flex: 1 0 max-content;
   font-size: 12px;
   padding: 6px 2px;
 }
@@ -472,11 +475,8 @@ textarea + .caption,
 #refs button {
   max-width: 100%;
 }
-#batch {
-  gap: 4px;
-}
 #batch button {
-  flex: 1;
+  flex: 1 0 28px;
   padding: 5px 0;
 }
 #swap {
@@ -633,12 +633,6 @@ button.switch[aria-pressed="true"] {
 }
 #suggest button.used {
   opacity: 0.55;
-}
-#stage {
-  white-space: pre-line;
-  overflow: auto;
-  max-height: 16vh;
-  overflow-wrap: anywhere;
 }
 #cancel,
 #generate {

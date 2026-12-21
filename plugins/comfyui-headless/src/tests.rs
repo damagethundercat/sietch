@@ -203,6 +203,77 @@ fn prefer_saved_media_across_nodes_or_fall_back_to_previews() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn sequential_batch() -> Result<()> {
+    let _lock = NETWORK.lock().unwrap();
+    let tmp = tempdir()?;
+    let dir = tmp.path();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let config = json!({"serverUrl":format!("http://{}",listener.local_addr()?),"autoStart":false,"recipesPath":dir.join("store")});
+    let mut recipe = sample("batch");
+    recipe["workflow"]["2"] =
+        json!({"class_type":"EmptyLatentImage","inputs":{"width":512,"height":512,"batch_size":3}});
+    recipe["bindings"]["batchCount"] = json!({"node":"2","input":"batch_size"});
+    catalog::query(&config, "save_recipe", &recipe)?;
+    let request = serde_json::from_value(
+        json!({"jobId":"job","generatorId":"workflow","prompt":"sky","outputDir":dir,"config":config,"params":{"batchCount":3,"seed":42,"overrides":{"batchCount":3}}}),
+    )?;
+    let mock = thread::spawn(move || -> Result<()> {
+        let serve = |route: &str, body: &str| http(listener.accept()?.0, route, body);
+        serve("GET /system_stats", "{}")?;
+        for seed in 42..45 {
+            let mut ws = tungstenite::accept(listener.accept()?.0).unwrap();
+            let id = format!("pid{seed}");
+            let prompt = serve("POST /prompt", &json!({"prompt_id":id}).to_string())?;
+            let data: V = serde_json::from_str(prompt.split_once("\r\n\r\n").unwrap().1)?;
+            assert_eq!(data["prompt"]["1"]["inputs"]["noise"], seed);
+            assert_eq!(data["prompt"]["2"]["inputs"]["batch_size"], 1);
+            ws.send(Message::text(
+                json!({"type":"executing","data":{"node":null,"prompt_id":id}}).to_string(),
+            ))?;
+            serve(
+                &format!("GET /history/{id}"),
+                &json!({id:{"outputs":{"1":{"images":[{"filename":"same.png"}]}}}}).to_string(),
+            )?;
+            serve("GET /view?filename=same.png", &seed.to_string())?;
+        }
+        Ok(())
+    });
+    let result = generate(request, &AtomicBool::new(false))?;
+    mock.join().unwrap()?;
+    assert_eq!(result["seed"], 42);
+    assert_eq!(result["metadata"]["outputCount"], 3);
+    assert_eq!(result["path"], json!(dir.join("output_001.png")));
+    assert_eq!(
+        result["extraPaths"],
+        json!([dir.join("output_002.png"), dir.join("output_003.png")])
+    );
+    for n in 1..=3 {
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("output_{n:03}.png")))?,
+            (41 + n).to_string()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn concise_execution_errors() {
+    let mut d = json!({"node_type":"SpectrumKSampler","node_id":"245","exception_type":"RuntimeError","exception_message":"  bad\n  shape  ","current_inputs":"tensor".repeat(2000),"traceback":["long traceback"]});
+    let expected = "ComfyUI SpectrumKSampler(#245): RuntimeError: bad shape";
+    assert_eq!(client::format_comfy_error(&d), expected);
+    assert_eq!(
+        client::format_comfy_error(
+            &json!({"messages":[["execution_start",{}],["execution_error",d]]})
+        ),
+        expected
+    );
+    d["exception_message"] = json!("한".repeat(400));
+    let line = client::format_comfy_error(&d);
+    assert_eq!(line.chars().count(), 280);
+    assert!(line.ends_with("한…"));
+}
+
 fn run_mock(mode: &'static str) -> Result<()> {
     let _lock = NETWORK.lock().unwrap();
     let tmp = tempdir()?;
@@ -235,55 +306,57 @@ fn run_mock(mode: &'static str) -> Result<()> {
                 && form.contains("refdata")
                 && form.contains("overwrite\"\r\n\r\ntrue")
         );
-        let sock = accept();
-        let mut ws = if mode == "poll" {
-            drop(sock);
-            None
-        } else {
-            Some(tungstenite::accept(sock).unwrap())
-        };
-        let prompt = serve("POST /prompt", r#"{"prompt_id":"pid"}"#)?;
-        let data: V = serde_json::from_str(prompt.split_once("\r\n\r\n").unwrap().1)?;
-        assert_eq!(data["client_id"], "job");
-        assert_eq!(data["prompt"]["3"]["inputs"]["model"], json!(["4", 0]));
-        assert_eq!(data["prompt"]["1"]["inputs"]["image"], "uploaded.png");
-        assert_eq!(data["prompt"]["1"]["inputs"]["text"], "sky");
-        if mode == "cancel" {
-            thread::sleep(Duration::from_millis(150));
-            flag.store(true, Ordering::SeqCst);
-            serve("POST /interrupt", "{}")?;
-            assert!(serve("POST /queue", "{}")?.contains(r#"{"delete":["pid"]}"#));
-            return Ok(());
-        }
-        if let Some(ws) = &mut ws {
-            if mode == "error" {
-                ws.send(Message::text(r#"{"type":"execution_error","data":{"prompt_id":"pid","exception_message":"bad graph"}}"#))?;
+        for _ in 0..2 {
+            let sock = accept();
+            let mut ws = if mode == "poll" {
+                drop(sock);
+                None
+            } else {
+                Some(tungstenite::accept(sock).unwrap())
+            };
+            let prompt = serve("POST /prompt", r#"{"prompt_id":"pid"}"#)?;
+            let data: V = serde_json::from_str(prompt.split_once("\r\n\r\n").unwrap().1)?;
+            assert_eq!(data["client_id"], "job");
+            assert_eq!(data["prompt"]["3"]["inputs"]["model"], json!(["4", 0]));
+            assert_eq!(data["prompt"]["1"]["inputs"]["image"], "uploaded.png");
+            assert_eq!(data["prompt"]["1"]["inputs"]["text"], "sky");
+            if mode == "cancel" {
+                thread::sleep(Duration::from_millis(150));
+                flag.store(true, Ordering::SeqCst);
+                serve("POST /interrupt", "{}")?;
+                assert!(serve("POST /queue", "{}")?.contains(r#"{"delete":["pid"]}"#));
                 return Ok(());
             }
-            for msg in [
-                json!({"type":"executing","data":{"node":"1"}}),
-                json!({"type":"progress","data":{"value":1,"max":2}}),
-            ] {
-                ws.send(Message::text(msg.to_string()))?
+            if let Some(ws) = &mut ws {
+                if mode == "error" {
+                    ws.send(Message::text(r#"{"type":"execution_error","data":{"prompt_id":"pid","exception_message":"bad graph"}}"#))?;
+                    return Ok(());
+                }
+                for msg in [
+                    json!({"type":"executing","data":{"node":"1"}}),
+                    json!({"type":"progress","data":{"value":1,"max":2}}),
+                ] {
+                    ws.send(Message::text(msg.to_string()))?
+                }
+                ws.send(Message::binary(vec![
+                    0, 0, 0, 1, 0, 0, 0, 1, 255, 216, 255, 217,
+                ]))?;
+                ws.send(Message::text(
+                    r#"{"type":"executing","data":{"node":null,"prompt_id":"pid"}}"#,
+                ))?;
             }
-            ws.send(Message::binary(vec![
-                0, 0, 0, 1, 0, 0, 0, 1, 255, 216, 255, 217,
-            ]))?;
-            ws.send(Message::text(
-                r#"{"type":"executing","data":{"node":null,"prompt_id":"pid"}}"#,
-            ))?;
+            serve(
+                "GET /history/pid",
+                if mode == "video" {
+                    r#"{"pid":{"outputs":{"1":{"gifs":[{"filename":"one.mp4","subfolder":"sub"}],"videos":[{"filename":"two.webm"}]}}}}"#
+                } else {
+                    r#"{"pid":{"outputs":{"0":{"images":[{"filename":"preview.png","type":"temp"}]},"1":{"images":[{"filename":"one a.png","subfolder":"sub","type":"output"},{"filename":"two.png"}]}}}}"#
+                },
+            )?;
+            let view = serve("GET /view?filename=one", "first")?;
+            assert!(view.contains("subfolder=sub&type=output"));
+            serve("GET /view?filename=two", "second")?;
         }
-        serve(
-            "GET /history/pid",
-            if mode == "video" {
-                r#"{"pid":{"outputs":{"1":{"gifs":[{"filename":"one.mp4","subfolder":"sub"}],"videos":[{"filename":"two.webm"}]}}}}"#
-            } else {
-                r#"{"pid":{"outputs":{"0":{"images":[{"filename":"preview.png","type":"temp"}]},"1":{"images":[{"filename":"one a.png","subfolder":"sub","type":"output"},{"filename":"two.png"}]}}}}"#
-            },
-        )?;
-        let view = serve("GET /view?filename=one", "first")?;
-        assert!(view.contains("subfolder=sub&type=output"));
-        serve("GET /view?filename=two", "second")?;
         serve("GET /system_stats", "{}")?;
         serve(
             "GET /object_info",
@@ -311,13 +384,14 @@ fn run_mock(mode: &'static str) -> Result<()> {
         );
         assert_eq!(
             v["metadata"],
-            json!({"outputCount":2,"promptId":"pid","sampler":"s","scheduler":"t","recipe":"a"})
+            json!({"outputCount":4,"promptId":"pid","sampler":"s","scheduler":"t","recipe":"a"})
         );
         assert_eq!(v["jobId"], "job");
         assert_eq!(v["model"], "comfyui-headless:workflow (a)");
         assert_eq!(v["checkpoint"], "base");
         assert_eq!(v["loras"], json!([{"name":"a.pt","strength":0.25}]));
-        assert_eq!(v["steps"], 2);
+        assert_eq!(v["steps"], 1);
+        assert_eq!(v["extraPaths"].as_array().unwrap().len(), 3);
         assert_eq!(v["cfg"], 2.0);
         assert!(v["seed"].as_i64().unwrap() >= 0);
         if mode == "ws" {
@@ -325,7 +399,7 @@ fn run_mock(mode: &'static str) -> Result<()> {
                 fs::read(dir.join("previews/preview_step001.jpg"))?,
                 [255, 216, 255, 217]
             );
-            assert_eq!(fs::read_dir(dir.join("previews"))?.count(), 1);
+            assert_eq!(fs::read_dir(dir.join("previews"))?.count(), 2);
         }
         let info = catalog::query(&config, "inspect_nodes", &json!({"query":"FOO","limit":0}))?;
         assert_eq!(
