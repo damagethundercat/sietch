@@ -1608,6 +1608,12 @@ fn plugin_stdio_child() {
                 assert_eq!(p["hostPlatform"], std::env::consts::OS);
                 assert!(Path::new("sietch-plugin.json").exists());
                 eprintln!("mock ready");
+                if Path::new("block-describe").exists() {
+                    std::fs::write("describing", "").unwrap();
+                    while Path::new("block-describe").exists() {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
                 let paths = |count, category: &str| {
                     (0..count).map(|n|json!({
                     "value":format!(r"D:\private-library\collections\{category}\very-long-model-name-version-{n}.safetensors"),
@@ -1624,7 +1630,7 @@ fn plugin_stdio_child() {
                         {"key":"iterations","label":"Iterations","kind":"number","min":1,"max":100,"step":1,"defaultValue":20},
                         {"key":"long","label":"Long","kind":"select","options":[{"value":"x".repeat(241),"label":"X"}]},
                         {"key":"file","label":"File","kind":"select","options":[{"value":"/a","label":"A"}]}
-                    ]}],"actions":[{"id":"echo","label":"Echo","description":"echo","paramsSchema":[{"key":"message","kind":"text","label":"Message"}]}]})
+                    ]}],"actions":[{"id":"echo","label":"Echo","description":"echo","resourceGroup":std::env::var("SIETCH_TEST_GROUP").ok(),"paramsSchema":[{"key":"message","kind":"text","label":"Message"}]}]})
             }
             "plugin.unload" => {
                 std::fs::write("unloaded", "yes").unwrap();
@@ -1632,6 +1638,13 @@ fn plugin_stdio_child() {
             }
             "plugin.action" => match p["params"]["op"].as_str() {
                 Some("exit") => std::process::exit(17),
+                Some("release") => {
+                    let id = held.take().unwrap();
+                    send(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"cancelled"}}),
+                    );
+                    json!(true)
+                }
                 Some("hold") => {
                     held = Some(q["id"].clone());
                     continue;
@@ -1644,6 +1657,10 @@ fn plugin_stdio_child() {
                 }
                 _ => p.clone(),
             },
+            "plugin.cancel" if Path::new("defer-cancel").exists() => {
+                std::fs::write("cancel-received", "").unwrap();
+                json!({"cancelled":true})
+            }
             "plugin.cancel" => {
                 if let Some(id) = held.take() {
                     send(
@@ -1659,6 +1676,9 @@ fn plugin_stdio_child() {
                 send(
                     json!({"jsonrpc":"2.0","method":"plugin.progress","params":{"jobId":p["jobId"],"stage":"drawing","percent":42}}),
                 );
+                if p["params"]["trace"] == true {
+                    std::fs::write(dir.join(p["jobId"].as_str().unwrap()), "").unwrap();
+                }
                 if p["params"]["hold"] == true {
                     held = Some(q["id"].clone());
                     continue;
@@ -1949,9 +1969,16 @@ async fn plugin_bridge_generation_and_prompt() {
         .unwrap()
         .starts_with("Tools: mock_1-a:draw, mock_1-a.echo"));
     let recipe = &a["recipe"];
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(Path::new(d).join("board.json")).unwrap()).unwrap();
+    assert!(saved["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == a["id"] && item["recipe"]["jobId"] == "job"));
     assert_eq!(
         recipe,
-        &json!({"provider":"plugin:mock_1-a","pluginId":MOCK,"model":"draw-v2","checkpoint":"weights","loras":[{"name":"style","strength":0.75}],"seed":99,"steps":8,"cfg":3.5,"params":{"foo":1},"command":"draw","method":"Mock process","summary":"Done","prompt":"hello","aspectRatio":"3:2","imageSize":"2K","createdBy":"agent","stage":"draft","runId":"run"})
+        &json!({"jobId":"job","provider":"plugin:mock_1-a","pluginId":MOCK,"model":"draw-v2","checkpoint":"weights","loras":[{"name":"style","strength":0.75}],"seed":99,"steps":8,"cfg":3.5,"params":{"foo":1},"command":"draw","method":"Mock process","summary":"Done","prompt":"hello","aspectRatio":"3:2","imageSize":"2K","createdBy":"agent","stage":"draft","runId":"run"})
     );
     assert!(Path::new(a["filePath"].as_str().unwrap()).is_file());
     let e = progress.try_recv().unwrap();
@@ -2360,4 +2387,182 @@ async fn plugin_tool_discovery() {
     app.plugins.stop_all().await;
     assert_eq!(get("tools/mock_1-a:draw").await.unwrap().status(), 404);
     assert_eq!(get("tools").await.unwrap().text().await.unwrap(), "[]");
+}
+
+async fn wait_for_probe(condition: impl Fn() -> bool) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("probe timed out");
+}
+
+fn start_probe(
+    host: &plugins::PluginManager,
+    root: &Path,
+    key: &'static str,
+    hold: bool,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let host = host.clone();
+    let output_dir = root.to_owned();
+    tokio::spawn(async move {
+        host.generate(
+            "a",
+            "draw",
+            plugins::PluginGenerateRequest {
+                job_id: key.into(),
+                prompt: String::new(),
+                references: vec![],
+                aspect_ratio: None,
+                image_size: None,
+                params: json!({"hold":hold,"probe":true,"trace":true}),
+                output_dir,
+            },
+            plugins::ProgressContext {
+                space_dir: String::new(),
+                run_id: Some("linked".into()),
+                pending_id: None,
+            },
+        )
+        .await
+        .map(|_| ())
+    })
+}
+
+#[tokio::test]
+async fn dropped_generation_holds_group_until_worker_exits() {
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let host = test_manager(root);
+    install_probe(&host, root, "a", 0).await;
+    std::fs::write(root.join("a/defer-cancel"), "").unwrap();
+    let first = start_probe(&host, root, "first", true);
+    wait_for_probe(|| root.join("first").exists()).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    wait_for_probe(|| root.join("a/cancel-received").exists()).await;
+    let second = start_probe(&host, root, "second", false);
+    wait_for_probe(|| host.has_job_in_state("a", "second", "queued")).await;
+    assert!(!root.join("second").exists());
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        host.run_action("a", "echo", json!({"op":"release"}), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(root.join("second").exists());
+    host.stop_all().await;
+}
+
+#[tokio::test]
+async fn cancel_queued_generation_without_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let host = test_manager(root);
+    install_probe(&host, root, "a", 0).await;
+    let first = start_probe(&host, root, "first", true);
+    wait_for_probe(|| root.join("first").exists()).await;
+    let second = start_probe(&host, root, "second", false);
+    wait_for_probe(|| host.has_job_in_state("a", "second", "queued")).await;
+    assert!(host.cancel_job("a", "second").await.unwrap());
+    assert_probe_cancelled(second).await;
+    assert!(!first.is_finished());
+    assert!(host.cancel_job("a", "first").await.unwrap());
+    assert_probe_cancelled(first).await;
+    assert!(!root.join("second").exists());
+    host.stop_all().await;
+}
+
+async fn assert_probe_cancelled(task: tokio::task::JoinHandle<anyhow::Result<()>>) {
+    let error = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error}");
+}
+
+#[tokio::test]
+async fn backend_cancel_reaches_running_and_queued_generations() {
+    let (tmp, store, _, _) = fixture();
+    let root = tmp.path();
+    let app = Backend::start(store, Settings::new(root.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let host = &app.plugins;
+    install_probe(host, root, "a", 0).await;
+    let first = start_probe(host, root, "first", true);
+    wait_for_probe(|| root.join("first").exists()).await;
+    let second = start_probe(host, root, "second", false);
+    wait_for_probe(|| host.has_job_in_state("a", "second", "queued")).await;
+    app.cancel("linked");
+    assert_probe_cancelled(first).await;
+    assert_probe_cancelled(second).await;
+    assert!(!root.join("second").exists());
+    host.stop_all().await;
+}
+
+#[tokio::test]
+async fn blocked_reload_does_not_block_other_plugin_action() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let host = test_manager(root);
+    for id in ["a", "b"] {
+        install_probe(&host, root, id, 0).await;
+    }
+    let block = root.join("a/block-describe");
+    std::fs::write(&block, "").unwrap();
+    let manager = host.clone();
+    let reload = tokio::spawn(async move { manager.reload("a").await });
+    wait_for_probe(|| root.join("a/describing").exists()).await;
+    let starting = start_probe(&host, root, "starting", false);
+    wait_for_probe(|| host.has_job_in_state("a", "starting", "starting")).await;
+    assert!(host.cancel_job("a", "starting").await.unwrap());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        host.run_action("b", "echo", json!({}), None),
+    )
+    .await;
+    std::fs::remove_file(block).unwrap();
+    result.unwrap().unwrap();
+    assert_eq!(reload.await.unwrap().unwrap().status, PluginStatus::Running);
+    assert_probe_cancelled(starting).await;
+    assert!(!root.join("starting").exists());
+    host.stop_all().await;
+}
+
+#[tokio::test]
+async fn action_joins_generation_group_when_declared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let host = test_manager(root);
+    install_probe(&host, root, "a", 0).await;
+    let mut manifest = mock_manifest(root);
+    manifest["id"] = json!("b");
+    manifest["backend"]["env"]["SIETCH_TEST_GROUP"] = json!("gpu-vram");
+    std::fs::write(root.join("sietch-plugin.json"), manifest.to_string()).unwrap();
+    host.install(root).await.unwrap();
+    let first = start_probe(&host, root, "first", true);
+    wait_for_probe(|| root.join("first").exists()).await;
+    let mut action = Box::pin(host.run_action("b", "echo", json!({}), None));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut action)
+            .await
+            .is_err()
+    );
+    assert!(host.cancel_job("a", "first").await.unwrap());
+    assert_probe_cancelled(first).await;
+    action.await.unwrap();
+    assert!(root.join("a/unloaded").exists());
+    host.stop_all().await;
 }

@@ -124,45 +124,86 @@ pub fn percent(line: &str) -> Option<f64> {
 }
 // Sampling logs and preview files arrive independently. Late previews must
 // not move the progress bar backwards.
-struct Progress<'a> {
-    job: &'a str,
+struct Progress {
+    job: String,
     last: Mutex<f64>,
 }
-impl Progress<'_> {
+impl Progress {
     fn emit(&self, stage: &str, percent: Option<f64>, message: &str, preview: Option<&Path>) {
         let mut last = self.last.lock().unwrap();
         if let Some(n) = percent {
             *last = last.max(n);
         }
-        progress(self.job, stage, Some(*last), message, preview);
+        progress(&self.job, stage, Some(*last), message, preview);
     }
 }
 pub const LOG_LIMIT: usize = 2 * 1024 * 1024;
+const TAIL_RESERVE: usize = 64 * 1024;
+const MARKER: &[u8] = b"\n[log truncated]\n";
 struct JobLog {
     file: fs::File,
     remaining: usize,
+    tail: std::collections::VecDeque<u8>,
+    truncated: bool,
 }
 impl JobLog {
-    fn append(&mut self, bytes: &[u8]) {
-        if self.remaining == 0 {
-            return;
+    fn create(path: &Path) -> io::Result<Self> {
+        // Replace stale logs without truncating the target of a link.
+        if let Err(err) = fs::remove_file(path) {
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
         }
+        Ok(Self {
+            file: fs::File::create_new(path)?,
+            remaining: LOG_LIMIT - TAIL_RESERVE,
+            tail: Default::default(),
+            truncated: false,
+        })
+    }
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         let n = bytes.len().min(self.remaining);
-        if let Err(err) = self.file.write_all(&bytes[..n]) {
+        self.file.write_all(&bytes[..n])?;
+        self.remaining -= n;
+        let rest = &bytes[n..];
+        let excess = (self.tail.len() + rest.len()).saturating_sub(TAIL_RESERVE);
+        self.truncated |= excess > 0;
+        self.tail.drain(..excess.min(self.tail.len()));
+        self.tail
+            .extend(&rest[rest.len().saturating_sub(TAIL_RESERVE)..]);
+        Ok(())
+    }
+    fn finish(mut self) -> io::Result<()> {
+        if self.truncated {
+            // Make room for the marker inside the cap without shortening the tail.
+            self.file.seek(SeekFrom::Current(-(MARKER.len() as i64)))?;
+            self.file.write_all(MARKER)?;
+        }
+        self.file.write_all(self.tail.make_contiguous())
+    }
+}
+
+fn record(log: &Mutex<Option<JobLog>>, bytes: &[u8]) {
+    let mut guard = log.lock().unwrap();
+    if let Some(writer) = guard.as_mut() {
+        if let Err(err) = writer.append(bytes) {
             eprintln!("Cannot write job log: {err}");
-            self.remaining = 0;
-        } else {
-            self.remaining -= n;
+            *guard = None;
         }
     }
 }
 
-fn consume(stream: impl Read, tracker: &Progress<'_>, dry: bool, log: &Mutex<JobLog>) -> String {
+fn consume(
+    stream: impl Read,
+    tracker: &Progress,
+    dry: bool,
+    log: &Mutex<Option<JobLog>>,
+) -> String {
     let mut reader = io::BufReader::new(stream);
     let mut data = String::new();
     if dry {
         let _ = reader.read_to_string(&mut data);
-        log.lock().unwrap().append(data.as_bytes());
+        record(log, data.as_bytes());
         return data;
     }
     let mut line = Vec::new();
@@ -178,12 +219,12 @@ fn consume(stream: impl Read, tracker: &Progress<'_>, dry: bool, log: &Mutex<Job
             }
         }
         if !line.is_empty() {
-            {
-                let mut log = log.lock().unwrap();
-                log.append(&line);
-                if matches!(byte, b'\n' | b'\r') {
-                    log.append(b"\n");
-                }
+            if matches!(byte, b'\n' | b'\r') {
+                line.push(b'\n');
+                record(log, &line);
+                line.pop();
+            } else {
+                record(log, &line);
             }
             let msg = String::from_utf8_lossy(&line);
             if let Some(p) = percent(&msg) {
@@ -270,17 +311,13 @@ impl Previews {
 pub fn run(mut cmd: Command, job: &str, cancel: &AtomicBool, plan: &Plan) -> Result<String> {
     ensure!(!cancel.load(Ordering::SeqCst), "Cancelled");
     let dir = plan.output.parent().context("Missing output directory")?;
-    // Replace stale logs without truncating the target of a link.
-    let path = dir.join("run.log");
-    if let Err(err) = fs::remove_file(&path) {
-        if err.kind() != io::ErrorKind::NotFound {
-            return Err(err.into());
-        }
-    }
-    let log = Mutex::new(JobLog {
-        file: fs::File::create_new(path)?,
-        remaining: LOG_LIMIT,
-    });
+    let log = Arc::new(Mutex::new(
+        JobLog::create(&dir.join("run.log"))
+            .map_err(|err| {
+                eprintln!("Cannot create job log: {err}");
+            })
+            .ok(),
+    ));
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Cannot start {}", plan.exe.display()))?;
@@ -291,45 +328,79 @@ pub fn run(mut cmd: Command, job: &str, cancel: &AtomicBool, plan: &Plan) -> Res
     let err = child.stderr.take().unwrap();
     let mut previews = Previews::default();
     let steps = plan.recipe["steps"].as_f64().unwrap_or_default();
-    let tracker = Progress {
-        job,
+    let tracker = Arc::new(Progress {
+        job: job.to_owned(),
         last: Mutex::new(0.),
-    };
-    thread::scope(|scope| {
-        let stdout = scope.spawn(|| consume(out, &tracker, plan.dry, &log));
-        let stderr = scope.spawn(|| consume(err, &tracker, false, &log));
-        let status = loop {
-            if cancel.load(Ordering::SeqCst) {
-                terminate(
-                    &mut child,
-                    #[cfg(windows)]
-                    &tree,
-                );
-                bail!("Cancelled")
-            }
-            let status = child.try_wait()?;
-            if let Some(dir) = &plan.preview {
-                previews.poll(dir, |name, path| {
-                    tracker.emit("preview", preview_percent(name, steps), name, path);
-                });
-            }
-            if let Some(s) = status {
-                break s;
-            }
-            thread::sleep(Duration::from_millis(100));
-        };
-        let out = stdout.join().unwrap();
-        let err = stderr.join().unwrap();
-        if !status.success() {
-            let detail = if plan.dry {
-                serde_json::from_str::<V>(&out)
-                    .map(|v| v["report"].to_string())
-                    .unwrap_or(out)
-            } else {
-                out
-            };
-            bail!("Inference failed ({status}): {err} {detail}")
+    });
+    // Scoped threads would implicitly join even if a pipe escaped the process tree.
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (index, pipe) in [Box::new(out) as Box<dyn Read + Send>, Box::new(err)]
+        .into_iter()
+        .enumerate()
+    {
+        let (tx, tracker, log) = (tx.clone(), tracker.clone(), log.clone());
+        let dry = index == 0 && plan.dry;
+        thread::spawn(move || {
+            let data = consume(pipe, &tracker, dry, &log);
+            let _ = tx.send((index, data));
+        });
+    }
+    drop(tx);
+    let status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            break Err(anyhow::anyhow!("Cancelled"));
         }
-        Ok(out)
-    })
+        let status = child.try_wait();
+        if let Some(dir) = &plan.preview {
+            previews.poll(dir, |name, path| {
+                tracker.emit("preview", preview_percent(name, steps), name, path);
+            });
+        }
+        match status {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(e) => break Err(e.into()),
+        }
+    };
+    let mut streams = [String::new(), String::new()];
+    let mut pending = 2;
+    let mut drain = |timeout| {
+        let deadline = Instant::now() + timeout;
+        while pending > 0 {
+            let Ok((index, data)) =
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            else {
+                return false;
+            };
+            streams[index] = data;
+            pending -= 1;
+        }
+        true
+    };
+    if status.is_err() || !drain(Duration::from_secs(2)) {
+        terminate(
+            &mut child,
+            #[cfg(windows)]
+            &tree,
+        );
+        drain(Duration::from_millis(300));
+    }
+    if let Some(writer) = log.lock().unwrap().take() {
+        if let Err(err) = writer.finish() {
+            eprintln!("Cannot finish job log: {err}");
+        }
+    }
+    let status = status?;
+    let [out, err] = streams;
+    if !status.success() {
+        let detail = if plan.dry {
+            serde_json::from_str::<V>(&out)
+                .map(|v| v["report"].to_string())
+                .unwrap_or(out)
+        } else {
+            out
+        };
+        bail!("Inference failed ({status}): {err} {detail}")
+    }
+    Ok(out)
 }

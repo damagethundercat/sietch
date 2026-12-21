@@ -38,6 +38,7 @@ export interface RecipeLora {
 }
 
 export interface ArtifactRecipe {
+  jobId?: string;
   model?: string;
   provider?: string;
   pluginId?: string;
@@ -95,6 +96,7 @@ export interface PluginGeneratorSpec {
 }
 
 export interface PluginActionSpec {
+  resourceGroup?: string;
   id: string;
   label: string;
   description: string;
@@ -358,7 +360,7 @@ export type AgentEvent =
 17. **`list_workspace_files`** `({ spaceDir: string })` -> `WorkspaceFileEntry[]`
 18. **`generate_image`** `({ spaceDir: string, modelId: string, prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number, params?: Record<string, unknown>, jobId?: string })` -> `CanvasArtifact`
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
-    - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
+    - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
 19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode })` -> `{ runId: string }`
     - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Auto approves one-time requests, Full Access additionally bypasses CLI permission checks.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
@@ -381,6 +383,7 @@ export type AgentEvent =
 37. **`get_plugin_logs`** `({ pluginId: string })` -> `string[]` (recent stderr/lifecycle lines, up to 200)
 38. **`run_plugin_action`** `({ pluginId: string, action: string, params?: Record<string, unknown>, spaceDir?: string })` -> `unknown`
 39. **`cancel_plugin_job`** `({ pluginId: string, jobId: string })` -> `void`
+    - Cancellation prevents dispatch of queued or starting jobs. Running jobs receive `plugin.cancel` and retain their resource group until generation finishes or the worker exits. Cancelling an agent run also cancels its linked plugin jobs.
 
 ## Tauri Events (`listen`)
 
@@ -407,8 +410,8 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /pending` (`{ spaceDir?, runId?, label, method?, parentIds?, stage? }`) -> `{ pendingId }` (emits `artifact_pending`)
 - `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
 - `POST /note` (`{ spaceDir?, runId?, text, x?, y? }`) -> `CanvasNote`
-- `POST /generate` (`{ spaceDir?, runId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models)
-- `GET /tools` lists only running and idle operations. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, resourceGroup? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description? }`.
+- `POST /generate` (`{ spaceDir?, runId?, jobId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models)
+- `GET /tools` lists only running and idle operations. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, resourceGroup? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description?, resourceGroup? }`.
 - `GET /tools/{operationId}` adds `endpoint` (`/generate` for generators) and `params` keyed by field name. Each field has `type` and optional `required`, `default`, `min`, `max`, `step`, `description` and `enum`. Inline at most eight values totalling at most 240 UTF-8 bytes without path separators. Other option sets use `catalog: true` and `optionsCount`. Path-valued defaults are omitted.
 - `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
 - `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas, options and doctor checks. Both views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`.
@@ -439,7 +442,7 @@ Manifest `<pluginDir>/sietch-plugin.json`:
   "settingsSchema": []
 }
 ```
-- Protocol v1 manifests may set `resourceGroup?: string` and `idleTimeoutSecs?: number`. Values returned by `plugin.describe` override the manifest. A generator's `resourceGroup` takes precedence over the plugin default. Generations within a group serialize and the host requests unload from the previous owner on handoff (5s timeout).
+- Protocol v1 manifests may set `resourceGroup?: string` and `idleTimeoutSecs?: number`. Values returned by `plugin.describe` override the manifest. A generator's `resourceGroup` takes precedence over the plugin default. Actions opt in only through their own `resourceGroup`. Operations within a group serialize and the host requests unload from the previous owner on handoff (5s timeout).
 - A positive idle timeout suspends healthy processes with no active jobs after that many seconds (absent or zero disables suspension). The host requests unload (2s timeout), stops the process and retains cached metadata. Status `"idle"` remains enabled and discoverable. Actions and generations automatically restart and describe the process.
 - `command` may be a string or an OS map (`windows` / `macos` / `linux` / `default`). Relative paths resolve against `<pluginDir>`.
 - One JSON-RPC 2.0 message per line over stdin/stdout; stderr lines are captured into plugin logs.

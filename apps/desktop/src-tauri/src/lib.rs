@@ -581,6 +581,7 @@ async fn cancel_plugin_job(
     app.plugins
         .cancel_job(&plugin_id, &job_id)
         .await
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
