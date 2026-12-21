@@ -19,6 +19,8 @@ pub struct RecipeLora {
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactRecipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<ArtifactStage>,
@@ -536,6 +538,12 @@ pub struct PluginFieldSchema {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginGeneratorSpec {
+    #[serde(default = "default_true")]
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_reference_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_references: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_group: Option<String>,
     pub model_id: String,
@@ -552,6 +560,10 @@ pub struct PluginGeneratorSpec {
     pub supports_mask: bool,
     #[serde(default)]
     pub params_schema: Vec<PluginFieldSchema>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

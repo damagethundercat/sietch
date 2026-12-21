@@ -33,6 +33,7 @@ export interface RecipeLora {
 }
 
 export interface ArtifactRecipe {
+  metadata?: Record<string, unknown>;
   jobId?: string;
   model?: string;
   provider?: string;
@@ -77,6 +78,9 @@ export interface PluginFieldSchema {
 }
 
 export interface PluginGeneratorSpec {
+  available?: boolean;
+  acceptedReferenceKinds?: string[];
+  maxReferences?: number;
   resourceGroup?: string;
   modelId: string;
   pluginId: string;

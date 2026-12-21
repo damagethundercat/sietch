@@ -1621,8 +1621,8 @@ fn plugin_stdio_child() {
                 })).collect::<Vec<_>>()
                 };
                 let files = paths(6, "base");
-                json!({"healthy":true,"doctor":[{"name":"mock","ok":true,"detail":"ok"}],
-                    "generators":[{"generatorId":"draw","label":"Mock Draw","paramsSchema":[
+                let mut description = json!({"healthy":true,"doctor":[{"name":"mock","ok":true,"detail":"ok"}],
+                    "generators":[{"generatorId":"draw","label":"Mock Draw","supportsReferences":true,"supportsMask":true,"paramsSchema":[
                         {"key":"choice","kind":"select","label":"Choice","defaultValue":"0","options":(0..9).map(|n|json!({"value":n.to_string(),"label":format!("Item {n}")})).collect::<Vec<_>>()},
                         {"key":"base","label":"Base","kind":"select","required":true,"defaultValue":files[0]["value"],"options":files},
                         {"key":"styles","label":"Styles","kind":"loras","options":paths(26,"styles")},
@@ -1630,7 +1630,11 @@ fn plugin_stdio_child() {
                         {"key":"iterations","label":"Iterations","kind":"number","min":1,"max":100,"step":1,"defaultValue":20},
                         {"key":"long","label":"Long","kind":"select","options":[{"value":"x".repeat(241),"label":"X"}]},
                         {"key":"file","label":"File","kind":"select","options":[{"value":"/a","label":"A"}]}
-                    ]}],"actions":[{"id":"echo","label":"Echo","description":"echo","resourceGroup":std::env::var("SIETCH_TEST_GROUP").ok(),"paramsSchema":[{"key":"message","kind":"text","label":"Message"}]}]})
+                    ]},{"generatorId":"offline","label":"Unavailable","available":false}],"actions":[{"id":"echo","label":"Echo","description":"echo","resourceGroup":std::env::var("SIETCH_TEST_GROUP").ok(),"paramsSchema":[{"key":"message","kind":"text","label":"Message"}]}]});
+                if let Ok(data) = std::fs::read("reference-specs.json") {
+                    description["generators"] = serde_json::from_slice(&data).unwrap();
+                }
+                description
             }
             "plugin.unload" => {
                 std::fs::write("unloaded", "yes").unwrap();
@@ -1701,7 +1705,7 @@ fn plugin_stdio_child() {
                 assert_eq!(refs[2]["mediaKind"], "mask");
                 assert_eq!(refs[2]["maskForId"], refs[1]["id"]);
                 std::fs::copy(refs[1]["path"].as_str().unwrap(), dir.join("result.png")).unwrap();
-                json!({"path":"result.png","mediaKind":"image","model":"draw-v2","label":"Result","method":"Mock process","summary":"Done","checkpoint":"weights","loras":[{"name":"style","strength":0.75}],"seed":99,"steps":8,"cfg":3.5,"params":p["params"],"command":"draw"})
+                json!({"path":"result.png","mediaKind":"image","model":"draw-v2","metadata":{"nested":{"values":[1,true]}},"label":"Result","method":"Mock process","summary":"Done","checkpoint":"weights","loras":[{"name":"style","strength":0.75}],"seed":99,"steps":8,"cfg":3.5,"params":p["params"],"command":"draw"})
             }
             _ => panic!(),
         };
@@ -1943,6 +1947,11 @@ async fn plugin_bridge_generation_and_prompt() {
             .json(&v)
             .send()
     };
+    assert!(app.plugins.find_generator("mock_1-a:offline").is_none());
+    let unavailable =
+        serde_json::from_value(json!({"modelId":"mock_1-a:offline","prompt":"test"})).unwrap();
+    let err = app.generate(d, unavailable, false).await.err().unwrap();
+    assert!(err.to_string().contains("inactive plugin generator"));
     let echo = post(
         "plugins/mock_1-a/echo",
         json!({"runId":"run","params":{"value":5}}),
@@ -1975,10 +1984,12 @@ async fn plugin_bridge_generation_and_prompt() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|item| item["id"] == a["id"] && item["recipe"]["jobId"] == "job"));
+        .any(|item| item["id"] == a["id"]
+            && item["recipe"]["jobId"] == "job"
+            && item["recipe"]["metadata"] == recipe["metadata"]));
     assert_eq!(
         recipe,
-        &json!({"jobId":"job","provider":"plugin:mock_1-a","pluginId":MOCK,"model":"draw-v2","checkpoint":"weights","loras":[{"name":"style","strength":0.75}],"seed":99,"steps":8,"cfg":3.5,"params":{"foo":1},"command":"draw","method":"Mock process","summary":"Done","prompt":"hello","aspectRatio":"3:2","imageSize":"2K","createdBy":"agent","stage":"draft","runId":"run"})
+        &json!({"jobId":"job","provider":"plugin:mock_1-a","pluginId":MOCK,"model":"draw-v2","metadata":{"nested":{"values":[1,true]}},"checkpoint":"weights","loras":[{"name":"style","strength":0.75}],"seed":99,"steps":8,"cfg":3.5,"params":{"foo":1},"command":"draw","method":"Mock process","summary":"Done","prompt":"hello","aspectRatio":"3:2","imageSize":"2K","createdBy":"agent","stage":"draft","runId":"run"})
     );
     assert!(Path::new(a["filePath"].as_str().unwrap()).is_file());
     let e = progress.try_recv().unwrap();
@@ -2291,6 +2302,8 @@ async fn plugin_tool_discovery() {
     };
     assert_eq!(get("tools").await.unwrap().text().await.unwrap(), "[]");
     app.plugins.install(&dir).await.unwrap();
+    assert_eq!(get("tools/mock_1-a:offline").await.unwrap().status(), 404);
+    assert!(!app.plugins.prompt_summary().unwrap().contains("offline"));
     let thread = "existing".to_string();
     app.announced
         .lock()
@@ -2565,4 +2578,91 @@ async fn action_joins_generation_group_when_declared() {
     action.await.unwrap();
     assert!(root.join("a/unloaded").exists());
     host.stop_all().await;
+}
+
+#[tokio::test]
+async fn plugin_reference_limits_before_dispatch() {
+    let (tmp, store, b, _) = fixture();
+    mock_manifest(tmp.path());
+    let specs = json!([
+        {"generatorId":"single","label":"Single","supportsReferences":true,"acceptedReferenceKinds":["image"],"maxReferences":1},
+        {"generatorId":"none","label":"None","supportsReferences":false},
+        {"generatorId":"legacy","label":"Legacy","supportsReferences":true}
+    ]);
+    std::fs::write(tmp.path().join("reference-specs.json"), specs.to_string()).unwrap();
+    let d = &b.space_dir;
+    let src = Path::new(&b.scratch_dir).join("sample.png");
+    let image = store.file(d, &src, Import::default()).unwrap();
+    let mask = store
+        .file(
+            d,
+            &src,
+            Import {
+                media_kind: Some(MediaKind::Mask),
+                mask_for_id: Some(image.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let video = store
+        .commit(
+            d,
+            "ref.mp4".into(),
+            b"\0\0\0\x08ftyp\0\0\0\x08mdat\0\0\0\x08moov".to_vec(),
+            Import::default(),
+        )
+        .unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    app.plugins.install(tmp.path()).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for route in ["tools", "tools/mock_1-a:single"] {
+        let result: Value = client
+            .get(format!("{}/{route}", app.url))
+            .bearer_auth(&app.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let spec = if route == "tools" {
+            &result[0]
+        } else {
+            &result
+        };
+        assert_eq!(spec["acceptedReferenceKinds"], json!(["image"]));
+        assert_eq!(spec["maxReferences"], 1);
+    }
+    for (generator, parents, message) in [
+        (
+            "none",
+            json!([image.id]),
+            "Generator does not accept reference inputs",
+        ),
+        (
+            "single",
+            json!([video.id]),
+            "Generator does not accept reference kind: video",
+        ),
+        (
+            "single",
+            json!([image.id, image.id]),
+            "Too many references for generator",
+        ),
+        (
+            "legacy",
+            json!([mask.id]),
+            "Generator does not accept reference kind: mask",
+        ),
+    ] {
+        let req = serde_json::from_value(
+            json!({"modelId":format!("{MOCK}:{generator}"),"prompt":"test","parentIds":parents}),
+        )
+        .unwrap();
+        let error = app.generate(d, req, false).await.err().unwrap();
+        assert_eq!(error.to_string(), message);
+    }
+    app.plugins.remove(MOCK).await.unwrap();
 }

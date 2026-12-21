@@ -43,27 +43,65 @@ export function QuickPopover({ generators, left, top, settings, references, spac
         ...generators.map(g => ({ id: g.modelId, label: g.label }))],
     [settings, generators],
   );
-  const [selected, setModelId] = useState<ImageModelId>(() => {
-    const saved = localStorage.getItem(LS_MODEL) as ImageModelId | null;
-    return saved && available.some((m) => m.id === saved) ? saved : (available[0]?.id ?? "gemini-nano-banana-3");
-  });
-  const modelId = available.find(m => m.id === selected)?.id ?? available[0]?.id ?? "";
+  const [modelId, setModelId] = useState<ImageModelId>(() =>
+    localStorage.getItem(LS_MODEL) || available[0]?.id || "");
+  useEffect(() => {
+    if (!modelId && available.length) setModelId(available[0].id);
+  }, [available, modelId]);
+  const canGenerate = available.some(m => m.id === modelId);
+  const unavailable = !!modelId && !canGenerate;
   const generator = generators.find(g => g.modelId === modelId);
-  const storageKey = "sietch.quick.params." + modelId;
+
+  // Legacy quick.params stored entire forms, including untouched defaults.
+  const storageKey = "sietch.quick.overrides." + modelId;
   const [expanded, setExpanded] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
-  const savedParams = useMemo(() => {
+  const saved = useMemo<Record<string, unknown>>(() => {
     try { return JSON.parse(localStorage.getItem(storageKey) ?? "{}") ?? {}; }
     catch { return {}; }
   }, [storageKey]);
-  const params = generator ? { ...schemaValues(generator.paramsSchema, savedParams), ...drafts[modelId] } : {};
-  const valid = !generator || schemaValid(generator.paramsSchema, params);
+  const schema = generator?.paramsSchema ?? [];
+  const draft = drafts[storageKey] ?? saved;
+  const values = schemaValues(schema, draft);
+  const overrides: Record<string, unknown> = {};
+  const params: Record<string, unknown> = {};
+  for (const field of schema) {
+    const key = field.key;
+    if (Object.hasOwn(draft, key)) {
+      // Keep in-progress edits (including cleared numeric inputs) visible.
+      if (draft !== saved) values[key] = draft[key];
+      if (values[key] != null) overrides[key] = values[key];
+    }
+    if (values[key] != null && (Object.hasOwn(overrides, key) || (field.required && field.defaultValue == null))) {
+      params[key] = values[key];
+    }
+  }
+  const valid = schemaValid(schema, values);
   const [ratio, setRatio] = useState<string>(() => localStorage.getItem(LS_RATIO) ?? "auto");
   const [size, setSize] = useState<ImageSize>(() => (localStorage.getItem(LS_SIZE) as ImageSize | null) ?? "1K");
   const [prompt, setPrompt] = useState("");
   const taRef = useRef<HTMLTextAreaElement>(null);
 
-  const [refs, setRefs] = useState(references);
+  const [candidates, setCandidates] = useState(references);
+  const kinds = !generator ? ["image"] : !generator.supportsReferences ? []
+    : generator.acceptedReferenceKinds ?? (generator.supportsMask ? ["image", "mask"] : ["image"]);
+  const refs = canGenerate ? candidates.filter(a => kinds.includes(a.mediaKind))
+    .slice(0, Math.max(0, generator?.maxReferences ?? candidates.length)) : [];
+
+  // Keep @mentions attached to the same artifacts when filtering or removing references.
+  const previous = useRef<CanvasArtifact[]>([]);
+  useLayoutEffect(() => {
+    if (!canGenerate) return;
+    const before = previous.current;
+    previous.current = refs;
+    if (before.every((a, i) => refs[i]?.id === a.id)) return;
+    setPrompt(text => text.replace(/@(\d+)\b/g, (token, digits) => {
+      const artifact = before[Number(digits) - 1];
+      if (!artifact) return token;
+      const index = refs.findIndex(a => a.id === artifact.id);
+      return index < 0 ? "" : "@" + (index + 1);
+    }));
+  }, [canGenerate, refs]);
   const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -100,24 +138,13 @@ export function QuickPopover({ generators, left, top, settings, references, spac
     setPrompt(el.value);
   }
 
-  function removeRef(index: number) {
-    setRefs(refs.filter((_, i) => i !== index));
-    setPrompt(prompt.replace(/@(\d+)\b/g, (token, digits) => {
-      const n = Number(digits);
-      if (n === index + 1) return "";
-      return n > index + 1 && n <= refs.length ? `@${n - 1}` : token;
-    }));
-  }
-
-  const canGenerate = available.length > 0;
-
   const submit = () => {
     const p = prompt.trim();
     if (!p || !canGenerate) return;
     if (!valid) { setExpanded(true); return; }
     try {
       localStorage.setItem(LS_MODEL, modelId);
-      if (generator) localStorage.setItem(storageKey, JSON.stringify(params));
+      if (generator) localStorage.setItem(storageKey, JSON.stringify(overrides));
       else {
         localStorage.setItem(LS_RATIO, ratio);
         localStorage.setItem(LS_SIZE, size);
@@ -146,8 +173,19 @@ export function QuickPopover({ generators, left, top, settings, references, spac
         if (e.key === "Escape" && !e.currentTarget.querySelector(":popover-open") && !e.nativeEvent.isComposing) onClose();
       }}
     >
-      {canGenerate ? (
+      {modelId ? (
         <div className="rounded-[10px] border-[0.5px] border-tint/10 bg-band transition-colors focus-within:border-tint/[0.18]">
+          {unavailable && <p role="alert" className="px-3 pt-2 text-xs text-fg-soft">
+            선택한 생성기를 사용할 수 없습니다. 다른 모델을 선택해 주세요.
+          </p>}
+          {canGenerate && candidates.length > 0 && (
+            <p className="px-3 pt-2 text-xs text-fg-muted">
+              레퍼런스 {refs.length}개
+              {(!kinds.length || generator?.maxReferences === 0) ? " · 미지원"
+                : generator?.maxReferences != null && " · 최대 " + generator.maxReferences + "개"}
+              {refs.length < candidates.length && " · " + (candidates.length - refs.length) + "개 제외"}
+            </p>
+          )}
           {refs.length > 0 && (
             <div className="scroll-thin flex gap-1.5 overflow-x-auto px-2 pt-2">
               {refs.map((a, i) => (
@@ -157,7 +195,7 @@ export function QuickPopover({ generators, left, top, settings, references, spac
                     <RefThumb a={a} spaceDir={spaceDir} />
                     @{i + 1}
                   </button>
-                  <button className="icon-btn size-5!" title={`@${i + 1} 제외`} onClick={() => removeRef(i)}><X size={12} /></button>
+                  <button className="icon-btn size-5!" title={`@${i + 1} 제외`} onClick={() => setCandidates(candidates.filter(item => item.id !== a.id))}><X size={12} /></button>
                 </div>
               ))}
             </div>
@@ -179,13 +217,20 @@ export function QuickPopover({ generators, left, top, settings, references, spac
             className="scroll-thin block max-h-[200px] w-full resize-none bg-transparent px-3 pt-2.5 pb-2 text-[13.5px] leading-[22px] text-fg outline-none focus:outline-none focus-visible:outline-none! placeholder:text-fg-faint"
           />
           {generator && expanded && <div className="scroll-thin mx-2 mb-2 max-h-60 overflow-y-auto border-y border-line py-1">
-            <SchemaFields schema={generator.paramsSchema} values={params} change={(key, value) =>
-              setDrafts(old => ({ ...old, [modelId]: { ...old[modelId], [key]: value } }))} />
+            {Object.keys(draft).length > 0 && (
+              <button className="btn h-7 text-xs text-fg-muted" onClick={() => {
+                setDrafts(old => ({ ...old, [storageKey]: {} }));
+                try { localStorage.removeItem(storageKey); } catch { /* Keep the in-memory reset. */ }
+              }}>초기화</button>
+            )}
+            <SchemaFields schema={schema} values={values} change={(key, value) =>
+              setDrafts(old => ({ ...old, [storageKey]: { ...(old[storageKey] ?? saved), [key]: value } }))} />
           </div>}
           <div className="flex items-center gap-0.5 px-2 pb-2 [&>.agent-picker]:px-2! [&>.agent-picker:first-child]:min-w-0 [&>.agent-picker:not(:first-child)]:shrink-0">
             <Picker title="이미지 모델" value={modelId} change={(v) => setModelId(v as ImageModelId)}
-              options={available.map((m) => ({ value: m.id, label: m.label }))} />
-            {generator ? (generator.paramsSchema.length > 0 &&
+              options={[...(unavailable ? [{ value: modelId, label: modelId + " (사용 불가)" }] : []),
+                ...available.map(m => ({ value: m.id, label: m.label }))]} />
+            {unavailable ? null : generator ? (generator.paramsSchema.length > 0 &&
               <button className="btn h-7 shrink-0 text-xs" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>옵션{!valid && " *"}</button>
             ) : <>
             <Picker title="화면 비율" value={ratio} change={setRatio}
@@ -193,15 +238,15 @@ export function QuickPopover({ generators, left, top, settings, references, spac
             <Picker title="이미지 크기" value={size} change={(v) => setSize(v as ImageSize)}
               options={["1K", "2K", "4K"].map((value) => ({ value, label: value }))} />
             </>}
-            <button className="send-btn ml-auto rounded-full" disabled={!prompt.trim()} onClick={submit} title="생성 (Enter)">
+            <button className="send-btn ml-auto rounded-full" disabled={!canGenerate || !prompt.trim()} onClick={submit} title="생성 (Enter)">
               <ArrowUp size={15} />
             </button>
           </div>
         </div>
       ) : null}
       {!generateOnly && (
-        <div className={canGenerate ? "mt-1.5" : ""}>
-          <button autoFocus={!canGenerate} className="menu-item" onClick={onAskAgent}>
+        <div className={modelId ? "mt-1.5" : ""}>
+          <button autoFocus={!modelId} className="menu-item" onClick={onAskAgent}>
             <MessageSquare size={15} className="text-fg-muted" /> 에이전트에게 지시하기
           </button>
           <button className="menu-item" onClick={onAddNote}>
@@ -212,12 +257,13 @@ export function QuickPopover({ generators, left, top, settings, references, spac
           </button>
         </div>
       )}
-      {!canGenerate && <div className="px-2.5 pt-1.5 pb-1 text-[12px] leading-[18px] text-fg-muted">설정에서 이미지 API 키를 등록하거나 생성 플러그인을 활성화하면 여기서 바로 생성할 수 있어요.</div>}
+      {!modelId && <div className="px-2.5 pt-1.5 pb-1 text-[12px] leading-[18px] text-fg-muted">설정에서 이미지 API 키를 등록하거나 생성 플러그인을 활성화하면 여기서 바로 생성할 수 있어요.</div>}
     </div>
   );
 }
 
 function RefThumb({ a, spaceDir }: { a: CanvasArtifact; spaceDir?: string }) {
   const { src, onError } = useArtifactSrc(a, false, spaceDir);
+  if (a.mediaKind === "video") return <video src={src} muted preload="metadata" className="size-7 rounded-[5px] object-cover" />;
   return <img src={src} onError={onError} alt="" draggable={false} className="size-7 rounded-[5px] object-cover" />;
 }

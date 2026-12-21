@@ -141,6 +141,8 @@ pub struct PluginGenerateRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginGenerateResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     pub path: PathBuf,
     pub media_kind: Option<MediaKind>,
     pub mime_type: Option<String>,
@@ -365,6 +367,8 @@ fn bridge_plugin_json(info: &PluginInfo, full: bool) -> Value {
             "resourceGroup":g.resource_group
         });
         generator.as_object_mut().unwrap().retain(|_,v|!v.is_null());
+        generator["available"]=json!(g.available);
+        reference_limits(&mut generator, g);
         generator["paramsSchema"]=Value::Array(fields);
         generator
     }).collect();
@@ -419,6 +423,15 @@ pub(crate) struct Discovery {
     options: HashMap<String, HashMap<String, Vec<PluginFieldOption>>>,
     ids: Vec<String>,
 }
+fn reference_limits(op: &mut Value, g: &PluginGeneratorSpec) {
+    if !g.accepted_reference_kinds.is_empty() {
+        op["acceptedReferenceKinds"] = json!(g.accepted_reference_kinds);
+    }
+    if let Some(max) = g.max_references {
+        op["maxReferences"] = json!(max);
+    }
+}
+
 impl Discovery {
     fn build(entries: &BTreeMap<String, Entry>) -> Self {
         let mut out = Self::default();
@@ -460,12 +473,13 @@ impl Discovery {
             out.ids.push(id);
         };
         for p in active.clone() {
-            for g in &p.generators {
+            for g in p.generators.iter().filter(|g| g.available) {
                 let mut op = json!({"id":g.model_id,"kind":"generator","pluginId":p.id,"output":g.media_kind,
                 "supportsReferences":g.supports_references,"supportsMask":g.supports_mask});
                 if let Some(group) = g.resource_group.as_ref().or(p.resource_group.as_ref()) {
                     op["resourceGroup"] = json!(group);
                 }
+                reference_limits(&mut op, g);
                 add(op, &g.params_schema);
             }
         }
@@ -1323,7 +1337,7 @@ impl PluginManager {
         let spec = info
             .generators
             .iter()
-            .find(|g| g.generator_id == generator)
+            .find(|g| g.available && g.generator_id == generator)
             .context("Unknown plugin generator")?;
         let _group = match spec
             .resource_group
@@ -1402,7 +1416,7 @@ impl PluginManager {
         let spec = info
             .generators
             .into_iter()
-            .find(|g| g.generator_id == generator)?;
+            .find(|g| g.available && g.generator_id == generator)?;
         Some((id.into(), generator.into(), spec))
     }
     pub fn prompt_summary(&self) -> Option<String> {

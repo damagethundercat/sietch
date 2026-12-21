@@ -128,6 +128,16 @@ impl Backend {
             .context("Unknown or inactive plugin generator")?;
         let board = self.store.board(d)?;
         let parents = g.parent_ids.unwrap_or_default();
+        ensure!(
+            spec.supports_references || parents.is_empty(),
+            "Generator does not accept reference inputs"
+        );
+        if let Some(max) = spec.max_references {
+            ensure!(
+                parents.len() <= max as usize,
+                "Too many references for generator"
+            );
+        }
         let mut references = Vec::new();
         for id in &parents {
             let a = board
@@ -135,6 +145,17 @@ impl Backend {
                 .iter()
                 .find(|a| a.id == *id)
                 .context("Unknown reference")?;
+            let kind = match a.media_kind {
+                MediaKind::Image => "image",
+                MediaKind::Video => "video",
+                MediaKind::Mask => "mask",
+            };
+            let accepted = if spec.accepted_reference_kinds.is_empty() {
+                a.media_kind != MediaKind::Mask || spec.supports_mask
+            } else {
+                spec.accepted_reference_kinds.iter().any(|k| k == kind)
+            };
+            ensure!(accepted, "Generator does not accept reference kind: {kind}");
             references.push(json!({"id":a.id,"path":a.file_path,"mimeType":a.mime_type,"mediaKind":a.media_kind,"maskForId":a.mask_for_id}));
         }
         let job_id = g.job_id.unwrap_or_else(store::id);
@@ -186,6 +207,7 @@ impl Backend {
                     steps: out.steps,
                     cfg: out.cfg,
                     params: out.params.or(g.params),
+                    metadata: out.metadata,
                     method: out.method.or(Some(spec.label)),
                     summary,
                     prompt: Some(g.prompt),

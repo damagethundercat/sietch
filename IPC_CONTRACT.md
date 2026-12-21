@@ -38,6 +38,7 @@ export interface RecipeLora {
 }
 
 export interface ArtifactRecipe {
+  metadata?: Record<string, unknown>;
   jobId?: string;
   model?: string;
   provider?: string;
@@ -90,7 +91,13 @@ export interface PluginGeneratorSpec {
   label: string;
   description?: string;
   mediaKind: MediaKind;
+  /** Defaults to true. Disabled generators remain visible in plugin diagnostics only. */
+  available?: boolean;
+  /** False rejects all references. Otherwise omitted/empty kinds allow image and video, plus mask when supportsMask is true. */
   supportsReferences: boolean;
+  acceptedReferenceKinds?: string[];
+  /** Total input count including masks. Omitted means no declared limit. */
+  maxReferences?: number;
   supportsMask?: boolean;
   paramsSchema: PluginFieldSchema[];
 }
@@ -411,7 +418,7 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
 - `POST /note` (`{ spaceDir?, runId?, text, x?, y? }`) -> `CanvasNote`
 - `POST /generate` (`{ spaceDir?, runId?, jobId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models)
-- `GET /tools` lists only running and idle operations. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, resourceGroup? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description?, resourceGroup? }`.
+- `GET /tools` lists operations from running and idle plugins. Generators with available=false are excluded from discovery, tool details and generation. Actions remain usable. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, acceptedReferenceKinds?, maxReferences?, resourceGroup? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description?, resourceGroup? }`.
 - `GET /tools/{operationId}` adds `endpoint` (`/generate` for generators) and `params` keyed by field name. Each field has `type` and optional `required`, `default`, `min`, `max`, `step`, `description` and `enum`. Inline at most eight values totalling at most 240 UTF-8 bytes without path separators. Other option sets use `catalog: true` and `optionsCount`. Path-valued defaults are omitted.
 - `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
 - `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas, options and doctor checks. Both views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`.
@@ -448,7 +455,7 @@ Manifest `<pluginDir>/sietch-plugin.json`:
 - One JSON-RPC 2.0 message per line over stdin/stdout; stderr lines are captured into plugin logs.
 - **Host → Plugin requests**:
   - `plugin.describe`: `{ config, hostPlatform }` -> `{ generators, actions, settingsSchema?, doctor, healthy, resourceGroup?, idleTimeoutSecs? }`
-  - `plugin.generate`: `{ jobId, generatorId, prompt, references: [{ id, path, mimeType, mediaKind, maskForId? }], aspectRatio?, imageSize?, params, outputDir, config }` -> `{ path, mediaKind?, mimeType?, label?, summary?, method?, model?, checkpoint?, loras?, seed?, steps?, cfg?, command?, params? }`
+  - `plugin.generate`: `{ jobId, generatorId, prompt, references: [{ id, path, mimeType, mediaKind, maskForId? }], aspectRatio?, imageSize?, params, outputDir, config }` -> `{ path, mediaKind?, mimeType?, label?, summary?, method?, model?, checkpoint?, loras?, seed?, steps?, cfg?, command?, params?, metadata?: Record<string, unknown> }`. Optional plugin-defined provenance metadata is stored unchanged in `ArtifactRecipe.metadata`.
   - `plugin.action`: `{ action, params, spaceDir?, config }` -> `unknown`
   - `plugin.unload` (optional): `{}` -> `{ unloaded: boolean }`. Release resident resources. Errors including method not found (-32601) are logged and do not block handoff or suspension.
   - `plugin.cancel`: `{ jobId }` -> `{ cancelled: boolean }`
