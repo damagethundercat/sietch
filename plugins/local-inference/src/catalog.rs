@@ -352,11 +352,86 @@ fn h3_json(paths: &Paths, config: &V, action: &str) -> Result<V> {
     }
     Ok(serde_json::from_str(&runner::probe(cmd)?)?)
 }
+pub fn is_pika_flex_baked(path_or_name: &str) -> bool {
+    let low = path_or_name.to_ascii_lowercase();
+    low.contains("pikaflex") || low.contains("pika_flex") || low.contains("pika-flex")
+}
+
+pub fn pick_best_h3_dit(models: &V) -> Option<String> {
+    let dits = models["dits"].as_array()?;
+    let mut best: Option<(i32, String)> = None;
+    for d in dits {
+        let Some(path) = d["path"].as_str() else {
+            continue;
+        };
+        let modality = d["modality"].as_str().unwrap_or("");
+        if !matches!(modality, "ref2va" | "hybrid") {
+            continue;
+        }
+        let name = d["file_name"].as_str().unwrap_or(path).to_ascii_lowercase();
+        let quant = d["quant"].as_str().unwrap_or("");
+        let mut score = if modality == "ref2va" { 100 } else { 20 };
+        if d["baked_lora"].as_str() == Some("pika_flex") || is_pika_flex_baked(&name) {
+            score += 200;
+        }
+        if name.contains("prism2")
+            || name.contains("singularityv2")
+            || name.contains("singularity_v2")
+        {
+            score += 100;
+        } else if name.contains("prism") || name.contains("singularity") {
+            score += 40;
+        }
+        if name.contains("int8hq") || name.contains("_hq") {
+            score += 20;
+        }
+        if quant == "int8_conv_rot" {
+            score += 30;
+        } else if quant == "nvfp4" {
+            score -= 1000;
+        } else if quant == "bf16" {
+            score -= 10;
+        }
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, path.to_owned()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub fn default_h3_checkpoint(paths: &Paths, config: &V) -> Option<String> {
+    if let Some(configured) = field(config, "h3DefaultCheckpoint") {
+        if Path::new(configured).is_file() {
+            return Some(configured.to_owned());
+        }
+    }
+    if let Ok(models) = h3_json(paths, config, "models") {
+        if let Some(best) = pick_best_h3_dit(&models) {
+            return Some(best);
+        }
+    }
+    None
+}
+
 fn options(models: &V, key: &str) -> Vec<V> {
-    models[key].as_array().into_iter().flatten().filter_map(|m|{
- let path=Path::new(m["path"].as_str()?);
- Some(json!({"label":m["file_name"],"value":path,"hint":path.parent()?.file_name()?.to_string_lossy()}))
- }).collect()
+    models[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let path = Path::new(m["path"].as_str()?);
+            let folder = path.parent()?.file_name()?.to_string_lossy();
+            let hint = if key == "dits"
+                && (m["baked_lora"].as_str() == Some("pika_flex")
+                    || m["file_name"].as_str().is_some_and(is_pika_flex_baked))
+            {
+                format!("{folder} · PikaFlex 내장")
+            } else {
+                folder.into_owned()
+            };
+            Some(json!({"label":m["file_name"],"value":path,"hint":hint}))
+        })
+        .collect()
 }
 fn choices(names: &[&str]) -> Vec<V> {
     names.iter().map(|s| json!({"value":s,"label":s})).collect()
@@ -462,6 +537,11 @@ pub fn query(config: &V, action: &str) -> Result<V> {
         return Ok(json!({"h3":h3_loras,"sdCpp":loras}));
     }
     let manifest: V = serde_json::from_str(include_str!("../sietch-plugin.json"))?;
+    let best_h3 = pick_best_h3_dit(&models);
+    let effective_h3 = field(config, "h3DefaultCheckpoint")
+        .filter(|p| Path::new(p).is_file())
+        .map(str::to_owned)
+        .or_else(|| best_h3.clone());
     let settings_schema = {
         let mut items = manifest["settingsSchema"]
             .as_array()
@@ -473,6 +553,7 @@ pub fn query(config: &V, action: &str) -> Result<V> {
                 "h3StudioPath" => paths.h3.as_ref().map(|p| p.display().to_string()),
                 "h3DllPath" => h3_dll.as_ref().map(|p| p.display().to_string()),
                 "sdCliPath" => paths.sd.as_ref().map(|p| p.display().to_string()),
+                "h3DefaultCheckpoint" => best_h3.clone(),
                 _ => None,
             }
         };
@@ -480,6 +561,13 @@ pub fn query(config: &V, action: &str) -> Result<V> {
             let Some(key) = item["key"].as_str().map(str::to_owned) else {
                 continue;
             };
+            if key == "h3DefaultCheckpoint" {
+                item["options"] = json!(dits);
+                if let Some(found) = detected(&key) {
+                    item["defaultValue"] = json!(found);
+                }
+                continue;
+            }
             if let Some(found) = detected(&key) {
                 item["defaultValue"] = json!(found);
                 item["placeholder"] = json!("자동 감지됨");
@@ -491,14 +579,21 @@ pub fn query(config: &V, action: &str) -> Result<V> {
         }
         V::Array(items)
     };
+    let mut h3_checkpoint_field =
+        json!({"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits});
+    if let Some(def) = &effective_h3 {
+        h3_checkpoint_field["defaultValue"] = json!(def);
+    }
     let h3 = json!([
     {"key":"preset","label":"프리셋","kind":"select","defaultValue":"pika","options":choices(&["pika","turbo4","quality"])},
-    {"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits},
+    h3_checkpoint_field,
     {"key":"loras","label":"LoRAs","kind":"loras","options":h3_loras},
     {"key":"frames","label":"프레임","kind":"number","defaultValue":73,"min":22,"max":175},
     {"key":"size","label":"크기","kind":"select","defaultValue":"736x1312","options":choices(&["736x1312","1312x736","960x960","0x0"])},
     {"key":"seed","label":"시드","kind":"number","defaultValue":0,"min":0},
     {"key":"audio","label":"오디오","kind":"select","defaultValue":"auto","options":choices(&["auto","on","off"])},
+    {"key":"teacache","label":"TeaCache 가속","kind":"boolean","defaultValue":false},
+    {"key":"skipPresetLora","label":"프리셋 LoRA 끄기","kind":"boolean","defaultValue":false,"description":"PikaFlex 내장 모델은 자동으로 꺼집니다."},
     {"key":"dryRun","label":"설정 검증만","kind":"boolean","defaultValue":false}
     ]);
     let sd = json!([

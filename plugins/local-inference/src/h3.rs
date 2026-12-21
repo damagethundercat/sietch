@@ -74,8 +74,19 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
     arg(&mut args, "--frames", frames);
     arg(&mut args, "--size", size);
     arg(&mut args, "--seed", seed);
-    if let Some(value) = field(p, "checkpoint") {
+    let checkpoint = field(p, "checkpoint")
+        .map(str::to_owned)
+        .or_else(|| field(&r.config, "h3DefaultCheckpoint").map(str::to_owned))
+        .or_else(|| catalog::default_h3_checkpoint(paths, &r.config));
+    if let Some(value) = &checkpoint {
         arg(&mut args, "--checkpoint", value)
+    }
+    let baked_pika = checkpoint
+        .as_deref()
+        .is_some_and(catalog::is_pika_flex_baked);
+    let skip_preset_lora = p["skipPresetLora"] == true || (preset == "pika" && baked_pika);
+    if skip_preset_lora {
+        arg(&mut args, "--lora", "none");
     }
     for l in loras {
         let mode = match l.mode.as_deref() {
@@ -89,6 +100,9 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
             "--lora",
             format!("{}:{}{mode}", l.name, l.strength),
         );
+    }
+    if p["teacache"] == true {
+        arg(&mut args, "--teacache", "on");
     }
     match field(p, "audio").unwrap_or("auto") {
         "auto" => {}
@@ -108,6 +122,17 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
     if dry {
         args.extend(["--dry-run".into(), "--json".into()])
     }
+    let cp_label = checkpoint
+        .as_deref()
+        .and_then(|c| Path::new(c).file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let summary = match &cp_label {
+        Some(name) if baked_pika => {
+            format!("H3 {preset} · {name} (내장 LoRA) · {frames}f · {size}")
+        }
+        Some(name) => format!("H3 {preset} · {name} · {frames}f · {size}"),
+        None => format!("H3 {preset} · {frames} frames · {size}"),
+    };
     Ok(Plan {
         exe,
         args,
@@ -116,7 +141,7 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
         dry,
         recipe: json!({
  "mediaKind":"video","mimeType":"video/mp4","label":"H3 Ref2VA (로컬 영상)",
- "summary":format!("H3 {preset} · {frames} frames · {size}"),"method":"Local · H3 Ref2VA",
- "checkpoint":field(p,"checkpoint"),"seed":seed,"steps":steps,"cfg":cfg}),
+ "summary":summary,"method":"Local · H3 Ref2VA",
+ "checkpoint":checkpoint,"seed":seed,"steps":steps,"cfg":cfg}),
     })
 }

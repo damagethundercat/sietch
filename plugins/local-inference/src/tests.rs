@@ -164,6 +164,37 @@ fn portable_discovery_prefers_populated_models_dir() {
 }
 
 #[test]
+fn h3_auto_picks_baked_prism2_and_avoids_double_lora() {
+    let models = json!({
+        "dits": [
+            {"path": "D:/m/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "file_name": "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "modality": "ref2va", "quant": "int8_conv_rot", "baked_lora": null},
+            {"path": "D:/m/10Eros_Max_SingularityV2_PRISM2_PikaFlex_0.85_int8HQ.safetensors", "file_name": "10Eros_Max_SingularityV2_PRISM2_PikaFlex_0.85_int8HQ.safetensors", "modality": "ref2va", "quant": "int8_conv_rot", "baked_lora": "pika_flex"},
+            {"path": "D:/m/minimax_h3_image_pruned_int8_convrot.safetensors", "file_name": "minimax_h3_image_pruned_int8_convrot.safetensors", "modality": "image", "quant": "int8_conv_rot", "baked_lora": null}
+        ]
+    });
+    let best = catalog::pick_best_h3_dit(&models).unwrap();
+    assert!(best.contains("PRISM2_PikaFlex"));
+
+    let mut r = request(json!({"preset": "pika", "teacache": true}));
+    r.config = json!({"h3DefaultCheckpoint": best});
+    let extra = [Lora {
+        name: "style.safetensors".into(),
+        strength: 0.6,
+        mode: Some("fold".into()),
+    }];
+    let plan = h3::build(&r, &paths(), &extra).unwrap();
+    assert!(has(&plan, "--checkpoint", &best));
+    assert!(has(&plan, "--teacache", "on"));
+    let lora_vals: Vec<&str> = plan
+        .args
+        .windows(2)
+        .filter(|w| w[0] == "--lora")
+        .map(|w| w[1].as_str())
+        .collect();
+    assert_eq!(lora_vals, vec!["none", "style.safetensors:0.6:fold"]);
+}
+
+#[test]
 fn cancels_descendants_holding_pipes() {
     use std::time::{Duration, Instant};
     const MODE: &str = "SIETCH_TEST_CHILD_DEPTH";
