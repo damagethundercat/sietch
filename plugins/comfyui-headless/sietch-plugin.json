@@ -7,6 +7,9 @@
   "idleTimeoutSecs": 300,
   "platforms": ["windows", "linux", "macos"],
   "capabilities": ["generate", "action"],
+  "panels": [
+    {"id":"studio","title":"ComfyUI 스튜디오","entry":"ui/index.html","minWidth":340,"minHeight":240}
+  ],
   "backend": {
     "type": "stdio-jsonrpc",
     "command": {

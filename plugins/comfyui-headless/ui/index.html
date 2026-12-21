@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ComfyUI 스튜디오</title>
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <header>
+      <span id="status" role="img" aria-label="서버 확인 중"></span>
+      <button id="recipe" aria-expanded="false" aria-controls="menu">
+        <span id="title">레시피 불러오는 중…</span
+        ><svg viewBox="0 0 16 16"><path d="m4 6 4 4 4-4" /></svg>
+      </button>
+      <small id="local" hidden>로컬 전용</small>
+      <button id="refresh" aria-label="새로고침" title="새로고침">
+        <svg viewBox="0 0 16 16"><path d="M14 2v5H9M14 7a6 6 0 1 0-1 5" /></svg>
+      </button>
+      <div id="menu" hidden></div>
+    </header>
+    <main>
+      <div class="layout">
+        <div>
+          <section>
+            <label for="prompt">프롬프트</label>
+            <textarea
+              id="prompt"
+              rows="6"
+              placeholder="만들고 싶은 장면을 입력하세요"
+            ></textarea>
+            <label for="negative">네거티브 프롬프트</label>
+            <textarea
+              id="negative"
+              rows="3"
+              placeholder="제외할 요소"
+            ></textarea>
+          </section>
+          <section>
+            <h2>캔버스 참조 <small id="refCount"></small></h2>
+            <div id="refs" class="wrap"></div>
+          </section>
+          <section>
+            <h2>출력 크기 <small>px</small></h2>
+            <div class="row">
+              <input
+                aria-label="너비"
+                id="width"
+                type="number"
+                min="1"
+                placeholder="너비"
+              /><span>×</span
+              ><input
+                id="height"
+                aria-label="높이"
+                type="number"
+                min="1"
+                placeholder="높이"
+              />
+            </div>
+            <div id="presets" class="row"></div>
+            <div class="row fields">
+              <label
+                >배치<input
+                  id="batch"
+                  type="number"
+                  min="1"
+                  max="8"
+                  value="1"
+                  required
+              /></label>
+              <label
+                >시드<input
+                  id="seed"
+                  type="number"
+                  min="-1"
+                  max="9007199254740991"
+                  value="-1"
+                  required
+              /></label>
+              <button id="random" aria-pressed="true">무작위</button>
+            </div>
+          </section>
+          <details>
+            <summary>추가 바인딩 JSON</summary>
+            <textarea
+              aria-label="추가 바인딩 JSON"
+              rows="4"
+              id="overrides"
+              placeholder="{}"
+              spellcheck="false"
+            ></textarea>
+          </details>
+        </div>
+        <section id="loras">
+          <h2>LoRA <small id="count"></small></h2>
+          <div id="embeddedBlock" hidden>
+            <small>레시피 내장 LoRA · 읽기 전용</small>
+            <div id="embedded" class="wrap"></div>
+          </div>
+          <input
+            id="search"
+            type="search"
+            autocomplete="off"
+            placeholder="LoRA 파일명 또는 폴더 검색"
+            aria-label="LoRA 검색"
+          />
+          <div id="results" hidden></div>
+          <div id="stack"></div>
+        </section>
+      </div>
+    </main>
+    <footer>
+      <div class="track"><div id="progress"></div></div>
+      <span id="stage" role="status">대기 중</span>
+      <button id="generate" disabled>
+        생성 <kbd id="shortcut">Ctrl ↵</kbd>
+      </button>
+    </footer>
+  </body>
+</html>

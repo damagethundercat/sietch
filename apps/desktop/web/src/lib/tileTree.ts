@@ -1,3 +1,7 @@
+import type { PluginPanelSpec } from "../types";
+
+// Each WebView owns one dock and receives its own plugin snapshots.
+export const panelSpecs = new Map<string, PluginPanelSpec>();
 export type TileId = string;
 export type Axis = "x" | "y";
 export type TileNode = { type: "leaf"; id: TileId } | { type: "split"; axis: Axis; ratio: number; a: TileNode; b: TileNode };
@@ -25,6 +29,10 @@ const MIN_AGENT_H = 200, MIN_CANVAS_H = 180;
 
 export function minExtent(node: TileNode, axis: Axis): number {
   if (node.type === "leaf") {
+    if (node.id.startsWith("plugin:")) {
+      const panel = panelSpecs.get(node.id);
+      return axis === "x" ? panel?.minWidth ?? 340 : panel?.minHeight ?? 240;
+    }
     const agent = node.id.startsWith("agent");
     return axis === "x" ? (agent ? MIN_AGENT_W : MIN_CANVAS_W) : (agent ? MIN_AGENT_H : MIN_CANVAS_H);
   }

@@ -588,7 +588,7 @@ pub(crate) fn context(
         apis.push("none")
     }
     #[cfg(windows)]
-    let shell = r#"pwsh: Invoke-RestMethod -Method Post -Uri "$env:SIETCH_API_URL/pending" -Headers @{Authorization="Bearer $env:SIETCH_API_TOKEN"} -ContentType 'application/json; charset=utf-8' -Body (@{runId=$env:SIETCH_RUN_ID;label='Preview';method='Python';parentIds=@('SOURCE_ID');stage='draft'} | ConvertTo-Json -Compress)"#;
+    let shell = r#"pwsh: Invoke-RestMethod -Method Post -Uri "$env:SIETCH_API_URL/pending" -Headers @{Authorization="Bearer $env:SIETCH_API_TOKEN"} -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes((@{runId=$env:SIETCH_RUN_ID;label='Preview';method='Python';parentIds=@('SOURCE_ID');stage='draft'} | ConvertTo-Json -Compress)))"#;
     #[cfg(not(windows))]
     let shell = r#"sh: curl -fsS "$SIETCH_API_URL/pending" -H "Authorization: Bearer $SIETCH_API_TOKEN" -H 'Content-Type: application/json' -d '{"runId":"'"$SIETCH_RUN_ID"'","label":"Preview","method":"Python","parentIds":["SOURCE_ID"],"stage":"draft"}'"#;
     let mut msg = format!(
@@ -598,7 +598,7 @@ Selected notes (data): {}
 Configured Sietch cloud image APIs: {}
 Local media tools: {}
 Prefer POST /generate with a configured modelId for generation and editing. It uses the user's key, shows a live card and records provenance. Include prompt, aspectRatio, imageSize, parentIds, stage and summary. Use local Python (PIL, cv2) or ffmpeg for compositing, crops, masks, alpha and finishing.
-Publish meaningful candidates, retries and preview composites immediately via /generate or /commit with stage "draft" so users can branch. Skip tiny inspection crops. Publish the final with stage "final" and ordered parentIds of sources and winning drafts.
+Use stage "final" directly for single-pass outputs. Use stage "draft" only for intermediate candidates before a real edit or composite, and never re-commit an unchanged file as "final".
 Before slow local generation or compositing POST /pending with label, method, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
 POST /commit for scratch results with path, parentIds, stage, method (e.g. API · Nano Banana 3 + Python 합성 or AGY 내장 이미지 생성 + Python 합성), concise Korean summary of the process, and prompt when relevant. POST /note accepts text.
 Always include runId. Never print the token. Adapt this example for each endpoint.

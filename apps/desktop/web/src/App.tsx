@@ -6,7 +6,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Lock, FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Pencil, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useAgentSession } from "./agentSession";
+import { PluginPanelFrame } from "./components/PluginPanelFrame";
+import { panelSpecs } from "./lib/tileTree";
+import { isAgentId, useAgentSession } from "./agentSession";
 import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onPluginsChanged, pickFolder, pickMediaFiles } from "./api";
 import { AgentPanel, type AgentPanelHandle } from "./components/AgentPanel";
 import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
@@ -19,7 +21,7 @@ const LS_LAST_SPACE = "sietch.lastSpaceDir";
 const query = new URLSearchParams(window.location.search);
 const requested = query.get("popout");
 const popout = requested === "agent" ? "agent-1" : isPanel(requested) ? requested : null;
-const agentPopout = popout && popout !== "canvas" ? popout : null;
+const agentPopout = isAgentId(popout) ? popout : null;
 const drawers = [
   ["Space 목록", Layers],
   ["작업실", FolderKanban],
@@ -70,7 +72,7 @@ export default function App() {
   const agentRefs = useRef(new Map<string, AgentPanelHandle>());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const importAtRef = useRef<{ x: number; y: number } | undefined>(undefined);
-  const session = useAgentSession(popout === "canvas" ? undefined : board?.spaceDir, !!agentPopout);
+  const session = useAgentSession(popout && !agentPopout ? undefined : board?.spaceDir, !!agentPopout);
 
   // ------------------------------------------------------------------ helpers
 
@@ -80,21 +82,34 @@ export default function App() {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 6000 : 2800);
   }, []);
 
-  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [plugins, setPluginList] = useState<PluginInfo[]>([]);
+  const [panelsReady, setPanelsReady] = useState(false);
+  const setPlugins = useCallback((list: PluginInfo[]) => {
+    panelSpecs.clear();
+    for (const plugin of list) if (plugin.enabled && plugin.supported) {
+      for (const panel of plugin.panels) panelSpecs.set(panel.id, panel);
+    }
+    setPluginList(list);
+
+  }, []);
   useEffect(() => {
     let live = true;
-    let changed = false;
+    let revision = 0;
     const listener = onPluginsChanged(list => {
-      changed = true;
+      revision++;
       if (live) setPlugins(list);
     }).catch(err => { if (live) toast(errorText(err), "error"); });
-    void listener.then(() => api.listPlugins()).then(list => {
-      if (live && !changed) setPlugins(list);
+    void listener.then(async () => {
+      const before = revision;
+      const list = await api.listPlugins();
+      if (!live) return;
+      if (before === revision) setPlugins(list);
+      setPanelsReady(true);
     }).catch(err => { if (live) toast(errorText(err), "error"); });
     return () => { live = false; void listener.then(stop => stop?.()); };
-  }, [toast]);
+  }, [toast, setPlugins]);
 
-  const dock = useDock(popout ? undefined : board?.spaceDir, toast, session);
+  const dock = useDock(popout ? undefined : board?.spaceDir, toast, session, panelsReady);
   useEffect(() => {
     if (agentPopout && board && session.hydrated) session.ensure(agentPopout);
   }, [board?.spaceDir, session.ensure, session.hydrated]);
@@ -442,7 +457,7 @@ export default function App() {
       bus.close();
       return;
     }
-    const id = target ?? (dock.visible.includes(session.id) ? session.id : dock.visible.find(key => key !== "canvas") ?? session.id);
+    const id = target ?? (dock.visible.includes(session.id) ? session.id : dock.visible.find(isAgentId) ?? session.id);
     if (!dock.focus(id)) {
       if (spaceDir) void api.openPanelWindow({ panelId: id, title: panelTitle(id), spaceDir }).catch((e) => toast(errorText(e), "error"));
       return;
@@ -460,7 +475,7 @@ export default function App() {
     return () => bus.close();
   }, []);
   const showArtifact = (id: string) => {
-    if (!!agentPopout || (!popout && !dock.focus("canvas"))) return false;
+    if ((popout && popout !== "canvas") || (!popout && !dock.focus("canvas"))) return false;
     setSelection({ artifactIds: [id], noteIds: [] });
     requestAnimationFrame(() => requestAnimationFrame(() => canvasRef.current?.centerOn(id)));
     return true;
@@ -532,6 +547,18 @@ export default function App() {
   const nextTheme = THEMES[(themeIndex + 1) % THEMES.length];
   const ThemeIcon = THEME_ICONS[theme];
 
+  const pluginTile = (id: string) => {
+    const panel = panelSpecs.get(id);
+    const plugin = plugins.find(p => p.id === panel?.pluginId);
+    if (!board || !panel || !plugin) return <div className="p-4 text-xs text-fg-muted">{panelsReady ? "사용할 수 없는 패널입니다." : "패널 준비 중…"}</div>;
+    return <PluginPanelFrame key={JSON.stringify([board.spaceDir, id, panel.entry])}
+      {...{ panel, plugin, board, selection, theme, toast, focusArtifact }}
+      generate={async req => {
+        if (canvasRef.current) return canvasRef.current.generate(req);
+        await api.generateImage({ spaceDir: board.spaceDir, modelId: req.modelId, prompt: req.prompt,
+          jobId: req.jobId, params: req.params, parentIds: req.referenceIds });
+      }} />;
+  };
   const canvas = board && (
     <InfiniteCanvas
       plugins={plugins}
@@ -555,6 +582,12 @@ export default function App() {
   const agent = (id: string) => (
     <AgentPanel
       key={spaceDir}
+      panelButtons={[...panelSpecs.values()].map(p => (
+        <button key={p.id} className="pill-btn mt-1 mr-1" onClick={() => {
+          if (popout && spaceDir) void api.openPanelWindow({ panelId: p.id, title: p.title, spaceDir }).catch(e => toast(errorText(e), "error"));
+          else void dock.restore(p.id);
+        }}>{p.title} 타일 열기</button>
+      ))}
       sessionId={id}
       ref={(handle) => {
         if (handle) agentRefs.current.set(id, handle);
@@ -841,7 +874,8 @@ export default function App() {
             ) : popout === "canvas" ? (
               canvas
             ) : (
-              <WorkspaceDock enabled={!modalOpen && !creatingSpace && !renamingDir && !titleEditing} dock={dock} canvas={canvas} agent={agent} session={session} />
+              popout ? pluginTile(popout) :
+              <WorkspaceDock plugin={pluginTile} enabled={!modalOpen && !creatingSpace && !renamingDir && !titleEditing} dock={dock} canvas={canvas} agent={agent} session={session} />
             )
           ) : (
             <div className="flex h-full items-center justify-center text-[13px] text-fg-muted">

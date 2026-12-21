@@ -170,6 +170,10 @@ async fn bridge_roundtrip() {
     assert_eq!(ctx["selectedArtifacts"][0]["id"], a.id);
     assert_eq!(ctx["selectedNotes"][0]["text"], "안녕");
     assert_eq!(*changes.lock().unwrap(), vec![0, 1, 0, 2]);
+    // A real edit should preserve the draft as a separate card.
+    image::RgbaImage::new(5, 2)
+        .save(Path::new(&b.scratch_dir).join("sample.png"))
+        .unwrap();
     let final_art=post("commit",json!({"runId":"run","path":"scratch/sample.png","parentIds":[a.id],"stage":"final","summary":"완성","method":"Python"})).await.unwrap().json::<CanvasArtifact>().await.unwrap();
     let board = std::fs::read(Path::new(&b.space_dir).join("board.json")).unwrap();
     let mut saved: Value = serde_json::from_slice(&board).unwrap();
@@ -1634,6 +1638,11 @@ fn plugin_stdio_child() {
                 if let Ok(data) = std::fs::read("reference-specs.json") {
                     description["generators"] = serde_json::from_slice(&data).unwrap();
                 }
+                if Path::new("updated").exists() {
+                    description["panels"] =
+                        json!([{"id":"second","title":"Updated","entry":"ui/app.html"}]);
+                    description["actions"][0]["label"] = json!("Updated");
+                }
                 description
             }
             "plugin.unload" => {
@@ -1641,6 +1650,10 @@ fn plugin_stdio_child() {
                 json!({"unloaded":true})
             }
             "plugin.action" => match p["params"]["op"].as_str() {
+                Some("refresh") => {
+                    std::fs::write("updated", "").unwrap();
+                    json!({"refreshDescribe":true})
+                }
                 Some("exit") => std::process::exit(17),
                 Some("release") => {
                     let id = held.take().unwrap();
@@ -2748,4 +2761,143 @@ async fn plugin_batch_import_and_cleanup() {
         .path();
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     assert!(dir.join("run.log").is_file());
+}
+
+#[tokio::test]
+async fn panel_assets_and_live_description() {
+    use std::fs;
+    let (tmp, store, _, _) = fixture();
+    let dir = tmp.path();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let app = Backend::start_with_callbacks(
+        store,
+        Settings::new(dir.join("settings")),
+        Arc::new(|_| {}),
+        Arc::new(move |v| sink.lock().unwrap().push(v)),
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap();
+    let mut manifest = mock_manifest(dir);
+    let path = dir.join("sietch-plugin.json");
+    for entry in ["../outside", "/root", "C:/bad", r"ui\bad", "ui/../bad"] {
+        manifest["panels"] = json!([{"id":"view","title":"View","entry":entry}]);
+        fs::write(&path, manifest.to_string()).unwrap();
+        assert!(app.plugins.install(dir).await.is_err());
+    }
+    manifest["panels"] = json!([{"id":"view","title":"View","entry":"ui/app.html","minWidth":401}]);
+    fs::write(&path, manifest.to_string()).unwrap();
+    let ui = dir.join("ui");
+    fs::create_dir(&ui).unwrap();
+    fs::write(ui.join("app.html"), "hello").unwrap();
+    let info = app.plugins.install(dir).await.unwrap();
+    assert_eq!(info.panels[0].min_width, Some(401));
+    assert_eq!(info.panels[0].id, format!("plugin:{MOCK}:view"));
+    let url = app.panel_url(MOCK, "view").unwrap();
+    assert!(!url.contains(&app.token));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("connect-src 'none'"));
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.text().await.unwrap(), "hello");
+    let outside = dir.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret"), "hidden").unwrap();
+    let link = ui.join("escape");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&outside)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    for bad in [
+        format!("{}/plugin-ui/bad/{MOCK}/view/app.html", app.url),
+        url.replace("app.html", "..%2Foutside%2Fsecret"),
+        url.replace("app.html", "escape/secret"),
+    ] {
+        assert_eq!(client.get(bad).send().await.unwrap().status(), 404);
+    }
+    let before = app.plugins.discovery();
+    events.lock().unwrap().clear();
+    app.plugins
+        .run_action(MOCK, "echo", json!({"op":"refresh"}), None)
+        .await
+        .unwrap();
+    assert_eq!(app.plugins.info(MOCK).unwrap().panels[0].panel_id, "second");
+    assert_eq!(
+        events.lock().unwrap().last().unwrap()[0].actions[0].label,
+        "Updated"
+    );
+    assert!(!Arc::ptr_eq(&before, &app.plugins.discovery()));
+    assert!(app.panel_url(MOCK, "view").is_err());
+    app.plugins.stop_all().await;
+}
+#[tokio::test]
+async fn commit_promotes_and_inherits() {
+    let (tmp, store, b, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |body: Value| {
+        client
+            .post(format!("{}/commit", app.url))
+            .bearer_auth(&app.token)
+            .json(&body)
+            .send()
+    };
+    let draft:Value=post(json!({"path":"scratch/sample.png","stage":"draft","pluginId":"source","model":"m","checkpoint":"weights","seed":0,"steps":10,"cfg":2.5,"metadata":{"frames":20},"loras":[{"name":"style","strength":1}],"params":{"mode":"one"},"prompt":"test","jobId":"job"})).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let body = json!({"path":"scratch/sample.png","stage":"final","parentIds":[draft["id"]],"method":"edit","label":"Result","summary":"Done"});
+    let promoted: Value = post(body.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(promoted["id"], draft["id"]);
+    assert_eq!(promoted["recipe"]["stage"], "final");
+    assert_eq!(promoted["label"], "Result");
+    assert_eq!(app.store.board(&b.space_dir).unwrap().artifacts.len(), 1);
+    image::RgbaImage::new(8, 4)
+        .save(Path::new(&b.scratch_dir).join("sample.png"))
+        .unwrap();
+    let derived: Value = post(body)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(derived["id"], draft["id"]);
+    for key in [
+        "model",
+        "pluginId",
+        "checkpoint",
+        "seed",
+        "steps",
+        "cfg",
+        "metadata",
+        "params",
+        "loras",
+        "prompt",
+        "jobId",
+    ] {
+        assert!(!draft["recipe"][key].is_null(), "{key}");
+        for item in [&promoted, &derived] {
+            assert_eq!(item["recipe"][key], draft["recipe"][key], "{key}");
+        }
+    }
 }

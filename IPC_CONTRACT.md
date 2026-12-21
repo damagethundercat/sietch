@@ -118,7 +118,17 @@ export interface PluginDoctorCheck {
 
 export type PluginStatus = "idle" | "running" | "stopped" | "disabled" | "unsupported" | "error";
 
+export interface PluginPanelSpec {
+  id: string;
+  pluginId: string;
+  panelId: string;
+  title: string;
+  entry: string;
+  minWidth?: number | null;
+  minHeight?: number | null;
+}
 export interface PluginInfo {
+  panels: PluginPanelSpec[];
   resourceGroup?: string;
   idleTimeoutSecs?: number;
   id: string;
@@ -394,6 +404,8 @@ export type AgentEvent =
 39. **`cancel_plugin_job`** `({ pluginId: string, jobId: string })` -> `void`
     - Cancellation prevents dispatch of queued or starting jobs. Running jobs receive `plugin.cancel` and retain their resource group until generation finishes or the worker exits. Cancelling an agent run also cancels its linked plugin jobs.
 
+40. **`get_plugin_panel_url`** `({ pluginId: string, panelId: string })` -> `string` (enabled, supported plugins only)
+
 ## Tauri Events (`listen`)
 
 - **`sietch:board-changed`**: payload `SpaceBoard` (broadcast to all windows on any UI or HTTP bridge mutation)
@@ -417,8 +429,9 @@ Capabilities in `apps/desktop/src-tauri/capabilities/default.json` cover `["main
 Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `GET /context`
 - `POST /pending` (`{ spaceDir?, runId?, label, method?, parentIds?, stage? }`) -> `{ pendingId }` (emits `artifact_pending`)
-- `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
+- `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command?, pluginId?, jobId?, checkpoint?, loras?, seed?, steps?, cfg?, params?, metadata? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
 - `POST /note` (`{ spaceDir?, runId?, text, x?, y? }`) -> `CanvasNote`
+  A final commit identical to an ordered parent promotes the first match in place, preserving its recipe except for stage and nonblank method/summary updates. An explicit nonblank label replaces the old label. Derived files inherit missing pluginId, model, checkpoint, loras, seed, steps, cfg, params, metadata, prompt and jobId from parents, prioritizing model-bearing recipes in selection order.
 - `POST /generate` (`{ spaceDir?, runId?, jobId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models)
 - `GET /tools` lists operations from running and idle plugins. Generators with available=false are excluded from discovery, tool details and generation. Actions remain usable. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, acceptedReferenceKinds?, maxReferences?, resourceGroup? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description?, resourceGroup? }`.
 - `GET /tools/{operationId}` adds `endpoint` (`/generate` for generators) and `params` keyed by field name. Each field has `type` and optional `required`, `default`, `min`, `max`, `step`, `description` and `enum`. Inline at most eight values totalling at most 240 UTF-8 bytes without path separators. Other option sets use `catalog: true` and `optionsCount`. Path-valued defaults are omitted.
@@ -456,10 +469,24 @@ Manifest `<pluginDir>/sietch-plugin.json`:
 - `command` may be a string or an OS map (`windows` / `macos` / `linux` / `default`). Relative paths resolve against `<pluginDir>`.
 - One JSON-RPC 2.0 message per line over stdin/stdout; stderr lines are captured into plugin logs.
 - **Host → Plugin requests**:
-  - `plugin.describe`: `{ config, hostPlatform }` -> `{ generators, actions, settingsSchema?, doctor, healthy, resourceGroup?, idleTimeoutSecs? }`
+  - `plugin.describe`: `{ config, hostPlatform }` -> `{ generators, actions, panels?, settingsSchema?, doctor, healthy, resourceGroup?, idleTimeoutSecs? }`
   - `plugin.generate`: `{ jobId, generatorId, prompt, references: [{ id, path, mimeType, mediaKind, maskForId? }], aspectRatio?, imageSize?, params, outputDir, config }` -> `{ path, extraPaths?: string[], mediaKind?, mimeType?, label?, summary?, method?, model?, checkpoint?, loras?, seed?, steps?, cfg?, command?, params?, metadata?: Record<string, unknown> }`. The primary artifact is returned. Extra outputs follow horizontally in order. Batch recipes extend metadata with zero-based batchIndex and total batchCount.
   - `plugin.action`: `{ action, params, spaceDir?, config }` -> `unknown`
   - `plugin.unload` (optional): `{}` -> `{ unloaded: boolean }`. Release resident resources. Errors including method not found (-32601) are logged and do not block handoff or suspension.
   - `plugin.cancel`: `{ jobId }` -> `{ cancelled: boolean }`
 - **Plugin → Host notifications**:
   - `plugin.progress`: `{ jobId, percent?, stage?, message?, previewPath? }`
+
+## Plugin panels (protocol v1, optional)
+
+Manifest and `plugin.describe` accept `panels?: { id: string, title: string, entry: string, minWidth?: number, minHeight?: number }[]`. A supplied describe list replaces the manifest list, including an empty list. Local IDs must be unique and match `^[a-zA-Z0-9_-]+$`. Titles must be nonblank. Entries are relative POSIX paths without traversal. The host assigns `plugin:<pluginId>:<panelId>` and defaults tile minima to 340 × 240. An action returning `{refreshDescribe:true}` refreshes discovery and emits `sietch:plugins-changed` before returning.
+
+The iframe loads `GET /plugin-ui/{nonce}/{pluginId}/{panelId}/{entryFilename}` on loopback. The bare panel route redirects to that URL. Assets are confined to the entry directory. The session UI nonce is independent of agent authentication. Responses disable caching, sniffing and network connections via CSP. Panels remain available in local-only Spaces.
+
+### sietch-panel-v1
+
+Use `postMessage` with the exact peer origin. The host checks both origin and frame source.
+
+- Panel sends `{type:"sietch:ready"}`. Host sends `{type:"sietch:context",spaceDir,spaceTitle,localOnly,theme,cssVars,plugin,selection}` on readiness and context changes. Selection is ordered and contains `{id,label?,mediaKind,width,height,maskForId?}`. Theme variables include computed background, foreground, border and accent colors.
+- Panel sends `{type:"sietch:action",requestId,action,params?}` or `{type:"sietch:generate",requestId,generatorId,prompt,referenceIds?,params?}`. The host scopes both to the owning plugin and replies `{type:"sietch:response",requestId,ok:true,result}` or `{type:"sietch:response",requestId,ok:false,error}`. Generation returns `{jobId}`.
+- Host forwards `{type:"sietch:progress",event}` for the owning plugin. Panel may send `{type:"sietch:focusArtifact",artifactId}` and `{type:"sietch:toast",message,kind}`.

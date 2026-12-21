@@ -49,6 +49,26 @@ fn inspect(c: &V, p: &V) -> Result<V> {
 pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     let path = recipes::store_path(c);
     match action {
+        "list_loras" => {
+            let query = field(p, "query").unwrap_or_default().trim().to_lowercase();
+            let limit = p["limit"].as_i64().unwrap_or(50).clamp(1, 200) as usize;
+            let mut items = discovery::dir(c)
+                .as_deref()
+                .map(discovery::loras)
+                .unwrap_or_default();
+            items.retain(|item| {
+                item["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains(&query)
+            });
+            let total = items.len();
+            items.truncate(limit);
+            return Ok(
+                json!({"items":items,"total":total,"returned":items.len(),"truncated":total>items.len()}),
+            );
+        }
         "import_workflow" => return import(p),
         "inspect_nodes" => return inspect(c, p),
         "describe" | "doctor" => {}
@@ -107,7 +127,15 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         .keys()
         .map(|n| json!({"label":n,"value":n}))
         .collect::<Vec<_>>();
+    let loras = dir
+        .as_deref()
+        .map(discovery::loras)
+        .unwrap_or_default()
+        .iter()
+        .map(|l| json!({"value":l["name"],"label":l["label"],"hint":l["folder"]}))
+        .collect::<Vec<_>>();
     let actions = json!([
+    {"id":"list_loras","label":"LoRA 검색","description":"Search LoRA relative paths","paramsSchema":[{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","min":1,"max":200,"defaultValue":50}]},
     {"id":"doctor","label":"진단","description":"Probe installation and server without launching"},
     {"id":"list_recipes","label":"레시피 목록","description":"Read saved recipes and default"},
     {"id":"save_recipe","label":"레시피 저장","description":"Save API workflow with name, mediaKind, bindings and optional defaults","paramsSchema":[{"key":"recipe","kind":"text","label":"Recipe JSON","required":true},{"key":"setDefault","kind":"boolean","label":"기본값"}]},
@@ -117,6 +145,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     ]);
     let schema = json!([
     {"key":"recipe","kind":"select","required":true,"label":"레시피","options":options,"defaultValue":store.default},
+    {"key":"loras","kind":"loras","label":"LoRA","options":loras},
     {"key":"negativePrompt","kind":"text","label":"네거티브 프롬프트"},
     {"key":"seed","kind":"number","label":"시드","defaultValue":-1,"min":-1,"step":1},
     {"key":"batchCount","kind":"number","label":"배치","min":1,"max":8,"step":1,"defaultValue":1},
@@ -125,7 +154,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     {"key":"overrides","kind":"text","label":"추가 바인딩 JSON"}
     ]);
     Ok(
-        json!({"healthy":healthy,"doctor":doctor,"settingsSchema":settings,"actions":actions,"resourceGroup":"gpu-vram","idleTimeoutSecs":300,
+        json!({"panels":manifest["panels"],"healthy":healthy,"doctor":doctor,"settingsSchema":settings,"actions":actions,"resourceGroup":"gpu-vram","idleTimeoutSecs":300,
 "generators":[{"modelId":"comfyui-headless:workflow","pluginId":"comfyui-headless","generatorId":"workflow","label":"ComfyUI 워크플로","mediaKind":"image","available":available,"resourceGroup":"gpu-vram","supportsReferences":true,"supportsMask":true,"acceptedReferenceKinds":["image","mask","video"],"paramsSchema":schema}]}),
     )
 }

@@ -5,6 +5,7 @@ import { agentTitle, isAgentId, type AgentSession } from "../agentSession";
 import type { AgentProvider } from "../types";
 import { Menu } from "./AgentControls";
 import {
+  panelSpecs,
   clampRatioAt,
   computeLayout,
   full,
@@ -28,8 +29,8 @@ import {
 
 const key = "sietch.tileLayout.v2";
 export const panelTitle = (id: string, provider?: AgentProvider) =>
-  id === "canvas" ? "캔버스" : agentTitle(id) + (provider ? provider === "codex" ? " · Codex" : " · AGY" : "");
-export const isPanel = (id: unknown): id is string => id === "canvas" || isAgentId(id);
+  id.startsWith("plugin:") ? panelSpecs.get(id)?.title ?? id : id === "canvas" ? "캔버스" : agentTitle(id) + (provider ? provider === "codex" ? " · Codex" : " · AGY" : "");
+export const isPanel = (id: unknown): id is string => id === "canvas" || isAgentId(id) || (typeof id === "string" && /^plugin:[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$/.test(id));
 function load(): Tree {
   try {
     const raw = localStorage.getItem(key);
@@ -57,7 +58,7 @@ function load(): Tree {
     return preset();
   }
 }
-export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?: "error") => void, session: AgentSession) {
+export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?: "error") => void, session: AgentSession, panelsReady: boolean) {
   const [tree, setTree] = useState<Tree>(load);
   const [selected, setSelected] = useState("canvas");
   const [zoom, setZoom] = useState<string | null>(null);
@@ -65,6 +66,11 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
   const popped = useRef(new Set<string>());
   const visible = computeLayout(tree).panes.map((p) => p.id);
+  useEffect(() => {
+    if (!panelsReady || !spaceDir) return;
+    const stale = visible.filter(id => id.startsWith("plugin:") && !panelSpecs.has(id));
+    if (stale.length) setTree(t => stale.reduce<Tree>((next, id) => removeTile(next, id), t));
+  });
   const focused = visible.includes(selected) ? selected : visible[0];
   // Invariant: a zoom target must be a live leaf, or every pane would be hidden.
   const zoomed = zoom && visible.includes(zoom) ? zoom : null;
@@ -176,7 +182,12 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   ));
   const menu = (
     <>
-      <Menu below title="새 에이전트 타일 추가" trigger={<Plus size={16} />}>{spawn}</Menu>
+      <Menu below title="타일 추가" trigger={<Plus size={16} />}>
+        {spawn}
+        {[...panelSpecs.values()].map(p => (
+          <button key={p.id} className="menu-item" onClick={() => void restore(p.id)}>{p.title}</button>
+        ))}
+      </Menu>
       <Menu below title="레이아웃" trigger={<LayoutGrid size={16} />}>
         {spawn}
         {["canvas", ...session.sessions.map((s) => s.id)]
@@ -247,13 +258,14 @@ function zoneAt(x: number, y: number, w: number, h: number): Zone {
 }
 type Props = {
   canvas: ReactNode;
+  plugin: (id: string) => ReactNode;
   agent: (id: string) => ReactNode;
   session: AgentSession;
   dock: ReturnType<typeof useDock>;
   enabled: boolean;
 };
 type Drag = { id: string; x: number; y: number; live: TileNode; moving: boolean; until: number };
-export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) {
+export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }: Props) {
   const { tree, setTree, stage, focused, zoom, setZoom } = dock;
   const drag = useRef<Drag | null>(null);
   const gutter = useRef<{ start: number; length: number; live: TileNode } | null>(null);
@@ -417,7 +429,7 @@ export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) 
                   </div>
                   <span className="text-[12.5px] font-medium text-fg-soft">{panelTitle(id, session.get(id)?.provider)}</span>
                   <div className="flex min-w-0 justify-end">
-                    {id !== "canvas" && (
+                    {isAgentId(id) && (
                       <button className="icon-btn" title="새 에이전트 타일 분할" onClick={() => void dock.add(id)}>
                         <Plus size={15} />
                       </button>
@@ -431,7 +443,7 @@ export function WorkspaceDock({ dock, session, canvas, agent, enabled }: Props) 
                     </button>
                   </div>
                 </header>
-                <div className="relative min-h-0 flex-1">{id === "canvas" ? canvas : agent(id)}</div>
+                <div className="relative min-h-0 flex-1">{id === "canvas" ? canvas : isAgentId(id) ? agent(id) : plugin(id)}</div>
               </section>
             );
           })}

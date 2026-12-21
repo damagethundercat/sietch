@@ -22,16 +22,18 @@ fn crud_and_corruption() -> Result<()> {
     let path = tmp.path().join("store");
     let call = |a, p: V| recipes::action(&path, a, &p);
     assert_eq!(call("list_recipes", V::Null)?["recipes"], json!([]));
-    call("save_recipe", sample("first"))?;
+    assert_eq!(
+        call("save_recipe", sample("first"))?["refreshDescribe"],
+        true
+    );
     call(
         "save_recipe",
         json!({"recipe":sample("second").to_string(),"setDefault":true}),
     )?;
     assert_eq!(call("list_recipes", V::Null)?["default"], "second");
-    assert_eq!(
-        call("delete_recipe", json!({"name":"second"}))?["default"],
-        "first"
-    );
+    let deleted = call("delete_recipe", json!({"name":"second"}))?;
+    assert_eq!(deleted["refreshDescribe"], true);
+    assert_eq!(deleted["default"], "first");
     fs::write(&path, "bad")?;
     assert!(recipes::load(&path).is_err());
     assert!(call("save_recipe", sample("other")).is_err());
@@ -56,7 +58,7 @@ fn concurrent_saves() -> Result<()> {
 fn inject() -> Result<()> {
     let r = serde_json::from_value(sample("a"))?;
     for custom in [json!({"gain":0.25}), json!(r#"{"gain":0.25}"#)] {
-        let g = recipes::apply_bindings(
+        let (g, _) = recipes::apply_bindings(
             &r,
             "sky",
             &json!({"negativePrompt":"cloud","batchCount":2,"width":512,"overrides":custom}),
@@ -208,6 +210,11 @@ fn run_mock(mode: &'static str) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let config = json!({"serverUrl":format!("http://{}",listener.local_addr()?),"autoStart":false,"recipesPath":dir.join("store")});
     let mut recipe = sample("a");
+    recipe["workflow"]["2"] =
+        json!({"class_type":"CheckpointLoader","inputs":{"ckpt_name":"base"}});
+    recipe["workflow"]["3"] = json!({"class_type":"Example","inputs":{"model":["2",0],"cfg":2.0,"sampler_name":"s","scheduler":"t","steps":10}});
+    recipe["bindings"]["batchCount"] = json!({"node":"3","input":"steps"});
+    recipe["defaults"]["loras"] = json!([{"name":"a.pt","strength":0.25}]);
     if mode == "video" {
         recipe["mediaKind"] = json!("video")
     }
@@ -238,6 +245,7 @@ fn run_mock(mode: &'static str) -> Result<()> {
         let prompt = serve("POST /prompt", r#"{"prompt_id":"pid"}"#)?;
         let data: V = serde_json::from_str(prompt.split_once("\r\n\r\n").unwrap().1)?;
         assert_eq!(data["client_id"], "job");
+        assert_eq!(data["prompt"]["3"]["inputs"]["model"], json!(["4", 0]));
         assert_eq!(data["prompt"]["1"]["inputs"]["image"], "uploaded.png");
         assert_eq!(data["prompt"]["1"]["inputs"]["text"], "sky");
         if mode == "cancel" {
@@ -301,7 +309,15 @@ fn run_mock(mode: &'static str) -> Result<()> {
             fs::read_to_string(v["extraPaths"][0].as_str().unwrap())?,
             "second"
         );
-        assert_eq!(v["metadata"]["outputCount"], 2);
+        assert_eq!(
+            v["metadata"],
+            json!({"outputCount":2,"promptId":"pid","sampler":"s","scheduler":"t","recipe":"a"})
+        );
+        assert_eq!(v["model"], "comfyui-headless:workflow (a)");
+        assert_eq!(v["checkpoint"], "base");
+        assert_eq!(v["loras"], json!([{"name":"a.pt","strength":0.25}]));
+        assert_eq!(v["steps"], 2);
+        assert_eq!(v["cfg"], 2.0);
         assert!(v["seed"].as_i64().unwrap() >= 0);
         if mode == "ws" {
             assert_eq!(
@@ -368,5 +384,116 @@ fn managed_command() -> Result<()> {
     config["extraArgs"] = V::Null;
     config["serverUrl"] = json!("http://example.invalid:8188");
     assert!(server::command(&config).is_err());
+    Ok(())
+}
+
+#[test]
+fn lora_catalog_and_studio() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    for sub in ["comfy", "custom_nodes", "models/loras/sub/nested"] {
+        fs::create_dir_all(root.join(sub))?
+    }
+    fs::write(root.join("main.py"), "")?;
+    for file in [
+        "a.pt",
+        "sub/nested/b.CKPT",
+        "sub/nested/a.safetensors",
+        "skip.txt",
+    ] {
+        fs::write(root.join("models/loras").join(file), "")?
+    }
+    let c =
+        json!({"comfyDir":root,"recipesPath":root.join("store"),"serverUrl":"http://127.0.0.1:1"});
+    let list = catalog::query(&c, "list_loras", &json!({"query":"NEST","limit":1}))?;
+    let folder = Path::new("sub").join("nested");
+    assert_eq!(
+        list,
+        json!({"items":[{"name":folder.join("a.safetensors"),"folder":folder,"label":"a.safetensors"}],"returned":1,"total":2,"truncated":true})
+    );
+    let d = catalog::query(&c, "describe", &V::Null)?;
+    assert_eq!(
+        d["panels"],
+        json!([{"id":"studio","title":"ComfyUI 스튜디오","entry":"ui/index.html","minWidth":340,"minHeight":240}])
+    );
+    let schema = d["generators"][0]["paramsSchema"].as_array().unwrap();
+    assert_eq!(
+        schema.iter().find(|f| f["kind"] == "loras").unwrap()["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn lora_chain_and_provenance() -> Result<()> {
+    let mut raw = json!({"name":"test","mediaKind":"image","bindings":{},"workflow":{
+      "2":{"class_type":"UNETLoader","inputs":{"unet_name":"base"}},
+      "9":{"class_type":"CLIPLoader","inputs":{}},
+      "10":{"class_type":"Example","inputs":{"model":["2",0],"clip":["9",0],"steps":99}},
+      "aux":{"class_type":"Example","inputs":{"model":["2",0],"other":["2",1],"cfg":3.5,"steps":12,"sampler_name":"s","scheduler":"t"}},
+      "8":{"class_type":"LoraLoader","inputs":{"clip":["9",0],"lora_name":"c.pt","strength_model":0.3,"data":json!([{"file":"d.ckpt"}]).to_string()}}
+    },"defaults":{"loras":[{"name":"a.pt","strength":1},{"enabled":false,"name":"x","strength":1},{"name":"b.pt","strength":-0.5}]}});
+    let tmp = tempdir()?;
+    let path = tmp.path().join("store");
+    recipes::action(&path, "save_recipe", &raw)?;
+    let listed = recipes::action(&path, "list_recipes", &V::Null)?;
+    assert_eq!(
+        listed["recipes"][0]["embeddedLoras"],
+        json!(["c.pt", "d.ckpt"])
+    );
+    assert_eq!(
+        listed["recipes"][0]["defaultLoras"],
+        raw["defaults"]["loras"]
+    );
+    let run = |value: &V, p: V| {
+        recipes::apply_bindings(&serde_json::from_value(value.clone())?, "", &p, &V::Null, 0)
+    };
+    let (g, l) = run(&raw, V::Null)?;
+    assert_eq!(g["11"]["inputs"]["model"], json!(["2", 0]));
+    assert_eq!(g["11"]["inputs"]["clip"], json!(["9", 0]));
+    assert_eq!(
+        g["12"],
+        json!({"class_type":"LoraLoader","inputs":{"model":["11",0],"clip":["11",1],"lora_name":"b.pt","strength_model":-0.5,"strength_clip":-0.5}})
+    );
+    for id in ["10", "aux"] {
+        assert_eq!(g[id]["inputs"]["model"], json!(["12", 0]))
+    }
+    for id in ["10", "8"] {
+        assert_eq!(g[id]["inputs"]["clip"], json!(["12", 1]))
+    }
+    assert_eq!(g["aux"]["inputs"]["other"], json!(["2", 1]));
+    assert_eq!(
+        client::extract_provenance(&g, &l),
+        json!({"checkpoint":"base","steps":12,"cfg":3.5,"sampler":"s","scheduler":"t","loras":[{"name":"a.pt","strength":1.0},{"name":"b.pt","strength":-0.5},{"name":"c.pt","strength":0.3}]})
+    );
+    assert_eq!(run(&raw, json!({"loras":[]}))?.0, raw["workflow"]);
+    for bad in [
+        json!(null),
+        json!([{"name":" ","strength":0}]),
+        json!([{"name":"a","strength":6}]),
+        json!([{"enabled":1}]),
+    ] {
+        assert!(run(&raw, json!({"loras":bad})).is_err())
+    }
+    raw["workflow"]["2"]["class_type"] = json!("CheckpointLoaderSimple");
+    assert_eq!(
+        run(&raw, V::Null)?.0["11"]["inputs"]["clip"],
+        json!(["2", 1])
+    );
+    raw["workflow"]["2"]["class_type"] = json!("Other");
+    assert!(run(&raw, V::Null).is_err());
+    raw["loraHook"] = json!({"model":["2",1]});
+    let (g, _) = run(&raw, V::Null)?;
+    assert_eq!(g["11"]["class_type"], "LoraLoaderModelOnly");
+    assert!(g["12"]["inputs"].get("clip").is_none());
+    assert_eq!(g["aux"]["inputs"]["other"], json!(["12", 0]));
+    raw["loraHook"]["clip"] = json!(["9", 0]);
+    assert_eq!(
+        run(&raw, V::Null)?.0["10"]["inputs"]["clip"],
+        json!(["12", 1])
+    );
     Ok(())
 }

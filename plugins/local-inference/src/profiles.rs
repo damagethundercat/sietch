@@ -146,6 +146,7 @@ pub fn save(path: &Path, params: &V) -> Result<V> {
     }
     write_atomic(path, &store)?;
     Ok(json!({
+        "refreshDescribe": true,
         "saved": profile,
         "defaults": store.defaults,
         "profilesPath": path,
@@ -161,6 +162,7 @@ pub fn delete(path: &Path, params: &V) -> Result<V> {
     store.defaults.retain(|_, v| v != name);
     write_atomic(path, &store)?;
     Ok(json!({
+        "refreshDescribe": true,
         "deleted": name,
         "defaults": store.defaults,
     }))

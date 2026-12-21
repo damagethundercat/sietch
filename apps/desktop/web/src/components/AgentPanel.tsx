@@ -12,6 +12,7 @@ export interface AgentPanelHandle {
 }
 
 interface Props {
+  panelButtons?: import("react").ReactNode;
   ref?: Ref<AgentPanelHandle>;
   session: AgentSession;
   sessionId?: string;
@@ -31,7 +32,7 @@ interface Chip {
   note?: CanvasNote;
 }
 
-export function AgentPanel({ ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, update }: Props) {
+export function AgentPanel({ panelButtons, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, update }: Props) {
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
@@ -199,6 +200,7 @@ export function AgentPanel({ ref, session, sessionId, settings, board, selection
           {board?.localOnly && (
             <p className="px-3 py-2 text-xs leading-relaxed text-fg-soft" role="status">
               로컬 전용 모드 — 외부 프론티어 모델 전송이 차단되었습니다. 캔버스에서 로컬 엔진과 프로파일로 직접 생성하세요.
+              {panelButtons}
             </p>
           )}
           <textarea

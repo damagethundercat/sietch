@@ -32,6 +32,8 @@ struct Registration {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
+    #[serde(default)]
+    panels: Vec<Panel>,
     protocol_version: u32,
     id: String,
     name: String,
@@ -79,9 +81,55 @@ fn normalize_plugin_dir(path: &Path) -> Result<PathBuf> {
 fn current_platform() -> &'static str {
     std::env::consts::OS
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Panel {
+    id: String,
+    title: String,
+    entry: String,
+    min_width: Option<u32>,
+    min_height: Option<u32>,
+}
+pub(crate) fn safe_asset(path: &str) -> bool {
+    !path.contains(['\\', ':', '\0'])
+        && path
+            .split('/')
+            .all(|s| !matches!(s, "" | "." | "..") && !s.ends_with([' ', '.']))
+}
+fn panel_specs(plugin: &str, panels: &[Panel]) -> Result<Vec<PluginPanelSpec>> {
+    let mut ids = std::collections::HashSet::new();
+    panels
+        .iter()
+        .map(|p| {
+            ensure!(
+                !p.id.is_empty()
+                    && p.id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    && ids.insert(&p.id),
+                "Invalid or duplicate panel ID"
+            );
+            ensure!(
+                !p.title.trim().is_empty() && safe_asset(&p.entry),
+                "Invalid panel title or entry"
+            );
+            Ok(PluginPanelSpec {
+                id: format!("plugin:{plugin}:{}", p.id),
+                plugin_id: plugin.into(),
+                panel_id: p.id.clone(),
+                title: p.title.clone(),
+                entry: p.entry.clone(),
+                min_width: p.min_width,
+                min_height: p.min_height,
+            })
+        })
+        .collect()
+}
 impl Manifest {
     fn read(dir: &Path) -> Result<Self> {
         let m: Self = serde_json::from_slice(&fs::read(dir.join("sietch-plugin.json"))?)?;
+        panel_specs(&m.id, &m.panels)?;
         ensure!(m.protocol_version == 1, "Unsupported plugin protocol");
         ensure!(
             !m.id.is_empty()
@@ -853,6 +901,77 @@ impl PluginManager {
             Default::default()
         }
     }
+    async fn describe(runtime: &Arc<Runtime>, info: &mut PluginInfo, m: &Manifest) -> Result<()> {
+        let mut description = timeout(
+            Duration::from_secs(20),
+            runtime.call(
+                "plugin.describe",
+                json!({"config":info.config,"hostPlatform":current_platform()}),
+                None,
+            ),
+        )
+        .await
+        .context("Plugin describe timed out")??;
+        if let Some(generators) = description
+            .get_mut("generators")
+            .and_then(Value::as_array_mut)
+        {
+            for spec in generators {
+                let generator = spec["generatorId"]
+                    .as_str()
+                    .or_else(|| spec["id"].as_str())
+                    .context("Missing generatorId")?
+                    .to_owned();
+                ensure!(
+                    !generator.is_empty() && !generator.contains([':', '/', '\\']),
+                    "Invalid generatorId"
+                );
+                spec["pluginId"] = json!(info.id);
+                spec["modelId"] = json!(format!("{}:{generator}", info.id));
+                spec["generatorId"] = json!(generator);
+            }
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Description {
+            panels: Option<Vec<Panel>>,
+            resource_group: Option<String>,
+            idle_timeout_secs: Option<u64>,
+            #[serde(default)]
+            generators: Vec<PluginGeneratorSpec>,
+            #[serde(default)]
+            actions: Vec<PluginActionSpec>,
+            settings_schema: Option<Vec<PluginFieldSchema>>,
+            #[serde(default)]
+            doctor: Vec<PluginDoctorCheck>,
+            healthy: bool,
+        }
+        let desc: Description = serde_json::from_value(description)?;
+        let mut ids = std::collections::HashSet::new();
+        for id in desc.actions.iter().map(|a| &a.id) {
+            ensure!(
+                !id.is_empty() && !id.contains(['/', '\\']) && ids.insert(id),
+                "Invalid or duplicate action ID"
+            );
+        }
+        ids.clear();
+        for g in &desc.generators {
+            ensure!(ids.insert(&g.generator_id), "Duplicate generator ID");
+        }
+        info.resource_group = desc.resource_group.or(info.resource_group.take());
+        info.idle_timeout_secs = desc.idle_timeout_secs.or(info.idle_timeout_secs);
+        runtime.activity.lock().unwrap().last_activity = Instant::now();
+        info.panels = panel_specs(&info.id, desc.panels.as_deref().unwrap_or(&m.panels))?;
+        info.generators = desc.generators;
+        info.actions = desc.actions;
+        info.doctor = desc.doctor;
+        info.healthy = desc.healthy;
+        if let Some(schema) = desc.settings_schema {
+            info.settings_schema = schema;
+        }
+        info.status = PluginStatus::Running;
+        Ok(())
+    }
     async fn activate(&self, r: Registration) -> PluginInfo {
         let logs = self.detach(&r.id).await;
         let mut info = PluginInfo {
@@ -869,6 +988,7 @@ impl PluginManager {
             ensure!(m.id == r.id, "Manifest id changed");
             info.resource_group = m.resource_group.clone();
             info.idle_timeout_secs = m.idle_timeout_secs;
+            info.panels = panel_specs(&m.id, &m.panels)?;
             info.supported = m.supported();
             info.name = m.name.clone();
             info.version = m.version.clone();
@@ -897,72 +1017,7 @@ impl PluginManager {
                 );
                 runtime
             };
-            let mut description = timeout(
-                Duration::from_secs(20),
-                runtime.call(
-                    "plugin.describe",
-                    json!({"config":r.config,"hostPlatform":current_platform()}),
-                    None,
-                ),
-            )
-            .await
-            .context("Plugin describe timed out")??;
-            if let Some(generators) = description
-                .get_mut("generators")
-                .and_then(Value::as_array_mut)
-            {
-                for spec in generators {
-                    let generator = spec["generatorId"]
-                        .as_str()
-                        .or_else(|| spec["id"].as_str())
-                        .context("Missing generatorId")?
-                        .to_owned();
-                    ensure!(
-                        !generator.is_empty() && !generator.contains([':', '/', '\\']),
-                        "Invalid generatorId"
-                    );
-                    spec["pluginId"] = json!(r.id);
-                    spec["modelId"] = json!(format!("{}:{generator}", r.id));
-                    spec["generatorId"] = json!(generator);
-                }
-            }
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Description {
-                resource_group: Option<String>,
-                idle_timeout_secs: Option<u64>,
-                #[serde(default)]
-                generators: Vec<PluginGeneratorSpec>,
-                #[serde(default)]
-                actions: Vec<PluginActionSpec>,
-                settings_schema: Option<Vec<PluginFieldSchema>>,
-                #[serde(default)]
-                doctor: Vec<PluginDoctorCheck>,
-                healthy: bool,
-            }
-            let desc: Description = serde_json::from_value(description)?;
-            let mut ids = std::collections::HashSet::new();
-            for id in desc.actions.iter().map(|a| &a.id) {
-                ensure!(
-                    !id.is_empty() && !id.contains(['/', '\\']) && ids.insert(id),
-                    "Invalid or duplicate action ID"
-                );
-            }
-            ids.clear();
-            for g in &desc.generators {
-                ensure!(ids.insert(&g.generator_id), "Duplicate generator ID");
-            }
-            info.resource_group = desc.resource_group.or(info.resource_group.take());
-            info.idle_timeout_secs = desc.idle_timeout_secs.or(info.idle_timeout_secs);
-            runtime.activity.lock().unwrap().last_activity = Instant::now();
-            info.generators = desc.generators;
-            info.actions = desc.actions;
-            info.doctor = desc.doctor;
-            info.healthy = desc.healthy;
-            if let Some(schema) = desc.settings_schema {
-                info.settings_schema = schema;
-            }
-            info.status = PluginStatus::Running;
+            Self::describe(&runtime, &mut info, &m).await?;
             Ok(())
         }
         .await;
@@ -1272,6 +1327,21 @@ impl PluginManager {
             let args =
                 json!({"action":action,"params":params,"spaceDir":space_dir,"config":info.config});
             let result = job.0.call("plugin.action", args, None).await?;
+            drop(_guard);
+            if result.get("refreshDescribe").and_then(Value::as_bool) == Some(true) {
+                let m = Manifest::read(Path::new(&info.path))?;
+                let mut refreshed = info;
+                Self::describe(&job.0, &mut refreshed, &m).await?;
+                {
+                    let mut entries = manager.entries.lock().unwrap();
+                    let entry = entries
+                        .get_mut(&id)
+                        .filter(|e| e.runtime.as_ref().is_some_and(|rt| Arc::ptr_eq(rt, &job.0)))
+                        .context("Plugin changed during refresh")?;
+                    entry.info = refreshed;
+                }
+                manager.changed();
+            }
             if let Some(dir) = space_dir {
                 manager.record_usage(&dir, &format!("{id}.{action}"));
             }

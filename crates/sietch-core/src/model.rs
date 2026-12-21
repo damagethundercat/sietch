@@ -602,7 +602,20 @@ pub enum PluginStatus {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PluginPanelSpec {
+    pub id: String,
+    pub plugin_id: String,
+    pub panel_id: String,
+    pub title: String,
+    pub entry: String,
+    pub min_width: Option<u32>,
+    pub min_height: Option<u32>,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginInfo {
+    #[serde(default)]
+    pub panels: Vec<PluginPanelSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

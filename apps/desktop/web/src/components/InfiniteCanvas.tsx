@@ -19,6 +19,7 @@ import { NoteCard } from "./canvas/NoteCard";
 import { QuickPopover, type QuickGenerateRequest } from "./canvas/QuickPopover";
 
 export interface CanvasHandle {
+  generate(req: QuickGenerateRequest): Promise<void>;
   screenToWorld(clientX: number, clientY: number): { x: number; y: number };
   viewportCenter(): { x: number; y: number };
   centerOn(id: string): void;
@@ -293,7 +294,7 @@ export function InfiniteCanvas({
     setView({ x: el.clientWidth / 2 - (item.x + item.w / 2) * z, y: el.clientHeight / 2 - (item.y + item.h / 2) * z, z });
   }, []);
 
-  useImperativeHandle(ref, () => ({ screenToWorld, viewportCenter, centerOn, fit }), [screenToWorld, viewportCenter, centerOn, fit]);
+
 
   // Fit once per space when it is first shown.
   const fittedFor = useRef<string | null>(null);
@@ -367,6 +368,7 @@ export function InfiniteCanvas({
     [spaceDir, setBoard, setSelection, onToast],
   );
 
+
   const commitNote = useCallback(() => {
     const id = editingNote;
     if (!id) return;
@@ -416,7 +418,7 @@ export function InfiniteCanvas({
       }
       const x = Math.round(wx - w / 2);
       const y = Math.round(wy - h / 2);
-      const pid = `pending-${Date.now()}`;
+      const pid = `pending-${req.jobId ?? crypto.randomUUID()}`;
       pendingPosRef.current.set(pid, { x, y });
       setJobs((p) => [...p, { id: pid, jobId: req.jobId, pluginId: req.pluginId, spaceDir, parentIds, x, y, w, h, prompt: req.prompt }]);
       try {
@@ -461,6 +463,7 @@ export function InfiniteCanvas({
       } catch (err) {
         if (jobsRef.current.find(j => j.id === pid)?.cancelling) onToast("생성을 취소했습니다.");
         else onToast(`생성 실패: ${errorText(err)}`, "error");
+        throw err;
       } finally {
         pendingPosRef.current.delete(pid);
         setJobs((p) => p.filter((x) => x.id !== pid));
@@ -468,6 +471,13 @@ export function InfiniteCanvas({
     },
     [spaceDir, setBoard, setSelection, onToast],
   );
+  useImperativeHandle(ref, () => ({
+    screenToWorld, viewportCenter, centerOn, fit,
+    generate(req) {
+      const { x, y } = viewportCenter();
+      return generate(req, x, y);
+    },
+  }), [screenToWorld, viewportCenter, centerOn, fit, generate]);
 
   // ---------------------------------------------------------------- pointer handling
 
@@ -1099,7 +1109,7 @@ export function InfiniteCanvas({
             onGenerate={(req) => {
               const { wx, wy } = popover;
               setPopover(null);
-              void generate(req, wx, wy);
+              void generate(req, wx, wy).catch(() => {});
             }}
             onAskAgent={() => {
               setPopover(null);
