@@ -1358,7 +1358,9 @@ fn resume_context_and_image_calls() {
         .collect();
     let ctx = |resume| codex::context(&b, &s, "go", &settings, resume, &keys, None);
     let (full, images) = ctx(false);
-    assert!(full.contains("Invoke-RestMethod") && images.len() == 1);
+    assert_eq!(images.len(), 1);
+    assert_eq!(full.contains("\npwsh: Invoke-RestMethod"), cfg!(windows));
+    assert_eq!(full.contains("\nsh: curl"), cfg!(not(windows)));
     let (short, images) = ctx(true);
     assert!(
         images.is_empty()
@@ -1606,7 +1608,23 @@ fn plugin_stdio_child() {
                 assert_eq!(p["hostPlatform"], std::env::consts::OS);
                 assert!(Path::new("sietch-plugin.json").exists());
                 eprintln!("mock ready");
-                json!({"healthy":true,"doctor":[{"name":"mock","ok":true,"detail":"ok"}],"generators":[{"generatorId":"draw","label":"Mock Draw","paramsSchema":[{"key":"choice","kind":"select","label":"Choice","defaultValue":"0","options":(0..9).map(|n|json!({"value":n.to_string(),"label":format!("Item {n}")})).collect::<Vec<_>>()}]}],"actions":[{"id":"echo","label":"Echo","description":"echo"}]})
+                let paths = |count, category: &str| {
+                    (0..count).map(|n|json!({
+                    "value":format!(r"D:\private-library\collections\{category}\very-long-model-name-version-{n}.safetensors"),
+                    "label":format!("Variant {n}"),"hint":format!("Group {}",n%2)
+                })).collect::<Vec<_>>()
+                };
+                let files = paths(6, "base");
+                json!({"healthy":true,"doctor":[{"name":"mock","ok":true,"detail":"ok"}],
+                    "generators":[{"generatorId":"draw","label":"Mock Draw","paramsSchema":[
+                        {"key":"choice","kind":"select","label":"Choice","defaultValue":"0","options":(0..9).map(|n|json!({"value":n.to_string(),"label":format!("Item {n}")})).collect::<Vec<_>>()},
+                        {"key":"base","label":"Base","kind":"select","required":true,"defaultValue":files[0]["value"],"options":files},
+                        {"key":"styles","label":"Styles","kind":"loras","options":paths(26,"styles")},
+                        {"key":"mode","label":"Mode","kind":"select","options":[{"value":"a","label":"A"},{"value":"b","label":"B"}]},
+                        {"key":"iterations","label":"Iterations","kind":"number","min":1,"max":100,"step":1,"defaultValue":20},
+                        {"key":"long","label":"Long","kind":"select","options":[{"value":"x".repeat(241),"label":"X"}]},
+                        {"key":"file","label":"File","kind":"select","options":[{"value":"/a","label":"A"}]}
+                    ]}],"actions":[{"id":"echo","label":"Echo","description":"echo","paramsSchema":[{"key":"message","kind":"text","label":"Message"}]}]})
             }
             "plugin.unload" => {
                 std::fs::write("unloaded", "yes").unwrap();
@@ -1802,7 +1820,7 @@ async fn plugin_bridge_generation_and_prompt() {
     .unwrap();
     let s = SelectionSnapshot::default();
     let keys = Default::default();
-    let prompt = |resume| {
+    let prompt = |resume: bool| {
         codex::context(
             &b,
             &s,
@@ -1810,7 +1828,9 @@ async fn plugin_bridge_generation_and_prompt() {
             &app.settings,
             resume,
             &keys,
-            Some(&app.plugins),
+            app.tool_context(&b.space_dir, resume.then_some("thread"))
+                .1
+                .as_deref(),
         )
         .0
     };
@@ -1820,10 +1840,14 @@ async fn plugin_bridge_generation_and_prompt() {
     );
     app.plugins.install(tmp.path()).await.unwrap();
     assert_eq!(changed.try_recv().unwrap()[0].status, PluginStatus::Running);
-    assert!(prompt(false)
-        .contains("Active Sietch plugins: POST /generate with modelId [mock_1-a:draw]"));
-    assert!(prompt(false).contains("mock_1-a/echo"));
-    assert!(!prompt(true).contains("Active Sietch plugins"));
+    assert!(prompt(false).contains("Tools: mock_1-a:draw"));
+    assert!(prompt(false).contains("mock_1-a.echo"));
+    assert!(prompt(true).contains("Tools:"));
+    app.announced
+        .lock()
+        .unwrap()
+        .insert("thread".into(), app.plugins.revision());
+    assert!(!prompt(true).contains("Tools:"));
     let (cancel, _rx) = tokio::sync::oneshot::channel();
     app.begin_run(
         RunLogEntry {
@@ -1867,8 +1891,8 @@ async fn plugin_bridge_generation_and_prompt() {
             assert_eq!(response.status(), 200);
             let data = response.json::<Value>().await.unwrap();
             let item = if suffix.is_empty() { &data[0] } else { &data };
-            for key in ["config", "doctor", "settingsSchema", "path"] {
-                assert_eq!(item.get(key).is_some(), full);
+            for key in ["config", "settingsSchema", "path"] {
+                assert!(item.get(key).is_none());
             }
             let field = &item["generators"][0]["paramsSchema"][0];
             assert_eq!(field["defaultValue"], "0");
@@ -1908,11 +1932,22 @@ async fn plugin_bridge_generation_and_prompt() {
     .json::<Value>()
     .await
     .unwrap();
+    assert!(echo.get("config").is_none());
     assert_eq!(echo["spaceDir"], *d);
     assert_eq!(echo["params"]["value"], 5);
+    assert!(app
+        .plugins
+        .prompt_summary_for_space(d)
+        .unwrap()
+        .starts_with("Tools: mock_1-a.echo (+1 more)"));
     let result=post("generate",json!({"modelId":"mock_1-a:draw","runId":"run","stage":"draft","prompt":"hello","aspectRatio":"3:2","imageSize":"2K","jobId":"job","params":{"foo":1},"parentIds":[video.id,image.id,mask.id]})).await.unwrap();
     let text = result.text().await.unwrap();
     let a: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{text}"));
+    assert!(app
+        .plugins
+        .prompt_summary_for_space(d)
+        .unwrap()
+        .starts_with("Tools: mock_1-a:draw, mock_1-a.echo"));
     let recipe = &a["recipe"];
     assert_eq!(
         recipe,
@@ -2020,6 +2055,11 @@ async fn generate_probe(host: &plugins::PluginManager, root: &Path, id: &str) {
 #[tokio::test]
 async fn plugin_space_pruning_and_promotion() {
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("plugin_usage.json"),
+        json!({"legacy":{"a":99}}).to_string(),
+    )
+    .unwrap();
     let host = test_manager(tmp.path());
     for id in ["a", "b", "c", "d"] {
         install_probe(&host, tmp.path(), id, 0).await;
@@ -2028,14 +2068,22 @@ async fn plugin_space_pruning_and_promotion() {
         .prompt_summary_for_space("one")
         .unwrap()
         .contains("b:draw"));
+    assert_eq!(
+        host.prompt_summary_for_space("legacy"),
+        host.prompt_summary()
+    );
     host.record_usage("stale", "removed");
     assert_eq!(
         host.prompt_summary_for_space("stale"),
         host.prompt_summary()
     );
-    host.record_usage("one", "a");
+    assert!(host
+        .prompt_summary()
+        .unwrap()
+        .starts_with("Tools: a:draw, b:draw, c:draw, d:draw, a.echo, b.echo (+2 more)"));
+    host.record_usage("one", "a:draw");
     let summary = host.prompt_summary_for_space("one").unwrap();
-    assert!(summary.contains("Other plugins (inspect via GET /plugins/<id>): b, c, d"));
+    assert!(summary.contains("Tools: a:draw (+7 more)"));
     assert!(!summary.contains("b:draw"));
     assert!(host
         .prompt_summary_for_space("two")
@@ -2048,19 +2096,19 @@ async fn plugin_space_pruning_and_promotion() {
         assert!(host
             .prompt_summary_for_space("one")
             .unwrap()
-            .contains(&format!("{id}/echo")));
+            .contains(&format!("{id}.echo")));
     }
+    assert!(host
+        .prompt_summary_for_space("one")
+        .unwrap()
+        .starts_with("Tools: d.echo, c.echo, b.echo (+5 more)"));
     host.stop_all().await;
     let fresh = test_manager(tmp.path());
     fresh.start_all().await;
-    assert_eq!(
-        fresh
-            .prompt_summary_for_space("one")
-            .unwrap()
-            .matches(":draw")
-            .count(),
-        3
-    );
+    assert!(fresh
+        .prompt_summary_for_space("one")
+        .unwrap()
+        .contains("(+5 more)"));
     fresh.stop_all().await;
 }
 #[tokio::test]
@@ -2094,7 +2142,7 @@ async fn plugin_idle_wakes_for_actions_and_generation() {
         .unwrap();
         assert!(tmp.path().join("a/unloaded").exists());
         assert!(host.find_generator("a:draw").is_some());
-        assert!(host.prompt_summary().unwrap().contains("a/echo"));
+        assert!(host.prompt_summary().unwrap().contains("a.echo"));
         assert!(host.list()[0].healthy && !host.list()[0].doctor.is_empty());
         if action {
             host.run_action("a", "echo", json!({}), None).await.unwrap();
@@ -2144,6 +2192,7 @@ async fn reused_plugin_job_id_retains_failed_import_diagnostics() {
         let req = serde_json::from_value(json!({"modelId":"mock_1-a:draw","jobId":"repeat","prompt":"test","params":{"invalid":marker}})).unwrap();
         assert!(app.generate(&board.space_dir, req, false).await.is_err());
     }
+    assert!(!tmp.path().join("plugin_usage.json").exists());
     app.plugins.stop_all().await;
     let jobs = Path::new(&board.scratch_dir).join(".plugin-jobs");
     let mut markers = Vec::new();
@@ -2195,4 +2244,120 @@ fn redirected_plugin_job_paths_are_rejected() {
         generate::cleanup_plugin_job(&jobs, &dir, &media);
         assert_eq!(fs::read(media).unwrap(), b"original");
     }
+}
+
+#[tokio::test]
+async fn plugin_tool_discovery() {
+    let (tmp, store, b, _) = fixture();
+    let dir = tmp.path().join("private-install-sentinel");
+    std::fs::create_dir(&dir).unwrap();
+    mock_manifest(&dir);
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |route: &str| {
+        client
+            .get(format!("{}/{}", app.url, route))
+            .bearer_auth(&app.token)
+            .send()
+    };
+    assert_eq!(get("tools").await.unwrap().text().await.unwrap(), "[]");
+    app.plugins.install(&dir).await.unwrap();
+    let thread = "existing".to_string();
+    app.announced
+        .lock()
+        .unwrap()
+        .insert(thread.clone(), app.plugins.revision());
+    assert!(app.tool_context(&b.space_dir, Some(&thread)).1.is_none());
+    app.plugins
+        .update_config(MOCK, json!({"key":"secret-sentinel"}))
+        .await
+        .unwrap();
+    assert!(app
+        .tool_context(&b.space_dir, Some(&thread))
+        .1
+        .unwrap()
+        .contains("Tools:"));
+    let info = &app.plugins.list()[0];
+    assert!(info.path.contains("private-install-sentinel"));
+    assert_eq!(info.config["key"], "secret-sentinel");
+    for route in [
+        "plugins",
+        "plugins?full=true",
+        "plugins/mock_1-a",
+        "plugins/mock_1-a?full=true",
+        "tools",
+        "tools/mock_1-a:draw",
+        "tools/mock_1-a.echo",
+    ] {
+        let response = get(route).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.unwrap();
+        for private in [
+            "private-install-sentinel",
+            "secret-sentinel",
+            "\"settingsSchema\"",
+            "\"config\"",
+            "\"path\"",
+        ] {
+            assert!(!body.contains(private), "{route}: {private}");
+        }
+        let v: Value = serde_json::from_str(&body).unwrap();
+        match route {
+            "tools" => {
+                assert_eq!(v.as_array().unwrap().len(), 2);
+                assert_eq!(v[0]["id"], "mock_1-a:draw");
+                assert_eq!(v[1]["endpoint"], "/plugins/mock_1-a/echo");
+                assert!(!body.contains("label") && !body.contains("params"));
+            }
+            "tools/mock_1-a:draw" => {
+                println!("generator contract: {} bytes", body.len());
+                assert!(body.len() < 1200 && !body.contains('\\') && !body.contains("/a"));
+                assert_eq!(v["endpoint"], "/generate");
+                let params = &v["params"];
+                assert_eq!(params["mode"], json!({"type":"select","enum":["a","b"]}));
+                for (key, count) in [("base", 6), ("styles", 26), ("long", 1), ("file", 1)] {
+                    assert_eq!(params[key]["catalog"], true);
+                    assert_eq!(params[key]["optionsCount"], count);
+                    assert!(params[key].get("enum").is_none());
+                }
+            }
+            "tools/mock_1-a.echo" => assert_eq!(v["params"]["message"]["type"], "text"),
+            _ => {}
+        }
+    }
+    for (query, limit, total) in [
+        ("", 20, 26),
+        ("?q=gRoUp%201&limit=0", 1, 13),
+        ("?q=VARIANT&limit=201", 200, 26),
+        ("?q=VERSION-4.", 20, 1),
+    ] {
+        let page = get(&format!("tools/mock_1-a:draw/options/styles{query}"))
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(page["limit"], limit);
+        assert_eq!(page["total"], total);
+        assert_eq!(page["returned"], total.min(limit));
+        assert_eq!(page["truncated"], total > limit);
+    }
+    for route in [
+        "tools/missing",
+        "tools/missing/options/base",
+        "tools/mock_1-a:draw/options/missing",
+    ] {
+        assert_eq!(get(route).await.unwrap().status(), 404);
+    }
+    assert!(app
+        .plugins
+        .run_action(MOCK, "echo", json!({"op":"exit"}), Some(b.space_dir))
+        .await
+        .is_err());
+    assert!(!tmp.path().join("plugin_usage.json").exists());
+    app.plugins.stop_all().await;
+    assert_eq!(get("tools/mock_1-a:draw").await.unwrap().status(), 404);
+    assert_eq!(get("tools").await.unwrap().text().await.unwrap(), "[]");
 }

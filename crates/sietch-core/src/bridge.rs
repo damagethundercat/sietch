@@ -7,7 +7,7 @@ use axum::{
     extract::{Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -26,6 +26,7 @@ pub struct Backend {
     pub url: String,
     pub token: String,
     pub(crate) emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+    pub(crate) announced: Mutex<HashMap<String, u64>>,
     pub(crate) attached: Mutex<HashMap<String, HashSet<String>>>,
     pub(crate) runs: Mutex<HashMap<String, runs::Active>>,
 }
@@ -58,10 +59,14 @@ impl Backend {
             emit,
             url: format!("http://{}", listener.local_addr()?),
             token: id(),
+            announced: Default::default(),
             attached: Default::default(),
             runs: Default::default(),
         });
         let router = Router::new()
+            .route("/tools", get(tool_list))
+            .route("/tools/{id}", get(tool_detail))
+            .route("/tools/{id}/options/{key}", get(tool_options))
             .route("/plugins", get(plugin_list))
             .route("/plugins/{plugin_id}", get(plugin_detail))
             .route("/plugins/{plugin_id}/{action}", post(plugin_action))
@@ -312,24 +317,61 @@ struct PluginQuery {
     #[serde(default)]
     full: bool,
 }
-async fn plugin_list(State(app): State<App>, Query(q): Query<PluginQuery>) -> Json<Value> {
-    Json(if q.full {
-        json!(app.plugins.list())
-    } else {
-        Value::Array(app.plugins.compact_list())
-    })
+fn cached_json(bytes: &axum::body::Bytes) -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes.clone(),
+    )
+        .into_response()
+}
+async fn plugin_list(State(app): State<App>, Query(q): Query<PluginQuery>) -> Response {
+    cached_json(&app.plugins.discovery().plugins[q.full as usize])
 }
 async fn plugin_detail(
     State(app): State<App>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<PluginQuery>,
+) -> Result<Response, StatusCode> {
+    let cache = app.plugins.discovery();
+    Ok(cached_json(
+        &cache.details.get(&id).ok_or(StatusCode::NOT_FOUND)?[q.full as usize],
+    ))
+}
+async fn tool_list(State(app): State<App>) -> Response {
+    cached_json(&app.plugins.discovery().tools)
+}
+async fn tool_detail(
+    State(app): State<App>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Response, StatusCode> {
+    app.plugins
+        .discovery()
+        .contracts
+        .get(&id)
+        .map(cached_json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+#[derive(Deserialize)]
+struct OptionsQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<i64>,
+}
+async fn tool_options(
+    State(app): State<App>,
+    axum::extract::Path((id, key)): axum::extract::Path<(String, String)>,
+    Query(q): Query<OptionsQuery>,
 ) -> Result<Json<Value>, StatusCode> {
-    let info = app.plugins.info(&id).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(if q.full {
-        json!(info)
-    } else {
-        plugins::compact_plugin_json(&info)
-    }))
+    app.plugins
+        .discovery()
+        .search(
+            &id,
+            &key,
+            &q.q,
+            q.limit.unwrap_or(20).clamp(1, 200) as usize,
+        )
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 async fn plugin_action(
     State(app): State<App>,
@@ -345,7 +387,15 @@ async fn plugin_action(
             (!dir.is_empty()).then_some(dir),
         )
         .await
-        .map(Json)
+        .map(|mut result| {
+            // Plugins may echo the host request, including its private config.
+            if let Some(object) = result.as_object_mut() {
+                for key in ["config", "settingsSchema", "path"] {
+                    object.remove(key);
+                }
+            }
+            Json(result)
+        })
         .map_err(bad)
 }
 async fn generate(State(app): State<App>, Json(g): Json<RequestImage>) -> Reply<CanvasArtifact> {

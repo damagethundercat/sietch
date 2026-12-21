@@ -161,7 +161,6 @@ impl Backend {
             run_id: run_id.clone(),
             pending_id,
         };
-        self.plugins.record_usage(d, &plugin);
         let out = self.plugins.generate(&plugin, &generator, req, ctx).await?;
         let summary = out.summary.or(g.summary);
         let saved_path = output_dir.join(out.path);
@@ -179,7 +178,7 @@ impl Backend {
                 recipe: Some(ArtifactRecipe {
                     provider: Some(format!("plugin:{plugin}")),
                     plugin_id: Some(plugin),
-                    model: out.model.or(Some(model)),
+                    model: out.model.or(Some(model.clone())),
                     checkpoint: out.checkpoint,
                     loras: out.loras,
                     seed: out.seed,
@@ -199,6 +198,7 @@ impl Backend {
                 ..Default::default()
             },
         )?;
+        self.plugins.record_usage(d, &model);
         cleanup_plugin_job(&jobs_root, &output_dir, &saved_path);
         Ok(artifact)
     }

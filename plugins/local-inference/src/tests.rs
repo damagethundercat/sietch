@@ -241,6 +241,55 @@ fn filtered_models() {
 }
 
 #[test]
+fn filtered_nested_loras_are_sorted_before_limiting() {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/nested-{}", std::process::id()));
+    for rel in [
+        "z/Tone.gguf",
+        "b/sub/tone.ckpt",
+        "a/TONE/x.GGUF",
+        "a/other.ckpt",
+        "a/tone.txt",
+    ] {
+        let file = root.join("loras").join(rel);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, []).unwrap();
+    }
+    let list = |limit: usize| {
+        catalog::list_catalog(
+            "list_loras",
+            &json!({"kind":"sdCpp","query":"tOnE","limit":limit}),
+            Some(&root),
+            || panic!("unexpected H3 probe"),
+        )
+        .unwrap()
+    };
+    let short = list(2);
+    let full = list(3);
+    fs::remove_dir_all(root).unwrap();
+    for (result, returned) in [(&short, 2), (&full, 3)] {
+        let page = &result["sdCpp"];
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["returned"], returned);
+        assert_eq!(page["truncated"], returned < 3);
+        let labels: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            &[
+                "loras/a/TONE/x.GGUF",
+                "loras/b/sub/tone.ckpt",
+                "loras/z/Tone.gguf"
+            ][..returned]
+        );
+    }
+}
+
+#[test]
 fn local_catalog() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("target/catalog-{}", std::process::id()));

@@ -1,5 +1,6 @@
 use crate::*;
 use anyhow::{anyhow, ensure, Context, Result};
+use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -300,7 +301,13 @@ struct Entry {
     logs: Logs,
     runtime: Option<Arc<Runtime>>,
 }
-pub fn compact_plugin_json(info: &PluginInfo) -> Value {
+fn bridge_plugin_json(info: &PluginInfo, full: bool) -> Value {
+    if full {
+        return json!({"id":info.id,"name":info.name,"version":info.version,"description":info.description,
+        "enabled":info.enabled,"supported":info.supported,"status":info.status,"healthy":info.healthy,
+        "platforms":info.platforms,"capabilities":info.capabilities,"resourceGroup":info.resource_group,
+        "idleTimeoutSecs":info.idle_timeout_secs,"actions":info.actions,"generators":info.generators,"doctor":info.doctor});
+    }
     let actions: Vec<_> = info
         .actions
         .iter()
@@ -339,6 +346,149 @@ pub fn compact_plugin_json(info: &PluginInfo) -> Value {
     view
 }
 
+fn encoded(value: &Value) -> Bytes {
+    serde_json::to_vec(value).unwrap().into()
+}
+
+fn parameter(f: &PluginFieldSchema) -> Value {
+    let mut v =
+        json!({"type":f.kind,"min":f.min,"max":f.max,"step":f.step,"description":f.description});
+    v.as_object_mut().unwrap().retain(|_, x| !x.is_null());
+    if f.required {
+        v["required"] = json!(true);
+    }
+    if let Some(default) = &f.default_value {
+        // A catalog selection may itself be an absolute path, including in arrays.
+        let raw = default.to_string();
+        if !default.is_null() && !raw.contains(['/', '\\']) {
+            v["default"] = default.clone();
+        }
+    }
+    let options = &f.options;
+    if !options.is_empty() {
+        if options.len() <= 8
+            && options.iter().map(|o| o.value.len()).sum::<usize>() <= 240
+            && options.iter().all(|o| !o.value.contains(['/', '\\']))
+        {
+            v["enum"] = json!(options.iter().map(|o| &o.value).collect::<Vec<_>>());
+        } else {
+            v["catalog"] = json!(true);
+            v["optionsCount"] = json!(options.len());
+        }
+    }
+    v
+}
+
+#[derive(Default)]
+pub(crate) struct Discovery {
+    pub plugins: [Bytes; 2],
+    pub details: HashMap<String, [Bytes; 2]>,
+    pub tools: Bytes,
+    pub contracts: HashMap<String, Bytes>,
+    options: HashMap<String, HashMap<String, Vec<PluginFieldOption>>>,
+    ids: Vec<String>,
+}
+impl Discovery {
+    fn build(entries: &BTreeMap<String, Entry>) -> Self {
+        let mut out = Self::default();
+        for full in [false, true] {
+            let mut list = Vec::new();
+            for entry in entries.values() {
+                let p = &entry.info;
+                let view = bridge_plugin_json(p, full);
+                out.details.entry(p.id.clone()).or_default()[full as usize] = encoded(&view);
+                list.push(view);
+            }
+            out.plugins[full as usize] = encoded(&Value::Array(list));
+        }
+        let mut tools = vec![];
+        let active = entries
+            .values()
+            .map(|e| &e.info)
+            .filter(|p| matches!(p.status, PluginStatus::Running | PluginStatus::Idle));
+        let mut add = |mut op: Value, fields: &[PluginFieldSchema]| {
+            let id = op["id"].as_str().unwrap().to_owned();
+            tools.push(op.clone());
+            if op["kind"] == "generator" {
+                op["endpoint"] = json!("/generate");
+            }
+            op["params"] = Value::Object(
+                fields
+                    .iter()
+                    .map(|f| (f.key.clone(), parameter(f)))
+                    .collect(),
+            );
+            out.options.insert(
+                id.clone(),
+                fields
+                    .iter()
+                    .map(|f| (f.key.clone(), f.options.clone()))
+                    .collect(),
+            );
+            out.contracts.insert(id.clone(), encoded(&op));
+            out.ids.push(id);
+        };
+        for p in active.clone() {
+            for g in &p.generators {
+                let mut op = json!({"id":g.model_id,"kind":"generator","pluginId":p.id,"output":g.media_kind,
+                "supportsReferences":g.supports_references,"supportsMask":g.supports_mask});
+                if let Some(group) = g.resource_group.as_ref().or(p.resource_group.as_ref()) {
+                    op["resourceGroup"] = json!(group);
+                }
+                add(op, &g.params_schema);
+            }
+        }
+        for p in active {
+            for a in &p.actions {
+                let mut op = json!({"id":format!("{}.{}",p.id,a.id),"kind":"action","pluginId":p.id,"endpoint":format!("/plugins/{}/{}",p.id,a.id)});
+                if !a.description.is_empty() {
+                    op["description"] = json!(a.description);
+                }
+                add(op, &a.params_schema);
+            }
+        }
+        out.tools = encoded(&Value::Array(tools));
+        out
+    }
+    pub fn search(&self, id: &str, key: &str, q: &str, limit: usize) -> Option<Value> {
+        let options = self.options.get(id)?.get(key)?;
+        let needle = q.to_lowercase();
+        let mut items = Vec::new();
+        let mut total = 0;
+        for o in options {
+            if needle.is_empty()
+                || [&o.value, &o.label]
+                    .into_iter()
+                    .chain(o.hint.iter())
+                    .any(|s| s.to_lowercase().contains(&needle))
+            {
+                total += 1;
+                if items.len() < limit {
+                    items.push(o);
+                }
+            }
+        }
+        let mut page = json!({"operationId":id,"field":key,"limit":limit,"items":items,"total":total,"returned":items.len(),"truncated":total>items.len()});
+        if !q.is_empty() {
+            page["query"] = json!(q);
+        }
+        Some(page)
+    }
+}
+
+#[derive(Default)]
+struct DiscoveryCache {
+    revision: AtomicU64,
+    snapshot: Mutex<Option<Arc<Discovery>>>,
+}
+impl DiscoveryCache {
+    fn invalidate(&self) {
+        let mut cache = self.snapshot.lock().unwrap();
+        *cache = None;
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 struct Usage {
     timestamps: HashMap<String, HashMap<String, u64>>,
@@ -348,6 +498,7 @@ struct Usage {
 }
 #[derive(Clone)]
 pub struct PluginManager {
+    cache: Arc<DiscoveryCache>,
     usage: Arc<Mutex<Usage>>,
     resource_owners: Arc<Mutex<HashMap<String, String>>>,
     groups: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
@@ -360,7 +511,10 @@ pub struct PluginManager {
 }
 impl PluginManager {
     pub fn new(settings_dir: PathBuf, on_change: Change, on_progress: Progress) -> Self {
+        let cache = Arc::new(DiscoveryCache::default());
+        let updates = cache.clone();
         Self {
+            cache,
             usage: Arc::new(Mutex::new(Usage {
                 timestamps: fs::read(settings_dir.join("plugin_usage.json"))
                     .ok()
@@ -374,7 +528,10 @@ impl PluginManager {
             path: settings_dir.join("plugins.json"),
             entries: Default::default(),
             lifecycle: Default::default(),
-            change: on_change,
+            change: Arc::new(move |list| {
+                updates.invalidate();
+                on_change(list)
+            }),
             progress: on_progress,
         }
     }
@@ -389,15 +546,18 @@ impl PluginManager {
     pub fn info(&self, id: &str) -> Option<PluginInfo> {
         self.entries.lock().unwrap().get(id).map(|e| e.info.clone())
     }
-    pub fn compact_list(&self) -> Vec<Value> {
-        self.entries
+    pub fn revision(&self) -> u64 {
+        self.cache.revision.load(Ordering::Acquire)
+    }
+    pub(crate) fn discovery(&self) -> Arc<Discovery> {
+        self.cache
+            .snapshot
             .lock()
             .unwrap()
-            .values()
-            .map(|e| compact_plugin_json(&e.info))
-            .collect()
+            .get_or_insert_with(|| Arc::new(Discovery::build(&self.entries.lock().unwrap())))
+            .clone()
     }
-    pub fn record_usage(&self, space_dir: &str, plugin_id: &str) {
+    pub fn record_usage(&self, space_dir: &str, operation_id: &str) {
         if space_dir.is_empty() {
             return;
         }
@@ -412,12 +572,12 @@ impl PluginManager {
             .order
             .entry(space_dir.into())
             .or_default()
-            .insert(plugin_id.into(), sequence);
+            .insert(operation_id.into(), sequence);
         usage
             .timestamps
             .entry(space_dir.into())
             .or_default()
-            .insert(plugin_id.into(), now);
+            .insert(operation_id.into(), now);
         if let Err(e) = store::atomic(
             &self.path.with_file_name("plugin_usage.json"),
             &serde_json::to_vec(&usage.timestamps).unwrap(),
@@ -558,6 +718,7 @@ impl PluginManager {
             .retain(|_, owner| owner != id);
         let old = self.entries.lock().unwrap().remove(id);
         if let Some(entry) = old {
+            self.cache.invalidate();
             if let Some(runtime) = entry.runtime {
                 runtime.stop().await;
             }
@@ -631,7 +792,7 @@ impl PluginManager {
                         .context("Missing generatorId")?
                         .to_owned();
                     ensure!(
-                        !generator.is_empty() && !generator.contains(':'),
+                        !generator.is_empty() && !generator.contains([':', '/', '\\']),
                         "Invalid generatorId"
                     );
                     spec["pluginId"] = json!(r.id);
@@ -654,6 +815,17 @@ impl PluginManager {
                 healthy: bool,
             }
             let desc: Description = serde_json::from_value(description)?;
+            let mut ids = std::collections::HashSet::new();
+            for id in desc.actions.iter().map(|a| &a.id) {
+                ensure!(
+                    !id.is_empty() && !id.contains(['/', '\\']) && ids.insert(id),
+                    "Invalid or duplicate action ID"
+                );
+            }
+            ids.clear();
+            for g in &desc.generators {
+                ensure!(ids.insert(&g.generator_id), "Duplicate generator ID");
+            }
             info.resource_group = desc.resource_group.or(info.resource_group.take());
             info.idle_timeout_secs = desc.idle_timeout_secs.or(info.idle_timeout_secs);
             runtime.activity.lock().unwrap().last_activity = Instant::now();
@@ -927,16 +1099,18 @@ impl PluginManager {
             info.actions.iter().any(|a| a.id == action),
             "Unknown plugin action"
         );
-        if let Some(dir) = &space_dir {
-            self.record_usage(dir, id);
-        }
-        job.0
+        let result = job
+            .0
             .call(
                 "plugin.action",
                 json!({"action":action,"params":params,"spaceDir":space_dir,"config":info.config}),
                 None,
             )
-            .await
+            .await?;
+        if let Some(dir) = space_dir {
+            self.record_usage(&dir, &format!("{id}.{action}"));
+        }
+        Ok(result)
     }
     pub async fn generate(
         &self,
@@ -993,54 +1167,34 @@ impl PluginManager {
         self.prompt_summary_for_space("")
     }
     pub fn prompt_summary_for_space(&self, space_dir: &str) -> Option<String> {
-        let entries = self.entries.lock().unwrap();
-        let mut active: Vec<_> = entries
-            .values()
-            .map(|e| &e.info)
-            .filter(|p| matches!(p.status, PluginStatus::Running | PluginStatus::Idle))
-            .collect();
-        if active.is_empty() {
+        let discovery = self.discovery();
+        let ids = &discovery.ids;
+        if ids.is_empty() {
             return None;
         }
-        let mut deferred = vec![];
         let usage = self.usage.lock().unwrap();
-        if let Some(history) = usage
-            .timestamps
-            .get(space_dir)
-            .filter(|h| !h.is_empty() && active.len() > 2)
-        {
-            active.sort_by_key(|p| {
-                std::cmp::Reverse((
-                    history.get(&p.id),
-                    usage.order.get(space_dir).and_then(|o| o.get(&p.id)),
-                ))
-            });
-            let count = active
-                .iter()
-                .take(3)
-                .take_while(|p| history.contains_key(&p.id))
-                .count();
-            if count > 0 {
-                deferred.extend(active.drain(count..).map(|p| p.id.as_str()));
+        let mut recent = Vec::new();
+        if let Some(history) = usage.timestamps.get(space_dir) {
+            for id in ids {
+                if let Some(time) = history.get(id) {
+                    let order = usage.order.get(space_dir).and_then(|o| o.get(id));
+                    recent.push((std::cmp::Reverse((time, order)), id.as_str()));
+                }
             }
         }
-        let mut models = vec![];
-        let mut actions = vec![];
-        for info in active {
-            models.extend(info.generators.iter().map(|g| g.model_id.as_str()));
-            actions.extend(info.actions.iter().map(|a| format!("{}/{}", info.id, a.id)));
-            if info.generators.is_empty() && info.actions.is_empty() {
-                deferred.push(&info.id);
-            }
-        }
-        let mut summary=format!("Active Sietch plugins: POST /generate with modelId [{}] and params; POST /plugins/<id>/<action> [{}] with params. GET /plugins (compact; ?full=true) or GET /plugins/<id>.",models.join(", "),actions.join(", "));
-        if !deferred.is_empty() {
-            summary.push_str(&format!(
-                " Other plugins (inspect via GET /plugins/<id>): {}",
-                deferred.join(", ")
-            ));
-        }
-        Some(summary)
+        recent.sort_by_key(|r| r.0);
+        let shown: Vec<_> = if recent.is_empty() {
+            ids.iter().take(6).map(String::as_str).collect()
+        } else {
+            recent.iter().take(3).map(|r| r.1).collect()
+        };
+        let remaining = ids.len() - shown.len();
+        let more = if remaining > 0 {
+            format!(" (+{remaining} more)")
+        } else {
+            String::new()
+        };
+        Some(format!("Tools: {}{more}. GET /tools/<id> (options: GET /tools/<id>/options/<field>?q=); list: GET /tools.",shown.join(", ")))
     }
     pub async fn stop_all(&self) {
         let _lock = self.lifecycle.lock().await;
