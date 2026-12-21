@@ -378,6 +378,9 @@ async fn open_panel_window(
                 builder = builder.position(px, py);
             }
         }
+        if let Some(icon) = handle.default_window_icon() {
+            builder = builder.icon(icon.clone()).map_err(|e| e.to_string())?;
+        }
         let win = builder.build().map_err(|e| e.to_string())?;
         let closed = PanelWindowEvent {
             open: false,
@@ -513,13 +516,14 @@ pub fn run() {
             let main = if let Some(win) = app.get_webview_window("main") {
                 Some(win)
             } else if let Some(cfg) = app.config().app.windows.first() {
-                Some(
-                    apply_platform_chrome(tauri::WebviewWindowBuilder::from_config(
-                        app.handle(),
-                        cfg,
-                    )?)
-                    .build()?,
-                )
+                let mut builder = apply_platform_chrome(tauri::WebviewWindowBuilder::from_config(
+                    app.handle(),
+                    cfg,
+                )?);
+                if let Some(icon) = app.default_window_icon() {
+                    builder = builder.icon(icon.clone())?;
+                }
+                Some(builder.build()?)
             } else {
                 None
             };
