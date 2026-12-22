@@ -3296,6 +3296,15 @@ async fn panel_sdk_v2_static_assets() {
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["content-type"], mime);
         assert_eq!(response.headers()["cache-control"], "no-store");
-        assert!(response.text().await.unwrap().contains(marker));
+        let asset = response.text().await.unwrap();
+        assert!(asset.contains(marker));
+        if ext == "js" {
+            assert!(asset.contains("window.SietchPanel = { connect, controls }"));
+            assert!(asset.contains("parseShaderPragmas"));
+        } else {
+            assert!(asset.contains(":root[data-theme=\"light\"]"));
+            assert!(asset.contains(":root[data-theme=\"liquid-glass\"]"));
+            assert!(asset.contains(".sietch-controls-tray"));
+        }
     }
 }

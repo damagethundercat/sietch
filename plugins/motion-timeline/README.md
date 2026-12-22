@@ -2,9 +2,9 @@
 
 Build from this directory with `cargo build --release`. Register this directory in Sietch and open the Motion Timeline tile. The preview needs only the host Panel SDK v2. MP4 requires FFmpeg with libx264 and AAC. Set `ffmpegPath` or put FFmpeg on PATH. Run `cargo test` with ffmpeg and ffprobe on PATH for the mux test.
 
-## Editing
+## Viewer
 
-Opening an empty Space creates `docs/motion-timeline/motion.json`. Space toggles playback. Scrub the ruler, move a clip to shift its keys, or trim a handle to change visibility. Opacity and scale edits set keys at the playhead. Easing buttons set the outgoing curve for the entire clip. Use JSON for individual keys, typography, layout and shape options. Edits save with the last revision. On conflict copy the draft, reload the current document and merge in the JSON drawer.
+The agent writes `docs/motion-timeline/motion.json` and the tile previews it live. Without a document the tile shows only a hint and writes nothing. An invalid document keeps the last valid picture and reports the error through diagnostics. Space toggles playback, dragging the ruler or lanes scrubs, and clicking a clip highlights it. Layers, keys and timing are edited in the file.
 
 ```json
 {
@@ -26,11 +26,33 @@ Use even pixel dimensions 2–8192, integer fps 12–60, seconds up to 3600 and 
 - Shape supports rect, circle, pill and ring with width, height, radius, color, fill (boolean or CSS color) and strokeWidth.
 - Text accepts text, fontSize, fontWeight, fontFamily, color, align and letterSpacing in pixels.
 - Image uses artifactId, width, height, fit (contain or cover) and borderRadius. The panel resolves media URLs at runtime.
-- One audio clip uses filePath relative to the Space under assets/, scratch/ or docs/motion-timeline/, plus volume 0–1. Use forward slashes. The picker copies audio to scratch/ via import_audio. read_audio supplies preview bytes. Both are limited to 32 MiB. Keep the copy while the document references it. Browser codec support varies.
+- One audio clip uses filePath relative to the Space under assets/, scratch/ or docs/motion-timeline/, plus volume 0–1. Use forward slashes. The import_audio action copies audio to scratch/. read_audio supplies preview bytes. Both are limited to 32 MiB. Keep the copy while the document references it. Browser codec support varies.
+
+## Controls
+
+The tray appears only when the document has a non-empty `controls` array. See the schema in [Plugin Tile SDK](../../docs/PLUGIN_TILE_SDK.md#theme-sync-and-agent-declared-controls).
+
+```json
+{
+  "controls": [
+    {"id":"duration","type":"range","min":2,"max":20,"step":1,"label":"길이"},
+    {"id":"tint","type":"color","default":"#5bb0ff","label":"색"},
+    {"id":"export_mp4","type":"action","label":"MP4"}
+  ],
+  "params": {"tint":"#5bb0ff"},
+  "tracks": [{"id":"dot","type":"shape","shape":"circle","color":{"param":"tint"},"start":0,"end":2}]
+}
+```
+
+- The ids `title`, `width`, `height`, `fps`, `duration` and `background` change that document field. Any other id, with or without a `params.` prefix, changes `params.<id>`.
+- `{"param":"tint"}` in place of any track or keyframe value reads that parameter, or the control default when it is unset. For XY values add `"index": 0` or `1`. A toggle on `opacity` becomes 0 or 1. Top-level fields must stay literal. Panel export supports params in every track field. The headless generator does not resolve them: it rejects a param in `type`, `shape`, `text`, `artifactId`, `start`, `end` or any keyframe value, and needs literal audio values.
+- Reset restores declared `default` values. Controls without one keep their value.
+- Changes preview at once and are saved to the document after a short pause. A change that makes the document invalid is refused. If the agent edits the file meanwhile, the file wins.
+- Built-in actions are `play`, `capture` (PNG to the Canvas) and `export_mp4` (press again to cancel).
 
 ## Export
 
-The panel calls export_begin with dimensions, fps, totalFrames, document provenance and optional audioRelPath or audioBase64/audioExt plus start, end and volume. Push contiguous zero-based frames via export_push_frames with exportId and frames containing index, dataBase64 and a consistent png or jpg ext. The response counts all received frames. Use export_cancel before encoding and plugin.cancel with jobId during encoding. inspect_space returns docs, audioFiles and FFmpeg status.
+The `export_mp4` action control renders every layer in the panel. It calls export_begin with dimensions, fps, totalFrames, document provenance and optional audioRelPath or audioBase64/audioExt plus start, end and volume. Push contiguous zero-based frames via export_push_frames with exportId and frames containing index, dataBase64 and a consistent png or jpg ext. The response counts all received frames. Use export_cancel before encoding and plugin.cancel with jobId during encoding. inspect_space returns docs, audioFiles and FFmpeg status.
 
 Generate with model `motion-timeline:export_mp4` and params.exportId to consume the sequence. Preview, snapshot, PNG and frame export use the same Canvas2D evaluator. Frame i samples i/fps. H.264 compression and YUV conversion can change pixel values. Temporary frames require disk space until encoding ends. Session IDs live in the plugin process.
 

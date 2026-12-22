@@ -1,413 +1,273 @@
 (() => {
   const $ = (q) => document.querySelector(q);
   const panel = SietchPanel.connect({ timeoutMs: 7200000 });
-  const starter = {
-    background: "#151518",
-    camera: {
-      yaw: 28,
-      pitch: 18,
-      distance: 7.4,
-      target: [0, 0, 1.35],
-      fov: 40,
-    },
-    objects: [
-      {
-        type: "cylinder",
-        position: [0, 0, 0.12],
-        scale: [1.65, 1.65, 0.12],
-        material: { color: "#44454b", metallic: 0.72, roughness: 0.35 },
-      },
-      {
-        type: "cylinder",
-        position: [0, 0, 0.275],
-        scale: [1.56, 1.56, 0.035],
-        material: { color: "#b6ac9f", metallic: 0.85, roughness: 0.23 },
-      },
-      {
-        type: "cylinder",
-        position: [0, 0, 0.41],
-        scale: [1.58, 1.58, 0.1],
-        material: { color: "#37373b", roughness: 0.72 },
-      },
-      {
-        type: "torus",
-        position: [-0.18, 0.12, 1.75],
-        rotation: [74, 8, 12],
-        material: { color: "#d7c6b1", metallic: 0.93, roughness: 0.17 },
-      },
-      {
-        type: "sphere",
-        position: [-0.12, 0.06, 1.74],
-        scale: [0.52, 0.52, 0.52],
-        material: { color: "#708c94", metallic: 0.65, roughness: 0.21 },
-      },
-      {
-        type: "sphere",
-        position: [0.91, -0.55, 0.87],
-        scale: [0.36, 0.36, 0.36],
-        material: { color: "#e1dcd6", roughness: 0.68 },
-      },
-    ],
-  };
-  const editor = $("textarea"),
-    aside = $("aside"),
-    files = $("#files"),
-    out = $("output");
-  let ctx,
-    doc,
-    source = {},
-    available = false,
-    running = false,
-    jobId,
-    error = "",
-    serial = 0,
-    stage;
-  function message(text = "") {
-    out.textContent = text;
-    out.hidden = !text;
-  }
+  const scene = "scene.json", proxy = "proxy.glb";
+  let ctx, stage, current, error = "", polling = false;
+  const progress = $("progress");
+
   function report() {
     if (!ctx) return;
-    const objects = stage?.parts.length || 0;
-    $("#stats").textContent = objects + " 오브젝트";
     panel.diagnostics({
-      docPath: source.path,
+      docPath: current?.path,
       ok: !error,
       errors: error ? [error] : [],
       fps: stage?.fps,
-      uniforms: { objects, camera: stage?.camera },
+      uniforms: { objects: stage.parts.length, camera: stage.camera, params: current?.values },
     });
   }
   function fail(e) {
-    error = e.message || String(e);
-    message(error);
+    const message = e.message || String(e);
+    if (error !== message) panel.toast(message, "error");
+    error = message;
     report();
   }
-  const safe =
-    (fn) =>
-    async (...args) => {
-      try {
-        message();
-        await fn(...args);
-      } catch (e) {
-        fail(e);
-      }
-    };
+  const safe = (fn) => async (...args) => {
+    try { await fn(...args); } catch (e) { fail(e); }
+  };
   try {
     stage = new Stage($("canvas"));
-    stage.load(starter);
   } catch (e) {
-    fail(e);
+    $("#hint").textContent = e.message;
     return;
   }
   stage.report = report;
-  function buttons() {
-    const reason = !available
-      ? "Blender를 설치하거나 실행 파일 경로를 설정하세요"
-      : running
-        ? "렌더링 중"
-        : !source.render
-          ? "JSON 또는 .blend 장면을 여세요"
-          : "";
-    for (const id of ["#still", "#movie"]) {
-      $(id).disabled = !!reason;
-      $(id).title = reason || $(id).textContent;
+
+  // Resolve CSS colors (including translucent glass tokens) to sRGB.
+  const sample = document.createElement("canvas").getContext("2d");
+  function theme() {
+    const style = getComputedStyle(document.documentElement);
+    function rgb(name, under) {
+      sample.clearRect(0, 0, 1, 1);
+      for (const key of [under, name].filter(Boolean)) {
+        sample.fillStyle = style.getPropertyValue(key).trim();
+        sample.fillRect(0, 0, 1, 1);
+      }
+      return Array.from(sample.getImageData(0, 0, 1, 1).data.slice(0, 3), x => x / 255);
     }
-    $("#sync").disabled = !available || running;
-    $("#capture").disabled = !ctx?.urls?.commitUrl || source.noPreview;
+    stage.setThemePalette({
+      bg: rgb("--bg-sheet"),
+      grid: rgb("--border-line", "--bg-sheet"),
+      accent: rgb("--color-accent"),
+    });
   }
-  function show(info) {
-    source = info;
-    $("#source").textContent = info.label || info.path;
+  theme();
+  new MutationObserver(theme).observe(document.documentElement, { attributes: true });
+
+  function refresh() {
+    $("#hint").hidden = !!stage.parts.length;
+    $("#capture").disabled = !stage.parts.length || !ctx?.urls?.commitUrl;
     error = "";
-    message();
-    buttons();
     report();
   }
-  function applyDoc(d) {
-    doc = d;
-    editor.value = d.content;
+  function begin(path) {
+    clearTimeout(current?.timer);
+    current?.controls?.destroy();
+    $("#controls").hidden = true;
+    current = { path, values: {}, pending: {}, version: 0 };
+    stage.load({});
+    stage.setParams({});
+    refresh();
+    return current;
+  }
+
+  // Serialize revision-checked writes. Ignore our own watcher echo so a
+  // save never resets the camera or replaces a slider being dragged.
+  async function flush(s) {
+    while (s.writing) await s.writing;
+    if (s !== current || !Object.keys(s.pending).length) return;
+    const content = JSON.stringify({ ...s.json, params: { ...s.json.params, ...s.pending } }, null, 2);
+    const previous = s.doc, patch = s.pending;
+    s.pending = {};
+    s.saving = content;
+    s.writing = panel.docWrite(previous.path, content, previous.revision)
+      .then(doc => {
+        if (s.doc === previous) {
+          s.doc = doc;
+          s.json = JSON.parse(content);
+        }
+      })
+      .catch(e => {
+        s.pending = { ...patch, ...s.pending };
+        throw e;
+      })
+      .finally(() => { s.saving = s.writing = null; });
+    await s.writing;
+  }
+  function change(s, patch) {
+    Object.assign(s.values, patch);
+    Object.assign(s.pending, patch);
+    stage.setParams(s.values);
+    clearTimeout(s.timer);
+    s.timer = setTimeout(safe(() => flush(s)), 300);
+  }
+  async function action(s, id) {
+    await flush(s);
+    if (s !== current) return;
+    const params = { docPath: s.doc.path };
+    if (id === "sync_scene") {
+      await panel.action(id, params);
+      if (s === current) await reloadProxy(s, true);
+      return;
+    }
+    if (!["render_cycles", "render_eevee", "render_still", "render_turntable"].includes(id)) {
+      panel.toast("지원하지 않는 작업입니다 · " + id);
+      return;
+    }
+    const video = id === "render_turntable";
+    if (!video) params.engine = id === "render_eevee" ? "EEVEE" : "CYCLES";
     try {
-      stage.load(JSON.parse(d.content));
-    } catch (e) {
-      aside.hidden = false;
-      show({ path: d.path, noPreview: true });
-      throw e;
+      const result = await panel.generate(video ? id : "render_still", id, { params });
+      if (s === current && result.artifactId) panel.focusArtifact(result.artifactId);
+    } finally {
+      progress.hidden = true;
     }
-    show({ path: d.path, revision: d.revision, render: true });
   }
-  async function open(path, selection, file) {
-    const token = ++serial,
-      space = ctx.spaceDir;
-    files.hidden = true;
-    aside.hidden = true;
-    if (/\.glb$/i.test(path) || selection) {
-      let bytes;
-      if (file) bytes = await file.arrayBuffer();
-      else if (selection) {
-        const res = await fetch(selection.mediaUrl);
-        if (!res.ok) throw Error("캔버스 GLB를 읽지 못했습니다");
-        bytes = await res.arrayBuffer();
-      } else {
-        const data = await panel.action("read_binary_doc", { path });
-        bytes = Uint8Array.from(atob(data.base64), (c) =>
-          c.charCodeAt(0),
-        ).buffer;
-      }
-      const model = await stage.binary(bytes);
-      if (token !== serial) return;
+  function apply(s, doc) {
+    const json = doc ? JSON.parse(doc.content) : {};
+    const { controls, params, ...model } = json;
+    const shape = JSON.stringify(model);
+    if (s.shape !== shape && (!s.binary || model.objects?.length)) {
       stage.load(model);
-      show({
-        path: file || selection ? undefined : path,
-        label: path,
-        parents: selection ? [selection.id] : [],
-      });
-    } else if (/\.blend$/i.test(path)) {
-      stage.load({ objects: [] });
-      show({ path, render: true, noPreview: true });
-      message("원본 카메라로 렌더합니다. 프리뷰는 GLB 파일을 여세요.");
+      s.path = doc?.path || scene;
+    }
+    s.shape = shape;
+    s.doc = doc;
+    s.json = json;
+    const api = SietchPanel.controls;
+    const specs = api?.normalize(controls || []) || [];
+    const box = $("#controls");
+    box.hidden = !specs.length;
+    const values = { ...params, ...s.pending };
+    if (!specs.length) {
+      s.controls?.destroy();
+      s.controls = null;
+    } else if (s.controls) {
+      s.controls.update(specs, values);
     } else {
-      if (!/\.json$/i.test(path))
-        throw Error("JSON, GLB 또는 .blend 파일을 선택하세요");
-      let d = await panel.docRead(path);
-      if (token !== serial || space !== ctx.spaceDir) return;
-      if (!d && path === "scene.json")
-        d = await panel.docWrite(path, JSON.stringify(starter, null, 2));
-      if (!d) throw Error("문서를 찾지 못했습니다");
-      if (token === serial) applyDoc(d);
+      s.controls = api.mount(box, {
+        specs, values, title: "씬", collapsed: false,
+        onChange: (id, value) => change(s, { [id]: value }),
+        onReset: defaults => change(s, defaults),
+        onAction: safe(id => action(s, id)),
+      });
+    }
+    s.values = { ...values, ...s.controls?.getValues() };
+    stage.setParams(s.values);
+    refresh();
+  }
+  async function loadBinary(s, path, file) {
+    const version = ++s.version;
+    const encoded = file ? null : (await panel.action("read_binary_doc", { path })).base64;
+    if (s !== current || version !== s.version || (encoded && encoded === s.binary)) return;
+    const bytes = file ? await file.arrayBuffer() :
+      Uint8Array.from(atob(encoded), c => c.charCodeAt(0)).buffer;
+    const model = await stage.binary(bytes);
+    if (s !== current || version !== s.version) return;
+    stage.load(model);
+    stage.setParams(s.values);
+    s.binary = encoded;
+    s.path = file ? undefined : path;
+    refresh();
+  }
+  async function reloadProxy(s, force = false) {
+    const files = force ? [proxy] : await panel.docList();
+    if (s !== current) return;
+    if (files.includes(proxy)) await loadBinary(s, proxy);
+    else if (s.binary) {
+      s.binary = s.shape = null;
+      apply(s, s.doc);
     }
   }
-  async function inspect() {
-    const space = ctx.spaceDir;
-    const data = await panel.action("inspect_space", {});
-    if (space !== ctx.spaceDir) return;
-    available = data.blenderAvailable;
-    $("#health").textContent = available
-      ? data.blenderVersion.split(" ").slice(0, 2).join(" ")
-      : "Blender 미설치 — 프리뷰 전용";
-    buttons();
-    return data.files;
+  async function open(path = scene, file, spaceChanged = false) {
+    const previous = current;
+    if (previous && !spaceChanged) await flush(previous);
+    if (previous !== current) return;
+    const s = begin(path);
+    if (file || (/\.glb$/i.test(path) && path !== proxy)) return loadBinary(s, path, file);
+    if (/\.blend$/i.test(path)) return;
+    s.shared = path === scene || path === proxy || path === "scene.py";
+    if (!s.shared && !/\.json$/i.test(path)) throw Error("지원하지 않는 문서입니다.");
+    const doc = await panel.docRead(s.shared ? scene : path);
+    if (s !== current || s.doc) return;
+    apply(s, doc);
+    if (s.shared) await reloadProxy(s);
   }
-  panel.onContext(
-    safe(async (context) => {
-      const changed = ctx?.spaceDir !== context.spaceDir;
-      const refreshed =
-        ctx?.plugin?.healthy !== context.plugin?.healthy ||
-        ctx?.plugin?.generators?.[0]?.available !==
-          context.plugin?.generators?.[0]?.available;
-      ctx = context;
-      stage.busy = context.gpuBusy;
-      if (changed) {
-        available = false;
-        doc = null;
-        stage.load(starter);
-        show({});
-        await Promise.all([
-          open(context.activeDocPath || "scene.json"),
-          inspect(),
-        ]);
-      } else if (refreshed) await inspect();
-    }),
-  );
+
+  panel.onContext(safe(async context => {
+    const changed = !ctx || ctx.spaceDir !== context.spaceDir;
+    ctx = context;
+    stage.busy = context.gpuBusy;
+    if (changed) {
+      progress.hidden = true;
+      await open(context.activeDocPath || scene, null, true);
+    } else {
+      $("#capture").disabled = !stage.parts.length || !ctx.urls?.commitUrl;
+    }
+  }));
   panel.onOpenDoc(safe(({ path }) => open(path)));
-  panel.onDocChanged(
-    safe((d) => {
-      if (
-        d.path !== source.path ||
-        !d.path.endsWith(".json") ||
-        d.revision === doc?.revision
-      )
-        return;
-      if (
-        !aside.hidden &&
-        editor.value !== doc?.content &&
-        editor.value !== d.content
-      )
-        throw Error(
-          "외부 변경이 있습니다. 편집 내용을 복사한 후 다시 읽으세요.",
-        );
-      ++serial;
-      applyDoc(d);
-    }),
-  );
+  panel.onDocChanged(safe(async doc => {
+    const s = current;
+    if (!s) return;
+    if (s.shared && doc.path === proxy) return reloadProxy(s, true);
+    if (doc.path !== (s.shared ? scene : s.path) || !doc.path.endsWith(".json")) return;
+    if ((s.doc && doc.revision === s.doc.revision) || doc.content === s.saving) return;
+    ++s.version;
+    apply(s, doc);
+  }));
+  // The host watcher reads UTF-8 documents only. Check binary replacements
+  // separately, without probing Blender or re-uploading unchanged meshes.
+  setInterval(safe(async () => {
+    if (!current?.shared || polling || !stage.visible || stage.busy) return;
+    polling = true;
+    try { await reloadProxy(current); } finally { polling = false; }
+  }), 5000);
   panel.onLifecycle(({ visible, gpuBusy }) => {
+    if (stage.busy && !gpuBusy) progress.hidden = true;
     stage.visible = visible;
     stage.busy = gpuBusy;
     stage.dirty = true;
   });
-  panel.onSnapshotRequest(
-    safe(async ({ requestId }) => {
-      const meta = {
-        requestId,
-        docPath: source.path,
-        revision: source.revision,
-      };
-      await panel.snapshot(await stage.png(), meta);
-    }),
-  );
-  $("#source").onclick = safe(async () => {
-    files.hidden = !files.hidden;
-    if (files.hidden) return;
-    files.replaceChildren();
-    function option(label, fn) {
-      const b = document.createElement("button");
-      b.textContent = label;
-      b.onclick = safe(fn);
-      files.append(b);
-    }
-    option("scene.json", () => open("scene.json"));
-    for (const a of ctx.selection || [])
-      if (
-        a.mediaUrl &&
-        (/\.glb$/i.test(a.label) || a.mimeType === "model/gltf-binary")
-      )
-        option("캔버스 · " + a.label, () => open(a.label || "GLB", a));
-    for (const path of (await inspect()) || [])
-      if (path !== "scene.json" && /\.(glb|blend|json)$/i.test(path))
-        option(path, () => open(path));
-  });
-  $("#edit").onclick = safe(async () => {
-    if (!aside.hidden) {
-      aside.hidden = true;
-      return;
-    }
-    if (!doc || doc.path !== source.path) await open("scene.json");
-    aside.hidden = false;
-  });
-  $("#close").onclick = () => (aside.hidden = true);
-  $("#reload").onclick = safe(async () => {
-    await open(doc.path);
-    aside.hidden = false;
-  });
-  async function save() {
-    JSON.parse(editor.value);
-    const token = serial;
-    const d = await panel.docWrite(doc.path, editor.value, doc.revision);
-    if (token === serial) applyDoc(d);
-    aside.hidden = true;
-  }
-  $("#save").onclick = safe(save);
-  $("#sync").onclick = safe(async () => {
-    await save();
-    const token = serial;
-    message("Blender 장면 동기화 중…");
-    await panel.action("sync_scene", { docPath: doc.path });
-    if (token === serial) await open("proxy.glb");
-  });
-  const input = $("input");
-  $("#open").onclick = () => input.click();
-  function local(file) {
-    if (!file || !file.name.toLowerCase().endsWith(".glb"))
-      throw Error("GLB 파일을 선택하세요");
-    return open(file.name, null, file);
-  }
-  input.onchange = safe(() => {
-    const file = input.files[0];
-    input.value = "";
-    return local(file);
-  });
-  window.ondragover = (e) => e.preventDefault();
-  window.ondrop = safe((e) => {
+  panel.onSnapshotRequest(safe(async ({ requestId }) => {
+    const meta = { requestId, docPath: current.path, revision: current.path === current.doc?.path ? current.doc.revision : undefined };
+    await panel.snapshot(await stage.png(), meta);
+  }));
+  window.ondragover = e => e.preventDefault();
+  window.ondrop = safe(e => {
     e.preventDefault();
-    return local(e.dataTransfer.files[0]);
+    const file = e.dataTransfer.files[0];
+    if (!file?.name.toLowerCase().endsWith(".glb")) throw Error("GLB 파일을 선택하세요.");
+    return open(file.name, file);
   });
-  for (const [id, key] of [
-    ["spin", "spin"],
-    ["grid", "showGrid"],
-  ]) {
-    $("#" + id).onclick = (e) => {
+
+  for (const [id, key] of [["wire", "wireframe"], ["grid", "showGrid"]]) {
+    $("#" + id).onclick = e => {
       stage[key] = !stage[key];
       e.currentTarget.setAttribute("aria-pressed", stage[key]);
       stage.dirty = true;
     };
   }
-  for (const [id, list] of [
-    ["mode", ["Lit", "Clay", "Wireframe"]],
-    ["light", ["Studio", "Rim", "Soft"]],
-  ]) {
-    $("#" + id).onclick = (e) => {
-      stage[id] = (stage[id] + 1) % list.length;
-      e.currentTarget.textContent = list[stage[id]];
-      stage.dirty = true;
-    };
-  }
   $("#reset").onclick = () => stage.reset();
-  let preset = 0;
-  $("#view").onclick = (e) => {
-    stage.reset(
-      [
-        { yaw: 45, pitch: 35.264 },
-        { yaw: 0, pitch: 0 },
-        { yaw: 0, pitch: 89.99 },
-      ][preset],
-    );
-    preset = (preset + 1) % 3;
-    e.currentTarget.textContent = ["아이소", "정면", "탑"][preset];
+  $("#light").onclick = e => {
+    stage.light = (stage.light + 1) % 3;
+    e.currentTarget.title = "조명 전환 · " + ["Studio", "Rim", "Soft"][stage.light];
+    stage.dirty = true;
   };
   $("#capture").onclick = safe(async () => {
+    const s = current;
+    await flush(s);
+    if (s !== current) return;
     const camera = { ...stage.camera };
+    const uniforms = { ...s.values, camera, light: stage.light, grid: stage.showGrid, wireframe: stage.wireframe };
     const meta = {
-      stage: "final",
-      label: "Blender Stage · PNG",
-      docPath: source.path,
-      docRevision: source.revision,
-      parentIds: source.parents || [],
-      camera,
-      uniforms: { camera },
-      metadata: { camera },
+      stage: "final", label: "Blender Stage · PNG",
+      docPath: s.path, docRevision: s.path === s.doc?.path ? s.doc.revision : undefined,
+      camera, uniforms, metadata: { camera, sceneRevision: s.doc?.revision },
     };
-    const a = await panel.commit(await stage.png(), meta);
-    panel.focusArtifact(a.id);
+    const artifact = await panel.commit(await stage.png(), meta);
+    panel.focusArtifact(artifact.id);
   });
-  panel.onProgress((e) => {
-    if (
-      !running ||
-      (!jobId && e.stage !== "queued") ||
-      (jobId && e.jobId !== jobId)
-    )
-      return;
-    jobId = e.jobId;
-    $("#cancel").disabled = false;
-    $("#job span").textContent = e.message || e.stage;
-    $("progress").value = e.percent || 0;
+  panel.onProgress(e => {
+    progress.hidden = e.percent >= 100 || /^(done|complete|completed|failed|error|cancelled|canceled)$/.test(e.stage);
+    progress.value = Math.max(1, e.percent || 0);
   });
-  $("#cancel").onclick = safe(async () => {
-    if (jobId) await panel.cancel(jobId);
-  });
-  async function render(video) {
-    running = true;
-    jobId = null;
-    buttons();
-    $("#job").hidden = false;
-    $("#cancel").disabled = true;
-    $("#job span").textContent = "렌더 준비";
-    $("progress").value = 0;
-    const c = stage.camera,
-      params = { docPath: source.path };
-    if (!source.noPreview)
-      Object.assign(params, {
-        cameraYaw: c.yaw,
-        cameraPitch: c.pitch,
-        cameraDistance: c.distance,
-        cameraTarget: c.target,
-      });
-    if (video) params.frames = 120;
-    else params.engine = "CYCLES";
-    try {
-      const result = await panel.generate(
-        video ? "render_turntable" : "render_still",
-        video ? "Blender 턴테이블" : "Cycles 스틸",
-        { params, referenceIds: [] },
-      );
-      if (result.artifactId) panel.focusArtifact(result.artifactId);
-    } finally {
-      running = false;
-      jobId = null;
-      $("#job").hidden = true;
-      buttons();
-    }
-  }
-  $("#still").onclick = safe(() => render(false));
-  $("#movie").onclick = safe(() => render(true));
-  buttons();
 })();

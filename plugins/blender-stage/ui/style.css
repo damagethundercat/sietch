@@ -1,14 +1,8 @@
-body {
+﻿body {
   padding: 0;
-  background: #111113;
-  color: #ededee;
-  font:
-    12px system-ui,
-    sans-serif;
   overflow: hidden;
-}
-[hidden] {
-  display: none !important;
+  background: var(--bg-sheet);
+  font-family: var(--font-sans, system-ui, sans-serif);
 }
 canvas {
   display: block;
@@ -17,177 +11,72 @@ canvas {
   touch-action: none;
   cursor: grab;
 }
-canvas:active {
-  cursor: grabbing;
-}
-button {
-  background: transparent;
-  border: 0.5px solid transparent;
-  white-space: nowrap;
-  padding: 5px 7px;
-  color: #dedee2;
-}
-button:focus-visible,
-textarea:focus-visible {
-  outline: 1px solid #aaaab1;
-}
-header,
-footer,
-nav,
-nav div,
-#job {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-}
-header {
-  position: absolute;
-  inset: 10px 12px auto;
+canvas:active { cursor: grabbing; }
+#hint {
+  position: fixed;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
   pointer-events: none;
-  color: #9999a2;
-  font-size: 11px;
-}
-#source {
-  pointer-events: auto;
-  max-width: 40%;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  font-weight: 600;
-}
-#source::after {
-  content: " ⌄";
-  color: #aaaab1;
-}
-.badge {
-  margin-left: auto;
-  background: #18181bd9;
-  color: #b4b4bd;
   white-space: nowrap;
+  color: var(--text-fg-muted);
+  font-size: 12px;
+  text-shadow: 0 0 5px var(--bg-sheet);
 }
-#bottom {
-  position: absolute;
-  bottom: 12px;
-  width: 100%;
-  display: grid;
-  justify-items: center;
-  gap: 6px;
-  pointer-events: none;
+#controls {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  width: min(260px, 100vw - 24px);
+  max-height: calc(100vh - 88px);
+  overflow: auto;
 }
-nav,
-section,
-aside,
-output,
-#job {
-  background: #18181bf5;
-  border: 0.5px solid #414146;
-  border-radius: 11px;
-  padding: 5px;
-  box-shadow: 0 5px 18px #0004;
-  pointer-events: auto;
-  max-width: calc(100vw - 16px);
+nav, progress {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: 99px;
+  background: var(--bg-band, var(--bg-base));
 }
 nav {
-  flex-wrap: wrap;
-  justify-content: center;
-  width: max-content;
-}
-i {
-  width: 0.5px;
-  height: 16px;
-  background: #414146;
-  margin: 0 3px;
-}
-#capture,
-#save {
-  background: #35353a;
-  color: white;
-}
-#capture:hover,
-#save:hover {
-  background: #44444b;
-}
-section {
-  position: absolute;
-  left: 12px;
-  top: 42px;
-  max-height: 52vh;
-  overflow: auto;
-  z-index: 2;
-}
-section button {
-  display: block;
-  width: 100%;
-  text-align: left;
-}
-aside {
-  position: absolute;
-  inset: 44px 12px 12px auto;
-  width: min(420px, 95vw);
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  z-index: 1;
+  padding: 4px;
+  gap: 2px;
+  border: .5px solid var(--border-line);
+  box-shadow: 0 3px 12px #0001;
+  backdrop-filter: blur(16px);
 }
-textarea {
-  flex: 1;
-  min-height: 0;
-  resize: none;
-  background: #111113;
-  color: #dedee2;
-  padding: 10px;
-  font:
-    12px/1.55 Consolas,
-    monospace;
+nav button {
+  display: grid;
+  place-items: center;
+  width: min(32px, 17vw);
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-fg-muted);
 }
-footer {
-  justify-content: flex-end;
+nav button[aria-pressed="true"] {
+  color: var(--text-fg);
+  background: var(--bg-base);
 }
-output {
-  padding: 7px 11px;
-  max-height: 24vh;
-  overflow: auto;
-  overflow-wrap: anywhere;
-}
-body:has(aside:not([hidden])) output {
-  position: fixed;
-  right: 18px;
-  bottom: 60px;
-  z-index: 3;
-}
-#job {
-  padding-left: 12px;
-  gap: 8px;
+nav button:hover:enabled { background: var(--bg-hover); color: var(--text-fg); }
+nav svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 progress {
   appearance: none;
-  width: 90px;
-  height: 4px;
+  bottom: 64px;
+  height: 2px;
+  width: 120px;
+  overflow: hidden;
 }
-progress::-webkit-progress-bar {
-  background: #303034;
-}
-progress::-webkit-progress-value {
-  background: #dedee2;
-}
-@media (max-width: 710px) {
-  nav {
-    flex-direction: column;
-  }
-  button {
-    padding: 4px 6px;
-  }
-  #bottom {
-    bottom: 6px;
-  }
-  #stats {
-    display: none;
-  }
-}
-@media (max-height: 400px) {
-  canvas {
-    height: calc(100vh - 46px);
-  }
-  header {
-    top: 5px;
-  }
-}
+progress::-webkit-progress-bar { background: var(--border-line); }
+progress::-webkit-progress-value { background: var(--text-fg); }

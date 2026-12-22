@@ -11,55 +11,16 @@
     <script defer src="app.js"></script>
   </head>
   <body>
-    <canvas
-      aria-label="3D 장면 · 드래그 회전, Shift 드래그 이동, 휠 확대, 더블클릭 초기화"
-    ></canvas>
-    <header>
-      <button id="source" title="Space 장면 열기">scene.json</button
-      ><span id="stats"></span
-      ><span class="badge" id="health">Blender 확인 중</span>
-    </header>
-    <section id="files" hidden></section>
-    <aside hidden>
-      <textarea aria-label="장면 JSON" spellcheck="false"></textarea>
-      <footer>
-        <button id="reload">다시 읽기</button
-        ><button id="sync">GLB 동기화</button><button id="save">저장</button
-        ><button id="close">닫기</button>
-      </footer>
-    </aside>
-    <div id="bottom">
-      <output hidden></output>
-      <div id="job" hidden>
-        <span></span><progress max="100"></progress
-        ><button id="cancel">취소</button>
-      </div>
-      <nav aria-label="뷰포트 도구">
-        <div>
-          <button id="spin" title="턴테이블 회전" aria-pressed="false">
-            회전
-          </button>
-          <button id="reset" title="카메라 초기화">리셋</button>
-          <button id="view" title="카메라 프리셋 순환">아이소</button>
-          <i></i
-          ><button id="mode" title="셰이딩 · Lit / Clay / Wireframe">
-            Lit
-          </button>
-          <button id="light" title="조명 · Studio / Rim / Soft">Studio</button>
-          <button id="grid" aria-pressed="true">그리드</button>
-        </div>
-        <div>
-          <button id="open" title="로컬 GLB 열기">GLB ↗</button>
-          <button id="edit" title="장면 편집">JSON</button>
-          <i></i
-          ><button id="capture" title="PNG 캡처를 캔버스에 추가">
-            PNG 캡처
-          </button>
-          <button id="still" disabled>Cycles 스틸</button>
-          <button id="movie" disabled>120f 턴테이블</button>
-        </div>
-      </nav>
-    </div>
-    <input type="file" accept=".glb" hidden />
+    <canvas aria-label="3D 뷰포트"></canvas>
+    <div id="hint">에이전트에게 3D 씬을 요청하세요</div>
+    <div id="controls" hidden></div>
+    <progress hidden max="100" aria-label="렌더 진행률"></progress>
+    <nav aria-label="뷰포트 도구">
+      <button id="reset" title="카메라 리셋"><svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg></button>
+      <button id="wire" title="와이어프레임" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></svg></button>
+      <button id="light" title="조명 전환 · Studio"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg></button>
+      <button id="grid" title="그리드 표시" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M4 8h16M4 16h16M8 4v16m8-16v16"/></svg></button>
+      <button id="capture" title="캔버스에 담기" disabled><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 18 5-5 3 3 4-5 5 6"/></svg></button>
+    </nav>
   </body>
 </html>

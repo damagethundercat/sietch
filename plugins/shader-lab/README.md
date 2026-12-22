@@ -4,38 +4,44 @@ A panel-only plugin for real-time GLSL visuals. It runs WebGL2 shaders on the se
 
 ## Use
 
-1. Select an image or video on the Canvas. Without one, a moving grey test scene is used.
-2. Pick a preset. It is written to `<spaceDir>/docs/shader-lab/main.frag.glsl`. An edited shader is first copied to `docs/shader-lab/backup/`, and **되돌리기** brings it back.
-3. **조절** holds the sliders. Double-click a row to restore its default. Moved sliders are saved per Space, document and preset.
-4. **반응** holds audio file, microphone, beat and LFO controls. **비트 리셋** clears the feedback on each beat.
-5. **GLSL** opens the editor. Valid edits save automatically. Broken drafts stay in the tile unless you press Ctrl+S.
-6. **패스** shows live thumbnails of the source, noise, feedback and final passes.
-7. **커밋** adds the current frame to the Canvas as a PNG. **녹화** adds a silent clip of up to 30 seconds.
-8. **라이브** or `F` hides everything but the picture. `Esc` or `F` returns.
+The tile is a viewer shared with the agent. It has no presets or editor.
 
-| Preset | Technique |
-| --- | --- |
-| 피드백 | Ping-pong feedback with decay, zoom, rotation and beat pulse |
-| 왜곡 | Curl noise and brightness-driven UV displacement with chromatic split |
-| 시간 잔상 | Slit scan, time echo and ghost trail from a 16-layer history |
-| 인스턴싱 | One instanced quad per grid cell, coloured and raised by the source. Drag to orbit |
+- Without a document it shows the selected Canvas image or video unchanged, or a short hint when nothing is selected. It never writes a document itself.
+- An agent writes `<spaceDir>/docs/shader-lab/main.glsl` (any `.glsl` or `.frag` outside `backup/` works, one complete shader per file). The tile switches to the document written last and recompiles on every change. After an error the last valid picture stays.
+- While a document runs, clearing the Canvas selection keeps the current source.
+- Hover to reach **캔버스에 담기** (PNG with recipe) and **전체화면**.
+
+## Controls
+
+Nothing appears unless the agent declares controls, either in the shader:
+
+```glsl
+// @uniform float uGlow = 0.4 [0, 2] "글로우" step=0.05 group="Tone"
+// @uniform bool uInvert = false "반전"
+// @uniform vec2 uCenter = 0.5,0.5 [0, 1] "중심"
+// @uniform vec3 uTint = #5bb0ff "색조"
+```
+
+or in `docs/shader-lab/controls.json` as `{ "controls": [...] }`, using the schema in [Plugin Tile SDK](../../docs/PLUGIN_TILE_SDK.md#theme-sync-and-agent-declared-controls). That file replaces the annotations in the tray for every shader in the Space, and `[]` hides the tray. Annotated defaults still apply.
+
+Each `id` is the uniform name. Also declare the uniform in GLSL, unless it only drives an engine pass listed below. Colours arrive as 0..1 RGB in a `vec3`, toggles as `bool`, XY as `vec2` (y increases downward), and select options as their numeric value, or their index when not numeric. The ids `lfoHz` (range) and `lfoWave` (select: `sin`, `tri`, `saw`) drive the LFO.
+
+`action` controls with these ids work directly: `reset`, `pause`, `capture`, `fullscreen`, `beat`, `mic`, `audio` (choose a file, then play or pause) and `audioFile` (choose another file). They are the only way to start audio input.
+
+User values are kept per Space and document until the agent changes that control's default.
 
 ## Shader contract
 
 A document is one fragment shader. The first line must be `#version 300 es`. Read `in vec2 vUv` (origin bottom left) and write a `vec4` to location 0.
 
-```glsl
-// @uniform <name> <min> <max> <default> <label>
-```
-
-Each such line adds a slider for a `float`, `int` or `bool` uniform. Declare the uniform as well, unless it only drives an engine pass listed below. `// @preset <id>` highlights the matching preset button and is optional.
+Older `// @uniform <name> <min> <max> <default> <label>` lines still set default values but no longer add a control.
 
 | Uniform | Meaning |
 | --- | --- |
 | `vec2 uResolution` | Output size in pixels, 960 to 1920 on the long side |
 | `float uTime`, `float uDelta` | Seconds, seconds since the last frame |
 | `int uFrame` | Frames since the last reset or compile |
-| `sampler2D uSource` | Selected media or the test scene |
+| `sampler2D uSource` | Selected media, or a moving grey test scene without one |
 | `sampler2D uPrev` | Previous `feedbackOut`, or the previous output without one |
 | `sampler2D uNoise` | `xy` curl flow, `z` fbm, `w` source brightness. All 0..1, so subtract 0.5 from `xy` |
 | `sampler2D uInstances` | Instanced grid, premultiplied colour and coverage |
@@ -46,7 +52,7 @@ Each such line adds a slider for a `float`, `int` or `bool` uniform. Declare the
 | `vec4 uAudio` | Bass, mid, high, energy. All 0..1 |
 | `float uBeat` | 1 on a beat, then decays to 0 |
 | `vec4 uLfo` | Sine, triangle, saw (-1..1) and phase (0..1) |
-| `float uLfoOut` | The waveform picked in **반응**, -1..1 |
+| `float uLfoOut` | The waveform set by `lfoWave`, -1..1 |
 
 Optional extra outputs, at locations 1 to 3:
 
@@ -57,14 +63,11 @@ The noise, instancing and history passes only run when the shader reads their sa
 
 ## Agent loop
 
-1. Edit `docs/shader-lab/main.frag.glsl`. The tile recompiles on every change.
-2. Read `GET /panels/shader-lab/lab/diagnostics` for `ok`, `errors`, `fps` and `uniforms`. Error lines (`ERROR: 0:<line>`) match the file. After an error the last valid shader keeps running.
-3. Call `POST /panels/shader-lab/lab/snapshot` for a frame. This also works while the tile is hidden or paused.
-
-Sliders the user moved override new defaults in the document. The reported `uniforms` are the values in use.
+1. Write `docs/shader-lab/main.glsl`. The tile recompiles on every change.
+2. Read `GET /panels/shader-lab/lab/diagnostics` for `ok`, `errors`, `docPath`, `fps` and `uniforms` (control values in use). Error lines (`ERROR: 0:<line>`) match the file.
+3. Call `POST /panels/shader-lab/lab/snapshot` for a frame. This also works while the tile is hidden.
 
 ## Limits
 
-- The plugin iframe currently grants neither microphone nor fullscreen permission. **마이크** then shows an error, and **라이브** fills the tile or pop-out window instead of the screen.
-- Rendering stops while the tile is hidden and drops to about 15 fps while **GPU 양보 중** is shown. An audio file keeps playing.
+- Rendering and audio stop while the tile is hidden. Rendering drops to about 15 fps while another job uses the GPU.
 - Recipes store the document revision, not the shader text. Feedback and history are not stored, so a reopened look converges on the original instead of matching it exactly.

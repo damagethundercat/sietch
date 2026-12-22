@@ -1,38 +1,39 @@
 "use strict";
 const $ = (s) => document.querySelector(s),
   panel = SietchPanel.connect({ timeoutMs: 1800000 }),
+  sdk = SietchPanel.controls,
   canvas = $("#canvas"),
-  ctx = canvas.getContext("2d"),
-  editor = $("textarea"),
-  drawer = $("#drawer");
+  ctx = canvas.getContext("2d");
 let context,
-  doc,
+  raw, // the document as written by the agent
+  doc, // the same document with params filled in, ready to render
   path = "motion.json",
   revision,
   t = 0,
   selected,
   playing = false,
-  loop = true,
   visible = true,
   busy = false,
+  booted = false,
   clock = 0,
   last = 0,
   images = new Map(),
   audioPlayer,
+  audioPath,
   epoch = 0,
-  saving,
   dirty = false,
+  broken = false, // the file on disk is invalid
   timer,
-  conflict = false,
   writing,
+  specs = [],
+  tray,
   task,
-  drag;
-const clip = () => doc?.tracks.find((a) => a.id === selected);
+  scrub;
 const sound = () => doc?.tracks.find((a) => a.type === "audio");
-const pretty = () => JSON.stringify(doc, null, 2);
-const statusText = (text) => {
+function statusText(text = "") {
+  $("#status").hidden = !text;
   $("#status").textContent = $("#status").title = text;
-};
+}
 function report(errors = []) {
   if (context)
     panel.diagnostics({
@@ -41,6 +42,7 @@ function report(errors = []) {
       errors,
       fps: doc?.fps,
       uniforms: {
+        ...(doc?.params || {}),
         time: t,
         duration: doc?.duration || 0,
         trackCount: doc?.tracks.length || 0,
@@ -48,10 +50,9 @@ function report(errors = []) {
     });
 }
 function error(e) {
+  console.warn(e);
   statusText(e.message);
-  $("#issue").textContent = e.message;
   report([e.message]);
-  if (!e.toasted && drawer.hidden) panel.toast(e.message, "error");
 }
 const run =
   (fn) =>
@@ -59,7 +60,6 @@ const run =
     Promise.resolve()
       .then(() => fn(...args))
       .catch(error);
-const bind = (id, fn) => ($(id).onclick = run(fn));
 function validate(d) {
   const check = (test, msg) => {
     if (!test) throw Error(msg);
@@ -153,39 +153,156 @@ function validate(d) {
   );
   return d;
 }
-async function media() {
-  const token = epoch;
+
+// ---------------------------------------------------------------- params
+
+const ROOT_FIELDS = ["title", "width", "height", "fps", "duration", "background"];
+const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+const paramKey = (id) => (id.startsWith("params.") ? id.slice(7) : id);
+const declared = (d) => (sdk ? sdk.normalize(d.controls) : []);
+
+/** Replaces { "param": "key" } inside tracks with the current parameter value. */
+function resolve(d) {
+  if (!isObject(d) || !Array.isArray(d.tracks))
+    throw Error("version, tracks, background 확인");
+  const params = {};
+  const known = declared(d);
+  for (const c of known.length ? known : Array.isArray(d.controls) ? d.controls : [])
+    if (c?.default !== undefined && typeof c.id === "string" && !ROOT_FIELDS.includes(c.id))
+      params[paramKey(c.id)] = c.default;
+  Object.assign(params, isObject(d.params) ? d.params : {});
+  const fill = (value, key) => {
+    if (Array.isArray(value)) return value.map((v) => fill(v));
+    if (!isObject(value)) return value;
+    if (typeof value.param === "string") {
+      const name = paramKey(value.param);
+      if (!Object.hasOwn(params, name)) throw Error("params 확인 · " + name);
+      let found = params[name];
+      if (Array.isArray(found)) found = found[value.index ?? 0];
+      return key === "opacity" && typeof found === "boolean" ? Number(found) : found;
+    }
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, fill(v, k)]),
+    );
+  };
+  return { ...d, params, tracks: d.tracks.map((a) => fill(a)) };
+}
+function controlValues() {
+  return Object.fromEntries(
+    specs
+      .filter((s) => s.type !== "action")
+      .map((s) => [
+        s.id,
+        ROOT_FIELDS.includes(s.id) ? doc[s.id] : doc.params[paramKey(s.id)],
+      ]),
+  );
+}
+function mountControls() {
+  if (!sdk) return;
+  const next = declared(raw);
+  if (tray && JSON.stringify(next) === JSON.stringify(specs))
+    return tray.setValues(controlValues());
+  specs = next;
+  if (tray) return tray.update(specs, controlValues());
+  tray = sdk.mount($("#controls"), {
+    specs,
+    values: controlValues(),
+    title: "조절",
+    collapsed: innerWidth < 640,
+    onChange: (id, value) => tweak({ [id]: value }),
+    onReset: resetControls,
+    onAction: run(act),
+  });
+}
+/** Controls without a declared default keep their value, the SDK would invent one. */
+function resetControls(defaults) {
+  const list = Array.isArray(raw.controls) ? raw.controls : raw.controls.controls;
+  tweak(
+    Object.fromEntries(
+      Object.entries(defaults).filter(([id]) =>
+        list.some((c) => c?.id?.trim?.() === id && c.default !== undefined),
+      ),
+    ),
+  );
+  tray.setValues(controlValues());
+}
+/** Applies control values to the preview now and to the file shortly after. */
+function tweak(values) {
+  // Never replace a broken file with the older composition still on screen.
+  if (broken) return tray.setValues(controlValues());
+  const next = structuredClone(raw);
+  for (const [id, value] of Object.entries(values)) {
+    if (ROOT_FIELDS.includes(id))
+      next[id] = typeof raw[id] === "number" ? Number(value) : value;
+    else {
+      if (!isObject(next.params)) next.params = {};
+      next.params[paramKey(id)] = value;
+    }
+  }
+  try {
+    show(next, validate(resolve(next)));
+  } catch (e) {
+    tray.setValues(controlValues());
+    return statusText(e.message);
+  }
+  dirty = true;
+  clearTimeout(timer);
+  timer = setTimeout(run(save), 400);
+}
+const act = (id) => {
+  if (id === "capture") return capture();
+  if (id === "export_mp4") return task ? cancelExport() : exportMp4();
+  if (id === "play") return toggle();
+  throw Error("알 수 없는 동작 · " + id);
+};
+
+// ---------------------------------------------------------------- media
+
+function loadAudio() {
+  const a = sound();
+  if (a?.filePath === audioPath) return syncAudio();
   audioPlayer?.pause();
   audioPlayer = null;
-  const a = sound();
-  if (a)
-    run(async () => {
-      const { dataBase64 } = await panel.action("read_audio", {
-        filePath: a.filePath,
-      });
-      if (token !== epoch || sound() !== a) return;
-      const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
-      const url = URL.createObjectURL(new Blob([bytes]));
-      const player = (audioPlayer = new Audio(url));
-      player.onloadedmetadata = () => {
-        URL.revokeObjectURL(url);
-        syncAudio();
-      };
-      player.onerror = () => {
-        URL.revokeObjectURL(url);
-        error(Error("오디오 미리보기 실패"));
-      };
-    })();
-  for (const tr of doc.tracks.filter((a) => a.type === "image")) {
-    const id = tr.artifactId;
-    if (images.has(id)) continue;
+  audioPath = a?.filePath;
+  if (!a) return;
+  const wanted = audioPath,
+    space = context.spaceDir;
+  const current = () => wanted === audioPath && space === context.spaceDir;
+  run(async () => {
+    let dataBase64;
+    try {
+      ({ dataBase64 } = await panel.action("read_audio", { filePath: wanted }));
+    } catch (e) {
+      if (!current()) return;
+      audioPath = undefined; // the next document change tries again
+      throw e;
+    }
+    if (!current()) return;
+    const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes]));
+    const player = (audioPlayer = new Audio(url));
+    player.onloadedmetadata = () => {
+      URL.revokeObjectURL(url);
+      syncAudio();
+    };
+    player.onerror = () => {
+      URL.revokeObjectURL(url);
+      if (current()) error(Error("오디오 미리보기 실패"));
+    };
+  })();
+}
+function loadImages() {
+  const cache = images;
+  for (const { artifactId: id } of doc.tracks.filter((a) => a.type === "image")) {
+    if (cache.has(id)) continue;
     const img = new Image();
-    images.set(id, img);
+    cache.set(id, img);
     img.onload = () => {
-      if (token === epoch) paint();
+      if (cache === images) paint();
     };
     img.onerror = () => {
-      if (token === epoch) error(Error("이미지를 열 수 없습니다 · " + id));
+      cache.delete(id); // the next document change tries again
+      if (cache === images) error(Error("이미지를 열 수 없습니다 · " + id));
     };
     img.src =
       context.selection?.find((a) => a.id === id)?.mediaUrl ||
@@ -209,152 +326,139 @@ function syncAudio() {
     player.currentTime = t - a.start;
   if (player.paused) player.play().catch(() => {});
 }
-function accept(snap) {
-  const next = validate(JSON.parse(snap.content));
-  pause();
+
+// ---------------------------------------------------------------- document
+
+function reveal() {
+  const on = booted && !!doc;
+  $("#hint").hidden = !booted || on;
+  canvas.hidden = $("#strip").hidden = $("#title").hidden = !on;
+}
+function show(nextRaw, next) {
+  raw = nextRaw;
   doc = next;
-  revision = snap.revision;
   t = Math.min(t, doc.duration);
-  selected = clip()?.id || doc.tracks.at(-1)?.id;
-  canvas.width = doc.width;
-  canvas.height = doc.height;
-  $("#title").textContent = doc.title || path;
-  $("#badge").textContent =
-    doc.width + " × " + doc.height + " · " + doc.fps + " fps";
-  media();
+  if (canvas.width !== doc.width) canvas.width = doc.width;
+  if (canvas.height !== doc.height) canvas.height = doc.height;
+  $("#title").textContent = $("#title").title = doc.title || path;
+  statusText();
+  reveal();
   layout();
-  inspect();
+  loadImages();
+  loadAudio();
   paint();
   report();
 }
-function showEditor(content, msg = "") {
-  drawer.hidden = false;
-  editor.value = content;
-  $("#issue").textContent = msg;
-}
-function block(msg) {
-  conflict = true;
-  clearTimeout(timer);
-  pause();
-  if (drawer.hidden) showEditor(pretty(), msg);
-  else $("#issue").textContent = msg;
-  statusText(msg);
-}
-async function openDoc(name) {
-  if (!name.endsWith(".json")) return;
-  pause();
-  drag = null;
-  const token = ++epoch;
-  clearTimeout(timer);
-  dirty = conflict = false;
-  revision = undefined;
-  path = name;
-  drawer.hidden = true;
-  let snap = await panel.docRead(path);
-  if (token !== epoch) return;
-  if (!snap && path === "motion.json") {
-    const info = await panel.action("inspect_space", {});
-    if (token !== epoch) return;
-    snap = await panel.docRead(path);
-    if (token !== epoch) return;
-    if (!snap)
-      snap = await panel.docWrite(
-        path,
-        JSON.stringify(starter(info.defaultFps || 30), null, 2),
-      );
-  }
-  if (token !== epoch) return;
-  if (!snap) throw Error("문서를 찾을 수 없습니다");
-  receive(snap);
-}
+/** The file wins over unsaved control values. */
 function receive(snap) {
-  if (
-    snap.path !== path ||
-    snap.revision === revision ||
-    snap.content === writing
-  )
+  if (snap.path === path && (snap.revision === revision || snap.content === writing))
     return;
-  if (dirty || (saving && writing) || !drawer.hidden || drag) {
-    block("외부 변경 감지 · 초안을 복사한 뒤 다시 읽어 병합하세요");
-    return;
-  }
-  try {
-    accept(snap);
-    statusText("불러옴");
-  } catch (e) {
+  epoch++;
+  clearTimeout(timer);
+  dirty = false;
+  if (snap.path !== path) {
     pause();
-    doc = null;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    revision = snap.revision;
-    showEditor(snap.content);
-    error(e);
+    raw = doc = undefined;
+    t = 0;
+  }
+  path = snap.path;
+  revision = snap.revision;
+  try {
+    const next = JSON.parse(snap.content);
+    show(next, validate(resolve(next)));
+    mountControls();
+    broken = false;
+  } catch (e) {
+    broken = true;
+    if (!doc) tray?.update((specs = []));
+    reveal();
+    error(e); // the last valid composition stays on screen
   }
 }
 async function save() {
   clearTimeout(timer);
-  if (saving) await saving;
-  if (conflict) {
-    block("외부 변경 확인 필요 · 초안을 복사한 뒤 다시 읽어 병합하세요");
-    throw Error("외부 변경 확인 필요");
-  }
-  if (!dirty) return;
+  if (!dirty || writing) return; // a running write saves again when it ends
   const token = epoch;
-  saving = (async () => {
-    while (dirty && !conflict && token === epoch) {
-      dirty = false;
-      writing = pretty();
-      try {
-        const snap = await panel.docWrite(path, writing, revision);
-        if (token === epoch) {
-          revision = snap.revision;
-          statusText("저장됨");
-        }
-      } catch (e) {
-        if (token === epoch) {
-          dirty = true;
-          block("저장 실패 · 초안을 복사한 뒤 다시 읽어 병합하세요");
-        }
-        throw e;
-      } finally {
-        writing = undefined;
-      }
-    }
-  })();
+  dirty = false;
+  writing = JSON.stringify(raw, null, 2);
   try {
-    await saving;
+    const snap = await panel.docWrite(path, writing, revision);
+    if (token === epoch) revision = snap.revision;
+  } catch (e) {
+    if (token !== epoch) return;
+    writing = undefined;
+    const snap = await panel.docRead(path);
+    if (token !== epoch) return;
+    if (!snap || snap.revision === revision) throw e;
+    receive(snap);
   } finally {
-    saving = null;
+    writing = undefined;
+    if (dirty) timer = setTimeout(run(save), 0);
   }
 }
-function edit() {
-  dirty = true;
-  clearTimeout(timer);
-  timer = setTimeout(run(save), 300);
-  paint();
-  report();
-  statusText("편집 중");
+async function settle() {
+  while (dirty || writing) {
+    await save();
+    if (writing) await new Promise((done) => setTimeout(done, 30));
+  }
+}
+/** The requested document, then motion.json, then the one written last. */
+async function openDoc(name) {
+  const token = epoch;
+  const paths = (await panel.docList()).filter((p) => p.endsWith(".json"));
+  const wanted = [name, "motion.json"].find((p) => paths.includes(p));
+  const docs = await Promise.all((wanted ? [wanted] : paths).map((p) => panel.docRead(p)));
+  if (token !== epoch) return;
+  const snap = docs
+    .filter(Boolean)
+    .sort((a, b) => Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt))[0];
+  if (snap) receive(snap);
+  else report();
+}
+async function boot(c) {
+  epoch++;
+  cancelExport();
+  pause();
+  clearTimeout(timer); // never write an old Space's document into the new one
+  dirty = broken = booted = false;
+  raw = doc = revision = selected = undefined;
+  path = "motion.json";
+  t = 0;
+  images = new Map();
+  audioPlayer = audioPath = null;
+  specs = [];
+  tray?.update([]);
+  statusText();
+  reveal();
+  try {
+    await openDoc(c.activeDocPath);
+  } finally {
+    if (context.spaceDir === c.spaceDir) {
+      booted = true;
+      reveal();
+      if (doc) layout();
+    }
+  }
 }
 panel.onContext(
   run(async (c) => {
     const changed = context?.spaceDir !== c.spaceDir;
     context = c;
     busy = c.gpuBusy;
-    if (changed) {
-      if (task) cancelExport();
-      images = new Map();
-      doc = null;
-      t = 0;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      await openDoc(c.activeDocPath || "motion.json");
-    }
+    if (changed) await boot(c);
   }),
 );
-panel.onDocChanged(receive);
+panel.onDocChanged((snap) => {
+  if (snap.path === path || (!doc && snap.path.endsWith(".json"))) receive(snap);
+});
 panel.onOpenDoc(
-  run(async ({ path }) => {
-    if (!drawer.hidden) throw Error("JSON 편집을 먼저 마치세요");
-    await save();
-    await openDoc(path);
+  run(async ({ path: name }) => {
+    if (!name?.endsWith(".json")) return;
+    await settle();
+    const snap = await panel.docRead(name);
+    if (!snap) throw Error("문서를 찾을 수 없습니다 · " + name);
+    pause();
+    receive(snap);
   }),
 );
 panel.onLifecycle(({ visible: v, gpuBusy }) => {
@@ -362,23 +466,11 @@ panel.onLifecycle(({ visible: v, gpuBusy }) => {
   busy = gpuBusy;
   if (!visible) pause();
 });
-bind("#json", async () => {
-  await save();
-  pause();
-  showEditor(pretty());
-});
-bind("#reload", () => openDoc(path));
-bind("#close", () => {
-  if (!doc || conflict) return;
-  drawer.hidden = true;
-});
-bind("#apply", async () => {
-  if (conflict) throw Error("초안을 복사한 뒤 다시 읽어 병합하세요");
-  accept({ content: editor.value, revision });
-  drawer.hidden = true;
-  edit();
-  await save();
-});
+window.addEventListener("blur", run(save));
+window.addEventListener("pagehide", run(save));
+
+// ---------------------------------------------------------------- playback
+
 function timecode(n) {
   const cs = Math.floor(n * 100 + 0.00001),
     pad = (n) => String(n).padStart(2, "0");
@@ -394,320 +486,170 @@ function paint() {
   if (!doc) return;
   renderFrame(ctx, doc, t, images);
   syncAudio();
-  $("#time").textContent = timecode(t) + " / " + timecode(doc.duration);
-  const frac = t / doc.duration;
-  $("#head").style.left =
-    "calc(var(--rail) + (100% - var(--rail)) * " + frac + ")";
+  $("#time").textContent = timecode(t);
+  $("#head").style.left = (100 * t) / doc.duration + "%";
+  $("#ruler").setAttribute("aria-valuenow", t.toFixed(2));
+}
+function setPlaying(on) {
+  playing = on;
+  document.body.classList.toggle("playing", on);
+  $("#play").title = on ? "일시 정지 (Space)" : "재생 (Space)";
+  $("#play").setAttribute("aria-label", on ? "일시 정지" : "재생");
 }
 function pause() {
-  playing = false;
+  setPlaying(false);
   audioPlayer?.pause();
-  $("#play").textContent = "▶";
   cancelAnimationFrame(clock);
 }
 function tick(now) {
   if (!playing) return;
   if (!busy || now - last >= 80) {
-    t += (now - last) / 1000;
+    t = (t + (now - last) / 1000) % doc.duration;
     last = now;
-    if (t >= doc.duration) {
-      if (loop) t %= doc.duration;
-      else {
-        t = doc.duration;
-        pause();
-      }
-    }
     paint();
   }
-  if (playing) clock = requestAnimationFrame(tick);
+  clock = requestAnimationFrame(tick);
 }
 function toggle() {
   if (!doc || !visible) return;
   if (playing) return pause();
   if (t >= doc.duration) t = 0;
-  playing = true;
-  $("#play").textContent = "Ⅱ";
+  setPlaying(true);
   last = performance.now();
   syncAudio();
   clock = requestAnimationFrame(tick);
 }
-bind("#play", toggle);
-bind("#home", () => {
-  pause();
-  t = 0;
-  paint();
-});
-bind("#loop", () =>
-  $("#loop").setAttribute("aria-pressed", String((loop = !loop))),
-);
+$("#play").onclick = toggle;
 document.addEventListener("keydown", (e) => {
-  if (
-    e.code === "Space" &&
-    !e.target.matches("input,textarea") &&
-    drawer.hidden
-  ) {
-    e.preventDefault();
-    if (!e.repeat) toggle();
-  }
+  if (e.code !== "Space" || e.target.closest("#controls, input, textarea")) return;
+  e.preventDefault();
+  if (!e.repeat) toggle();
 });
-function node(parent, tag, cls, text = "") {
+// Space would also click a focused button on release.
+document.addEventListener("keyup", (e) => {
+  if (e.code === "Space" && !e.target.closest("#controls")) e.preventDefault();
+});
+
+// ---------------------------------------------------------------- timeline
+
+const ICONS = {
+  text: "M3 4.5V3h10v1.5M8 3v10M6.5 13h3",
+  layer: "M8 2.5 2.5 5.5 8 8.5l5.5-3zM2.5 8.2 8 11.2l5.5-3M2.5 10.8 8 13.8l5.5-3",
+  audio: "M2.5 7v2M5 5v6M7.7 2.8v10.4M10.4 5v6M13 7v2",
+};
+function node(parent, tag, cls = "", text = "") {
   const el = document.createElement(tag);
   el.className = cls;
   el.textContent = text;
   parent.append(el);
   return el;
 }
-function position(el, a) {
-  el.style.left = (100 * a.start) / doc.duration + "%";
-  el.style.width = (100 * (a.end - a.start)) / doc.duration + "%";
-  el.classList.toggle("selected", a.id === selected);
+function icon(parent, type) {
+  const ns = "http://www.w3.org/2000/svg",
+    svg = document.createElementNS(ns, "svg"),
+    shape = document.createElementNS(ns, "path");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  shape.setAttribute("d", ICONS[type] || ICONS.layer);
+  svg.append(shape);
+  parent.append(svg);
+}
+const STEPS = [0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 15, 30, 60, 120, 300, 600];
+function drawRuler() {
+  const ruler = $("#ruler");
+  ruler.replaceChildren();
+  ruler.setAttribute("aria-valuemax", doc.duration);
+  const step =
+    STEPS.find((s) => (s / doc.duration) * ruler.clientWidth >= 56) || 600;
+  const count = Math.floor(doc.duration / step + 1e-6);
+  for (let i = 0; i <= count; i++)
+    node(ruler, "span", "", +(i * step).toFixed(2) + "s").style.left =
+      (100 * i * step) / doc.duration + "%";
+  for (let i = 0; i <= count; i++)
+    node(ruler, "i").style.left = (100 * i * step) / doc.duration + "%";
 }
 function layout() {
-  const ruler = $("#ruler"),
-    rows = $("#rows");
-  ruler.replaceChildren();
+  drawRuler();
+  const rows = $("#rows"),
+    top = rows.scrollTop;
   rows.replaceChildren();
-  const count = Math.min(10, Math.max(2, Math.floor(ruler.clientWidth / 55)));
-  for (let i = 0; i <= count; i++) {
-    const mark = node(
-      ruler,
-      "span",
-      "",
-      +((doc.duration * i) / count).toFixed(2) + "s",
-    );
-    mark.style.left = (100 * i) / count + "%";
-    if (i === count) mark.style.transform = "translateX(-100%)";
-  }
   for (const a of doc.tracks) {
-    const row = node(rows, "div", "row");
-    node(row, "div", "label", a.name || a.type);
-    const lane = node(row, "div", "lane"),
-      el = node(lane, "button", "clip");
+    const row = node(rows, "div", "row"),
+      label = node(row, "div", "label");
+    icon(label, a.type);
+    node(label, "span", "", a.name || a.id);
+    label.title = a.name || a.id;
+    const el = node(node(row, "div", "lane"), "button", "clip");
+    icon(el, a.type);
+    node(el, "span", "", a.text || a.name || a.shape || a.id);
     el.dataset.id = a.id;
-    node(el, "i", "start");
-    node(el, "span", "", a.text || a.shape || a.name || a.type);
-    node(el, "i", "end");
-    position(el, a);
+    el.classList.toggle("selected", a.id === selected);
+    el.style.left = (100 * a.start) / doc.duration + "%";
+    el.style.width = (100 * (a.end - a.start)) / doc.duration + "%";
+    for (const k of a.keyframes || [])
+      if (k.t >= a.start && k.t <= a.end)
+        node(el, "i").style.left =
+          `clamp(5px, ${(100 * (k.t - a.start)) / (a.end - a.start)}%, calc(100% - 5px))`;
   }
-  $("#head").style.height =
-    Math.max(
-      $("#timeline").clientHeight,
-      rows.offsetHeight + ruler.offsetHeight,
-    ) + "px";
+  rows.scrollTop = top;
 }
 new ResizeObserver(() => {
-  if (doc && !drag) layout();
-}).observe($("#timeline"));
-function retime(a, src, mode, delta) {
-  const min = Math.min(1 / doc.fps, src.end - src.start);
-  if (mode === "start") a.start = clamp(src.start + delta, 0, src.end - min);
-  else if (mode === "end")
-    a.end = clamp(src.end + delta, src.start + min, doc.duration);
-  else {
-    const shift = clamp(delta, -src.start, doc.duration - src.end);
-    a.start = src.start + shift;
-    a.end = Math.min(doc.duration, src.end + shift);
-    if (src.keyframes)
-      a.keyframes = src.keyframes.map((k) => ({ ...k, t: k.t + shift }));
-  }
-}
-const timeline = $("#timeline");
-timeline.onpointerdown = (e) => {
-  if (!doc || e.button !== 0 || e.target.closest(".label")) return;
-  pause();
-  timeline.setPointerCapture(e.pointerId);
-  const el = e.target.closest(".clip");
-  if (el) {
-    selected = el.dataset.id;
-    drag = {
-      x: e.clientX,
-      el,
-      src: structuredClone(clip()),
-      mode: e.target.tagName === "I" ? e.target.className : "move",
-    };
-    for (const b of document.querySelectorAll(".clip"))
-      b.classList.toggle("selected", b === el);
-    inspect();
-  } else {
-    drag = {};
-    timeline.onpointermove(e);
-  }
-};
-timeline.onpointermove = (e) => {
-  if (!drag) return;
-  const rect = $("#ruler").getBoundingClientRect();
-  if (drag.el) {
-    retime(
-      clip(),
-      drag.src,
-      drag.mode,
-      ((e.clientX - drag.x) / rect.width) * doc.duration,
-    );
-    position(drag.el, clip());
-    drag.changed = true;
-  } else t = clamp((e.clientX - rect.left) / rect.width, 0, 1) * doc.duration;
+  if (doc && !$("#strip").hidden) drawRuler();
+}).observe($("#ruler"));
+
+function seek(e) {
+  const box = $("#ruler").getBoundingClientRect();
+  t = clamp((e.clientX - box.left) / box.width, 0, 1) * doc.duration;
   paint();
-};
-timeline.onlostpointercapture = () => {
-  if (drag?.changed) edit();
-  drag = null;
-  inspect();
-  report();
-};
-function inspect() {
-  const box = $("#inspector"),
-    a = clip();
-  box.replaceChildren();
-  if (!a) {
-    box.textContent = "편집할 클립을 선택하세요";
-    return;
-  }
-  function input(label, type, value, change, min, max) {
-    const wrap = node(box, "label", "", label),
-      el = node(wrap, "input", "");
-    el.type = type;
-    el.value = value;
-    if (type === "number") {
-      el.step = "any";
-      el.min = min;
-      el.max = max;
-    }
-    el.oninput = () => {
-      if (!el.validity.valid || (type === "number" && !el.value)) return;
-      change(type === "number" ? el.valueAsNumber : el.value);
-      layout();
-      edit();
-    };
-    el.onchange = () => {
-      if (type === "number" && !el.validity.valid) inspect();
-    };
-  }
-  if (a.type === "text") input("내용", "text", a.text, (v) => (a.text = v));
-  if (["text", "shape"].includes(a.type))
-    input("색", "color", a.color || "#ffffff", (v) => (a.color = v));
-  for (const k of ["start", "end"])
-    input(
-      k === "start" ? "시작" : "끝",
-      "number",
-      +a[k].toFixed(3),
-      (v) => retime(a, a, k, v - a[k]),
-      0,
-      doc.duration,
-    );
-  if (a.type === "audio")
-    input("음량", "number", a.volume ?? 1, (v) => (a.volume = v), 0, 1);
-  else {
-    const state = evaluateTrack(a, t);
-    for (const key of ["opacity", "scale"]) {
-      input(
-        key === "opacity" ? "불투명" : "배율",
-        "number",
-        +state[key].toFixed(3),
-        (v) => {
-          pause();
-          const at = clamp(t, a.start, a.end);
-          const keys = (a.keyframes ??= []);
-          let frame = keys.find((k) => Math.abs(k.t - at) < 0.00001);
-          if (!frame) {
-            frame = { t: at };
-            keys.push(frame);
-            keys.sort((x, y) => x.t - y.t);
-          }
-          frame[key] = v;
-        },
-        0,
-        key === "opacity" ? 1 : 100,
-      );
-    }
-    for (const [ease, label] of Object.entries({
-      linear: "선형",
-      easeIn: "가속",
-      easeOut: "감속",
-      easeInOut: "완급",
-      spring: "탄성",
-    })) {
-      const b = node(box, "button", "", label);
-      b.setAttribute(
-        "aria-pressed",
-        String((a.keyframes?.[0]?.ease || a.ease || "linear") === ease),
-      );
-      b.onclick = () => {
-        a.ease = ease;
-        for (const k of a.keyframes || []) k.ease = ease;
-        edit();
-        inspect();
-      };
-    }
-  }
-  node(box, "button", "", "삭제").onclick = () => {
-    doc.tracks.splice(doc.tracks.indexOf(a), 1);
-    selected = null;
-    if (a.type === "audio") media();
-    layout();
-    inspect();
-    edit();
-  };
 }
-function add(type, props) {
-  pause();
-  if (t >= doc.duration) t = 0;
-  const a = {
-    id: crypto.randomUUID(),
-    type,
-    start: t,
-    end: doc.duration,
-    ...props,
-  };
-  if (type !== "audio") {
-    const first = {
-      t,
-      x: doc.width / 2,
-      y: doc.height / 2,
-      scale: 0.85,
-      opacity: 0.4,
-      ease: "easeOut",
-    };
-    a.keyframes = [
-      first,
-      { t: Math.min(t + 0.45, a.end), scale: 1, opacity: 1 },
-    ];
-  }
-  doc.tracks.push(a);
-  selected = a.id;
-  media();
-  layout();
-  inspect();
-  edit();
-  timeline.scrollTop = timeline.scrollHeight;
+function select(id) {
+  selected = id;
+  for (const el of document.querySelectorAll(".clip"))
+    el.classList.toggle("selected", el.dataset.id === id);
 }
-bind("#text", () =>
-  add("text", {
-    name: "텍스트",
-    text: "Title",
-    fontSize: 84,
-    color: "#f4f4f5",
-  }),
-);
-bind("#shape", () =>
-  add("shape", {
-    name: "도형",
-    shape: "pill",
-    width: 260,
-    height: 80,
-    color: "#b8b8c0",
-  }),
-);
-bind("#image", () => {
-  const a = context.selection.find((s) => s.mediaKind === "image");
-  if (!a) throw Error("캔버스에서 이미지를 선택하세요");
-  add("image", {
-    name: a.label || "이미지",
-    artifactId: a.id,
-    width: doc.width * 0.6,
-    height: doc.height * 0.6,
-    fit: "contain",
-  });
+const strip = $("#strip");
+strip.addEventListener("pointerdown", (e) => {
+  if (!doc || e.button || !e.target.closest("#ruler, .lane")) return;
+  const el = e.target.closest(".clip");
+  scrub = { x: e.clientX, on: !el };
+  strip.setPointerCapture(e.pointerId);
+  select(el?.dataset.id);
+  if (scrub.on) {
+    pause();
+    seek(e);
+  }
 });
+strip.addEventListener("pointermove", (e) => {
+  if (!scrub) return;
+  // A click on a clip selects it, a drag from it scrubs.
+  if (!scrub.on && Math.abs(e.clientX - scrub.x) > 3) {
+    scrub.on = true;
+    pause();
+  }
+  if (scrub.on) seek(e);
+});
+strip.addEventListener("lostpointercapture", () => {
+  if (scrub?.on) report();
+  scrub = null;
+});
+// Keyboard activation. Pointer clicks were handled on pointerdown.
+$("#rows").addEventListener("click", (e) => {
+  const el = e.target.closest(".clip");
+  if (el && !e.detail) select(el.dataset.id);
+});
+$("#ruler").addEventListener("keydown", (e) => {
+  const step = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+  if (!doc || e.altKey || (!step && e.key !== "Home" && e.key !== "End")) return;
+  e.preventDefault();
+  pause();
+  t = step
+    ? clamp(t + (step * (e.shiftKey ? 10 : 1)) / doc.fps, 0, doc.duration)
+    : e.key === "Home" ? 0 : doc.duration;
+  paint();
+});
+
+// ---------------------------------------------------------------- capture
+
 function base64(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -716,23 +658,6 @@ function base64(blob) {
     reader.readAsDataURL(blob);
   });
 }
-bind("#audio", () => {
-  if (sound()) throw Error("기존 오디오를 먼저 삭제하세요");
-  $("#file").click();
-});
-$("#file").onchange = run(async (e) => {
-  const f = e.target.files[0];
-  e.target.value = "";
-  if (!f) return;
-  if (f.size > 32 * 1024 * 1024) throw Error("오디오 최대 32 MiB");
-  const current = doc;
-  const { filePath } = await panel.action("import_audio", {
-    audioBase64: await base64(f),
-    audioExt: f.name.split(".").pop(),
-  });
-  if (current === doc && !sound())
-    add("audio", { name: f.name, filePath, volume: 1 });
-});
 const png = (c) =>
   new Promise((resolve, reject) =>
     c.toBlob(
@@ -750,44 +675,36 @@ async function ready(d, cache) {
 }
 panel.onSnapshotRequest(
   run(async ({ requestId }) => {
-    if (!doc) throw Error("문서를 확인하세요");
+    if (!doc) return;
     await ready(doc, images);
     paint();
-    await panel.snapshot(await png(canvas), {
-      requestId,
-      docPath: path,
-      revision,
-    });
+    await panel.snapshot(await png(canvas), { requestId, docPath: path, revision });
   }),
 );
-bind("#png", async () => {
+async function capture() {
   pause();
-  await save();
+  await settle();
   await ready(doc, images);
   paint();
   const result = await panel.commit(await png(canvas), {
     stage: "final",
-    label: doc.title + " · " + timecode(t),
+    label: (doc.title || path) + " · " + timecode(t),
     docPath: path,
     docRevision: revision,
     parentIds: doc.tracks
       .filter((a) => a.type === "image")
       .map((a) => a.artifactId),
-    uniforms: { time: t },
+    uniforms: { ...doc.params, time: t },
   });
   panel.focusArtifact(result.id);
-});
-function progress(label, n) {
-  $("#phase").textContent = label + " · " + Math.round(n) + "%";
-  $("progress").value = n;
 }
+const progress = (label, n) => statusText(label + " " + Math.round(n) + "%");
 function cancelExport() {
   if (task) {
     task.stop = true;
     if (task.job) run(() => panel.cancel(task.job))();
   }
 }
-bind("#cancel", cancelExport);
 panel.onProgress((event) => {
   if (!task?.encoding) return;
   if (event.stage === "queued" && !task.job) task.job = event.jobId;
@@ -796,18 +713,16 @@ panel.onProgress((event) => {
     if (task.stop) cancelExport();
   }
 });
-bind("#mp4", async () => {
+async function exportMp4() {
   if (task || !doc) return;
   pause();
   const job = (task = {});
-  $("#progress").hidden = false;
-  $("#mp4").disabled = true;
   const check = () => {
     if (job.stop) throw Error("내보내기 취소됨");
   };
   try {
     progress("준비", 0);
-    await save();
+    await settle();
     check();
     const d = structuredClone(doc),
       cache = new Map(images),
@@ -856,15 +771,13 @@ bind("#mp4", async () => {
     );
     job.id = null;
     if (result.artifactId) panel.focusArtifact(result.artifactId);
-    statusText("MP4 완료");
+    statusText();
   } catch (e) {
-    if (job.stop) statusText("취소됨");
+    if (job.stop) statusText();
     else throw e;
   } finally {
     if (job.id)
       await panel.action("export_cancel", { exportId: job.id }).catch(() => {});
     task = null;
-    $("#progress").hidden = true;
-    $("#mp4").disabled = false;
   }
-});
+}

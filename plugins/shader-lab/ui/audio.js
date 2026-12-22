@@ -2,7 +2,6 @@
 // Audio analysis, beat detection and the LFO. No DOM beyond an <audio> element.
 (() => {
   const lab = (window.ShaderLab ??= {});
-  const BARS = 28;
   const TAU = Math.PI * 2;
 
   lab.createAudio = function createAudio() {
@@ -17,12 +16,10 @@
 
     const levels = [0, 0, 0, 0]; // bass, mid, high, energy
     const peaks = [0.3, 0.3, 0.3];
-    const bars = new Float32Array(BARS);
     let fluxMean = 0;
     let sinceBeat = 1;
     let beat = 0;
-    let onBeat = null;
-    let onChange = null;
+    let resumeFile = false; // playing when the tile was hidden
 
     const lfo = { hz: 0.25, wave: "sin", phase: 0, values: [0, -1, -1, 0], out: 0 };
 
@@ -48,8 +45,6 @@
       if (!element) {
         element = new Audio();
         element.loop = true;
-        for (const type of ["play", "pause", "error"])
-          element.addEventListener(type, () => onChange?.());
         elementNode = ctx.createMediaElementSource(element);
         elementNode.connect(analyser);
         elementNode.connect(ctx.destination);
@@ -64,14 +59,12 @@
       } catch (e) {
         // A newer file replaced this one before playback began.
         if (e.name === "AbortError") return;
-        // The file is fine, the WebView just wants a click on 재생 first.
+        // The file is fine, the WebView just wants another click first.
         if (e.name === "NotAllowedError") return;
         URL.revokeObjectURL(objectUrl);
         objectUrl = "";
         element.removeAttribute("src");
         throw Error("재생할 수 없는 오디오 파일입니다");
-      } finally {
-        onChange?.();
       }
     }
 
@@ -86,7 +79,6 @@
       micNode?.disconnect();
       micStream?.getTracks().forEach((track) => track.stop());
       micNode = micStream = null;
-      onChange?.();
     }
 
     async function toggleMic() {
@@ -118,7 +110,20 @@
         );
       } finally {
         micPending = false;
-        onChange?.();
+      }
+    }
+
+    /** A hidden tile makes no sound and does not listen. */
+    function setVisible(on) {
+      if (!ctx) return;
+      if (on) {
+        ctx.resume().catch(() => {});
+        if (resumeFile) element.play().catch(() => {});
+        resumeFile = false;
+      } else {
+        resumeFile = !!element && !element.paused;
+        element?.pause();
+        ctx.suspend().catch(() => {});
       }
     }
 
@@ -153,16 +158,11 @@
       previous.set(bins);
       if (flux > 0.025 && flux > fluxMean * 2.2 && sinceBeat > 0.22) hit();
       fluxMean += (flux - fluxMean) * (1 - Math.exp(-dt * 2.5));
-
-      const top = Math.log(12000 / 40);
-      for (let i = 0; i < BARS; i++)
-        bars[i] = range(40 * Math.exp((top * i) / BARS), 40 * Math.exp((top * (i + 1)) / BARS));
     }
 
     function hit() {
       beat = 1;
       sinceBeat = 0;
-      onBeat?.();
     }
 
     function advanceLfo(dt) {
@@ -176,21 +176,17 @@
     }
 
     return {
-      BARS,
-      bars,
       levels,
       lfo,
       loadFile,
       togglePlay,
       toggleMic,
       hit,
-      active,
+      setVisible,
       get beat() { return beat; },
       get hasFile() { return !!objectUrl; },
       get playing() { return !!(element && !element.paused); },
       get mic() { return !!micStream; },
-      set onBeat(fn) { onBeat = fn; },
-      set onChange(fn) { onChange = fn; },
       update(dt) {
         sinceBeat += dt;
         beat = beat < 0.002 ? 0 : beat * Math.exp(-dt * 5.5);
@@ -199,7 +195,6 @@
         else {
           const fall = Math.exp(-dt * 7);
           for (let i = 0; i < 3; i++) levels[i] *= fall;
-          for (let i = 0; i < BARS; i++) bars[i] *= fall;
         }
         levels[3] = levels[0] * 0.45 + levels[1] * 0.35 + levels[2] * 0.2;
       },

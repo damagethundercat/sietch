@@ -78,3 +78,47 @@ Include `docPath` and `revision` when known. Snapshots go to Space scratch. Use 
 ## Mixdog conventions
 
 Use sheet and base surfaces, muted labels, 0.5px hairlines and neutral keyboard focus outlines. Reserve accent blue for selection. The stylesheet provides buttons, `.badge` and custom range controls. Label controls and keep the preview usable at the default 340 x 240 minimum.
+
+## Theme sync and agent-declared controls
+
+Load both SDK assets and call `SietchPanel.connect()`. Each context updates the document root's `data-theme` and replaces the previous host `cssVars`. These include `--color-*`, background, text and border aliases, `--font-sans`, `--font-mono`, radius tokens, `--bg-panel-glass` and `--is-light`. Only `light` uses light surfaces. Both glass themes use light text on dark surfaces. Use `.sietch-viewer-root` on the body, with optional `.sietch-empty-hint`, `.sietch-floating-bar` and `.sietch-icon-btn` helpers.
+
+**Viewer first. Render zero controls unless declared by the agent or document.** Mount into an empty child of the viewer. Missing or empty declarations clear and hide that child. Never infer controls from every uniform.
+
+```json
+{
+  "controls": [
+    { "id": "gain", "label": "Gain", "type": "range", "min": 0, "max": 2, "step": 0.05, "default": 1, "unit": "×", "group": "Tone" },
+    { "id": "invert", "label": "Invert", "type": "toggle", "default": false },
+    { "id": "mode", "label": "Mode", "type": "select", "options": ["Normal", { "value": "add", "label": "Add" }] },
+    { "id": "tint", "label": "Tint", "type": "color", "default": "#5bb0ff" },
+    { "id": "center", "label": "Center", "type": "xy", "default": [0.5, 0.5] },
+    { "id": "shuffle", "label": "Shuffle", "type": "action" }
+  ]
+}
+```
+
+`SietchPanel.controls` and `panel.controls` expose the same API. `normalize(input)` accepts the wrapper above or its array. Each spec needs a unique string ID and a supported type. Label defaults to ID. Group is optional. Numeric bounds default to 0–1 with step 0.01. Range starts at the minimum and XY at the midpoint, with Y increasing downward. Other defaults are false, the first option and white. Actions have no value.
+
+```glsl
+// @uniform float uGlow = 0.4 [0, 2] "글로우" step=0.05 unit="×" group="Tone"
+// @uniform bool uInvert = false "반전"
+// @uniform vec2 uCenter = 0.5,0.5 [0, 1] "중심"
+// @uniform vec3 uTint = #5bb0ff "색조"
+```
+
+Use one annotation per line. A vec3 also accepts comma-separated RGB components in 0–1, returned as hex.
+
+```js
+const { controls } = panel;
+const tray = controls.mount(document.querySelector("#controls"), {
+  specs: controls.parseShaderPragmas(source), // or the JSON document
+  values: savedValues, title: "Controls", collapsed: false,
+  onChange(id, value, spec) { preview.set(id, value); },
+  onAction(id, spec) { preview.run(id); },
+  onReset(values) { preview.apply(values); }
+});
+preview.apply(tray.getValues());
+```
+
+`update(specs, values?)` rebuilds from defaults and overrides. `setValues(patch)` silently updates known values. `setCollapsed(flag)` changes visibility and `destroy()` clears the mount. Double-clicking a range label resets that value through `onChange`. Reset restores all defaults and fires only `onReset`. Persistence belongs to the tile.
