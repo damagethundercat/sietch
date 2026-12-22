@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-23T00:00:00Z",
+  "items": [
+    {
+      "id": "comfyui-headless",
+      "name": "ComfyUI 스튜디오",
+      "version": "0.1.0",
+      "category": "engine",
+      "description": "로컬 ComfyUI 워크플로를 백그라운드에서 자동 관리하며 이미지·LoRA 생성을 통합 실행합니다.",
+      "author": "Sietch",
+      "homepage": "https://github.com/damagethundercat/sietch/tree/master/plugins/comfyui-headless",
+      "tags": ["ComfyUI", "Anima", "LoRA", "이미지 생성"],
+      "platforms": ["windows", "macos", "linux"],
+      "runtime": "stdio-jsonrpc",
+      "requirements": ["ComfyUI"],
+      "source": {
+        "repo": "damagethundercat/sietch",
+        "gitRef": "master",
+        "subdir": "plugins/comfyui-headless"
+      }
+    },
+    {
+      "id": "local-inference",
+      "name": "로컬 추론 엔진",
+      "version": "0.1.0",
+      "category": "engine",
+      "description": "로컬 이미지·영상 추론(SD.cpp, MiniMax H3 등)과 모델별 프롬프트 가이드를 제공합니다.",
+      "author": "Sietch",
+      "homepage": "https://github.com/damagethundercat/sietch/tree/master/plugins/local-inference",
+      "tags": ["로컬 엔진", "SD.cpp", "H3", "영상 생성"],
+      "platforms": ["windows", "linux"],
+      "runtime": "stdio-jsonrpc",
+      "requirements": ["로컬 추론 바이너리"],
+      "source": {
+        "repo": "damagethundercat/sietch",
+        "gitRef": "master",
+        "subdir": "plugins/local-inference"
+      }
+    },
+    {
+      "id": "shader-lab",
+      "name": "Shader Lab",
+      "version": "0.1.0",
+      "category": "viewer",
+      "description": "에이전트가 작성한 실시간 GLSL 비주얼·피드백·인스턴싱을 60fps로 미리보는 셰이더 뷰어입니다.",
+      "author": "Sietch",
+      "homepage": "https://github.com/damagethundercat/sietch/tree/master/plugins/shader-lab",
+      "tags": ["GLSL", "WebGL2", "실시간 비주얼"],
+      "platforms": ["windows", "macos", "linux"],
+      "runtime": "ui-only",
+      "requirements": [],
+      "source": {
+        "repo": "damagethundercat/sietch",
+        "gitRef": "master",
+        "subdir": "plugins/shader-lab"
+      }
+    },
+    {
+      "id": "blender-stage",
+      "name": "Blender Stage",
+      "version": "0.1.0",
+      "category": "viewer",
+      "description": "에이전트가 구성한 Blender 3D 씬을 실시간 3D 뷰포트로 확인하고 Cycles·EEVEE로 렌더링합니다.",
+      "author": "Sietch",
+      "homepage": "https://github.com/damagethundercat/sietch/tree/master/plugins/blender-stage",
+      "tags": ["3D", "Blender", "GLB", "Cycles"],
+      "platforms": ["windows", "macos", "linux"],
+      "runtime": "stdio-jsonrpc",
+      "requirements": ["Blender 4.0+"],
+      "source": {
+        "repo": "damagethundercat/sietch",
+        "gitRef": "master",
+        "subdir": "plugins/blender-stage"
+      }
+    },
+    {
+      "id": "motion-timeline",
+      "name": "Motion Timeline",
+      "version": "0.1.0",
+      "category": "viewer",
+      "description": "에이전트가 구성한 선언형 모션 그래픽과 멀티트랙 타임라인을 실시간 프리뷰하고 MP4로 렌더링합니다.",
+      "author": "Sietch",
+      "homepage": "https://github.com/damagethundercat/sietch/tree/master/plugins/motion-timeline",
+      "tags": ["모션 그래픽", "타임라인", "FFmpeg", "MP4"],
+      "platforms": ["windows", "macos", "linux"],
+      "runtime": "stdio-jsonrpc",
+      "requirements": ["FFmpeg"],
+      "source": {
+        "repo": "damagethundercat/sietch",
+        "gitRef": "master",
+        "subdir": "plugins/motion-timeline"
+      }
+    }
+  ]
+}

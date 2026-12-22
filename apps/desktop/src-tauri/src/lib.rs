@@ -872,6 +872,49 @@ async fn list_plugins(
     Ok(app.plugins.list())
 }
 #[tauri::command]
+async fn list_marketplace_plugins(
+    app: State<'_, Arc<Backend>>,
+    registry_url: Option<String>,
+    refresh: Option<bool>,
+) -> Result<marketplace::MarketplaceCatalog, String> {
+    marketplace::list_catalog(
+        app.settings.dir(),
+        &app.plugins,
+        registry_url.as_deref(),
+        refresh.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn install_marketplace_plugin(
+    app: State<'_, Arc<Backend>>,
+    handle: tauri::AppHandle,
+    item_id: String,
+    registry_url: Option<String>,
+) -> Result<PluginInfo, String> {
+    marketplace::install_from_marketplace(
+        app.settings.dir(),
+        &app.plugins,
+        &item_id,
+        registry_url.as_deref(),
+        |event| {
+            let _ = handle.emit("sietch:marketplace-progress", event);
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn uninstall_marketplace_plugin(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+) -> Result<(), String> {
+    marketplace::uninstall_managed(app.settings.dir(), &app.plugins, &plugin_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn install_plugin(app: State<'_, Arc<Backend>>, path: PathBuf) -> Result<PluginInfo, String> {
     app.plugins.install(&path).await.map_err(|e| e.to_string())
 }
@@ -1037,6 +1080,9 @@ pub fn run() {
             get_plugin_panel_url,
             list_plugins,
             install_plugin,
+            list_marketplace_plugins,
+            install_marketplace_plugin,
+            uninstall_marketplace_plugin,
             remove_plugin,
             set_plugin_enabled,
             reload_plugin,
