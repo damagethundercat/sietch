@@ -906,7 +906,7 @@ window.addEventListener("message", ({ source: from, origin, data }) => {
 window.addEventListener("keydown", (e) => {
   if (!e.altKey || e.isComposing || e.repeat || e.target === code) return;
   // Alt+Left would otherwise navigate the frame back.
-  if (e.key.startsWith("Arrow") || e.code === "KeyZ") e.preventDefault();
+  if (e.key.startsWith("Arrow") || /^(KeyZ|Digit[1-9]|Backquote)$/.test(e.code)) e.preventDefault();
   const { key, code: physical, altKey, shiftKey, ctrlKey, metaKey } = e;
   send({ type: "sietch:keydown", key, code: physical, altKey, shiftKey, ctrlKey, metaKey });
 });

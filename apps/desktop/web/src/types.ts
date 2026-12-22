@@ -1,4 +1,4 @@
-// IPC_CONTRACT.md v0.6
+// IPC_CONTRACT.md v0.7
 
 export type MediaKind = "image" | "video" | "mask";
 
@@ -370,9 +370,70 @@ export interface SelectionChangedEvent {
 }
 
 export interface PanelWindowEvent {
-  panelId: string;           // e.g. "canvas" | "agent"
+  panelId: string;           // e.g. "canvas" | "agent-1" | "plugin:shader-probe:main"
+  instanceId?: string;
   windowLabel: string;       // e.g. "panel-canvas"
   open: boolean;
+}
+
+export type TileFitMode = "fill" | "contain" | "anchored";
+
+export type TileAlign =
+  | "center"
+  | "top-left"
+  | "top"
+  | "top-right"
+  | "left"
+  | "right"
+  | "bottom-left"
+  | "bottom"
+  | "bottom-right";
+
+export interface TilePlacement {
+  fit: TileFitMode;
+  aspectRatio?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+  align?: TileAlign;
+}
+
+export interface SpaceWorkspaceLeaf {
+  type: "leaf";
+  id: string;
+  panelId?: string;
+  spacer?: boolean;
+  placement?: TilePlacement;
+}
+
+export interface SpaceWorkspaceSplit {
+  type: "split";
+  axis: "x" | "y";
+  ratio: number;
+  a: SpaceWorkspaceNode;
+  b: SpaceWorkspaceNode;
+}
+
+export type SpaceWorkspaceNode = SpaceWorkspaceLeaf | SpaceWorkspaceSplit;
+
+export interface SpaceWorkspaceItem {
+  id: string;
+  name: string;
+  tree: SpaceWorkspaceNode | null;
+  selectedTileId?: string;
+  zoomTileId?: string | null;
+}
+
+export interface SpaceWorkspacesState {
+  version: 1;
+  activeWorkspaceId: string;
+  workspaces: SpaceWorkspaceItem[];
+}
+
+export interface SpaceSkillEntry {
+  name: string;
+  path: string;
+  hasSkillMd: boolean;
+  description?: string;
 }
 
 export interface SpaceChangedEvent {
@@ -418,6 +479,7 @@ export interface PanelWindowArgs {
   x?: number;
   y?: number;
   panelId: string;
+  instanceId?: string;
   title: string;
   spaceDir: string;
   width?: number;

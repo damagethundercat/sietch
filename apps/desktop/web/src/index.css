@@ -474,12 +474,12 @@
   animation: sietch-in 0.14s var(--ease-out-expo);
 }
 
-.tile {
+.tile, .spacer-slot {
   transition-property: left, top, width, height, border-color, transform;
   transition-duration: 220ms;
   transition-timing-function: cubic-bezier(.22,1,.36,1);
 }
-[data-resizing="true"] > .tile { transition: none; }
+[data-resizing="true"] > :is(.tile, .spacer-slot) { transition: none; }
 .gutter span {
   border-radius: 999px;
   transition: background 120ms;

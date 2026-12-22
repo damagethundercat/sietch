@@ -1,13 +1,78 @@
 import { AssetChip, MarkdownView } from "./MarkdownView";
 import { useEffect, useState } from "react";
-import { RefreshCw, Square } from "lucide-react";
+import { FolderOpen, RefreshCw, Square } from "lucide-react";
 import { api, onAgentEvent, errorText, mediaSrc } from "../api";
-import type { RunLogEntry, SpaceBoard, WorkspaceFileEntry } from "../types";
+import type { RunLogEntry, SpaceBoard, SpaceSkillEntry, WorkspaceFileEntry } from "../types";
 import type { AgentSession } from "../agentSession";
 import { usageSummary } from "../lib/usage";
 
 function size(n: number) {
   return n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
+}
+
+function Skills({ spaceDir }: { spaceDir: string }) {
+  const [skills, setSkills] = useState<SpaceSkillEntry[] | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const [error, setError] = useState("");
+  const reload = () => {
+    setError("");
+    setRefresh((x) => x + 1);
+  };
+  useEffect(() => {
+    let live = true;
+    api.listSpaceSkills(spaceDir).then(
+      (list) => live && setSkills(list),
+      (e) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [spaceDir, refresh]);
+  async function openFolder() {
+    let failure = "";
+    try {
+      await api.openSpaceSkillsFolder(spaceDir);
+    } catch (e) {
+      failure = errorText(e);
+    }
+    reload();
+    setError(failure);
+  }
+  return (
+    <section>
+      <div className="drawer-heading">
+        스킬
+        <span className="ml-2 truncate text-[12px] text-fg-faint">.agents/skills/</span>
+        <button className="icon-btn ml-auto" title="폴더 열기" aria-label="스킬 폴더 열기" onClick={() => void openFolder()}>
+          <FolderOpen size={14} />
+        </button>
+        <button className="icon-btn" title="새로고침" aria-label="스킬 새로고침" onClick={reload}>
+          <RefreshCw size={14} />
+        </button>
+      </div>
+      {error && <p className="px-1 pb-2 text-danger [overflow-wrap:anywhere]">{error}</p>}
+      {skills && !skills.length && (
+        <p className="px-1 pb-3">
+          등록된 Space 스킬 없음
+          <span className="block text-fg-faint">.agents/skills/</span>
+        </p>
+      )}
+      {!!skills?.length && (
+        <div className="flex flex-wrap gap-1 px-1 pt-1.5 pb-3">
+          {skills.map((skill) => (
+            <span
+              key={skill.path}
+              title={skill.description ?? skill.path}
+              className={`flex max-w-full items-center gap-1 rounded-full border-[0.5px] border-line px-2 py-0.5 ${skill.hasSkillMd ? "bg-base text-fg-soft" : "text-fg-muted"}`}
+            >
+              <span className="truncate">{skill.name}</span>
+              {!skill.hasSkillMd && <span className="shrink-0 text-[11px] text-fg-faint">SKILL.md 없음</span>}
+            </span>
+          ))}
+        </div>
+      )}
+    </section>
+  );
 }
 
 export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: string[]) => void }) {
@@ -27,6 +92,7 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
   }, [board.spaceDir, board.seq, refresh]);
   return (
     <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
+      <Skills spaceDir={board.spaceDir} />
       {error}
       {(["scratch", "assets"] as const).map((scope) => {
         const rows = files.filter((f) => f.scope === scope);

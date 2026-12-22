@@ -577,6 +577,15 @@ document.addEventListener("keydown", (e) => {
     generate();
   }
 });
+// Workspace and tile shortcuts belong to the host, except while typing.
+window.addEventListener("keydown", (e) => {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.isComposing || e.repeat) return;
+  if (!e.key.startsWith("Arrow") && !/^(KeyZ|Digit[1-9]|Backquote)$/.test(e.code)) return;
+  if (e.target.closest?.("input, textarea, select, [contenteditable]")) return;
+  e.preventDefault();
+  const { key, code, altKey, shiftKey, ctrlKey, metaKey } = e;
+  send({ type: "sietch:keydown", key, code, altKey, shiftKey, ctrlKey, metaKey });
+});
 window.addEventListener("message", ({ source, origin, data }) => {
   if (source !== window.parent || !data) return;
   if (hostOrigin !== "*" && origin !== hostOrigin) return;

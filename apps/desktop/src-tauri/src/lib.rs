@@ -403,25 +403,60 @@ async fn list_workspace_files(
         .map_err(|e| e.to_string())
 }
 
-fn panel_label(id: &str) -> Result<String, String> {
-    if let Some(rest) = id.strip_prefix("plugin:") {
-        let (plugin, panel) = rest.split_once(':').ok_or("Invalid panel ID")?;
-        if [plugin, panel].iter().all(|s| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        }) {
-            return Ok(format!("panel-plugin:{plugin}:{panel}"));
-        }
-    }
-    if id.is_empty()
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+#[tauri::command]
+async fn get_workspaces(space_dir: String) -> Result<Option<serde_json::Value>, String> {
+    store::read_workspaces(&space_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_workspaces(space_dir: String, data: serde_json::Value) -> Result<(), String> {
+    store::write_workspaces(&space_dir, &data).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_space_skills(space_dir: String) -> Result<Vec<SpaceSkillEntry>, String> {
+    store::list_space_skills(&space_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_space_skills_folder(space_dir: String) -> Result<String, String> {
+    let path = store::ensure_space_skills_dir(&space_dir).map_err(|e| e.to_string())?;
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = std::process::Command::new(opener)
+        .arg(&path)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(path)
+}
+
+fn panel_label(id: &str, instance_id: Option<&str>) -> Result<String, String> {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    if !valid(id)
+        && !id
+            .strip_prefix("plugin:")
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(plugin, panel)| valid(plugin) && valid(panel))
     {
         return Err("Invalid panel ID".into());
     }
-    Ok(format!("panel-{id}"))
+    match instance_id {
+        None => Ok(format!("panel-{id}")),
+        Some(inst) if valid(inst) => Ok(format!("panel-{id}--{inst}")),
+        Some(_) => Err("Invalid instance ID".into()),
+    }
 }
 
 fn encode_space(dir: &str) -> String {
@@ -457,6 +492,7 @@ fn apply_platform_chrome<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
 async fn open_panel_window(
     handle: tauri::AppHandle,
     panel_id: String,
+    instance_id: Option<String>,
     title: String,
     space_dir: String,
     width: Option<f64>,
@@ -464,8 +500,9 @@ async fn open_panel_window(
     x: Option<f64>,
     y: Option<f64>,
 ) -> Result<serde_json::Value, String> {
-    let label = panel_label(&panel_id)?;
+    let label = panel_label(&panel_id, instance_id.as_deref())?;
     let event = PanelWindowEvent {
+        instance_id,
         panel_id,
         window_label: label.clone(),
         open: true,
@@ -474,11 +511,15 @@ async fn open_panel_window(
         win.unminimize().map_err(|e| e.to_string())?;
         win.set_focus().map_err(|e| e.to_string())?;
     } else {
-        let path = format!(
+        let mut path = format!(
             "index.html?popout={}&space={}",
             encode_space(&event.panel_id),
             encode_space(&space_dir)
         );
+        if let Some(inst) = &event.instance_id {
+            path.push_str("&instance=");
+            path.push_str(&encode_space(inst));
+        }
         let mut builder = apply_platform_chrome(
             tauri::WebviewWindowBuilder::new(
                 &handle,
@@ -518,8 +559,12 @@ async fn open_panel_window(
 }
 
 #[tauri::command]
-async fn close_panel_window(handle: tauri::AppHandle, panel_id: String) -> Result<(), String> {
-    if let Some(win) = handle.get_webview_window(&panel_label(&panel_id)?) {
+async fn close_panel_window(
+    handle: tauri::AppHandle,
+    panel_id: String,
+    instance_id: Option<String>,
+) -> Result<(), String> {
+    if let Some(win) = handle.get_webview_window(&panel_label(&panel_id, instance_id.as_deref())?) {
         win.close().map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -832,6 +877,10 @@ pub fn run() {
             get_run_log,
             get_sessions,
             save_sessions,
+            get_workspaces,
+            save_workspaces,
+            list_space_skills,
+            open_space_skills_folder,
             list_workspace_files,
             open_panel_window,
             close_panel_window,
@@ -854,9 +903,20 @@ pub fn run() {
 
 #[test]
 fn panel_identifiers_and_paths() {
-    assert_eq!(panel_label("a-B_2").unwrap(), "panel-a-B_2");
     assert_eq!(
-        panel_label("plugin:a-B_2:ui").unwrap(),
+        panel_label("canvas", Some("a-B_2")).unwrap(),
+        "panel-canvas--a-B_2"
+    );
+    assert_eq!(
+        panel_label("plugin:a:view", Some("2")).unwrap(),
+        "panel-plugin:a:view--2"
+    );
+    for inst in ["", " ", "a:b", "../x", "x&y", "a.b", "x\n"] {
+        assert!(panel_label("canvas", Some(inst)).is_err());
+    }
+    assert_eq!(panel_label("a-B_2", None).unwrap(), "panel-a-B_2");
+    assert_eq!(
+        panel_label("plugin:a-B_2:ui", None).unwrap(),
         "panel-plugin:a-B_2:ui"
     );
     for bad in [
@@ -869,7 +929,7 @@ fn panel_identifiers_and_paths() {
         "a.b",
         "a?",
     ] {
-        assert!(panel_label(bad).is_err());
+        assert!(panel_label(bad, None).is_err());
     }
     assert_eq!(
         encode_space(r"D:\A b&+#%/한~"),

@@ -98,6 +98,8 @@ impl Backend {
                 "/plugin-ui/{nonce}/{plugin_id}/{panel_id}/{*asset}",
                 get(panel_asset),
             )
+            .route("/plugin-sdk/v2/sietch-panel.js", get(panels::sdk_js))
+            .route("/plugin-sdk/v2/sietch-panel.css", get(panels::sdk_css))
             .merge(panels::ui_routes())
             .with_state(app.clone());
         panels::watch(&app);

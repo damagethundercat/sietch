@@ -1,4 +1,4 @@
-# Sietch Desktop IPC Contract (v0.6)
+# Sietch Desktop IPC Contract (v0.7)
 
 Exact contract between `apps/desktop/src-tauri` (Rust) and `apps/desktop/web` (TypeScript).
 All JSON field names use `camelCase`.
@@ -377,9 +377,70 @@ export interface SelectionChangedEvent {
 }
 
 export interface PanelWindowEvent {
-  panelId: string;           // e.g. "canvas" | "agent"
-  windowLabel: string;       // e.g. "panel-canvas"
+  panelId: string;           // e.g. "canvas" | "agent-1" | "plugin:shader-probe:main"
+  instanceId?: string;       // Optional distinct tile instance ID (^[a-zA-Z0-9_-]+$)
+  windowLabel: string;       // e.g. "panel-canvas" or "panel-plugin:shader-probe:main--inst2"
   open: boolean;
+}
+
+export type TileFitMode = "fill" | "contain" | "anchored";
+
+export type TileAlign =
+  | "center"
+  | "top-left"
+  | "top"
+  | "top-right"
+  | "left"
+  | "right"
+  | "bottom-left"
+  | "bottom"
+  | "bottom-right";
+
+export interface TilePlacement {
+  fit: TileFitMode;
+  aspectRatio?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+  align?: TileAlign;
+}
+
+export interface SpaceWorkspaceLeaf {
+  type: "leaf";
+  id: string;                // Unique tileInstanceId inside the workspace
+  panelId?: string;          // Canonical panel ID when id differs from panelId
+  spacer?: boolean;          // True for intentional empty breathing-room slots
+  placement?: TilePlacement;
+}
+
+export interface SpaceWorkspaceSplit {
+  type: "split";
+  axis: "x" | "y";
+  ratio: number;
+  a: SpaceWorkspaceNode;
+  b: SpaceWorkspaceNode;
+}
+
+export type SpaceWorkspaceNode = SpaceWorkspaceLeaf | SpaceWorkspaceSplit;
+
+export interface SpaceWorkspaceItem {
+  id: string;
+  name: string;
+  tree: SpaceWorkspaceNode | null;
+  selectedTileId?: string;
+  zoomTileId?: string | null;
+}
+
+export interface SpaceWorkspacesState {
+  version: 1;
+  activeWorkspaceId: string;
+  workspaces: SpaceWorkspaceItem[];
+}
+
+export interface SpaceSkillEntry {
+  name: string;
+  path: string;
+  hasSkillMd: boolean;
+  description?: string;
 }
 
 export interface SpaceChangedEvent {
@@ -441,8 +502,8 @@ export type AgentEvent =
 19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode })` -> `{ runId: string }`
     - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Auto approves one-time requests, Full Access additionally bypasses CLI permission checks.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
-21. **`open_panel_window`** `({ panelId: string, title: string, spaceDir: string, width?: number, height?: number })` -> `{ windowLabel: string }`
-22. **`close_panel_window`** `({ panelId: string })` -> `void`
+21. **`open_panel_window`** `({ panelId: string, instanceId?: string, title: string, spaceDir: string, width?: number, height?: number, x?: number, y?: number })` -> `{ windowLabel: string }`
+22. **`close_panel_window`** `({ panelId: string, instanceId?: string })` -> `void`
 23. **`broadcast_active_space`** `({ spaceDir: string })` -> `void`
 24. **`broadcast_focus_artifact`** `({ spaceDir: string, artifactId: string })` -> `void`
 25. **`list_run_logs`** `({ spaceDir: string })` -> `RunLogEntry[]` (newest first, up to 50)
@@ -471,6 +532,10 @@ export type AgentEvent =
 46. **`write_plugin_doc`** `({ spaceDir: string, pluginId: string, path: string, content: string, expectedRevision?: string })` -> `PluginDocSnapshot` (atomic write; rejects on revision mismatch if `expectedRevision` is provided and stale)
 47. **`report_panel_diagnostics`** `({ spaceDir: string, pluginId: string, panelId: string, docPath?: string, ok: boolean, errors: string[], fps?: number, uniforms?: Record<string, unknown> })` -> `void`
 48. **`watch_space_docs`** `({ spaceDir: string })` -> `void` (ensures background document watcher tracks `<spaceDir>/docs/` and emits `sietch:plugin-doc-changed`)
+49. **`get_workspaces`** `({ spaceDir: string })` -> `SpaceWorkspacesState | null` (reads `<spaceDir>/workspaces.json`)
+50. **`save_workspaces`** `({ spaceDir: string, data: SpaceWorkspacesState })` -> `void` (atomic write to `<spaceDir>/workspaces.json`, max 2 MiB)
+51. **`list_space_skills`** `({ spaceDir: string })` -> `SpaceSkillEntry[]` (scans `<spaceDir>/.agents/skills/` subdirectories, parsing optional YAML frontmatter `description` from `SKILL.md`)
+52. **`open_space_skills_folder`** `({ spaceDir: string })` -> `string` (creates `<spaceDir>/.agents/skills/` if missing, opens it in the OS file manager, and returns the canonical folder path)
 
 ## Tauri Events (`listen`)
 
@@ -489,8 +554,8 @@ export type AgentEvent =
 ## Pop-out Window URL Convention
 
 Popped-out native windows created via `open_panel_window` load:
-`index.html?popout=<panelId>&space=<urlEncodedSpaceDir>`
-with window label `panel-<sanitizedPanelId>`, `shadow: true`, `backgroundColor: "#18181b"`, and platform chrome (`decorations: false` on Windows/Linux; `decorations: true` + `titleBarStyle: "Overlay"` + `hiddenTitle: true` on macOS).
+`index.html?popout=<panelId>&space=<urlEncodedSpaceDir>` (plus `&instance=<instanceId>` when `instanceId` is provided)
+with window label `panel-<sanitizedPanelId>` (or `panel-<sanitizedPanelId>--<instanceId>`), `shadow: true`, `backgroundColor: "#18181b"`, and platform chrome (`decorations: false` on Windows/Linux; `decorations: true` + `titleBarStyle: "Overlay"` + `hiddenTitle: true` on macOS).
 Capabilities in `apps/desktop/src-tauri/capabilities/default.json` cover `["main", "panel-*"]`.
 
 ## Local HTTP Bridge (for Agent / Codex shell tools)
@@ -556,6 +621,10 @@ Manifest `<pluginDir>/sietch-plugin.json`:
 Manifest and `plugin.describe` accept `panels?: { id: string, title: string, entry: string, minWidth?: number, minHeight?: number }[]`. A supplied describe list replaces the manifest list, including an empty list. Local IDs must be unique and match `^[a-zA-Z0-9_-]+$`. Titles must be nonblank. Entries are relative POSIX paths without traversal. The host assigns `plugin:<pluginId>:<panelId>` and defaults tile minima to 340 × 240. An action returning `{refreshDescribe:true}` refreshes discovery and emits `sietch:plugins-changed` before returning.
 
 The iframe loads `GET /plugin-ui/{nonce}/{pluginId}/{panelId}/{entryFilename}` on loopback. The bare panel route redirects to that URL. Assets are confined to the entry directory. The session UI nonce is independent of agent authentication. Panel CSP allows same-origin fetch, blob workers, and WASM (`connect-src 'self' data: blob:; worker-src 'self' blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'`), and MIME map covers `glb`, `gltf`, `wasm`, `mp3`, `wav`, `m4a`, `ogg`, `glsl`, `frag`, `vert`, `wgsl`. Panels remain available in local-only Spaces.
+
+### Built-in Plugin Tile SDK v2 Static Assets
+- `GET /plugin-sdk/v2/sietch-panel.js`: Zero-dependency `window.SietchPanel.connect()` helper served same-origin on loopback (`Cache-Control: no-store`). Implements handshake, exact peer origin verification, automatic `:root` CSS var injection, promise wrappers (`action`, `generate`, `cancel`, `storageGet`, `storageSet`, `docList`, `docRead`, `docWrite`, `commit`, `snapshot`), fire-and-forget helpers (`diagnostics`, `toast`, `focusArtifact`), and `Alt+*` host shortcut forwarding (`Arrows`, `KeyZ`, `Digit1..Digit9`, `Backquote`).
+- `GET /plugin-sdk/v2/sietch-panel.css`: Mixdog Neutral Graphite base styles using Sietch CSS custom properties.
 
 ### Nonce-scoped Loopback Media, Commit & Snapshot Routes
 - `GET /plugin-media/{nonce}/{artifactId}?space=<urlEncodedSpaceDir>`: Serves the artifact file registered in that Space's `board.json` with streaming reads and `Range: bytes=start-end` (`206 Partial Content`, `Accept-Ranges: bytes`). Same-origin with panel iframe (avoids WebGL canvas taint).

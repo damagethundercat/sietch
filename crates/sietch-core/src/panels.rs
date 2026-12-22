@@ -26,6 +26,28 @@ use tokio::{
     sync::oneshot,
 };
 type App = Arc<Backend>;
+
+fn sdk_asset(mime: &'static str, body: &'static str) -> impl axum::response::IntoResponse {
+    (
+        [("Content-Type", mime), ("Cache-Control", "no-store")],
+        body,
+    )
+}
+
+pub(crate) async fn sdk_js() -> impl axum::response::IntoResponse {
+    sdk_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../assets/sietch-panel.js"),
+    )
+}
+
+pub(crate) async fn sdk_css() -> impl axum::response::IntoResponse {
+    sdk_asset(
+        "text/css; charset=utf-8",
+        include_str!("../assets/sietch-panel.css"),
+    )
+}
+
 type Key = (String, String, String);
 type Callback<T> = Arc<dyn Fn(T) + Send + Sync>;
 type WatchMap = HashMap<(String, String), (SystemTime, u64, String)>;

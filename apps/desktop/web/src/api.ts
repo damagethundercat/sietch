@@ -26,7 +26,9 @@ import type {
   SelectionSnapshot,
   SettingsUpdate,
   SpaceBoard,
+  SpaceSkillEntry,
   SpaceSummary,
+  SpaceWorkspacesState,
   UpsertNoteArgs,
   UsageSnapshot,
 } from "./types";
@@ -63,7 +65,7 @@ export interface SietchApi {
   getSelection(spaceDir: string): Promise<SelectionSnapshot>;
   listWorkspaceFiles(spaceDir: string): Promise<WorkspaceFileEntry[]>;
   openPanelWindow(args: PanelWindowArgs): Promise<{ windowLabel: string }>;
-  closePanelWindow(panelId: string): Promise<void>;
+  closePanelWindow(panelId: string, instanceId?: string): Promise<void>;
   broadcastActiveSpace(spaceDir: string): Promise<void>;
   broadcastFocusArtifact(spaceDir: string, artifactId: string): Promise<void>;
   getPluginPanelUrl(pluginId: string, panelId: string): Promise<string>;
@@ -99,6 +101,12 @@ export interface SietchApi {
   getRunLog(spaceDir: string, runId: string): Promise<RunLogEntry>;
   getSessions(spaceDir: string): Promise<unknown | null>;
   saveSessions(spaceDir: string, data: unknown): Promise<void>;
+  /** Null when the Space has no workspaces.json yet. */
+  getWorkspaces(spaceDir: string): Promise<SpaceWorkspacesState | null>;
+  saveWorkspaces(spaceDir: string, data: SpaceWorkspacesState): Promise<void>;
+  listSpaceSkills(spaceDir: string): Promise<SpaceSkillEntry[]>;
+  /** Creates the folder if needed, opens it and returns its path. */
+  openSpaceSkillsFolder(spaceDir: string): Promise<string>;
   cancelAgent(runId: string): Promise<void>;
   getProviderUsage(): Promise<UsageSnapshot>;
   /** Regenerate a corrupt cached thumbnail; returns the fresh thumb path or null. */
@@ -124,8 +132,8 @@ const tauriApi: SietchApi = {
   syncSelection: (spaceDir, selection) => invoke("sync_selection", { spaceDir, selection }),
   getSelection: (spaceDir) => invoke("get_selection", { spaceDir }),
   listWorkspaceFiles: (spaceDir) => invoke("list_workspace_files", { spaceDir }),
-  openPanelWindow: ({ x, y, ...args }) => invoke("open_panel_window", { ...args, x, y }),
-  closePanelWindow: (panelId) => invoke("close_panel_window", { panelId }),
+  openPanelWindow: ({ x, y, instanceId, ...args }) => invoke("open_panel_window", { ...args, instanceId, x, y }),
+  closePanelWindow: (panelId, instanceId) => invoke("close_panel_window", { panelId, instanceId }),
   broadcastActiveSpace: (spaceDir) => invoke("broadcast_active_space", { spaceDir }),
   broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { spaceDir, artifactId }),
   getPluginPanelUrl: (pluginId, panelId) => invoke("get_plugin_panel_url", { pluginId, panelId }),
@@ -155,6 +163,10 @@ const tauriApi: SietchApi = {
   getRunLog: (spaceDir, runId) => invoke("get_run_log", { spaceDir, runId }),
   getSessions: (spaceDir) => invoke("get_sessions", { spaceDir }),
   saveSessions: (spaceDir, data) => invoke("save_sessions", { spaceDir, data }),
+  getWorkspaces: (spaceDir) => invoke("get_workspaces", { spaceDir }),
+  saveWorkspaces: (spaceDir, data) => invoke("save_workspaces", { spaceDir, data }),
+  listSpaceSkills: (spaceDir) => invoke("list_space_skills", { spaceDir }),
+  openSpaceSkillsFolder: (spaceDir) => invoke("open_space_skills_folder", { spaceDir }),
   cancelAgent: (runId) => invoke("cancel_agent", { runId }),
   getProviderUsage: () => invoke("get_provider_usage"),
   repairThumbnail: (spaceDir, artifactId) => invoke("repair_thumbnail", { spaceDir, artifactId }),
@@ -443,6 +455,7 @@ class MockBackend {
     return plugin;
   }
 
+  private workspaces = new Map<string, SpaceWorkspacesState>();
   private panelStorage = new Map<string, Record<string, unknown>>();
   private storageKey = (dir: string, pluginId: string, scope: PanelStorageScope = "space") =>
     JSON.stringify([scope === "global" ? null : dir, pluginId]);
@@ -779,6 +792,15 @@ class MockBackend {
         /* ignore quota errors in preview */
       }
     },
+    getWorkspaces: async (dir) => structuredClone(this.workspaces.get(dir) ?? null),
+    saveWorkspaces: async (dir, data) => {
+      this.workspaces.set(dir, structuredClone(data));
+    },
+    listSpaceSkills: async (dir) => [
+      { name: "color-grading", path: dir + "/.agents/skills/color-grading", hasSkillMd: true, description: "톤과 색감을 맞추는 미리보기용 스킬" },
+      { name: "storyboard", path: dir + "/.agents/skills/storyboard", hasSkillMd: false },
+    ],
+    openSpaceSkillsFolder: async (dir) => dir + "/.agents/skills",
     runAgent: async (spaceDir, prompt, threadId, selection, options) => {
       if (this.board(spaceDir).localOnly) throw new Error("로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다");
       const runId = uid("run");
