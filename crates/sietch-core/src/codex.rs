@@ -599,6 +599,7 @@ Configured Sietch cloud image APIs: {}
 Local media tools: {}
 Prefer POST /generate with a configured modelId for generation and editing. It uses the user's key, shows a live card and records provenance. Include prompt, aspectRatio, imageSize, parentIds, stage and summary. Use local Python (PIL, cv2) or ffmpeg for compositing, crops, masks, alpha and finishing.
 Use stage "final" directly for single-pass outputs. Use stage "draft" only for intermediate candidates before a real edit or composite, and never re-commit an unchanged file as "final".
+If /generate returns 409 prompt_guide_required, follow the returned guide and retry with its guideRev.
 Before slow local generation or compositing POST /pending with label, method, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
 POST /commit for scratch results with path, parentIds, stage, method (e.g. API · Nano Banana 3 + Python 합성 or AGY 내장 이미지 생성 + Python 합성), concise Korean summary of the process, and prompt when relevant. POST /note accepts text.
 Always include runId. Never print the token. Adapt this example for each endpoint.
@@ -728,22 +729,6 @@ impl Backend {
             "로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다"
         );
         self.store.select(&dir, s.clone())?;
-        let resume = thread_id
-            .as_ref()
-            .filter(|_| matches!(options.provider.unwrap_or_default(), AgentProvider::Codex));
-        let previous = resume
-            .and_then(|id| self.attached.lock().unwrap().get(id).cloned())
-            .unwrap_or_default();
-        let (revision, summary) = self.tool_context(&b.space_dir, resume.map(String::as_str));
-        let (input, images) = context(
-            &b,
-            &s,
-            &prompt,
-            &self.settings,
-            resume.is_some(),
-            &previous,
-            summary.as_deref(),
-        );
         let (tx, rx) = oneshot::channel();
         let run_id = id();
         self.begin_run(
@@ -755,9 +740,9 @@ impl Backend {
                 reasoning_effort: options.reasoning_effort.clone(),
                 access_mode: options.access_mode,
                 thread_id: thread_id.clone(),
-                prompt,
-                selected_artifact_ids: s.artifact_ids,
-                selected_note_ids: s.note_ids,
+                prompt: prompt.clone(),
+                selected_artifact_ids: s.artifact_ids.clone(),
+                selected_note_ids: s.note_ids.clone(),
                 status: "running".into(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 ..Default::default()
@@ -773,6 +758,21 @@ impl Backend {
             });
             let outcome = match options.provider.unwrap_or_default() {
                 AgentProvider::Codex => {
+                    let resume = thread_id.as_ref();
+                    let previous = resume
+                        .and_then(|id| app.attached.lock().unwrap().get(id).cloned())
+                        .unwrap_or_default();
+                    let (revision, summary) =
+                        app.tool_context(&b.space_dir, resume.map(String::as_str));
+                    let (input, images) = context(
+                        &b,
+                        &s,
+                        &prompt,
+                        &app.settings,
+                        resume.is_some(),
+                        &previous,
+                        summary.as_deref(),
+                    );
                     let result = app
                         .execute(&run_id, b, input, images, thread_id.clone(), options, rx)
                         .await;
@@ -784,7 +784,7 @@ impl Backend {
                     result
                 }
                 AgentProvider::Antigravity => {
-                    agy::execute(&app, &run_id, b, input, images, thread_id, options, rx)
+                    agy::execute(&app, &run_id, b, prompt, s, thread_id, options, rx)
                         .await
                         .map(|thread| (thread, None))
                 }

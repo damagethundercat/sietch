@@ -107,10 +107,31 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         }
     }
     let store = store.unwrap_or_default();
+    let mut guides = serde_json::Map::new();
     let options = store
         .recipes
-        .keys()
-        .map(|n| json!({"label":n,"value":n}))
+        .iter()
+        .map(|(n, r)| {
+            let mut option = json!({"label":n,"value":n});
+            if let Some(g) = &r.prompt_guide {
+                let id = g.id.as_ref().unwrap_or(n);
+                let rev = g.revision.clone().unwrap_or_else(|| {
+                    format!(
+                        "{:016x}",
+                        g.content
+                            .bytes()
+                            .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64)
+                                .wrapping_mul(0x100000001b3))
+                    )
+                });
+                guides.insert(
+                    id.clone(),
+                    json!({"id":id,"summary":g.summary,"content":g.content,"revision":rev}),
+                );
+                option["guideId"] = json!(id);
+            }
+            option
+        })
         .collect::<Vec<_>>();
     let loras = dir
         .as_deref()
@@ -148,6 +169,6 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     ]);
     Ok(
         json!({"panels":manifest["panels"],"healthy":healthy,"doctor":doctor,"settingsSchema":settings,"actions":actions,"resourceGroup":"gpu-vram","idleTimeoutSecs":manifest["idleTimeoutSecs"],
-"generators":[{"modelId":"comfyui-headless:workflow","pluginId":"comfyui-headless","generatorId":"workflow","label":"ComfyUI 워크플로","mediaKind":"image","available":available,"resourceGroup":"gpu-vram","supportsReferences":true,"supportsMask":true,"acceptedReferenceKinds":["image","mask","video"],"paramsSchema":schema}]}),
+"generators":[{"modelId":"comfyui-headless:workflow","pluginId":"comfyui-headless","generatorId":"workflow","label":"ComfyUI 워크플로","mediaKind":"image","available":available,"resourceGroup":"gpu-vram","supportsReferences":true,"supportsMask":true,"acceptedReferenceKinds":["image","mask","video"],"paramsSchema":schema,"promptGuides":guides}]}),
     )
 }

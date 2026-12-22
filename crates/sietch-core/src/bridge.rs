@@ -20,12 +20,14 @@ use std::{
 };
 
 pub struct Backend {
+    pub(crate) watermarks: Mutex<HashMap<String, RunLogUsage>>,
+    pub panels: panels::Panels,
     pub plugins: Arc<plugins::PluginManager>,
     pub store: Store,
     pub settings: Settings,
     pub url: String,
     pub token: String,
-    ui_nonce: String,
+    pub(crate) ui_nonce: String,
     pub(crate) emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
     pub(crate) announced: Mutex<HashMap<String, u64>>,
     pub(crate) attached: Mutex<HashMap<String, HashSet<String>>>,
@@ -56,6 +58,13 @@ impl Backend {
         let app = Arc::new(Self {
             plugins,
             store,
+            watermarks: Mutex::new(
+                std::fs::read(settings.dir().join("codex_totals.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default(),
+            ),
+            panels: Default::default(),
             settings,
             emit,
             url: format!("http://{}", listener.local_addr()?),
@@ -66,6 +75,8 @@ impl Backend {
             runs: Default::default(),
         });
         let router = Router::new()
+            .merge(panels::agent_routes())
+            .route("/tools/{id}/guide", get(tool_guide))
             .route("/tools", get(tool_list))
             .route("/tools/{id}", get(tool_detail))
             .route("/tools/{id}/options/{key}", get(tool_options))
@@ -87,7 +98,9 @@ impl Backend {
                 "/plugin-ui/{nonce}/{plugin_id}/{panel_id}/{*asset}",
                 get(panel_asset),
             )
+            .merge(panels::ui_routes())
             .with_state(app.clone());
+        panels::watch(&app);
         tokio::task::spawn_blocking(crate::codex::warm_local_tools);
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -173,12 +186,12 @@ fn bad(e: anyhow::Error) -> (StatusCode, String) {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Target {
+pub(crate) struct Target {
     space_dir: Option<String>,
     run_id: Option<String>,
 }
 impl Target {
-    fn dir(&self, app: &Backend) -> String {
+    pub(crate) fn dir(&self, app: &Backend) -> String {
         self.space_dir
             .clone()
             .or_else(|| {
@@ -455,7 +468,29 @@ async fn plugin_action(
         })
         .map_err(bad)
 }
-async fn generate(State(app): State<App>, Json(g): Json<RequestImage>) -> Reply<CanvasArtifact> {
+async fn tool_guide(
+    State(app): State<App>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, StatusCode> {
+    let guide = app
+        .plugins
+        .prompt_guide(&id, q.get("key").map(String::as_str))
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({"operationId":id,"guide":guide})))
+}
+async fn generate(
+    State(app): State<App>,
+    Json(g): Json<RequestImage>,
+) -> Result<Json<CanvasArtifact>, Response> {
+    if let Some(guide) = g.options.model_id.as_deref().and_then(|m| {
+        app.plugins
+            .resolve_prompt_guide(m, g.options.params.as_ref())
+    }) {
+        if g.options.guide_rev.as_deref() != Some(&guide.revision) {
+            return Err((StatusCode::CONFLICT,Json(json!({"error":"prompt_guide_required","guideRev":guide.revision,"guide":guide}))).into_response());
+        }
+    }
     let dir = g.target.dir(&app);
     let run = g.target.run_id;
     let pid = run.as_ref().map(|run| {
@@ -484,7 +519,7 @@ async fn generate(State(app): State<App>, Json(g): Json<RequestImage>) -> Reply<
             if let (Some(run), Some(pid)) = (run, pid) {
                 app.finish_pending(&run, &pid, None)
             }
-            Err(bad(e))
+            Err(bad(e).into_response())
         }
     }
 }
@@ -551,13 +586,20 @@ async fn panel_asset(
         "otf" => "font/otf",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
-        "txt" => "text/plain; charset=utf-8",
+        "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
+        "wasm" => "application/wasm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "glsl" | "frag" | "vert" | "wgsl" | "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };
     let data = tokio::fs::read(file).await.map_err(|_| missing)?;
     let csp = concat!(
         "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; ",
-        "script-src 'self' 'unsafe-inline'; connect-src 'none'; ",
+        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' data: blob:; img-src 'self' data: blob:; media-src 'self' data: blob:; ",
         "form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none';"
     );
     Ok((

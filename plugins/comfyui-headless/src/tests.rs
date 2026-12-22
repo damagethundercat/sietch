@@ -773,3 +773,30 @@ fn external_server_lifecycle() -> Result<()> {
     assert_eq!(call("stop_server")?, json!({"stopped":true,"online":true}));
     mock.join().unwrap()
 }
+
+#[test]
+fn saved_recipe_guides() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("store");
+    let cfg = json!({"recipesPath":path,"serverUrl":"http://127.0.0.1:1"});
+    let mut raw = sample("scene");
+    raw["promptGuide"] = json!({"summary":"shot","content":"pan"});
+    recipes::action(&path, "save_recipe", &raw)?;
+    let describe = || catalog::query(&cfg, "describe", &V::Null);
+    let first = describe()?;
+    let generator = &first["generators"][0];
+    assert_eq!(
+        generator["paramsSchema"][0]["options"][0]["guideId"],
+        "scene"
+    );
+    let guide = &generator["promptGuides"]["scene"];
+    assert_eq!(guide["content"], "pan");
+    assert_eq!(guide["revision"].as_str().unwrap().len(), 16);
+    raw["promptGuide"] = json!({"id":"film","revision":"v2","summary":"take","content":"tilt"});
+    recipes::action(&path, "save_recipe", &raw)?;
+    assert_eq!(
+        describe()?["generators"][0]["promptGuides"]["film"],
+        raw["promptGuide"]
+    );
+    Ok(())
+}

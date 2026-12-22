@@ -16,7 +16,16 @@ function button(label, action, title) {
   return node;
 }
 const pressed = (node, on) => node.setAttribute("aria-pressed", String(on));
-const send = (message) => window.parent.postMessage(message, "*");
+// Custom-scheme hosts can omit the referrer or report an opaque origin.
+const hostOrigin = (() => {
+  try {
+    const { origin } = new URL(document.referrer);
+    return origin === "null" ? "*" : origin;
+  } catch {
+    return "*";
+  }
+})();
+const send = (message) => window.parent.postMessage(message, hostOrigin);
 const pending = new Map();
 let serial = 0;
 function request(type, body) {
@@ -43,21 +52,66 @@ let context,
   recipe,
   stack = [],
   busy = false,
+  ready = false,
   revision = 0,
   searchVersion = 0,
   timer;
-const drafts = new Map(),
-  excluded = new Set();
-const key = () =>
-  JSON.stringify(["comfyui-studio", context.spaceDir, recipe.name]);
+const excluded = new Set();
+// One document per Space. The panel port changes on every app start, so
+// localStorage alone only survives reloads within a single session.
+let studio = { savedAt: 0, drafts: {} },
+  saveTimer;
+const localKey = (spaceDir) => JSON.stringify(["comfyui-studio", spaceDir]);
+const hosted = () => context?.sdkVersion >= 2;
+function saveStudio() {
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  if (hosted())
+    request("storageSet", {
+      key: "studio_draft",
+      value: studio,
+      scope: "space",
+    }).catch(() => {});
+}
+function touchStudio() {
+  studio.savedAt = Date.now();
+  try {
+    localStorage.setItem(localKey(context.spaceDir), JSON.stringify(studio));
+  } catch {}
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveStudio, 250);
+}
+async function loadStudio(spaceDir) {
+  const valid = (v) =>
+    v && typeof v === "object" && v.drafts && typeof v.drafts === "object"
+      ? v
+      : null;
+  let local = null,
+    remote = null;
+  try {
+    local = valid(JSON.parse(localStorage.getItem(localKey(spaceDir))));
+  } catch {}
+  if (hosted())
+    remote = valid(
+      await request("storageGet", {
+        key: "studio_draft",
+        scope: "space",
+      }).catch(() => null),
+    );
+  const [first, second] =
+    (local?.savedAt ?? 0) > (remote?.savedAt ?? 0)
+      ? [local, remote]
+      : [remote, local];
+  return first || second || { savedAt: 0, drafts: {} };
+}
 function remember() {
   if (!recipe) return;
-  const draft = [$("prompt").value, $("negative").value];
-  drafts.set(key(), draft);
-  try {
-    localStorage.setItem(key(), JSON.stringify(draft));
-  } catch {}
+  studio.drafts[recipe.name] = [$("prompt").value, $("negative").value];
+  touchStudio();
 }
+const flushStudio = () => saveTimer !== undefined && saveStudio();
+window.addEventListener("pagehide", flushStudio);
+window.addEventListener("blur", flushStudio);
 $("prompt").oninput = $("negative").oninput = remember;
 function menu(open) {
   $("menu").hidden = !open;
@@ -82,12 +136,7 @@ function choose(next, reset) {
   );
   if (!changed) return;
   const defaults = recipe?.defaults || {};
-  let draft = recipe && drafts.get(key());
-  if (recipe && !draft) {
-    try {
-      draft = JSON.parse(localStorage.getItem(key()));
-    } catch {}
-  }
+  const draft = recipe && studio.drafts[recipe.name];
   $("prompt").value = draft?.[0] ?? defaults.prompt ?? "";
   $("negative").value = draft?.[1] ?? defaults.negativePrompt ?? "";
   const controls = recipe?.controls || {};
@@ -191,11 +240,23 @@ async function refresh() {
     if (version !== revision) return;
     const recipes = data.recipes;
     $("menu").replaceChildren(
-      ...recipes.map((item) => button(item.name, () => choose(item, true))),
+      ...recipes.map((item) =>
+        button(item.name, () => {
+          choose(item, true);
+          studio.recipe = item.name;
+          touchStudio();
+        }),
+      ),
     );
     $("recipe").disabled = !recipes.length;
     const find = (name) => recipes.find((item) => item.name === name);
-    choose(find(recipe?.name) || find(data.default) || recipes[0], false);
+    choose(
+      find(recipe?.name) ||
+        find(studio.recipe) ||
+        find(data.default) ||
+        recipes[0],
+      false,
+    );
     if (!busy && !managing)
       $("stage").textContent = recipe ? "준비됨" : "먼저 레시피를 저장하세요";
   } catch (e) {
@@ -203,7 +264,7 @@ async function refresh() {
   }
 }
 $("refresh").onclick = () => {
-  refresh();
+  if (ready) refresh();
   previews.clear();
   hydrate();
   if (!$("results").hidden) search();
@@ -516,8 +577,9 @@ document.addEventListener("keydown", (e) => {
     generate();
   }
 });
-window.addEventListener("message", ({ source, data }) => {
+window.addEventListener("message", ({ source, origin, data }) => {
   if (source !== window.parent || !data) return;
+  if (hostOrigin !== "*" && origin !== hostOrigin) return;
   if (data.type === "sietch:response") {
     const task = pending.get(data.requestId);
     if (!task) return;
@@ -535,6 +597,8 @@ window.addEventListener("message", ({ source, data }) => {
       changed || JSON.stringify(context.plugin) !== JSON.stringify(data.plugin);
     context = data;
     if (changed) {
+      clearTimeout(saveTimer);
+      saveTimer = undefined;
       filters.folder = filters.baseModel = "";
       $("folder").replaceChildren();
       $("baseModel").replaceChildren();
@@ -549,7 +613,15 @@ window.addEventListener("message", ({ source, data }) => {
         document.documentElement.style.setProperty(key, value);
     $("local").hidden = !data.localOnly;
     references();
-    if (reload) refresh();
+    if (changed) {
+      ready = false;
+      loadStudio(data.spaceDir).then((saved) => {
+        if (context.spaceDir !== data.spaceDir) return;
+        studio = saved;
+        ready = true;
+        refresh();
+      });
+    } else if (reload && ready) refresh();
   } else if (
     data.type === "sietch:progress" &&
     busy &&

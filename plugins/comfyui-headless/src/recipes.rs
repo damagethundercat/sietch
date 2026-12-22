@@ -88,7 +88,17 @@ pub struct Store {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Guide {
+    pub id: Option<String>,
+    pub revision: Option<String>,
+    pub summary: String,
+    pub content: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Recipe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_guide: Option<Guide>,
     pub name: String,
     description: Option<String>,
     pub media_kind: String,

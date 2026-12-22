@@ -1,17 +1,41 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, errorText, onPluginProgress } from "../api";
-import type { PluginInfo, PluginPanelSpec, SelectionSnapshot, SpaceBoard } from "../types";
+import { api, errorText, onGpuBusy, onPanelSnapshotRequest, onPluginDocChanged, onPluginProgress } from "../api";
+import type { CanvasArtifact, PluginDocSnapshot, PluginInfo, PluginPanelSessionInfo, PluginPanelSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import type { QuickGenerateRequest } from "./canvas/QuickPopover";
 
+/** A request to reopen a source document. Each request object is delivered once. */
+export interface OpenDocRequest {
+  path?: string;
+  artifactId?: string;
+}
+
 interface Props {
+  /** False while the tile is covered by a zoomed neighbour. */
+  visible?: boolean;
+  openDoc?: OpenDocRequest;
+  onDocOpened?: (request: OpenDocRequest) => void;
   panel: PluginPanelSpec;
   plugin: PluginInfo;
   board: SpaceBoard;
   selection: SelectionSnapshot;
   theme: string;
-  generate: (req: QuickGenerateRequest) => Promise<void>;
+  generate: (req: QuickGenerateRequest) => Promise<CanvasArtifact | void>;
   focusArtifact: (id: string) => void;
   toast: (message: string, kind: "info" | "error") => void;
+}
+
+// Tracked for the lifetime of the window so a panel opened mid-generation starts throttled.
+let gpuBusyNow = false;
+void onGpuBusy(event => { gpuBusyNow = event.busy; }).catch(() => {});
+
+function text(value: unknown, message: string): string {
+  if (typeof value !== "string" || !value.trim()) throw new Error(message);
+  return value;
+}
+
+function storageScope(value: unknown) {
+  if (value === undefined || value === "space" || value === "global") return value;
+  throw new Error("저장소 범위를 확인하세요.");
 }
 
 function themeVariables() {
@@ -27,20 +51,46 @@ function themeVariables() {
   return vars;
 }
 
-export function PluginPanelFrame({ panel, plugin, board, selection, theme, generate, focusArtifact, toast }: Props) {
+export function PluginPanelFrame({ panel, plugin, board, selection, theme, generate, focusArtifact, toast, visible = true, openDoc, onDocOpened }: Props) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [url, setUrl] = useState("");
+  const [session, setSession] = useState<PluginPanelSessionInfo | null>(null);
+  const [gpuBusy, setGpuBusy] = useState(gpuBusyNow);
+  const [shown, setShown] = useState(!document.hidden);
+  const [docPath, setDocPath] = useState<string>();
+  const activeDocPath = openDoc?.path ?? docPath;
   const [ready, setReady] = useState(0);
   const [error, setError] = useState("");
   const origin = url && new URL(url).origin;
 
   useEffect(() => {
     let live = true;
-    void api.getPluginPanelUrl(plugin.id, panel.panelId).then(src => {
-      if (live) setUrl(src);
+    void api.getPluginPanelSession(plugin.id, panel.panelId).catch(() => null).then(async info => {
+      const src = info?.panelUrl ?? await api.getPluginPanelUrl(plugin.id, panel.panelId);
+      if (!live) return;
+      setSession(info);
+      setUrl(src);
     }).catch(e => { if (live) setError(errorText(e)); });
     return () => { live = false; };
   }, [plugin.id, panel.panelId]);
+
+  useEffect(() => {
+    void api.watchSpaceDocs(board.spaceDir).catch(e => console.warn("Document watcher unavailable:", errorText(e)));
+  }, [board.spaceDir]);
+
+  useEffect(() => {
+    let live = true;
+    const off = onGpuBusy(event => { if (live) setGpuBusy(event.busy); });
+    const sync = () => setShown(!document.hidden);
+    sync();
+    setGpuBusy(gpuBusyNow);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      live = false;
+      document.removeEventListener("visibilitychange", sync);
+      void off.then(stop => stop());
+    };
+  }, []);
 
   useEffect(() => {
     if (!url || ready) return;
@@ -56,25 +106,67 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
       const r = a.recipe;
       return [{
         id, label: a.label, mediaKind: a.mediaKind, width: a.width, height: a.height, maskForId: a.maskForId,
+        mimeType: a.mimeType,
+        mediaUrl: session ? `${session.mediaBaseUrl}/${encodeURIComponent(id)}?space=${encodeURIComponent(board.spaceDir)}` : undefined,
         recipe: r ? {
           prompt: r.prompt, seed: r.seed, steps: r.steps, cfg: r.cfg,
           checkpoint: r.checkpoint, loras: r.loras, method: r.method, metadata: r.metadata,
         } : undefined,
       }];
     });
+    // Configuration can hold credentials and local paths. Panels never need it.
+    const { config: _config, path: _path, settingsSchema: _settingsSchema, ...publicPlugin } = plugin;
     frame.current?.contentWindow?.postMessage({
-      type: "sietch:context", spaceDir: board.spaceDir, spaceTitle: board.title,
-      localOnly: !!board.localOnly, theme, cssVars: themeVariables(), plugin, selection: selected,
+      type: "sietch:context", sdkVersion: 2, spaceDir: board.spaceDir, spaceTitle: board.title,
+      localOnly: !!board.localOnly, theme, cssVars: themeVariables(), plugin: publicPlugin, selection: selected,
+      urls: session ? { mediaBaseUrl: session.mediaBaseUrl, commitUrl: session.commitUrl, snapshotUrl: session.snapshotUrl } : undefined,
+      activeDocPath, gpuBusy,
     }, origin);
-  }, [ready, board, theme, plugin, selection, origin]);
+  }, [ready, board, theme, plugin, selection, origin, session, activeDocPath, gpuBusy]);
+
+  // Declared after the context effect so a freshly opened panel receives its context first.
+  useEffect(() => {
+    if (!ready || !openDoc) return;
+    if (openDoc.path) {
+      frame.current?.contentWindow?.postMessage({ type: "sietch:openDoc", path: openDoc.path, artifactId: openDoc.artifactId }, origin);
+      setDocPath(openDoc.path);
+    }
+    onDocOpened?.(openDoc);
+  }, [ready, openDoc, origin]);
+
+  useEffect(() => {
+    if (!ready) return;
+    frame.current?.contentWindow?.postMessage({ type: "sietch:lifecycle", visible: shown && visible, gpuBusy }, origin);
+  }, [ready, origin, shown, visible, gpuBusy]);
+
+  useEffect(() => {
+    if (!origin) return;
+    const post = (message: unknown) => frame.current?.contentWindow?.postMessage(message, origin);
+    const listeners = [
+      onPluginDocChanged(event => {
+        if (event.spaceDir !== board.spaceDir || event.pluginId !== plugin.id) return;
+        const doc: PluginDocSnapshot = {
+          pluginId: event.pluginId, path: event.path, content: event.content, revision: event.revision,
+          modifiedAt: new Date().toISOString(),
+        };
+        post({ type: "sietch:docChanged", doc });
+      }),
+      onPanelSnapshotRequest(event => {
+        if (event.spaceDir === board.spaceDir && event.pluginId === plugin.id && event.panelId === panel.panelId)
+          post({ type: "sietch:snapshotRequest", requestId: event.requestId });
+      }),
+    ];
+    return () => listeners.forEach(off => void off.then(stop => stop()));
+  }, [origin, plugin.id, panel.panelId, board.spaceDir]);
 
   useEffect(() => {
     if (!origin) return;
     const off = onPluginProgress(event => {
-      if (event.pluginId === plugin.id) frame.current?.contentWindow?.postMessage({ type: "sietch:progress", event }, origin);
+      if (event.pluginId === plugin.id && (!event.spaceDir || event.spaceDir === board.spaceDir))
+        frame.current?.contentWindow?.postMessage({ type: "sietch:progress", event }, origin);
     });
     return () => { void off.then(stop => stop()); };
-  }, [origin, plugin.id]);
+  }, [origin, plugin.id, board.spaceDir]);
 
   useLayoutEffect(() => {
     if (!origin) return;
@@ -86,6 +178,26 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
       if (msg.type === "sietch:ready") { setReady(n => n + 1); setError(""); return; }
       if (msg.type === "sietch:focusArtifact" && typeof msg.artifactId === "string") return focusArtifact(msg.artifactId);
       if (msg.type === "sietch:toast" && typeof msg.message === "string") return toast(msg.message, msg.kind === "error" ? "error" : "info");
+      if (msg.type === "sietch:diagnostics") {
+        void api.reportPanelDiagnostics({
+          spaceDir: board.spaceDir, pluginId: plugin.id, panelId: panel.panelId, ok: msg.ok === true,
+          docPath: typeof msg.docPath === "string" ? msg.docPath : undefined,
+          errors: Array.isArray(msg.errors) ? msg.errors.map(String) : [],
+          fps: Number.isFinite(msg.fps) ? msg.fps : undefined,
+          uniforms: msg.uniforms && typeof msg.uniforms === "object" ? msg.uniforms : undefined,
+        }).catch(e => console.warn("Panel diagnostics failed:", errorText(e)));
+        return;
+      }
+      if (msg.type === "sietch:keydown") {
+        if (msg.altKey !== true || typeof msg.key !== "string") return;
+        // Focus inside an iframe is invisible to the dock. Mark this tile focused before the shortcut runs.
+        frame.current?.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+        setTimeout(() => window.dispatchEvent(new KeyboardEvent("keydown", {
+          key: msg.key, code: String(msg.code ?? ""), altKey: true, shiftKey: !!msg.shiftKey, ctrlKey: !!msg.ctrlKey,
+          metaKey: !!msg.metaKey, bubbles: true, cancelable: true,
+        })));
+        return;
+      }
       const response = { type: "sietch:response", requestId: msg.requestId };
       try {
         let result: unknown;
@@ -104,13 +216,28 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
             type: "sietch:progress",
             event: { pluginId: plugin.id, jobId, stage: "queued", message: "생성 요청됨" },
           }, origin);
+          let artifact: CanvasArtifact | void;
           try {
-            await generate({ jobId, modelId: plugin.id + ":" + msg.generatorId, pluginId: plugin.id,
+            artifact = await generate({ jobId, modelId: plugin.id + ":" + msg.generatorId, pluginId: plugin.id,
               prompt: msg.prompt, params: msg.params, referenceIds: msg.referenceIds ?? [] });
           } catch (e) {
             return source.postMessage({ ...response, ok: false, error: errorText(e), toasted: true }, origin);
           }
-          result = { jobId };
+          result = { jobId, artifactId: artifact?.id };
+        } else if (msg.type === "sietch:storageGet") {
+          const values = await api.getPanelStorage(board.spaceDir, plugin.id, storageScope(msg.scope));
+          result = msg.key === undefined ? values : values[text(msg.key, "저장소 키를 확인하세요.")] ?? null;
+        } else if (msg.type === "sietch:storageSet") {
+          await api.setPanelStorage(board.spaceDir, plugin.id, text(msg.key, "저장소 키를 확인하세요."), msg.value ?? null, storageScope(msg.scope));
+          result = { ok: true };
+        } else if (msg.type === "sietch:docList") {
+          result = await api.listPluginDocs(board.spaceDir, plugin.id);
+        } else if (msg.type === "sietch:docRead") {
+          result = await api.readPluginDoc(board.spaceDir, plugin.id, text(msg.path, "문서 경로를 확인하세요."));
+        } else if (msg.type === "sietch:docWrite") {
+          if (typeof msg.content !== "string") throw new Error("문서 내용을 확인하세요.");
+          result = await api.writePluginDoc(board.spaceDir, plugin.id, text(msg.path, "문서 경로를 확인하세요."), msg.content,
+            typeof msg.expectedRevision === "string" ? msg.expectedRevision : undefined);
         } else return;
         source.postMessage({ ...response, ok: true, result }, origin);
       } catch (e) {
@@ -119,10 +246,10 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
     }
     window.addEventListener("message", receive);
     return () => window.removeEventListener("message", receive);
-  }, [origin, plugin, board.spaceDir, generate, focusArtifact, toast]);
+  }, [origin, plugin, panel.panelId, board.spaceDir, generate, focusArtifact, toast]);
 
   return <div className="relative h-full bg-sheet">
-    {url && <iframe ref={frame} title={panel.title} src={url} sandbox="allow-scripts allow-forms allow-same-origin"
+    {url && <iframe ref={frame} title={panel.title} src={url} referrerPolicy="origin" sandbox="allow-scripts allow-forms allow-same-origin"
       className="block size-full border-0 outline-none focus:outline-none" />}
     {!ready && <div role="status" className="absolute inset-0 grid place-items-center bg-sheet text-xs text-fg-muted">
       {error || "패널 준비 중…"}

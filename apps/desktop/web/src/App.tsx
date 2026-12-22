@@ -6,13 +6,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Lock, FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Pencil, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PluginPanelFrame } from "./components/PluginPanelFrame";
+import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
 import { panelSpecs } from "./lib/tileTree";
 import { isAgentId, useAgentSession } from "./agentSession";
 import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onPluginsChanged, pickFolder, pickMediaFiles } from "./api";
 import { AgentPanel, type AgentPanelHandle } from "./components/AgentPanel";
 import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
-import { LightboxModal } from "./components/LightboxModal";
+import { LightboxModal, recipePanel } from "./components/LightboxModal";
 import { MaskEditorModal } from "./components/MaskEditorModal";
 import { SettingsModal } from "./components/SettingsModal";
 import type { PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
@@ -494,6 +494,36 @@ export default function App() {
     };
   }, []);
 
+  const [openDoc, setOpenDoc] = useState<{ tileId: string; spaceDir: string; request: OpenDocRequest } | null>(null);
+  const clearOpenDoc = useCallback((request: OpenDocRequest) => setOpenDoc(cur => (cur?.request === request ? null : cur)), []);
+  const openFromRecipe = (artifactId: string) => {
+    const artifact = board?.artifacts.find(a => a.id === artifactId);
+    const target = artifact && recipePanel(artifact);
+    if (!board || !target || !panelSpecs.has(target.tileId)) return;
+    setLightboxFor(null);
+    setSelection({ artifactIds: [artifactId], noteIds: [] });
+    if (popout) {
+      // Only the main window owns a dock.
+      if (!isTauri || typeof BroadcastChannel === "undefined") return;
+      const bus = new BroadcastChannel("sietch.open-recipe");
+      bus.postMessage({ spaceDir: board.spaceDir, artifactId });
+      bus.close();
+      return;
+    }
+    setOpenDoc({ tileId: target.tileId, spaceDir: board.spaceDir, request: { path: target.docPath, artifactId } });
+    void dock.restore(target.tileId);
+  };
+  const openRecipeRef = useRef(openFromRecipe);
+  openRecipeRef.current = openFromRecipe;
+  useEffect(() => {
+    if (popout || !isTauri || typeof BroadcastChannel === "undefined") return;
+    const bus = new BroadcastChannel("sietch.open-recipe");
+    bus.onmessage = (e) => {
+      if (e.data?.spaceDir === boardRef.current?.spaceDir) openRecipeRef.current(e.data.artifactId);
+    };
+    return () => bus.close();
+  }, []);
+
   const onMaskSaved = useCallback(
     (mask: CanvasArtifact) => {
       const baseId = mask.maskForId ?? maskFor;
@@ -553,10 +583,18 @@ export default function App() {
     if (!board || !panel || !plugin) return <div className="p-4 text-xs text-fg-muted">{panelsReady ? "사용할 수 없는 패널입니다." : "패널 준비 중…"}</div>;
     return <PluginPanelFrame key={JSON.stringify([board.spaceDir, id, panel.entry])}
       {...{ panel, plugin, board, selection, theme, toast, focusArtifact }}
+      visible={!!popout || !dock.zoom || dock.zoom === id}
+      openDoc={openDoc?.tileId === id && openDoc.spaceDir === board.spaceDir ? openDoc.request : undefined}
+      onDocOpened={clearOpenDoc}
       generate={async req => {
-        if (canvasRef.current) return canvasRef.current.generate(req);
+        if (canvasRef.current) {
+          await canvasRef.current.generate(req);
+          // The canvas reports completion only. Resolve the artifact by its job.
+          const latest = await api.getBoard(board.spaceDir).catch(() => null);
+          return latest?.artifacts.find(a => a.recipe?.jobId === req.jobId);
+        }
         try {
-          await api.generateImage({ spaceDir: board.spaceDir, modelId: req.modelId, prompt: req.prompt,
+          return await api.generateImage({ spaceDir: board.spaceDir, modelId: req.modelId, prompt: req.prompt,
             jobId: req.jobId, params: req.params, parentIds: req.referenceIds });
         } catch (err) {
           toast(`생성 실패: ${errorText(err)}`, "error");
@@ -966,6 +1004,7 @@ export default function App() {
             setLightboxFor(null);
             setMaskFor(id);
           }}
+          onOpenPanel={panelSpecs.has(recipePanel(lightboxArtifact)?.tileId ?? "") ? () => openFromRecipe(lightboxArtifact.id) : undefined}
         />
       )}
       {settingsOpen && <SettingsModal plugins={plugins} settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(false)} onToast={toast} />}

@@ -1,4 +1,4 @@
-# Sietch Desktop IPC Contract (v0.5)
+# Sietch Desktop IPC Contract (v0.6)
 
 Exact contract between `apps/desktop/src-tauri` (Rust) and `apps/desktop/web` (TypeScript).
 All JSON field names use `camelCase`.
@@ -62,10 +62,18 @@ export interface ArtifactRecipe {
 
 export type PluginFieldKind = "text" | "path" | "folder" | "number" | "boolean" | "select" | "loras";
 
+export interface PromptGuideSpec {
+  id: string;
+  revision: string;
+  summary: string;
+  content: string;
+}
+
 export interface PluginFieldOption {
   value: string;
   label: string;
   hint?: string;
+  guideId?: string;
 }
 
 export interface PluginFieldSchema {
@@ -99,6 +107,8 @@ export interface PluginGeneratorSpec {
   /** Total input count including masks. Omitted means no declared limit. */
   maxReferences?: number;
   supportsMask?: boolean;
+  promptGuide?: PromptGuideSpec;
+  promptGuides?: Record<string, PromptGuideSpec>;
   paramsSchema: PluginFieldSchema[];
 }
 
@@ -160,6 +170,54 @@ export interface PluginProgressEvent {
   stage?: string;
   message?: string;
   previewPath?: string;
+}
+
+export interface PluginDocSnapshot {
+  pluginId: string;
+  path: string;
+  content: string;
+  revision: string;
+  modifiedAt: string;
+}
+
+export interface PluginDocChangedEvent {
+  spaceDir: string;
+  pluginId: string;
+  path: string;
+  revision: string;
+  content: string;
+}
+
+export interface GpuBusyEvent {
+  busy: boolean;
+  resourceGroup: string;
+  ownerPluginId?: string;
+}
+
+export interface PanelDiagnosticsReport {
+  spaceDir: string;
+  pluginId: string;
+  panelId: string;
+  docPath?: string;
+  ok: boolean;
+  errors: string[];
+  fps?: number;
+  uniforms?: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export interface PanelSnapshotRequestEvent {
+  requestId: string;
+  spaceDir: string;
+  pluginId: string;
+  panelId: string;
+}
+
+export interface PluginPanelSessionInfo {
+  panelUrl: string;
+  mediaBaseUrl: string;      // Append "/<artifactId>?space=<urlEncodedSpaceDir>"
+  commitUrl: string;         // POST raw binary body + X-Sietch-Meta header
+  snapshotUrl: string;       // POST raw PNG body + X-Sietch-Meta header
 }
 
 export interface RunLogCommand {
@@ -405,6 +463,14 @@ export type AgentEvent =
     - Cancellation prevents dispatch of queued or starting jobs. Running jobs receive `plugin.cancel` and retain their resource group until generation finishes or the worker exits. Cancelling an agent run also cancels its linked plugin jobs.
 
 40. **`get_plugin_panel_url`** `({ pluginId: string, panelId: string })` -> `string` (enabled, supported plugins only)
+41. **`get_plugin_panel_session`** `({ pluginId: string, panelId: string })` -> `PluginPanelSessionInfo` (enabled, supported plugins only; provides same-origin loopback URLs for panel entry, media reads, binary commits, and snapshots without exposing `$SIETCH_API_TOKEN`)
+42. **`get_panel_storage`** `({ spaceDir: string, pluginId: string, scope?: "space" | "global" })` -> `Record<string, unknown>` (persisted in `<spaceDir>/panel_storage.json` or `~/.sietch/panel_storage.json`)
+43. **`set_panel_storage`** `({ spaceDir: string, pluginId: string, key: string, value: unknown, scope?: "space" | "global" })` -> `void` (atomic write; `value === null` deletes `key`)
+44. **`list_plugin_docs`** `({ spaceDir: string, pluginId: string })` -> `string[]` (relative POSIX paths under `<spaceDir>/docs/<pluginId>/`)
+45. **`read_plugin_doc`** `({ spaceDir: string, pluginId: string, path: string })` -> `PluginDocSnapshot | null`
+46. **`write_plugin_doc`** `({ spaceDir: string, pluginId: string, path: string, content: string, expectedRevision?: string })` -> `PluginDocSnapshot` (atomic write; rejects on revision mismatch if `expectedRevision` is provided and stale)
+47. **`report_panel_diagnostics`** `({ spaceDir: string, pluginId: string, panelId: string, docPath?: string, ok: boolean, errors: string[], fps?: number, uniforms?: Record<string, unknown> })` -> `void`
+48. **`watch_space_docs`** `({ spaceDir: string })` -> `void` (ensures background document watcher tracks `<spaceDir>/docs/` and emits `sietch:plugin-doc-changed`)
 
 ## Tauri Events (`listen`)
 
@@ -416,6 +482,9 @@ export type AgentEvent =
 - **`sietch:focus-artifact`**: payload `FocusArtifactEvent` (emitted on `broadcast_focus_artifact`)
 - **`sietch:plugins-changed`**: payload `PluginInfo[]` (broadcast whenever plugins are installed, removed, enabled/disabled, configured, reloaded, suspended, or awakened)
 - **`sietch:plugin-progress`**: payload `PluginProgressEvent` (live generation progress from an active plugin job)
+- **`sietch:plugin-doc-changed`**: payload `PluginDocChangedEvent` (emitted when a file under `<spaceDir>/docs/<pluginId>/` is created or modified on disk or via API)
+- **`sietch:gpu-busy`**: payload `GpuBusyEvent` (emitted when a `gpu-vram` plugin operation acquires or releases GPU ownership)
+- **`sietch:panel-snapshot-request`**: payload `PanelSnapshotRequestEvent` (emitted when an agent requests a live frame snapshot from an open plugin panel)
 
 ## Pop-out Window URL Convention
 
@@ -432,9 +501,13 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command?, pluginId?, jobId?, checkpoint?, loras?, seed?, steps?, cfg?, params?, metadata? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
 - `POST /note` (`{ spaceDir?, runId?, text, x?, y? }`) -> `CanvasNote`
   A final commit identical to an ordered parent promotes the first match in place, preserving its recipe except for stage and nonblank method/summary updates. An explicit nonblank label replaces the old label. Derived files inherit missing pluginId, model, checkpoint, loras, seed, steps, cfg, params, metadata, prompt and jobId from parents, prioritizing model-bearing recipes in selection order.
-- `POST /generate` (`{ spaceDir?, runId?, jobId?, modelId?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models)
-- `GET /tools` lists operations from running and idle plugins. Generators with available=false are excluded from discovery, tool details and generation. Actions remain usable. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, acceptedReferenceKinds?, maxReferences?, resourceGroup? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description?, resourceGroup? }`.
-- `GET /tools/{operationId}` adds `endpoint` (`/generate` for generators) and `params` keyed by field name. Each field has `type` and optional `required`, `default`, `min`, `max`, `step`, `description` and `enum`. Inline at most eight values totalling at most 240 UTF-8 bytes without path separators. Other option sets use `catalog: true` and `optionsCount`. Path-valued defaults are omitted.
+- `POST /generate` (`{ spaceDir?, runId?, jobId?, modelId?, guideRev?, prompt, aspectRatio?, imageSize?, parentIds?, targetX?, targetY?, stage?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models). When the resolved generator/recipe declares a `PromptGuideSpec` and `guideRev` is missing or mismatches `guide.revision`, returns **`409 Conflict`** JSON `{ error: "prompt_guide_required", guideRev: guide.revision, guide }` without creating a pending card or starting generation.
+- `GET /tools` lists operations from running and idle plugins. Generators with available=false are excluded from discovery, tool details and generation. Actions remain usable. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, acceptedReferenceKinds?, maxReferences?, resourceGroup?, hasPromptGuide? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description?, resourceGroup? }`.
+- `GET /tools/{operationId}` adds `endpoint` (`/generate` for generators), `params` keyed by field name, and when guides exist: `promptGuide?` (generator default), `promptGuideKeys?` (`Record<string, string>` mapping guide ID to 1-line summary), and `guideEndpoint` (`/tools/{operationId}/guide`). Each field has `type` and optional `required`, `default`, `min`, `max`, `step`, `description` and `enum`. Inline at most eight values totalling at most 240 UTF-8 bytes without path separators. Other option sets use `catalog: true` and `optionsCount`. Path-valued defaults are omitted.
+- `GET /tools/{operationId}/guide?key=<guideIdOrOptionValue>` resolves a prompt guide for the generator (matching option `guideId`, direct key in `promptGuides`, or falling back to generator-level `promptGuide`). Returns `{ operationId, guide: PromptGuideSpec }` or 404.
+- `GET /docs/{pluginId}?spaceDir=...`, `GET /docs/{pluginId}/{*path}?spaceDir=...`, `PUT /docs/{pluginId}/{*path}` (`{ spaceDir?, content, expectedRevision? }`) read/write watched plugin documents under `<spaceDir>/docs/<pluginId>/`.
+- `GET /panels/{pluginId}/{panelId}/diagnostics?spaceDir=...` returns the latest `PanelDiagnosticsReport` reported by that panel (or 404 if none).
+- `POST /panels/{pluginId}/{panelId}/snapshot` (`{ spaceDir? }`) requests a live frame snapshot from an open panel (up to 3s wait, falling back to last cached snapshot), writes `<spaceDir>/scratch/panel-<pluginId>-<panelId>.png`, and returns `{ path, docPath?, diagnostics? }`.
 - `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
 - `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas, options and doctor checks. Both views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`.
 - Successful actions and imported generations update `<settings_dir>/plugin_usage.json` atomically as `spaceDir -> operationId -> lastUsedUnixSecs`. Legacy plugin-only keys remain readable but do not rank individual operations. Prompts show up to three recent active operations or six cold-start IDs (generators first). Resumed Codex threads receive updates only on a new discovery revision.
@@ -466,6 +539,7 @@ Manifest `<pluginDir>/sietch-plugin.json`:
 ```
 - Protocol v1 manifests may set `resourceGroup?: string` and `idleTimeoutSecs?: number`. Values returned by `plugin.describe` override the manifest. A generator's `resourceGroup` takes precedence over the plugin default. Actions opt in only through their own `resourceGroup`. Operations within a group serialize and the host requests unload from the previous owner on handoff (5s timeout).
 - A positive idle timeout suspends healthy processes with no active jobs after that many seconds (absent or zero disables suspension). The host requests unload (2s timeout), stops the process and retains cached metadata. Status `"idle"` remains enabled and discoverable. Actions and generations automatically restart and describe the process.
+- `backend.type` may be `"stdio-jsonrpc"` (default subprocess backend) or `"ui-only"` (panel-only cross-platform plugin with no subprocess; `command` omitted; status `"running"` and `healthy: true` when enabled & supported).
 - `command` may be a string or an OS map (`windows` / `macos` / `linux` / `default`). Relative paths resolve against `<pluginDir>`.
 - One JSON-RPC 2.0 message per line over stdin/stdout; stderr lines are captured into plugin logs.
 - **Host → Plugin requests**:
@@ -477,17 +551,36 @@ Manifest `<pluginDir>/sietch-plugin.json`:
 - **Plugin → Host notifications**:
   - `plugin.progress`: `{ jobId, percent?, stage?, message?, previewPath? }`
 
-## Plugin panels (protocol v1, optional)
+## Plugin panels (protocol v1 + SDK v2, backward-compatible)
 
 Manifest and `plugin.describe` accept `panels?: { id: string, title: string, entry: string, minWidth?: number, minHeight?: number }[]`. A supplied describe list replaces the manifest list, including an empty list. Local IDs must be unique and match `^[a-zA-Z0-9_-]+$`. Titles must be nonblank. Entries are relative POSIX paths without traversal. The host assigns `plugin:<pluginId>:<panelId>` and defaults tile minima to 340 × 240. An action returning `{refreshDescribe:true}` refreshes discovery and emits `sietch:plugins-changed` before returning.
 
-The iframe loads `GET /plugin-ui/{nonce}/{pluginId}/{panelId}/{entryFilename}` on loopback. The bare panel route redirects to that URL. Assets are confined to the entry directory. The session UI nonce is independent of agent authentication. Responses disable caching, sniffing and network connections via CSP. Panels remain available in local-only Spaces.
+The iframe loads `GET /plugin-ui/{nonce}/{pluginId}/{panelId}/{entryFilename}` on loopback. The bare panel route redirects to that URL. Assets are confined to the entry directory. The session UI nonce is independent of agent authentication. Panel CSP allows same-origin fetch, blob workers, and WASM (`connect-src 'self' data: blob:; worker-src 'self' blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'`), and MIME map covers `glb`, `gltf`, `wasm`, `mp3`, `wav`, `m4a`, `ogg`, `glsl`, `frag`, `vert`, `wgsl`. Panels remain available in local-only Spaces.
 
-### sietch-panel-v1
+### Nonce-scoped Loopback Media, Commit & Snapshot Routes
+- `GET /plugin-media/{nonce}/{artifactId}?space=<urlEncodedSpaceDir>`: Serves the artifact file registered in that Space's `board.json` with streaming reads and `Range: bytes=start-end` (`206 Partial Content`, `Accept-Ranges: bytes`). Same-origin with panel iframe (avoids WebGL canvas taint).
+- `POST /plugin-commit/{nonce}`: Raw binary body (up to 64 MiB) with `Content-Type` (`image/png`, `image/webp`, `image/jpeg`, `video/mp4`, `video/webm`) and URL-encoded JSON header `X-Sietch-Meta` (`{ spaceDir, pluginId, panelId, filename?, parentIds?, label?, summary?, method?, stage?, docPath?, docRevision?, uniforms?, metadata? }`). Imports into `<spaceDir>/assets/`, emits `sietch:board-changed`, and returns `CanvasArtifact`.
+- `POST /plugin-snapshot/{nonce}`: Raw PNG body with URL-encoded JSON header `X-Sietch-Meta` (`{ spaceDir, pluginId, panelId, requestId?, docPath?, revision? }`). Stores the snapshot in `<spaceDir>/scratch/panel-<pluginId>-<panelId>.png` and resolves any pending `POST /panels/{pluginId}/{panelId}/snapshot` request.
+
+### sietch-panel-v1 / v2 (`postMessage`)
 
 Use `postMessage` with the exact peer origin. The host checks both origin and frame source.
 
-- Panel sends `{type:"sietch:ready"}`. Host sends `{type:"sietch:context",spaceDir,spaceTitle,localOnly,theme,cssVars,plugin,selection}` on readiness and context changes. Selection is ordered and contains `{id,label?,mediaKind,width,height,maskForId?,recipe?}`. Optional `selection[].recipe` exposes only `{prompt?,seed?,steps?,cfg?,checkpoint?,loras?,method?,metadata?}`. Theme variables include computed background, foreground, border and accent colors.
-- Panel sends `{type:"sietch:action",requestId,action,params?}`, `{type:"sietch:generate",requestId,generatorId,prompt,referenceIds?,params?}` or `{type:"sietch:cancel",requestId,jobId}` (nonblank string). The host scopes requests to the owning plugin. Generation returns `{jobId}` and cancellation returns `{cancelled:true}`.
+- Panel sends `{type:"sietch:ready"}`. Host sends `{type:"sietch:context",sdkVersion:2,spaceDir,spaceTitle,localOnly,theme,cssVars,plugin,selection,urls:{mediaBaseUrl,commitUrl,snapshotUrl},activeDocPath?,gpuBusy}` on readiness and context changes. `plugin` omits private `config`, `path`, and `settingsSchema`. Selection is ordered and contains `{id,label?,mediaKind,mimeType,width,height,maskForId?,mediaUrl,recipe?}`. Optional `selection[].recipe` exposes `{prompt?,seed?,steps?,cfg?,checkpoint?,loras?,method?,metadata?}`.
+- Panel sends `{type:"sietch:action",requestId,action,params?}`, `{type:"sietch:generate",requestId,generatorId,prompt,referenceIds?,params?}` or `{type:"sietch:cancel",requestId,jobId}` (nonblank string). `sietch:generate` returns `{jobId,artifactId?}`.
+- **SDK v2 Panel → Host requests**:
+  - `{type:"sietch:storageGet",requestId,key?,scope?}` -> value or full KV map
+  - `{type:"sietch:storageSet",requestId,key,value,scope?}` -> `{ok:true}`
+  - `{type:"sietch:docList",requestId}` -> `string[]`
+  - `{type:"sietch:docRead",requestId,path}` -> `PluginDocSnapshot | null`
+  - `{type:"sietch:docWrite",requestId,path,content,expectedRevision?}` -> `PluginDocSnapshot`
+  - `{type:"sietch:diagnostics",docPath?,ok,errors,fps?,uniforms?}` (fire-and-forget)
+  - `{type:"sietch:keydown",key,code,altKey,shiftKey,ctrlKey,metaKey}` (forwards host tiling/workspace shortcuts from focused iframe)
+- **SDK v2 Host → Panel pushes**:
+  - `{type:"sietch:progress",event}` (filtered by both `pluginId` and `spaceDir`)
+  - `{type:"sietch:docChanged",doc:PluginDocSnapshot}`
+  - `{type:"sietch:lifecycle",visible:boolean,gpuBusy:boolean}`
+  - `{type:"sietch:snapshotRequest",requestId:string}` (panel captures frame and POSTs to `urls.snapshotUrl` with `requestId`)
+  - `{type:"sietch:openDoc",path:string,artifactId?:string}` (when user reopens a source doc from a Canvas artifact recipe)
 - Host replies `{type:"sietch:response",requestId,ok:true,result}` or `{type:"sietch:response",requestId,ok:false,error,toasted?:boolean}`. When `toasted:true`, the host already showed a notification. Display the error inline without sending another toast.
-- Host forwards `{type:"sietch:progress",event}` for the owning plugin. Panel may send `{type:"sietch:focusArtifact",artifactId}` and `{type:"sietch:toast",message,kind}`.
+- Panel may send `{type:"sietch:focusArtifact",artifactId}` and `{type:"sietch:toast",message,kind}`.

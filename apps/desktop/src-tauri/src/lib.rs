@@ -7,6 +7,104 @@ use sietch_core::{
 use std::{path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager, State};
 #[tauri::command]
+fn get_plugin_panel_session(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+    panel_id: String,
+) -> Result<PluginPanelSessionInfo, String> {
+    app.panel_session(&plugin_id, &panel_id)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn get_panel_storage(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    plugin_id: String,
+    scope: Option<String>,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+    app.panel_storage(&space_dir, &plugin_id, scope.as_deref(), None)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn set_panel_storage(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    plugin_id: String,
+    key: String,
+    value: serde_json::Value,
+    scope: Option<String>,
+) -> Result<(), String> {
+    app.panel_storage(&space_dir, &plugin_id, scope.as_deref(), Some((key, value)))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn list_plugin_docs(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    plugin_id: String,
+) -> Result<Vec<String>, String> {
+    app.list_plugin_docs(&space_dir, &plugin_id)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn read_plugin_doc(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    plugin_id: String,
+    path: String,
+) -> Result<Option<PluginDocSnapshot>, String> {
+    app.read_plugin_doc(&space_dir, &plugin_id, &path)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn write_plugin_doc(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    plugin_id: String,
+    path: String,
+    content: String,
+    expected_revision: Option<String>,
+) -> Result<PluginDocSnapshot, String> {
+    app.write_plugin_doc(
+        &space_dir,
+        &plugin_id,
+        &path,
+        &content,
+        expected_revision.as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn watch_space_docs(app: State<'_, Arc<Backend>>, space_dir: String) -> Result<(), String> {
+    app.watch_space_docs(&space_dir).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn report_panel_diagnostics(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    plugin_id: String,
+    panel_id: String,
+    doc_path: Option<String>,
+    ok: bool,
+    errors: Vec<String>,
+    fps: Option<f64>,
+    uniforms: Option<serde_json::Value>,
+) -> Result<(), String> {
+    app.report_panel_diagnostics(PanelDiagnosticsReport {
+        space_dir,
+        plugin_id,
+        panel_id,
+        doc_path,
+        ok,
+        errors,
+        fps,
+        uniforms,
+        updated_at: String::new(),
+    });
+    Ok(())
+}
+#[tauri::command]
 async fn get_provider_usage(app: State<'_, Arc<Backend>>) -> Result<UsageSnapshot, String> {
     let backend = app.inner().clone();
     tauri::async_runtime::spawn_blocking(move || backend.settings.usage())
@@ -467,6 +565,7 @@ async fn generate_image(
         app.generate(
             &space_dir,
             Generate {
+                guide_rev: None,
                 model_id: Some(model_id),
                 prompt,
                 aspect_ratio,
@@ -642,6 +741,18 @@ pub fn run() {
                     let _ = progress.emit("sietch:plugin-progress", event);
                 }),
             ))?;
+            let docs = app.handle().clone();
+            let snapshot = docs.clone();
+            let gpu = docs.clone();
+            let _ = backend.panels.changed.set(Arc::new(move |event| {
+                let _ = docs.emit("sietch:plugin-doc-changed", event);
+            }));
+            let _ = backend.panels.request.set(Arc::new(move |event| {
+                let _ = snapshot.emit("sietch:panel-snapshot-request", event);
+            }));
+            *backend.plugins.gpu.lock().unwrap() = Some(Arc::new(move |event| {
+                let _ = gpu.emit("sietch:gpu-busy", event);
+            }));
             let plugins = backend.plugins.clone();
             let startup = Arc::new(tauri::async_runtime::Mutex::new(()));
             let starting = startup.clone().try_lock_owned().unwrap();
@@ -680,6 +791,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_plugin_panel_session,
+            get_panel_storage,
+            set_panel_storage,
+            list_plugin_docs,
+            read_plugin_doc,
+            write_plugin_doc,
+            watch_space_docs,
+            report_panel_diagnostics,
             get_plugin_panel_url,
             list_plugins,
             install_plugin,

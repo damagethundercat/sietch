@@ -1,0 +1,13 @@
+{
+  "protocolVersion": 1,
+  "id": "shader-probe",
+  "name": "Shader Probe FX",
+  "version": "0.1.0",
+  "description": "선택한 이미지에 GLSL 효과를 실시간으로 적용하는 패널",
+  "platforms": ["windows", "macos", "linux"],
+  "capabilities": ["panel"],
+  "backend": { "type": "ui-only" },
+  "panels": [
+    {"id":"fx","title":"Shader Probe FX","entry":"ui/index.html","minWidth":360,"minHeight":280}
+  ]
+}

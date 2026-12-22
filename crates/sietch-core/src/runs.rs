@@ -8,7 +8,7 @@ pub(crate) struct Active {
     pub log: RunLogEntry,
     pub cancel: oneshot::Sender<()>,
     pub(crate) pending_images: Vec<String>,
-    resume_thread: Option<String>,
+    pub(crate) resume_thread: Option<String>,
     pending: HashSet<String>,
     thinking: bool,
 }
@@ -75,6 +75,38 @@ pub fn write_sessions(space_dir: &str, data: &serde_json::Value, token: &str) ->
     store::atomic(&dir.join("sessions.json"), raw.as_bytes())
 }
 impl Backend {
+    pub(crate) fn usage_delta(&self, thread: &str, resumed: bool, counts: &mut RunLogUsage) {
+        let mut map = self.watermarks.lock().unwrap();
+        let previous = map.insert(thread.into(), counts.clone());
+        if let Err(e) = fs::create_dir_all(self.settings.dir())
+            .map_err(anyhow::Error::from)
+            .and_then(|_| {
+                store::atomic(
+                    &self.settings.dir().join("codex_totals.json"),
+                    &serde_json::to_vec(&*map)?,
+                )
+            })
+        {
+            eprintln!("Failed to save Codex usage: {e}")
+        }
+        if let Some(p) = previous.filter(|p| {
+            resumed
+                && counts.total_tokens >= p.total_tokens
+                && counts.input_tokens >= p.input_tokens
+                && counts.output_tokens >= p.output_tokens
+        }) {
+            counts.total_tokens = counts.total_tokens.saturating_sub(p.total_tokens);
+            counts.input_tokens = counts.input_tokens.saturating_sub(p.input_tokens);
+            counts.output_tokens = counts.output_tokens.saturating_sub(p.output_tokens);
+            counts.cached_input_tokens = counts
+                .cached_input_tokens
+                .saturating_sub(p.cached_input_tokens);
+            counts.reasoning_output_tokens = counts
+                .reasoning_output_tokens
+                .map(|v| v.saturating_sub(p.reasoning_output_tokens.unwrap_or_default()));
+        }
+    }
+
     pub(crate) fn pending_run(&self, dir: &str, pid: &str) -> Option<String> {
         self.runs
             .lock()
@@ -165,7 +197,7 @@ impl Backend {
             self.cancel(&id)
         }
     }
-    fn end_run(&self, id: &str, event: AgentEvent, cancelled: bool) {
+    fn end_run(&self, id: &str, mut event: AgentEvent, cancelled: bool) {
         let Some(mut active) = self.runs.lock().unwrap().remove(id) else {
             return;
         };
@@ -175,16 +207,25 @@ impl Backend {
         }
         let log = &mut active.log;
         log.finished_at = Some(Utc::now().to_rfc3339());
-        match &event {
+        match &mut event {
             AgentEvent::Finished {
                 thread_id, usage, ..
             } => {
+                if matches!(log.provider, AgentProvider::Codex) {
+                    if let (Some(thread), Some(counts)) = (
+                        thread_id.as_ref().or(log.thread_id.as_ref()),
+                        usage.as_mut(),
+                    ) {
+                        self.usage_delta(
+                            thread,
+                            active.resume_thread.as_deref() == Some(thread),
+                            counts,
+                        );
+                    }
+                }
                 log.usage = usage.clone();
                 // Only the terminal event that wins removal from runs can publish keys.
-                if let Some(id) = thread_id
-                    .as_ref()
-                    .filter(|_| matches!(log.provider, AgentProvider::Codex))
-                {
+                if let Some(id) = thread_id.as_ref() {
                     let mut attached = self.attached.lock().unwrap();
                     if active
                         .resume_thread

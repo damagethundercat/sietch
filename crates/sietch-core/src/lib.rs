@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod codex;
 pub mod generate;
 pub mod model;
+pub mod panels;
 pub mod plugins;
 pub mod runs;
 pub mod settings;

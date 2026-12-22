@@ -2802,7 +2802,7 @@ async fn panel_assets_and_live_description() {
     assert!(response.headers()["content-security-policy"]
         .to_str()
         .unwrap()
-        .contains("connect-src 'none'"));
+        .contains("connect-src 'self' data: blob:"));
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.text().await.unwrap(), "hello");
     let outside = dir.join("outside");
@@ -2899,5 +2899,294 @@ async fn commit_promotes_and_inherits() {
         for item in [&promoted, &derived] {
             assert_eq!(item["recipe"][key], draft["recipe"][key], "{key}");
         }
+    }
+}
+
+#[tokio::test]
+async fn guide_handshake_and_gpu_events() {
+    let (tmp, store, b, _) = fixture();
+    mock_manifest(tmp.path());
+    let default = json!({"id":"default","revision":"d1","summary":"common","content":"base"});
+    let recipe = json!({"id":"special","revision":"r2","summary":"specific","content":"recipe instructions"});
+    std::fs::write(tmp.path().join("reference-specs.json"),json!([{"generatorId":"draw","label":"Draw","resourceGroup":"gpu-vram","promptGuide":default,"promptGuides":{"special":recipe},"paramsSchema":[{"key":"recipe","label":"Recipe","kind":"select","options":[{"label":"A","value":"alias","guideId":"special"}]}]}]).to_string()).unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    *app.plugins.gpu.lock().unwrap() = Some(Arc::new(move |e| sink.lock().unwrap().push(e)));
+    let info = app.plugins.install(tmp.path()).await.unwrap();
+    assert!(info.healthy, "{:?}", info.error);
+    let client = reqwest::Client::new();
+    let model = format!("{MOCK}:draw");
+    let get = |path: &str| {
+        client
+            .get(format!("{}/tools{path}", app.url))
+            .bearer_auth(&app.token)
+            .send()
+    };
+    assert_eq!(
+        get("").await.unwrap().json::<Value>().await.unwrap()[0]["hasPromptGuide"],
+        true
+    );
+    let contract = get(&format!("/{model}"))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(contract["promptGuide"], default);
+    assert_eq!(contract["promptGuideKeys"]["special"], "specific");
+    for key in ["alias", "special", "other"] {
+        let g = get(&format!("/{model}/guide?key={key}"))
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            g["guide"],
+            if key == "other" { &default } else { &recipe }.clone()
+        );
+    }
+    let request = |rev: &str| {
+        client.post(format!("{}/generate",app.url)).bearer_auth(&app.token).json(&json!({"spaceDir":b.space_dir,"modelId":model,"guideRev":rev,"prompt":"sky","params":{"recipe":"alias","batchCount":3}})).send()
+    };
+    let first = request("stale").await.unwrap();
+    assert_eq!(first.status(), 409);
+    assert_eq!(
+        first.json::<Value>().await.unwrap(),
+        json!({"error":"prompt_guide_required","guideRev":"r2","guide":recipe})
+    );
+    assert!(events.lock().unwrap().is_empty());
+    let response = request("r2").await.unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.busy)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+    app.plugins.stop_all().await;
+}
+#[tokio::test]
+async fn panel_documents_and_storage() {
+    let (tmp, store, b, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let space = &b.space_dir;
+    for scope in [None, Some("global")] {
+        app.panel_storage(space, MOCK, scope, Some(("k".into(), json!({"nested":1}))))
+            .unwrap();
+        assert_eq!(
+            app.panel_storage(space, MOCK, scope, None).unwrap()["k"]["nested"],
+            1
+        );
+        assert!(app
+            .panel_storage(space, "other", scope, None)
+            .unwrap()
+            .is_empty());
+        assert!(app
+            .panel_storage(space, MOCK, scope, Some(("k".into(), Value::Null)))
+            .unwrap()
+            .is_empty());
+    }
+    assert!(app.panel_storage(space, "../bad", None, None).is_err());
+    assert!(app
+        .write_plugin_doc(space, MOCK, "../bad", "", None)
+        .is_err());
+    assert!(app
+        .read_plugin_doc(space, MOCK, "new.txt")
+        .unwrap()
+        .is_none());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.panels
+        .changed
+        .set(Arc::new(move |e| {
+            let _ = tx.send(e);
+        }))
+        .ok()
+        .unwrap();
+    app.watch_space_docs(space).unwrap();
+    let client = reqwest::Client::new();
+    let url = format!("{}/docs/{MOCK}/src/a.frag", app.url);
+    let put = |rev: Option<&str>| {
+        client
+            .put(&url)
+            .bearer_auth(&app.token)
+            .json(&json!({"spaceDir":space,"expectedRevision":rev,"content":"one"}))
+            .send()
+    };
+    let doc = put(None)
+        .await
+        .unwrap()
+        .json::<PluginDocSnapshot>()
+        .await
+        .unwrap();
+    assert_eq!(doc.revision.len(), 16);
+    assert_eq!(put(Some("wrong")).await.unwrap().status(), 409);
+    assert_eq!(app.list_plugin_docs(space, MOCK).unwrap(), ["src/a.frag"]);
+    for text in ["one", "two"] {
+        if text == "two" {
+            std::fs::write(
+                Path::new(space).join("docs").join(MOCK).join("src/a.frag"),
+                text,
+            )
+            .unwrap();
+        }
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.content, text);
+        let read = client
+            .get(&url)
+            .query(&[("spaceDir", space)])
+            .bearer_auth(&app.token)
+            .send()
+            .await
+            .unwrap()
+            .json::<PluginDocSnapshot>()
+            .await
+            .unwrap();
+        assert_eq!(read.revision, event.revision);
+    }
+    assert_eq!(put(Some(&doc.revision)).await.unwrap().status(), 409);
+}
+#[tokio::test]
+async fn ui_only_commit_media_snapshot() {
+    let (tmp, store, b, changes) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let mut m = mock_manifest(tmp.path());
+    m["backend"] = json!({"type":"ui-only"});
+    m["panels"] = json!([{"id":"view","title":"View","entry":"ui/index.html"}]);
+    std::fs::write(tmp.path().join("sietch-plugin.json"), m.to_string()).unwrap();
+    let info = app.plugins.install(tmp.path()).await.unwrap();
+    assert_eq!(info.status, PluginStatus::Running);
+    assert!(info.healthy && info.doctor[0].name == "ui-only");
+    app.plugins.reload(MOCK).await.unwrap();
+    let session = app.panel_session(MOCK, "view").unwrap();
+    let client = reqwest::Client::new();
+    let data = std::fs::read(Path::new(&b.scratch_dir).join("sample.png")).unwrap();
+    let upload = |url: &str, r: Option<String>| {
+        let meta = json!({"spaceDir":b.space_dir,"pluginId":MOCK,"panelId":"view","requestId":r,"docPath":"a.frag","docRevision":"v1","uniforms":{"i":1},"metadata":{"extra":true},"stage":"draft"});
+        let mut encoded = reqwest::Url::parse("http://localhost/").unwrap();
+        encoded
+            .query_pairs_mut()
+            .append_pair("m", &meta.to_string());
+        client
+            .post(url)
+            .header("Content-Type", "image/png")
+            .header("X-Sietch-Meta", &encoded.query().unwrap()[2..])
+            .body(data.clone())
+            .send()
+    };
+    let count = changes.lock().unwrap().len();
+    let artifact = upload(&session.commit_url, None)
+        .await
+        .unwrap()
+        .json::<CanvasArtifact>()
+        .await
+        .unwrap();
+    assert!(changes.lock().unwrap().len() > count);
+    let recipe = artifact.recipe.unwrap();
+    assert_eq!(recipe.created_by, "user");
+    let meta = recipe.metadata.unwrap();
+    assert_eq!(meta["extra"], true);
+    assert_eq!(meta["docRevision"], "v1");
+    let media = |range: &str| {
+        client
+            .get(format!("{}/{}", session.media_base_url, artifact.id))
+            .query(&[("space", &b.space_dir)])
+            .header("range", range)
+            .send()
+    };
+    let res = media("bytes=1-8").await.unwrap();
+    assert_eq!(res.status(), 206);
+    assert_eq!(
+        res.headers()["content-range"],
+        format!("bytes 1-8/{}", data.len())
+    );
+    assert_eq!(res.bytes().await.unwrap(), &data[1..9]);
+    assert_eq!(media("bytes=9999-").await.unwrap().status(), 416);
+    let base = format!("{}/panels/{MOCK}/view", app.url);
+    let diagnostics = || {
+        client
+            .get(format!("{base}/diagnostics"))
+            .query(&[("spaceDir", &b.space_dir)])
+            .bearer_auth(&app.token)
+            .send()
+    };
+    assert_eq!(diagnostics().await.unwrap().status(), 404);
+    app.report_panel_diagnostics(PanelDiagnosticsReport {
+        space_dir: b.space_dir.clone(),
+        plugin_id: MOCK.into(),
+        panel_id: "view".into(),
+        doc_path: None,
+        ok: true,
+        errors: vec![],
+        fps: Some(30.),
+        uniforms: None,
+        updated_at: String::new(),
+    });
+    assert_eq!(diagnostics().await.unwrap().status(), 200);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.panels
+        .request
+        .set(Arc::new(move |e| {
+            let _ = tx.send(e);
+        }))
+        .ok()
+        .unwrap();
+    let live = tokio::spawn(
+        client
+            .post(format!("{base}/snapshot"))
+            .bearer_auth(&app.token)
+            .json(&json!({"spaceDir":b.space_dir}))
+            .send(),
+    );
+    let request = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        upload(&session.snapshot_url, Some(request.request_id))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let frame = live.await.unwrap().unwrap().json::<Value>().await.unwrap();
+    assert_eq!(frame["diagnostics"]["ok"], true);
+    assert_eq!(frame["docPath"], "a.frag");
+    assert_eq!(
+        std::fs::read(frame["path"].as_str().unwrap()).unwrap(),
+        data
+    );
+}
+#[tokio::test]
+async fn codex_watermark_across_restart() {
+    let (tmp, store, _, _) = fixture();
+    let start = |store| Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}));
+    let app = start(store).await.unwrap();
+    let usage = |n| RunLogUsage {
+        input_tokens: n,
+        cached_input_tokens: n / 2,
+        output_tokens: n / 2,
+        reasoning_output_tokens: Some(n / 4),
+        total_tokens: n + n / 2,
+    };
+    app.usage_delta("t", false, &mut usage(100));
+    let next = start(Store::new(Arc::new(|_| {}))).await.unwrap();
+    for (n, expected) in [(140, 40), (160, 20), (8, 8)] {
+        let mut counts = usage(n);
+        next.usage_delta("t", true, &mut counts);
+        assert_eq!(json!(counts), json!(usage(expected)));
     }
 }
