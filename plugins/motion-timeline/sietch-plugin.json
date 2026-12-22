@@ -1,0 +1,56 @@
+{
+  "protocolVersion": 1,
+  "id": "motion-timeline",
+  "name": "Motion Timeline",
+  "version": "0.1.0",
+  "idleTimeoutSecs": 600,
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "capabilities": [
+    "generate",
+    "action",
+    "panel"
+  ],
+  "panels": [
+    {
+      "id": "timeline",
+      "title": "Motion Timeline",
+      "entry": "ui/index.html",
+      "minWidth": 480,
+      "minHeight": 360
+    }
+  ],
+  "backend": {
+    "type": "stdio-jsonrpc",
+    "command": {
+      "windows": "target/release/sietch-plugin-motion-timeline.exe",
+      "default": "target/release/sietch-plugin-motion-timeline"
+    }
+  },
+  "settingsSchema": [
+    {
+      "key": "ffmpegPath",
+      "kind": "path",
+      "label": "FFmpeg 실행 파일 (자동 탐지)"
+    },
+    {
+      "key": "defaultFps",
+      "kind": "number",
+      "label": "기본 FPS",
+      "min": 12,
+      "max": 60,
+      "defaultValue": 30
+    },
+    {
+      "key": "defaultCrf",
+      "kind": "number",
+      "label": "기본 CRF",
+      "min": 10,
+      "max": 35,
+      "defaultValue": 18
+    }
+  ]
+}

@@ -1,0 +1,178 @@
+/* Extends /plugin-sdk/v2/sietch-panel.css. Accent blue marks active pills only. */
+:root {
+  --bg-band: #18181b;
+  --bg-sheet: #111113;
+  --bg-base: #222225;
+  font: 12px/1.45 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* {
+  min-width: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-line) transparent;
+}
+[hidden] { display: none !important; }
+::selection { background: var(--bg-hover); color: var(--text-fg); }
+:focus:not(:focus-visible) { outline: none; }
+
+body {
+  height: 100dvh;
+  padding: 0;
+  display: grid;
+  grid-template: "head" auto "stage" minmax(0, 1fr) "thumbs" auto "panel" auto "foot" auto / minmax(0, 1fr);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+header, footer, #thumbs, #panel { background: var(--bg-band); }
+header, footer {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+}
+header { grid-area: head; border-bottom: 0.5px solid var(--border-line); }
+footer { grid-area: foot; border-top: 0.5px solid var(--border-line); }
+#presets, #tabs { flex: 1; display: flex; gap: 4px; overflow: hidden; }
+
+button {
+  flex: none;
+  padding: 3px 8px;
+  white-space: nowrap;
+  color: var(--text-fg);
+}
+button[aria-pressed="true"] { color: var(--color-accent); }
+#presets button, #tabs button, #lfoWaves button { border-radius: 999px; }
+/* Group edges clip, so draw focus inside. */
+#presets :focus-visible, #tabs :focus-visible { outline-offset: -2px; }
+.primary { background: var(--text-fg); color: var(--bg-sheet); border-color: transparent; font-weight: 600; }
+.primary:hover:enabled { background: var(--text-fg-muted); }
+
+#stage { grid-area: stage; position: relative; overflow: hidden; background: var(--bg-sheet); }
+#view {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  touch-action: none;
+}
+#hud { position: absolute; top: 8px; right: 8px; display: flex; gap: 4px; pointer-events: none; }
+#error, #notice, #exitBar {
+  position: absolute;
+  border: 0.5px solid var(--border-line);
+  border-radius: 6px;
+  background: var(--bg-band);
+}
+#error {
+  inset: 8px 84px auto 8px;
+  max-height: calc(100% - 16px);
+  overflow: auto;
+  padding: 3px;
+}
+#error button {
+  display: block;
+  width: 100%;
+  padding: 3px 6px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 11px/1.45 ui-monospace, Consolas, monospace;
+}
+#error p { margin: 3px 6px; color: var(--text-fg-muted); }
+#notice {
+  inset: auto 8px 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+#notice span { flex: 1; overflow-wrap: anywhere; }
+
+#thumbs {
+  grid-area: thumbs;
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 6px 8px;
+  border-top: 0.5px solid var(--border-line);
+}
+#thumbs figure { margin: 0; flex: none; }
+#thumbs canvas { display: block; height: 48px; border-radius: 4px; background: var(--bg-base); }
+#thumbs figcaption { padding-top: 2px; font-size: 11px; color: var(--text-fg-muted); }
+
+#panel { grid-area: panel; overflow: auto; max-height: 44vh; border-top: 0.5px solid var(--border-line); }
+#panel:not(:has(> div:not([hidden]))) { display: none; }
+#tab-uniforms, #tab-react { padding: 8px 10px; }
+#tab-react { display: grid; gap: 8px; }
+#sliders { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 18px; }
+#sliders p { margin: 0; color: var(--text-fg-muted); grid-column: 1 / -1; }
+.slider { display: grid; grid-template-columns: 84px 1fr 44px; align-items: center; gap: 8px; }
+.slider span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slider output { text-align: right; color: var(--text-fg-muted); }
+.row { display: flex; align-items: center; gap: 4px; }
+.row.end { justify-content: flex-end; padding-top: 6px; }
+.grow { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.muted { color: var(--text-fg-muted); font-size: 11px; }
+#audioName { padding-left: 4px; }
+#audioError { margin: 0; color: var(--text-fg); }
+#meter { display: block; width: 100%; height: 32px; }
+
+#tab-code { display: flex; flex-direction: column; height: 44vh; }
+#conflict { flex-wrap: wrap; padding: 6px 10px; border-bottom: 0.5px solid var(--border-line); }
+#conflict .grow { white-space: normal; }
+#code {
+  flex: 1;
+  resize: none;
+  border: 0;
+  border-radius: 0;
+  padding: 8px 10px;
+  background: var(--bg-sheet);
+  font: 11.5px/1.55 "JetBrains Mono", ui-monospace, Consolas, monospace;
+  tab-size: 2;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#code:focus-visible { outline-offset: -1px; }
+.status { padding: 3px 10px; border-top: 0.5px solid var(--border-line); }
+
+/* Short tiles keep room for the picture. */
+@media (max-height: 460px) and (max-width: 759px) {
+  #thumbs { padding: 4px 8px; }
+  #thumbs canvas { height: 28px; }
+  #thumbs figcaption { display: none; }
+  #panel { max-height: 30vh; }
+  #tab-code { height: 30vh; }
+}
+
+/* Wide tiles put the controls beside the picture. */
+@media (min-width: 760px) {
+  body:has(#panel > div:not([hidden])) {
+    grid-template: "head head" auto "stage panel" minmax(0, 1fr) "thumbs panel" auto "foot foot" auto / minmax(0, 1fr) 320px;
+  }
+  body.coding:has(#panel > div:not([hidden])) { grid-template-columns: minmax(0, 1fr) minmax(320px, 46%); }
+  #panel { max-height: none; border-top: 0; border-left: 0.5px solid var(--border-line); }
+  #tab-code { height: 100%; }
+}
+
+/* Live output keeps nothing but the picture. */
+body.live { display: block; }
+body.live > :not(#stage), body.live #hud, body.live #error, body.live #notice { display: none !important; }
+body.live #stage { position: fixed; inset: 0; background: #000; }
+body.live.idle { cursor: none; }
+body.live.idle #exitBar { opacity: 0; pointer-events: none; }
+#exitBar {
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 6px 5px 12px;
+  color: var(--text-fg-muted);
+  white-space: nowrap;
+  transition: opacity 0.2s;
+}
+@media (prefers-reduced-motion: reduce) { #exitBar { transition: none; } }

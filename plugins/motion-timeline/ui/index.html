@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Motion Timeline</title>
+    <link rel="stylesheet" href="/plugin-sdk/v2/sietch-panel.css" />
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="/plugin-sdk/v2/sietch-panel.js"></script>
+    <script defer src="renderer.js"></script>
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <header>
+      <strong id="title">Motion Timeline</strong><small id="badge"></small
+      ><span class="spacer"></span><button id="json">JSON</button
+      ><button id="png">PNG 캡처</button><button id="mp4">MP4 내보내기</button>
+    </header>
+    <main><canvas id="canvas"></canvas></main>
+    <nav>
+      <button id="home" title="처음으로">|◀</button
+      ><button id="play" title="재생 / 일시 정지 (Space)">▶</button
+      ><output id="time"></output
+      ><button id="loop" aria-pressed="true">반복</button
+      ><span class="spacer"></span><small id="status" role="status"></small>
+    </nav>
+    <div id="progress" hidden>
+      <span id="phase"></span><progress max="100"></progress
+      ><button id="cancel">취소</button>
+    </div>
+    <section id="tools">
+      <button id="text">＋ 텍스트</button><button id="shape">＋ 도형</button
+      ><button id="image">＋ 선택 이미지</button
+      ><button id="audio">＋ 오디오</button
+      ><input hidden type="file" id="file" accept="audio/*" />
+    </section>
+    <section id="timeline">
+      <div id="ruler"></div>
+      <div id="rows"></div>
+      <div id="head"></div>
+    </section>
+    <footer id="inspector"></footer>
+    <aside hidden id="drawer">
+      <header>
+        motion.json<span class="spacer"></span
+        ><button id="reload">다시 읽기</button><button id="apply">적용</button
+        ><button id="close">닫기</button>
+      </header>
+      <textarea spellcheck="false" aria-label="motion.json"></textarea
+      ><small id="issue"></small>
+    </aside>
+  </body>
+</html>
