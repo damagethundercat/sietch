@@ -171,7 +171,7 @@ pub fn loras(dir: &Path) -> Vec<V> {
     files(&dir.join("models/loras"),is_lora).into_iter().map(|p|json!({"name":p,"label":p.file_name().unwrap().to_string_lossy(),"folder":p.parent()})).collect()
 }
 
-fn sibling(root: &Path, file: &Path, extensions: &[&str]) -> Option<PathBuf> {
+pub(super) fn sibling(root: &Path, file: &Path, extensions: &[&str]) -> Option<PathBuf> {
     extensions
         .iter()
         .map(|ext| file.with_extension(ext))
@@ -186,9 +186,7 @@ const IMAGES: &[&str] = &[
     "preview.jpg",
     "preview.webp",
 ];
-fn preview(root: &Path, name: &str) -> Result<V> {
-    use base64::Engine;
-    use io::Read;
+fn lora_path(root: &Path, name: &str) -> Result<PathBuf> {
     let rel = Path::new(name);
     ensure!(
         is_lora(rel)
@@ -205,6 +203,14 @@ fn preview(root: &Path, name: &str) -> Result<V> {
             file.canonicalize().is_ok_and(|p| p.starts_with(root)),
             "Outside LoRA folder"
         );
+    }
+    Ok(file)
+}
+fn preview(root: &Path, name: &str) -> Result<V> {
+    use base64::Engine;
+    use io::Read;
+    let file = lora_path(root, name)?;
+    if file.is_file() {
         if let Some(path) = sibling(root, &file, IMAGES) {
             let mut data = vec![];
             fs::File::open(&path)?
@@ -255,8 +261,25 @@ pub fn local(c: &V, action: &str, p: &V) -> Result<V> {
         .as_i64()
         .unwrap_or(if action == "list_loras" { 50 } else { 200 })
         .clamp(1, 200) as usize;
-    if matches!(action, "list_loras" | "lora_preview") {
-        let root = dir.and_then(|d| d.join("models/loras").canonicalize().ok());
+    if matches!(action, "lora_detail" | "list_loras" | "lora_preview") {
+        let root = dir
+            .as_ref()
+            .and_then(|d| d.join("models/loras").canonicalize().ok());
+        if action == "lora_detail" {
+            let root = root.context("Missing LoRA folder")?;
+            let file =
+                lora_path(&root, field(p, "name").context("Missing name")?)?.canonicalize()?;
+            ensure!(
+                file.starts_with(&root) && file.is_file() && is_lora(&file),
+                "Invalid LoRA file"
+            );
+            return lora::detail(
+                &dir.context("Missing ComfyUI directory")?,
+                &root,
+                &file,
+                p["fetchCivitai"].as_bool().unwrap_or(false),
+            );
+        }
         if action == "lora_preview" {
             return match root {
                 Some(root) => preview(&root, field(p, "name").context("Missing name")?),

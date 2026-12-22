@@ -1,8 +1,10 @@
 mod catalog;
 mod client;
 mod discovery;
+mod lora;
 mod recipes;
 mod server;
+mod sha256;
 mod tags;
 use client::generate;
 #[cfg(test)]

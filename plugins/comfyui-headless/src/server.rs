@@ -310,7 +310,7 @@ pub fn ready(c: &V, cancel: &AtomicBool, job_id: Option<&str>) -> Result<()> {
                     id,
                     "starting",
                     None,
-                    &format!("ComfyUI 서버 기동 중… ({secs}s)"),
+                    &format!("엔진 준비 중… ({secs}s)"),
                     None,
                 )
             }

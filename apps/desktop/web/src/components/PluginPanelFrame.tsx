@@ -249,7 +249,7 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
   }, [origin, plugin, panel.panelId, board.spaceDir, generate, focusArtifact, toast]);
 
   return <div className="relative h-full bg-sheet">
-    {url && <iframe ref={frame} title={panel.title} src={url} referrerPolicy="origin" allow="microphone; fullscreen" allowFullScreen sandbox="allow-scripts allow-forms allow-same-origin"
+    {url && <iframe ref={frame} title={panel.title} src={url} referrerPolicy="origin" allow="microphone; fullscreen" allowFullScreen sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox"
       className="block size-full border-0 outline-none focus:outline-none" />}
     {!ready && <div role="status" className="absolute inset-0 grid place-items-center bg-sheet text-xs text-fg-muted">
       {error || "패널 준비 중…"}

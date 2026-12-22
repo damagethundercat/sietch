@@ -800,3 +800,163 @@ fn saved_recipe_guides() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn sampling_offline() -> Result<()> {
+    let config = json!({"serverUrl":"http://127.0.0.1:1","autoStart":true});
+    let v = catalog::query(&config, "list_sampling_options", &V::Null)?;
+    assert_eq!(v["source"], "fallback");
+    assert_eq!(v["samplers"].as_array().unwrap().len(), 26);
+    assert_eq!(v["schedulers"].as_array().unwrap().len(), 9);
+    assert_eq!(v["samplers"][25], "uni_pc_bh2");
+    assert_eq!(v["schedulers"][8], "kl_optimal");
+    Ok(())
+}
+
+#[test]
+fn sampling_live_and_split_nodes() -> Result<()> {
+    for split in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let config = json!({"serverUrl":format!("http://{}",listener.local_addr()?)});
+        let mock = thread::spawn(move || -> Result<()> {
+            http(listener.accept()?.0, "GET /system_stats", "{}")?;
+            if split {
+                http_status(
+                    listener.accept()?.0,
+                    "GET /object_info/KSampler ",
+                    "404 Not Found",
+                    "{}",
+                )?;
+                http(
+                    listener.accept()?.0,
+                    "GET /object_info/KSamplerSelect ",
+                    r#"{"KSamplerSelect":{"input":{"required":{"sampler_name":[["custom"]]}}}}"#,
+                )?;
+                http(
+                    listener.accept()?.0,
+                    "GET /object_info/BasicScheduler ",
+                    r#"{"BasicScheduler":{"input":{"required":{"scheduler":["COMBO",{"options":["sched"]}]}}}}"#,
+                )?;
+            } else {
+                http(
+                    listener.accept()?.0,
+                    "GET /object_info/KSampler ",
+                    r#"{"KSampler":{"input":{"required":{"sampler_name":[["custom"]],"scheduler":[["sched"]]}}}}"#,
+                )?;
+            }
+            http(listener.accept()?.0, "GET /system_stats", "{}")?;
+            Ok(())
+        });
+        for _ in 0..2 {
+            let v = catalog::query(&config, "list_sampling_options", &V::Null)?;
+            assert_eq!(
+                v,
+                json!({"source":"live","samplers":["custom"],"schedulers":["sched"]})
+            );
+        }
+        mock.join().unwrap()?;
+        assert_eq!(
+            catalog::query(&config, "list_sampling_options", &V::Null)?["source"],
+            "fallback"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sha256_vectors() -> Result<()> {
+    for (input, expected) in [
+        (
+            "",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            "abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+    ] {
+        assert_eq!(sha256::digest(input.as_bytes())?, expected);
+    }
+    assert_eq!(
+        sha256::digest(io::repeat(b'a').take(1_000_000))?,
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+    Ok(())
+}
+
+#[test]
+fn lora_details() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path();
+    let root = dir.join("models/loras");
+    fs::create_dir_all(root.join("sub"))?;
+    fs::create_dir_all(dir.join("custom_nodes"))?;
+    fs::create_dir_all(dir.join("comfy"))?;
+    fs::write(dir.join("main.py"), "")?;
+    let file = root.join("sub/test.safetensors");
+    let meta = json!({"__metadata__":{"ss_trained_words":"alpha, beta","ss_base_model_version":"SDXL","ss_output_name":"Test","modelspec.description":"desc","ss_tag_frequency":r#"{"a":{"blue":4,"red":5},"b":{"blue":3}}"#}});
+    let header = serde_json::to_vec(&meta)?;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    bytes.extend([0xff; 100]);
+    fs::write(&file, &bytes)?;
+    fs::write(file.with_extension("civitai.info"),json!({"modelId":12,"id":34,"model":{"name":"Model"},"name":"V1","trainedWords":["beta"],"images":[{"url":"https://example.org/a"}]}).to_string())?;
+    fs::write(file.with_extension("json"), r#"{"baseModel":"XL"}"#)?;
+    let c = json!({"comfyDir":dir});
+    let query = |name: &str| catalog::query(&c, "lora_detail", &json!({"name":name}));
+    let v = query("sub/test.safetensors")?;
+    assert_eq!(v["sizeBytes"], bytes.len());
+    assert_eq!(v["fileName"], "test.safetensors");
+    assert_eq!(v["folder"], "sub");
+    assert_eq!(v["title"], "Test");
+    assert_eq!(v["description"], "desc");
+    assert_eq!(v["baseModel"], "SDXL");
+    assert_eq!(v["trainedWords"], json!(["beta", "alpha"]));
+    assert_eq!(v["topTags"], json!(["blue", "red"]));
+    assert_eq!(
+        v["civitai"],
+        json!({"modelId":12,"versionId":34,"url":"https://civitai.com/models/12?modelVersionId=34","modelName":"Model","versionName":"V1","baseModel":"XL","trainedWords":["beta"],"previewUrl":"https://example.org/a"})
+    );
+    assert!(v["sha256"].is_null() && v["civitaiError"].is_null());
+    assert_eq!(fs::read(&file)?, bytes);
+    for path in [
+        "../test.pt",
+        r"..\test.pt",
+        "sub/../sub/test.safetensors",
+        file.to_str().unwrap(),
+    ] {
+        assert!(query(path).is_err());
+    }
+    fs::write(root.join("bad.safetensors"), u64::MAX.to_le_bytes())?;
+    fs::write(root.join("bad.txt"), "trigger")?;
+    assert_eq!(
+        query("bad.safetensors")?["trainedWords"],
+        json!(["trigger"])
+    );
+    Ok(())
+}
+
+#[test]
+fn civitai_cache() -> Result<()> {
+    let tmp = tempdir()?;
+    let cache = tmp.path().join("cache.json");
+    let file = tmp.path().join("lora.pt");
+    fs::write(&file, b"abc")?;
+    let mut hash = None;
+    let missing = lora::cached(&cache, "key", &file, &mut hash, |_| Ok(None))?;
+    assert!(missing.is_null());
+    assert_eq!(hash.as_deref(), Some(sha256::digest(&b"abc"[..])?.as_str()));
+    assert!(lora::cached(&cache, "key", &file, &mut None, |_| panic!())?.is_null());
+    assert!(lora::cached(&cache, "new", &file, &mut None, |_| bail!("timeout")).is_err());
+    let found = json!({"modelId":5,"id":7});
+    lora::cached(&cache, "new", &file, &mut None, |_| Ok(Some(found.clone())))?;
+    assert_eq!(
+        lora::cached(&cache, "new", &file, &mut None, |_| panic!())?,
+        found
+    );
+    Ok(())
+}

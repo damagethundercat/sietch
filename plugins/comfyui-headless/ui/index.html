@@ -8,29 +8,18 @@
     <script defer src="app.js"></script>
   </head>
   <body>
-    <header>
+    <header hidden>
       <button id="recipe" aria-expanded="false" aria-controls="menu">
-        <span id="title">레시피 불러오는 중…</span
+        <span id="title"></span
         ><svg viewBox="0 0 16 16"><path d="m4 6 4 4 4-4" /></svg>
       </button>
-      <small id="local" hidden
-        ><svg viewBox="0 0 16 16">
-          <rect x="3" y="7" width="10" height="7" rx="2" />
-          <path d="M5 7V5a3 3 0 0 1 6 0v2" /></svg
-        >로컬 전용</small
-      >
-      <button id="refresh" aria-label="새로고침" title="새로고침">
-        <svg viewBox="0 0 16 16"><path d="M14 2v5H9M14 7a6 6 0 1 0-1 5" /></svg>
-      </button>
       <div id="menu" hidden></div>
-      <div class="row" id="server">
-        <span id="status" role="status">확인 중</span>
-        <button id="start" hidden>서버 시작</button>
-        <button id="free" hidden>VRAM 해제</button>
-        <button id="stop" hidden>중지</button>
-      </div>
     </header>
     <main>
+      <div id="empty" hidden>
+        <strong>아직 레시피가 없어요</strong>
+        <small>에이전트에게 ComfyUI 워크플로 저장을 요청해 보세요</small>
+      </div>
       <div class="layout">
         <div>
           <section>
@@ -124,21 +113,48 @@
           <section id="sampling">
             <h2>모델 · 샘플링</h2>
             <label class="sub"
-              ><span id="kind">Checkpoint</span
-              ><input
-                type="search"
-                autocomplete="off"
-                id="checkpoint"
-                placeholder="모델 검색"
-            /></label>
-            <div id="models" hidden></div>
+                ><span id="kind">체크포인트</span><span class="combo"
+                  ><input
+                    id="checkpoint"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded="false"
+                    aria-controls="options"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="모델 검색"
+                  /><svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="m4 6 4 4 4-4" /></svg></span
+              ></label>
             <div class="pairs">
-              <label>Steps<input id="steps" type="number" min="1" /></label>
+              <label>스텝<input id="steps" type="number" min="1" /></label>
               <label>CFG<input id="cfg" type="number" step="any" /></label>
-              <label>Sampler<input id="sampler" spellcheck="false" /></label>
               <label
-                >Scheduler<input id="scheduler" spellcheck="false"
-              /></label>
+                >샘플러<span class="combo"
+                  ><input
+                    id="sampler"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded="false"
+                    aria-controls="options"
+                    autocomplete="off"
+                    spellcheck="false"
+                  /><svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="m4 6 4 4 4-4" /></svg></span
+              ></label>
+              <label
+                >스케줄러<span class="combo"
+                  ><input
+                    id="scheduler"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded="false"
+                    aria-controls="options"
+                    autocomplete="off"
+                    spellcheck="false"
+                  /><svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="m4 6 4 4 4-4" /></svg></span
+              ></label>
             </div>
             <div class="row sub" id="upscaleRow" hidden>
               <label for="upscale">업스케일</label
@@ -173,10 +189,32 @@
         </div>
       </div>
     </main>
-    <div id="suggest" role="listbox" hidden></div>
+    <div id="suggest" class="popup" role="listbox" hidden></div>
+    <div id="options" class="popup" role="listbox" hidden></div>
+    <dialog id="detail" aria-labelledby="detailTitle">
+      <article>
+        <div id="detailHead">
+          <div id="detailThumb"></div>
+          <div>
+            <strong id="detailTitle"></strong>
+            <small id="detailFile"></small>
+            <div id="detailBadges" class="wrap"></div>
+          </div>
+          <button id="detailClose" class="remove" aria-label="닫기">×</button>
+        </div>
+        <div id="detailBody"></div>
+        <div id="detailFoot" class="row">
+          <small id="detailState" role="status"></small>
+          <button id="detailFetch" hidden>Civitai 정보 불러오기</button>
+          <a id="detailLink" target="_blank" rel="noopener noreferrer" hidden
+            >Civitai에서 보기 ↗</a
+          >
+        </div>
+      </article>
+    </dialog>
     <footer>
-      <div class="track"><div id="progress"></div></div>
-      <span id="stage" role="status">대기 중</span>
+      <div class="track" hidden><div id="progress"></div></div>
+      <span id="stage" role="status"></span>
       <button id="cancel" hidden>취소</button
       ><button id="generate" disabled>
         생성 <kbd id="shortcut">Ctrl ↵</kbd>

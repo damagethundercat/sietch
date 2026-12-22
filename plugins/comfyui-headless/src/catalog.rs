@@ -49,7 +49,8 @@ fn inspect(c: &V, p: &V) -> Result<V> {
 pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     let path = recipes::store_path(c);
     match action {
-        "list_loras" | "lora_preview" | "list_models" | "list_workflows" => {
+        "list_sampling_options" => return Ok(client::sampling_options(server::base(c))),
+        "lora_detail" | "list_loras" | "lora_preview" | "list_models" | "list_workflows" => {
             return discovery::local(c, action, p)
         }
         "start_server" | "stop_server" | "free_vram" => return server::lifecycle(c, action),
@@ -149,6 +150,8 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     {"id":"search_tags","label":"태그 검색","description":"Search offline tag CSV","paramsSchema":[{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","max":50,"min":1,"defaultValue":20}]},
     {"id":"list_models","label":"모델 목록","description":"Search local models","paramsSchema":filters},
     {"id":"list_workflows","label":"워크플로 목록","description":"Search local workflows","paramsSchema":filters},
+    {"id":"list_sampling_options","label":"Sampling options","description":"List sampler and scheduler names without starting the engine"},
+    {"id":"lora_detail","label":"LoRA details","description":"Read local metadata and optionally look up the file hash on Civitai","paramsSchema":[{"key":"name","kind":"text","label":"LoRA","required":true},{"key":"fetchCivitai","kind":"boolean","label":"Civitai","defaultValue":false}]},
     {"id":"list_loras","label":"LoRA 검색","description":"Search LoRA relative paths","paramsSchema":[{"key":"folder","kind":"text","label":"폴더"},{"key":"baseModel","kind":"text","label":"기반 모델"},{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","min":1,"max":200,"defaultValue":50}]},
     {"id":"doctor","label":"진단","description":"Probe installation and server without launching"},
     {"id":"list_recipes","label":"레시피 목록","description":"Read saved recipes and default"},
