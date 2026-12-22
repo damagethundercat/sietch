@@ -17,6 +17,19 @@ export function recipePanel(artifact: CanvasArtifact): { tileId: string; docPath
   return { tileId, docPath: typeof docPath === "string" && docPath ? docPath : undefined };
 }
 
+const META_LABELS: Record<string, string> = {
+  recipe: "레시피",
+  sampler: "샘플러",
+  scheduler: "스케줄러",
+  batchCount: "배치 수",
+  outputCount: "출력 수",
+  docPath: "문서",
+  engine: "엔진",
+  samples: "샘플 수",
+};
+/** Bookkeeping that means nothing to a reader. */
+const META_HIDDEN = new Set(["promptId", "batchIndex", "pluginId", "panelId"]);
+
 interface Props {
   artifact: CanvasArtifact;
   /** Ordered browse list (canvas reading order). Arrow navigation is enabled when it holds more than one item. */
@@ -122,7 +135,9 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
     ["파일", a.filename],
     ["명령", a.recipe?.command],
     ...Object.entries(a.recipe?.metadata ?? {}).flatMap(([key, value]): [string, string][] => {
+      if (META_HIDDEN.has(key)) return [];
       if (!["string", "number", "boolean"].includes(typeof value) || !String(value).trim()) return [];
+      if (META_LABELS[key]) return [[META_LABELS[key], String(value)]];
       const label = key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]/g, " ");
       return [[label.charAt(0).toUpperCase() + label.slice(1), String(value)]];
     }),
@@ -185,9 +200,9 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
             {meta
               .filter(([, v]) => v)
               .map(([k, v]) => (
-                <div key={k} className="flex gap-3 text-[13px] tabular-nums">
-                  <span className="w-12 shrink-0 text-fg-muted">{k}</span>
-                  <span className={`min-w-0 break-all text-fg-soft select-text ${k === "방식" ? "font-medium text-fg" : k === "명령" ? "font-mono text-[12px]" : ""}`}>{v}</span>
+                <div key={k} className="flex items-baseline gap-3 text-[13px] tabular-nums">
+                  <span className="w-[84px] shrink-0 text-fg-muted [overflow-wrap:anywhere]">{k}</span>
+                  <span className={`min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-fg-soft select-text ${k === "방식" ? "font-medium text-fg" : k === "명령" ? "font-mono text-[12px]" : ""}`}>{v}</span>
                 </div>
               ))}
           </section>

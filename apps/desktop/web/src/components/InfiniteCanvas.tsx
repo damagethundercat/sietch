@@ -13,6 +13,7 @@ import {
   type Ref,
 } from "react";
 import { api, errorText, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
+import { isCancelling, trackGenerationEnd, trackGenerationStart } from "../lib/activity";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import type { PluginInfo, PluginProgressEvent, AppSettings, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import { ArtifactCard, type ResizeCorner } from "./canvas/ArtifactCard";
@@ -437,6 +438,7 @@ export function InfiniteCanvas({
       const pid = `pending-${req.jobId ?? crypto.randomUUID()}`;
       pendingPosRef.current.set(pid, { x, y });
       setJobs((p) => [...p, { id: pid, jobId: req.jobId, pluginId: req.pluginId, spaceDir, parentIds, x, y, w, h, prompt: req.prompt }]);
+      const activity = trackGenerationStart({ ...req, spaceDir });
       try {
         const art = await api.generateImage({
           spaceDir,
@@ -477,10 +479,11 @@ export function InfiniteCanvas({
             onToast("위치를 저장하지 못했습니다. " + errorText(err), "error"));
         }
       } catch (err) {
-        if (jobsRef.current.find(j => j.id === pid)?.cancelling) onToast("생성을 취소했습니다.");
+        if (isCancelling(activity) || jobsRef.current.find(j => j.id === pid)?.cancelling) onToast("생성을 취소했습니다.");
         else onToast(`생성 실패: ${errorText(err)}`, "error");
         throw err;
       } finally {
+        trackGenerationEnd(activity);
         pendingPosRef.current.delete(pid);
         setJobs((p) => p.filter((x) => x.id !== pid));
       }

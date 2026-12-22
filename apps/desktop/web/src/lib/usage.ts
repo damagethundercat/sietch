@@ -147,13 +147,6 @@ export function compactTokens(n: number): string {
   return String(Math.round(n));
 }
 
-/** `토큰 입력 83.5K (캐시 93%) · 출력 695 (추론 212)`. */
-export function usageSummary(u: RunLogUsage): string {
-  const cache = u.inputTokens > 0 && u.cachedInputTokens > 0 ? ` (캐시 ${pct((u.cachedInputTokens / u.inputTokens) * 100)})` : "";
-  const reasoning = u.reasoningOutputTokens ? ` (추론 ${compactTokens(u.reasoningOutputTokens)})` : "";
-  return `토큰 입력 ${compactTokens(u.inputTokens)}${cache} · 출력 ${compactTokens(u.outputTokens)}${reasoning}`;
-}
-
 /** Used only when a run did not report its window. Mirrors `estimate_context_window` in sietch-core. */
 function fallbackWindow(provider: AgentProvider, model = ""): number {
   const name = model.toLowerCase();

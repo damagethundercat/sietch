@@ -1,7 +1,7 @@
 import { type CSSProperties, type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Bot, Images, LayoutGrid, Plus, Puzzle, X } from "lucide-react";
+import { Bot, Images, LayoutGrid, Plus, Puzzle, Trash2, X } from "lucide-react";
 import { api, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow } from "../api";
-import { agentTitle, isAgentId, type AgentSession } from "../agentSession";
+import { agentTitle, byRecency, chatTitle, isAgentId, type AgentSession } from "../agentSession";
 import type { PanelDockEvent, SpaceBoard, SpaceWorkspaceItem, SpaceWorkspacesState } from "../types";
 import { Menu } from "./AgentControls";
 import { overviewSlots, WorkspaceOverview } from "./WorkspaceOverview";
@@ -500,10 +500,55 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       error(e);
     }
   }
+  /** The latest conversation that is neither on the active workspace nor in its own window. */
+  function closedSession(except?: string) {
+    const data = live();
+    if (!data) return;
+    const shown = new Set([...leaves(activeOf(data).tree).map((l) => l.id), ...latest.current.popped.map((p) => p.id)]);
+    return byRecency(session.sessions).find((s) => s.id !== except && !shown.has(s.id))?.id;
+  }
+  async function createSession(from?: string) {
+    const id = await session.create(session.get(from ?? "")?.provider ?? session.provider);
+    if (!id) toast("대화 기록을 불러오는 중입니다. 잠시 후 다시 시도하세요");
+    return id && dirRef.current === spaceDir ? id : null;
+  }
+  /** Opens an agent tile: the latest closed conversation, or a new one when all are on screen. */
   async function add(target = focused) {
-    const id = await session.create(session.get(target ?? "")?.provider ?? session.provider);
-    if (!id) return toast("대화 기록을 불러오는 중입니다. 잠시 후 다시 시도하세요");
-    if (dirRef.current === spaceDir) open(id, target);
+    const id = (session.hydrated && closedSession()) || (await createSession(target));
+    if (id) open(id, target);
+  }
+  /** Shows another conversation in this agent tile. One already on screen is focused instead. */
+  function switchSession(tileId: string, id: string) {
+    const data = live();
+    if (!data || tileId === id) return;
+    if (latest.current.popped.some((p) => p.id === id)) {
+      if (spaceDir) void api.openPanelWindow({ panelId: id, title: panelTitle(id), spaceDir }).catch(error);
+      return;
+    }
+    if (!has(activeOf(data).tree, id)) editActive((w) => rebind(w, tileId, id));
+    select(id);
+  }
+  async function newSession(tileId: string) {
+    const id = await createSession(tileId);
+    if (id) switchSession(tileId, id);
+  }
+  /** Deletes a conversation for good. The tile showing it moves on to another one, other tiles of it close. */
+  async function removeSession(tileId: string, id: string) {
+    const entry = latest.current.popped.find((p) => p.id === id);
+    try {
+      if (entry) await bringBack(entry);
+    } catch (e) {
+      return error(e);
+    }
+    const next = id === tileId ? closedSession(id) ?? (await createSession(tileId)) : null;
+    if ((id === tileId && !next) || dirRef.current !== spaceDir) return;
+    // Layouts first: a tile left behind would bring the session back as an empty one.
+    if (next) switchSession(tileId, next);
+    edit((d) => ({
+      ...d,
+      workspaces: d.workspaces.map((w) => (has(w.tree, id) ? { ...w, tree: removeTile(w.tree, id) } : w)),
+    }));
+    void session.remove(id);
   }
   const usedIds = () =>
     new Set([...(live()?.workspaces ?? []).flatMap((w) => leaves(w.tree).map((l) => l.id)), ...latest.current.popped.map((p) => p.id)]);
@@ -625,6 +670,9 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     reveal,
     open,
     add,
+    switchSession,
+    newSession,
+    removeSession,
     redock,
     detach,
     hide,
@@ -637,6 +685,13 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   };
 }
 export type Dock = ReturnType<typeof useDock>;
+
+/** Points a tile at another session, keeping its place, selection and zoom. */
+function rebind(w: SpaceWorkspaceItem, from: string, to: string): SpaceWorkspaceItem {
+  if (!w.tree || !has(w.tree, from)) return w;
+  const swap = <T,>(value: T) => (value === from ? to : value);
+  return { ...w, tree: renameLeaf(w.tree, from, to), selectedTileId: swap(w.selectedTileId), zoomTileId: swap(w.zoomTileId) };
+}
 
 /**
  * The saved tile layout and sessions.json are stored separately, so a layout can point at an
@@ -653,8 +708,8 @@ function reconcileTiles(data: Data, session: AgentSession, popped: Set<string>):
   if (!from || !id) return null;
   const workspaces = data.workspaces.map((w) => {
     if (!w.tree || !has(w.tree, from)) return w;
-    const swap = <T,>(value: T) => (value === from ? id : value);
-    return { ...w, tree: renameLeaf(w.tree, from, id), selectedTileId: w === active ? id : swap(w.selectedTileId), zoomTileId: swap(w.zoomTileId) };
+    const next = rebind(w, from, id);
+    return w === active ? { ...next, selectedTileId: id } : next;
   });
   return { data: { ...data, workspaces }, id };
 }
@@ -706,6 +761,49 @@ type Props = {
   dock: Dock;
   enabled: boolean;
 };
+/** The title of an agent tile. Opens the list of this Space's conversations. */
+function SessionMenu({ id, session, dock }: { id: string; session: AgentSession; dock: Dock }) {
+  const current = session.get(id);
+  return (
+    <Menu
+      below
+      chevron
+      title="대화 전환"
+      className="agent-picker min-w-0 max-w-full px-2! text-[12.5px]! font-medium"
+      trigger={<span className="truncate">{current ? chatTitle(current) : agentTitle(id)}</span>}
+    >
+      <button className="menu-item" onClick={() => void dock.newSession(id)}>
+        <Plus size={14} className="shrink-0" />새 대화
+      </button>
+      <div className="menu-sep" />
+      {byRecency(session.sessions).map((chat) => {
+        const title = chatTitle(chat);
+        const turns = chat.turns.filter((t) => t.role === "user").length;
+        return (
+          <div key={chat.id} data-session={chat.id} className="group relative">
+            <button className="menu-item" aria-pressed={chat.id === id} title={title} onClick={() => dock.switchSession(id, chat.id)}>
+              {chat.running && <span className="pulse-dot size-1.5 shrink-0 rounded-full bg-fg" />}
+              <span className="min-w-0 flex-1 truncate">{title}</span>
+              {turns > 0 && <small className="shrink-0 text-fg-muted tabular-nums group-focus-within:opacity-0 group-hover:opacity-0">{turns}턴</small>}
+            </button>
+            <button
+              className="icon-btn absolute top-1/2 right-1 size-[22px]! -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              title="대화 삭제"
+              aria-label={`${title} 삭제`}
+              onClick={(e) => {
+                e.stopPropagation(); // Keeps the list open.
+                void dock.removeSession(id, chat.id);
+              }}
+            >
+              <Trash2 size={13} />
+            </button>
+          </div>
+        );
+      })}
+    </Menu>
+  );
+}
+
 type Tile = { pane: Pane; owner: SpaceWorkspaceItem; inActive: boolean; zoom: string | null };
 type Drag = { id: string; x: number; y: number; live: TileNode; moving: boolean; until: number };
 export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, enabled }: Props) {
@@ -948,7 +1046,7 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, ena
               >
                 <header
                   tabIndex={-1}
-                  className={`grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[1fr_auto_1fr] items-center px-2.5 select-none active:cursor-grabbing ${floating ? "canvas-header absolute inset-x-0 top-0 z-20" : ""}`}
+                  className={`grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[minmax(56px,1fr)_auto_minmax(56px,1fr)] items-center px-2.5 select-none active:cursor-grabbing ${floating ? "canvas-header absolute inset-x-0 top-0 z-20" : ""}`}
                   onPointerDown={(e) => {
                     if (!tree || e.button !== 0 || !e.isPrimary || (e.target as Element).closest("button, [popover]")) return;
                     e.currentTarget.setPointerCapture(e.pointerId);
@@ -967,10 +1065,14 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, ena
                       </button>
                     )}
                   </div>
-                  <span className="text-[12.5px] font-medium text-fg-soft">{title}</span>
+                  {isAgentId(id) && session.hydrated ? (
+                    <SessionMenu id={id} session={session} dock={dock} />
+                  ) : (
+                    <span className="truncate text-[12.5px] font-medium text-fg-soft">{title}</span>
+                  )}
                   <div className="flex min-w-0 justify-end">
                     {isAgentId(id) && (
-                      <button className="icon-btn" title="새 에이전트 타일 분할" onClick={() => void dock.add(id)}>
+                      <button className="icon-btn" title="에이전트 타일 분할" onClick={() => void dock.add(id)}>
                         <Plus size={15} />
                       </button>
                     )}
@@ -1034,7 +1136,7 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, ena
         {dock.ready && !tree && (
           <div key={dock.workspace?.id} className="slide-in absolute inset-0 flex items-center justify-center gap-2 rounded-xl bg-sheet">
             {["canvas", "agent-1"].map((id) => (
-              <button key={id} className="btn" onClick={() => void dock.restore(id)}>
+              <button key={id} className="btn" onClick={() => void (id === "canvas" ? dock.restore(id) : dock.add())}>
                 {panelTitle(id)} 열기
               </button>
             ))}

@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { api, errorText } from "./api";
-import type { AgentOptions, AgentProvider, AgentEvent, CanvasArtifact, RunLogEntry, RunLogUsage, SelectionSnapshot, SpaceBoard } from "./types";
+import type { AgentOptions, AgentProvider, AgentEvent, CanvasArtifact, RunLogUsage, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
   index: number; // 1-based display index for artifacts, 0 for notes
@@ -28,6 +28,8 @@ export interface Chat {
   threadId?: string;
   runId: string | null;
   running: boolean;
+  /** ISO time of the last prompt, or of creation. Older sessions get it from the run logs. */
+  lastActiveAt?: string;
   /** Token usage of the latest finished run of this thread. Restored from the run logs, never saved. */
   usage?: RunLogUsage;
 }
@@ -38,7 +40,7 @@ type Action =
   | { kind: "ensure" | "create"; id: string; provider?: AgentProvider }
   | { kind: "provider"; id: string; provider: AgentProvider }
   | { kind: "request" }
-  | { kind: "select" | "close" | "cancel"; id: string }
+  | { kind: "select" | "remove" | "cancel"; id: string }
   | { kind: "send"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
 
 type Assistant = Extract<Turn, { role: "assistant" }>;
@@ -141,6 +143,15 @@ function applyEvent(chat: Chat, e: AgentEvent) {
 }
 
 export const agentTitle = (id: string) => id === "agent-1" ? "에이전트" : "에이전트 " + id.slice(6);
+/** What a conversation is about: its own title, else its first prompt, else the default title. */
+export function chatTitle(chat: Pick<Chat, "id" | "title" | "turns">): string {
+  if (chat.title !== agentTitle(chat.id)) return chat.title;
+  const first = chat.turns.find((t) => t.role === "user" && t.text.trim());
+  return first?.role === "user" ? first.text.trim().replace(/\s+/g, " ").slice(0, 80) : chat.title;
+}
+/** Most recently active first. Later sessions win ties. */
+export const byRecency = (sessions: Chat[]) =>
+  [...sessions].reverse().sort((a, b) => (b.lastActiveAt ?? "").localeCompare(a.lastActiveAt ?? ""));
 export const isAgentId = (id: unknown): id is string =>
   typeof id === "string" && /^agent-[1-9]\d*$/.test(id) && Number(id.slice(6)) < Number.MAX_SAFE_INTEGER;
 
@@ -219,7 +230,8 @@ function sanitizeLoaded(raw: unknown): State | null {
     const title = typeof s.title === "string" && s.title ? s.title : agentTitle(s.id);
     const threadId = typeof s.threadId === "string" && s.threadId ? s.threadId : undefined;
     const turns = Array.isArray(s.turns) ? s.turns.map(sanitizeTurn).filter((x): x is Turn => x !== null) : [];
-    sessions.push({ id: s.id, provider, title, threadId, turns, runId: null, running: false });
+    const lastActiveAt = typeof s.lastActiveAt === "string" ? s.lastActiveAt : undefined;
+    sessions.push({ id: s.id, provider, title, threadId, turns, lastActiveAt, runId: null, running: false });
   }
   if (!sessions.length) return null;
   const activeSessionId =
@@ -233,55 +245,6 @@ function sanitizeLoaded(raw: unknown): State | null {
 function mergeTurns(saved: Turn[], live: Turn[]): Turn[] {
   const ids = new Set(saved.map((t) => t.id));
   return [...saved, ...live.filter((t) => !ids.has(t.id))];
-}
-
-/**
- * Insert runs missing from `turns` in `startedAt` order, never after a live in-progress turn
- * (events are applied to the last turn).
- */
-function mergeRuns(turns: Turn[], runs: RunLogEntry[], board: SpaceBoard, running: boolean): Turn[] {
-  const have = new Set(turns.flatMap((t) => (t.role === "assistant" && t.runId ? [t.runId] : [])));
-  const missing = runs.filter((r) => !have.has(r.runId));
-  if (!missing.length) return turns;
-  const startOf = new Map(runs.map((r) => [r.runId, r.startedAt]));
-  const out = [...turns];
-  for (const run of missing) {
-    let at = out.length;
-    for (let i = 0; i < out.length; i++) {
-      const t = out[i];
-      const started = t.role === "assistant" && t.runId ? startOf.get(t.runId) : undefined;
-      if (started && started > run.startedAt) {
-        at = i > 0 && out[i - 1].role === "user" ? i - 1 : i;
-        break;
-      }
-    }
-    if (running && out.length >= 2) at = Math.min(at, out.length - 2);
-    out.splice(at, 0, ...turnsFromLog(run, board));
-  }
-  return out;
-}
-
-function turnsFromLog(log: RunLogEntry, board: SpaceBoard): Turn[] {
-  const refs: TurnRef[] = [];
-  log.selectedArtifactIds.forEach((aid, idx) => {
-    const a = board.artifacts.find((x) => x.id === aid);
-    refs.push({ index: idx + 1, kind: a?.mediaKind ?? "image", artifactId: aid });
-  });
-  log.selectedNoteIds.forEach((nidVal) => refs.push({ index: 0, kind: "note", noteId: nidVal }));
-  const items: AssistantItem[] = [];
-  for (const text of log.thinking) if (text) items.push({ type: "thinking", text });
-  for (const c of log.commands) items.push({ type: "command", id: c.id, command: c.command, running: false, exitCode: c.exitCode, output: capOutput(c.output) });
-  for (const aid of log.committedArtifactIds) {
-    const artifact = board.artifacts.find((x) => x.id === aid);
-    if (artifact) items.push({ type: "artifact", artifact });
-  }
-  if (log.responseText) items.push({ type: "text", text: log.responseText, streaming: false });
-  if (log.error) items.push({ type: "error", message: log.error });
-  const status: "done" | "error" = log.status === "done" ? "done" : "error";
-  return [
-    { id: nid(), role: "user", text: log.prompt, refs },
-    { id: nid(), role: "assistant", runId: log.runId, items, status },
-  ];
 }
 
 function createSpaceSessions(dir: string, detached: boolean) {
@@ -305,12 +268,13 @@ function createSpaceSessions(dir: string, detached: boolean) {
   function snapshotPayload() {
     return {
       activeSessionId: state.activeSessionId,
-      sessions: state.sessions.map(({ id, provider, title, threadId, turns }) => ({
+      sessions: state.sessions.map(({ id, provider, title, threadId, turns, lastActiveAt }) => ({
         id,
         provider,
         title,
         threadId,
         turns,
+        lastActiveAt,
       })),
     };
   }
@@ -396,13 +360,16 @@ function createSpaceSessions(dir: string, detached: boolean) {
     }
   }
 
-  /** Restores each thread's context usage from its latest run. Nothing is saved, and live values win. */
+  /** Restores each thread's context usage and last activity from its latest run. Nothing is saved, and live values win. */
   async function hydrateUsage() {
     try {
-      const logs = (await api.listRunLogs(dir)).filter((l) => l.usage && l.threadId).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+      const logs = (await api.listRunLogs(dir)).filter((l) => l.threadId).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
       const sessions = state.sessions.map((s) => {
-        const log = s.usage || !s.threadId ? undefined : logs.find((l) => l.threadId === s.threadId && l.provider === s.provider);
-        return log ? { ...s, usage: log.usage } : s;
+        if (!s.threadId || (s.usage && s.lastActiveAt)) return s;
+        const own = logs.filter((l) => l.threadId === s.threadId && l.provider === s.provider);
+        const usage = s.usage ?? own.find((l) => l.usage)?.usage;
+        const lastActiveAt = s.lastActiveAt ?? own[0]?.startedAt;
+        return usage === s.usage && lastActiveAt === s.lastActiveAt ? s : { ...s, usage, lastActiveAt };
       });
       if (sessions.some((s, i) => s !== state.sessions[i])) publish({ ...state, sessions });
     } catch (err) {
@@ -450,6 +417,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       if (current) return;
       count = Math.max(count, Number(action.id.slice(6)));
       const chat = create(action.id, action.provider);
+      if (action.kind === "create") chat.lastActiveAt = new Date().toISOString();
       dirty = true;
       return publish(
         { ...state, sessions: [...state.sessions, chat], activeSessionId: action.kind === "create" ? chat.id : state.activeSessionId },
@@ -465,7 +433,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         return update({ ...current, provider: action.provider, threadId: undefined, usage: undefined }, "immediate");
       case "select":
         return publish({ ...state, activeSessionId: id }, "debounce");
-      case "close": {
+      case "remove": {
         const index = state.sessions.indexOf(current);
         const sessions = state.sessions.filter((s) => s.id !== id);
         if (!sessions.length) sessions.push(create("agent-1"));
@@ -500,23 +468,24 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const user = { id: nid(), role: "user" as const, text: prompt, refs };
         const reply: Assistant = { id: nid(), role: "assistant", items: [], status: "running", runId: null };
         const turns = [...current.turns, user];
+        const lastActiveAt = new Date().toISOString();
         pending++;
         dirty = true;
-        update({ ...current, running: true, turns: [...turns, reply] }, "immediate");
+        update({ ...current, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
         try {
           const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, { ...options, provider: current.provider });
           if (find(id)?.turns.at(-1)?.id !== reply.id) {
             void api.cancelAgent(runId).catch(() => {});
             return;
           }
-          const chat: Chat = { ...current, running: true, runId, turns: [...turns, { ...reply, runId }] };
+          const chat: Chat = { ...current, lastActiveAt, running: true, runId, turns: [...turns, { ...reply, runId }] };
           for (const event of early.get(runId) ?? []) if (chat.running) applyEvent(chat, event);
           early.delete(runId);
           update(chat, "immediate");
         } catch (err) {
           if (find(id)?.turns.at(-1)?.id === reply.id)
             update(
-              { ...current, turns: [...turns, { ...reply, status: "error", items: [{ type: "error", message: errorText(err) }] }] },
+              { ...current, lastActiveAt, turns: [...turns, { ...reply, status: "error", items: [{ type: "error", message: errorText(err) }] }] },
               "immediate",
             );
         } finally {
@@ -539,47 +508,6 @@ function createSpaceSessions(dir: string, detached: boolean) {
       if (state.hydration === "loading") return null;
       const id = "agent-" + ++count;
       await dispatch({ kind: "create", id, provider });
-      return id;
-    },
-    /**
-     * Restore a run (and, when it belongs to a thread, every run of that thread) as a chat.
-     * An existing session for the thread gets its missing runs merged in. Null while loading.
-     */
-    openFromLog(log: RunLogEntry, board: SpaceBoard, allLogs: RunLogEntry[] = []): string | null {
-      if (state.hydration === "loading") return null;
-      const runs = new Map<string, RunLogEntry>();
-      for (const entry of log.threadId ? [...allLogs.filter((l) => l.threadId === log.threadId), log] : [log])
-        if (!runs.has(entry.runId)) runs.set(entry.runId, entry);
-      const thread = [...runs.values()].sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.runId.localeCompare(b.runId));
-      const existing =
-        (log.threadId ? state.sessions.find((s) => s.threadId === log.threadId) : undefined) ??
-        state.sessions.find((s) => s.turns.some((t) => t.role === "assistant" && t.runId === log.runId));
-      if (existing) {
-        const turns = mergeRuns(existing.turns, thread, board, existing.running);
-        if (turns === existing.turns) {
-          publish({ ...state, activeSessionId: existing.id }, "debounce");
-        } else {
-          dirty = true;
-          publish(
-            { ...state, activeSessionId: existing.id, sessions: state.sessions.map((s) => (s.id === existing.id ? { ...s, turns } : s)) },
-            "immediate",
-          );
-        }
-        return existing.id;
-      }
-      const id = "agent-" + ++count;
-      const chat: Chat = {
-        id,
-        provider: thread.at(-1)?.provider ?? log.provider,
-        title: agentTitle(id),
-        threadId: log.threadId,
-        turns: thread.flatMap((entry) => turnsFromLog(entry, board)),
-        usage: thread.at(-1)?.usage,
-        runId: null,
-        running: false,
-      };
-      dirty = true;
-      publish({ ...state, sessions: [...state.sessions, chat], activeSessionId: id }, "immediate");
       return id;
     },
     subscribe(fn: () => void) {
@@ -632,7 +560,6 @@ export function useAgentSession(spaceDir = "", detached = false) {
     get: store.get,
     ensure: store.ensure,
     create: store.create,
-    openFromLog: store.openFromLog,
     /** False while persisted sessions.json is still loading (mutations are blocked). */
     hydrated: state.hydration !== "loading",
     setProvider: (id: string, provider: AgentProvider) => store.dispatch({ kind: "provider", id, provider }),
@@ -640,7 +567,8 @@ export function useAgentSession(spaceDir = "", detached = false) {
     sendFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "send", id, prompt, selection, refs, options }),
     select: (id: string) => store.dispatch({ kind: "select", id }),
-    close: (id: string) => store.dispatch({ kind: "close", id }),
+    /** Deletes a conversation for good, cancelling its run. */
+    remove: (id: string) => store.dispatch({ kind: "remove", id }),
     cancel: (id = active.id) => store.dispatch({ kind: "cancel", id }),
     send: (prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "send", id: active.id, prompt, selection, refs, options }),

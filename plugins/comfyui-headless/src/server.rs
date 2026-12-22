@@ -48,22 +48,53 @@ impl Drop for Managed {
         let _ = self.child.wait();
     }
 }
-static CHILD: Mutex<Option<Managed>> = Mutex::new(None);
+// Keep ownership of the spawn worker until ready, unload or shutdown claims it.
+// Joining here waits only for process creation, never for Python initialization.
+struct Slot {
+    managed: Option<Managed>,
+    pending: Option<thread::JoinHandle<Result<Managed>>>,
+}
+impl Slot {
+    fn resolve(&mut self) -> &mut Option<Managed> {
+        if let Some(worker) = self.pending.take() {
+            self.managed = worker.join().ok().and_then(Result::ok);
+        }
+        &mut self.managed
+    }
+}
+static CHILD: Mutex<Slot> = Mutex::new(Slot {
+    managed: None,
+    pending: None,
+});
 static LAST: Mutex<Option<String>> = Mutex::new(None);
 pub fn remember(c: &V) {
     *LAST.lock().unwrap() = Some(base(c).to_owned())
 }
 pub fn stop() {
-    CHILD.lock().unwrap().take();
+    CHILD.lock().unwrap().resolve().take();
 }
 pub fn unload(n: usize) -> Result<V> {
     if n == 0 {
-        let url = LAST.lock().unwrap().clone();
+        let mut slot = CHILD.lock().unwrap();
+        let child = slot.resolve();
+        if let Some(m) = child {
+            if m.child.try_wait()?.is_some() {
+                child.take();
+                return Ok(json!({"unloaded":true,"activeJobs":0}));
+            }
+        }
+        let url = child
+            .as_ref()
+            .map(|m| m.url.clone())
+            .or_else(|| LAST.lock().unwrap().clone());
         if let Some(base) = url {
             let res = request("POST", &base, "free", 3000)
                 .send_json(json!({"unload_models":true,"free_memory":true}));
-            let managed = CHILD.lock().unwrap().take().is_some();
-            if !managed {
+            if child.is_some() {
+                if res.is_err() {
+                    child.take();
+                }
+            } else {
                 use ureq::ErrorKind::{ConnectionFailed, Dns, Io};
                 if let Err(err) = res {
                     // A stopped external server has already released its models.
@@ -125,18 +156,56 @@ pub(super) fn command(c: &V) -> Result<Command> {
             (portable && !args.iter().any(|a| a == "--windows-standalone-build"))
                 .then_some("--windows-standalone-build"),
         )
-        .args(args)
+        .args(&args)
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .stdout(Stdio::null());
+    if !args
+        .iter()
+        .any(|a| a == "--preview-method" || a.starts_with("--preview-method="))
+    {
+        cmd.args(["--preview-method", "auto"]);
+    }
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     Ok(cmd)
 }
-fn spawn(c: &V) -> Result<Managed> {
-    let mut cmd = command(c)?;
+pub fn warm(c: &V) -> V {
+    let url = base(c);
+    if reachable(url) {
+        return json!({"status":"ready"});
+    }
+    let starting = json!({"status":"starting"});
+    let unavailable = json!({"status":"unavailable"});
+    let Ok(mut slot) = CHILD.try_lock() else {
+        return starting;
+    };
+    if slot.pending.as_ref().is_some_and(|w| !w.is_finished()) {
+        return starting;
+    }
+    let child = slot.resolve();
+    if let Some(m) = child {
+        if !matches!(m.child.try_wait(), Ok(Some(_))) {
+            return if m.url == url { starting } else { unavailable };
+        }
+        child.take();
+    }
+    if c["autoStart"] == false {
+        return unavailable;
+    }
+    let Ok(cmd) = command(c) else {
+        return unavailable;
+    };
+    let endpoint = url.to_owned();
+    let Ok(worker) = thread::Builder::new().spawn(move || spawn(cmd, endpoint)) else {
+        return unavailable;
+    };
+    slot.pending = Some(worker);
+    starting
+}
+fn spawn(mut cmd: Command, url: String) -> Result<Managed> {
     let child = {
         #[cfg(windows)]
         let _guard = windows::ErrorModeGuard::suppress_dialogs();
@@ -179,7 +248,7 @@ fn spawn(c: &V) -> Result<Managed> {
         let _ = done.send(());
     });
     Ok(Managed {
-        url: base(c).into(),
+        url,
         log,
         drained,
         child,
@@ -239,12 +308,18 @@ pub fn lifecycle(c: &V, action: &str) -> Result<V> {
             .context("Invalid config")?
             .insert("autoStart".into(), json!(true));
         ready(&config, &AtomicBool::new(false), None)?;
-        let managed = CHILD.lock().unwrap().as_ref().is_some_and(|m| m.url == url);
+        let managed = CHILD
+            .lock()
+            .unwrap()
+            .resolve()
+            .as_ref()
+            .is_some_and(|m| m.url == url);
         return Ok(
             json!({"online":true,"url":url,"managed":managed,"elapsedSecs":start.elapsed().as_secs_f64()}),
         );
     }
-    let mut child = CHILD.lock().unwrap();
+    let mut slot = CHILD.lock().unwrap();
+    let child = slot.resolve();
     if action == "stop_server" && child.as_ref().is_some_and(|m| m.url == url) {
         child.take();
     } else {
@@ -263,13 +338,18 @@ pub fn ready(c: &V, cancel: &AtomicBool, job_id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     ensure!(c["autoStart"] != false, "ComfyUI offline");
-    let mut child = CHILD.lock().unwrap();
+    let mut slot = CHILD.lock().unwrap();
+    let child = slot.resolve();
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-    if child.is_some() && reachable(url) {
-        return Ok(());
+    let reuse = match child {
+        Some(m) if m.url == url => m.child.try_wait()?.is_none(),
+        _ => false,
+    };
+    if !reuse {
+        let cmd = command(c)?;
+        child.take();
+        *child = Some(spawn(cmd, url.to_owned())?);
     }
-    *child = None;
-    *child = Some(spawn(c)?);
     let timeout = c["startupTimeoutSecs"]
         .as_f64()
         .unwrap_or(240.)
@@ -338,4 +418,25 @@ fn tail_is_bounded() {
     assert_eq!(tail.lines.len(), 1);
     assert!(tail.bytes <= 8192);
     assert!(tail.lines[0].ends_with("확인"));
+}
+
+#[cfg(test)]
+pub(super) fn install_fixture(url: &str) -> Result<()> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--exact", "tests::managed_fixture"])
+        .env("SIETCH_TEST_CHILD", "1")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let url = url.to_owned();
+    CHILD.lock().unwrap().pending = Some(thread::spawn(move || spawn(cmd, url)));
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn managed_pid() -> Option<u32> {
+    let mut slot = CHILD.lock().unwrap();
+    let m = slot.resolve().as_mut()?;
+    m.child.try_wait().unwrap().is_none().then(|| m.child.id())
 }

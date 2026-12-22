@@ -761,6 +761,27 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   transition: width 0.5s var(--ease-out-expo);
 }
 .usage-fill[data-level="low"] { background: var(--mx-danger); }
+.activity-track {
+  height: 2px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--mx-hover);
+}
+.activity-track > div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--mx-text-soft);
+  transition: width 0.3s var(--ease-out-expo);
+}
+@keyframes activity-slide { from { transform: translateX(-100%); } to { transform: translateX(350%); } }
+.activity-track > [data-indeterminate] {
+  width: 30%;
+  animation: activity-slide 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .activity-track > div { transition: none; }
+  .activity-track > [data-indeterminate] { width: 100%; opacity: .4; animation: none; }
+}
 .ring-track { stroke: var(--mx-border-strong); }
 .ring-value {
   stroke: var(--mx-text);

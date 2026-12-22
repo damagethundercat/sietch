@@ -1,10 +1,18 @@
-import { AssetChip, MarkdownView } from "./MarkdownView";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { FolderOpen, Lock, RefreshCw, Square } from "lucide-react";
-import { api, onAgentEvent, errorText, mediaSrc } from "../api";
-import type { RunLogEntry, SpaceBoard, SpaceSkillEntry, WorkspaceFileEntry } from "../types";
-import type { AgentSession } from "../agentSession";
-import { usageSummary } from "../lib/usage";
+import { api, errorText, mediaSrc } from "../api";
+import type { CanvasArtifact, PluginInfo, SpaceBoard, SpaceSkillEntry, WorkspaceFileEntry } from "../types";
+import {
+  cancelActivity,
+  pluginName,
+  recentGenerations,
+  useActivity,
+  useNow,
+  type ActivityJob,
+  type ActivitySource,
+  type Generation,
+} from "../lib/activity";
+import { useArtifactSrc } from "../lib/artifact";
 
 function size(n: number) {
   return n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
@@ -158,121 +166,131 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
   );
 }
 
-const statuses = { running: "실행 중", done: "완료", cancelled: "중단", error: "실패" };
-const modes = { default: "기본", plan: "계획", "accept-edits": "편집 허용", auto: "자동", "full-access": "전체 권한" };
+const MAX_RECENT = 60;
 
-export function Runs({ session, focus, board, onFocusArtifact }: {
-  session: AgentSession;
-  focus: (id: string) => void;
-  board: SpaceBoard;
-  onFocusArtifact: (id: string) => void;
-}) {
-  const [logs, setLogs] = useState<RunLogEntry[]>([]);
-  const [expanded, setExpanded] = useState("");
-  const [error, setError] = useState("");
-  const { spaceDir } = board;
-  useEffect(() => {
-    let version = 0;
-    let active = true;
-    async function refresh() {
-      const request = ++version;
-      try {
-        const entries = await api.listRunLogs(spaceDir);
-        if (!active || version !== request) return;
-        setLogs(entries);
-        setError("");
-      } catch (err) {
-        if (active && version === request) setError(errorText(err));
-      }
-    }
-    const off = onAgentEvent(e => {
-      if (active && (e.kind === "finished" || e.kind === "error")) void refresh();
-    });
-    void refresh();
-    return () => { active = false; void off.then(stop => stop()); };
-  }, [spaceDir]);
+function timeAgo(iso: string, now: number) {
+  const date = new Date(iso);
+  const minutes = Math.floor((now - date.getTime()) / 60_000);
+  if (minutes < 1) return "방금";
+  if (minutes < 60) return `${minutes}분 전`;
+  if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}시간 전`;
+  return date.toLocaleDateString("ko-KR", { month: "numeric", day: "numeric" });
+}
 
-  type Row = {
-    prompt: string; status: RunLogEntry["status"]; commands: number; results: number;
-    chatId?: string; log?: RunLogEntry;
-  };
-  const recent: [string, Row][] = [];
-  for (const chat of session.sessions) {
-    chat.turns.forEach((t, i) => {
-      if (t.role !== "assistant") return;
-      const prompt = chat.turns[i - 1];
-      recent.push([t.runId ?? t.id, {
-        prompt: prompt?.role === "user" ? prompt.text : "에이전트 작업",
-        status: t.status, commands: t.items.filter(x => x.type === "command").length,
-        results: t.items.filter(x => x.type === "artifact").length, chatId: chat.id,
-      }]);
-    });
-  }
-  const rows = new Map<string, Row>();
-  for (const log of logs) {
-    rows.set(log.runId, {
-      log, prompt: log.prompt, status: log.status, commands: log.commands.length, results: log.committedArtifactIds.length,
-    });
-  }
-  const live = recent.reverse().filter(([id, row]) => row.status === "running" || !rows.has(id));
-  for (const [id] of live) rows.delete(id);
+function SourceBadge({ source }: { source: ActivitySource }) {
   return (
-    <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
-      <h2 className="drawer-heading">실행 이력</h2>
-      {session.sessions.map(chat => (
-        <button key={chat.id} className="session-row w-full" onClick={() => focus(chat.id)}>
-          {chat.title}
-          <span className="text-[11px] text-fg-muted">{chat.provider === "antigravity" ? "AGY" : "Codex"}</span>
-        </button>
-      ))}
-      {error && <p className="text-danger">{error}</p>}
-      {!rows.size && !live.length && <p className="px-1">아직 실행한 작업이 없습니다</p>}
-      {[...live, ...rows].map(([id, row]) => {
-        const { log, chatId } = row;
-        const open = expanded === id;
-        return <div key={id}>
-          <div className="flex items-center rounded-md hover:bg-hover">
-            <button className="min-w-0 flex-1 px-1 py-2 text-left" aria-expanded={log ? open : undefined}
-              onClick={() => chatId ? focus(chatId) : setExpanded(open ? "" : id)}>
-              <div className="truncate text-[13px] text-fg">{row.prompt}</div>
-              {statuses[row.status]} · 명령 {row.commands}개 · 결과 {row.results}개
-            </button>
-            {chatId && row.status === "running" &&
-              <button className="icon-btn" title="중단" onClick={() => void session.cancelFor(chatId)}>
-                <Square size={12} fill="currentColor" />
-              </button>}
+    <span className="shrink-0 rounded-[4px] border-[0.5px] border-line-2 px-1 text-[10.5px] leading-[15px] text-fg-muted">
+      {source === "local" ? "로컬" : "클라우드"}
+    </span>
+  );
+}
+
+function JobCard({ job, plugins, elsewhere, onError }: { job: ActivityJob; plugins: PluginInfo[]; elsewhere: boolean; onError: (msg: string) => void }) {
+  const percent = job.percent == null ? undefined : Math.max(0, Math.min(100, job.percent));
+  const name = job.modelLabel ?? pluginName(job.pluginId, plugins) ?? "생성 작업";
+  const status = job.cancelling ? "취소 중…" : job.message || job.stage || "생성 중…";
+  return (
+    <div data-job={job.id} className="rounded-[8px] border-[0.5px] border-line bg-base px-2 py-1.5">
+      <div className="flex h-[22px] items-center gap-1.5">
+        <SourceBadge source={job.source} />
+        <span className="min-w-0 flex-1 truncate text-[12.5px] text-fg" title={name}>{name}</span>
+        {job.pluginId && job.jobId && (
+          <button
+            className="icon-btn size-[22px]!"
+            title="생성 취소"
+            aria-label="생성 취소"
+            disabled={job.cancelling}
+            onClick={() => void cancelActivity(job).catch((e) => onError(errorText(e)))}
+          >
+            <Square size={10} fill="currentColor" />
+          </button>
+        )}
+      </div>
+      {job.prompt && <div className="truncate text-fg-soft" title={job.prompt}>{job.prompt}</div>}
+      <div className="flex gap-2 text-[11.5px]">
+        <span className="min-w-0 flex-1 truncate" title={status}>{elsewhere ? `다른 Space · ${status}` : status}</span>
+        {percent !== undefined && <span className="shrink-0">{Math.round(percent)}%</span>}
+      </div>
+      <div
+        className="activity-track mt-1.5 mb-0.5"
+        role="progressbar"
+        aria-label={name}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent === undefined ? undefined : Math.round(percent)}
+      >
+        <div data-indeterminate={percent === undefined || undefined} style={percent === undefined ? undefined : { width: `${percent}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function GenerationThumb({ a, spaceDir }: { a: CanvasArtifact; spaceDir: string }) {
+  const { src, onError } = useArtifactSrc(a, false, spaceDir);
+  const className = "size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2";
+  return a.mediaKind === "video"
+    ? <video muted preload="metadata" className={className} src={src} />
+    : <img loading="lazy" alt="" draggable={false} className={className} src={src} onError={onError} />;
+}
+
+function GenerationRow({ item, spaceDir, now, onFocus }: { item: Generation; spaceDir: string; now: number; onFocus: (id: string) => void }) {
+  return (
+    <button
+      className="flex w-full items-center gap-2 rounded-[6px] px-1 py-1.5 text-left hover:bg-hover"
+      title={`${item.name}\n${item.prompt}`}
+      onClick={() => onFocus(item.artifact.id)}
+    >
+      <GenerationThumb a={item.artifact} spaceDir={spaceDir} />
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1.5">
+          <SourceBadge source={item.source} />
+          <span className="min-w-0 truncate text-[12.5px] text-fg">{item.name}</span>
+          {item.count > 1 && <span className="shrink-0 text-[11px] text-fg-soft">×{item.count}</span>}
+        </span>
+        <span className="flex gap-2 text-[11.5px]">
+          <span className="min-w-0 flex-1 truncate">{item.prompt}</span>
+          <time className="shrink-0 text-fg-faint" dateTime={item.createdAt} title={new Date(item.createdAt).toLocaleString("ko-KR")}>
+            {timeAgo(item.createdAt, now)}
+          </time>
+        </span>
+      </span>
+    </button>
+  );
+}
+
+/** Live local and cloud generation jobs, then what this Space generated lately. */
+export function ActivityDrawer({ board, plugins, onFocusArtifact, onError }: {
+  board: SpaceBoard;
+  plugins: PluginInfo[];
+  onFocusArtifact: (id: string) => void;
+  onError: (msg: string) => void;
+}) {
+  const { jobs, gpu } = useActivity();
+  const now = useNow();
+  const recent = useMemo(() => recentGenerations(board.artifacts, plugins), [board.artifacts, plugins]);
+  const owner = pluginName(gpu.pluginId, plugins);
+  return (
+    <div className="scroll-thin overflow-auto px-2 pb-2 text-[12px] text-fg-muted tabular-nums">
+      <h2 className="drawer-heading">생성 활동</h2>
+      <div role="status" className="mt-0.5 mb-2 flex h-[24px] items-center gap-1.5 rounded-full border-[0.5px] border-line px-2.5 text-[11.5px]">
+        <span className={`size-1.5 shrink-0 rounded-full ${gpu.busy ? "pulse-dot bg-fg" : "bg-tint/20"}`} />
+        <span className="truncate">{gpu.busy ? ["GPU 사용 중", owner].filter(Boolean).join(" · ") : "로컬 GPU 유휴"}</span>
+      </div>
+      {jobs.length > 0 && (
+        <section aria-label="진행 중" className="mb-2">
+          <h3 className="px-1 pt-1 pb-1.5 text-[11.5px]">진행 중</h3>
+          <div className="space-y-1.5">
+            {jobs.map((job) => <JobCard key={job.id} job={job} plugins={plugins} elsewhere={job.spaceDir !== board.spaceDir} onError={onError} />)}
           </div>
-          {open && log && <div className="space-y-2 rounded-lg border-[0.5px] border-line bg-sheet p-2 [overflow-wrap:anywhere]">
-            <div className="rounded bg-base p-1 text-fg-soft">
-              {[log.provider === "antigravity" ? "AGY" : "Codex", log.model, modes[log.accessMode ?? "default"]].filter(Boolean).join(" · ")}
-            </div>
-            <div>{new Date(log.startedAt).toLocaleString("ko-KR")}</div>
-            <p className="whitespace-pre-wrap text-fg select-text">{log.prompt}</p>
-            <div>명령 {row.commands}개 · 결과 {row.results}개</div>
-            {log.usage && <div className="text-fg-soft" title={`총 ${log.usage.totalTokens.toLocaleString("ko-KR")} 토큰`}>{usageSummary(log.usage)}</div>}
-            <div className="flex flex-wrap gap-1">{log.committedArtifactIds.map(id => {
-              const a = board.artifacts.find(a => a.id === id);
-              return a ? <AssetChip key={id} a={a} onFocusArtifact={onFocusArtifact} spaceDir={spaceDir} /> : <span key={id}>삭제된 결과</span>;
-            })}</div>
-            {log.error && <p className="text-danger">{log.error}</p>}
-            {log.responseText && <details className="text-fg-soft">
-              <summary className="mb-2 cursor-pointer">응답 보기</summary>
-              <MarkdownView text={log.responseText} board={board} onFocusArtifact={onFocusArtifact} />
-            </details>}
-            <button
-              className="btn w-full justify-center text-[12px]"
-              disabled={!session.hydrated}
-              title={session.hydrated ? undefined : "대화 기록을 불러오는 중…"}
-              onClick={() => {
-                const id = session.openFromLog(log, board, logs);
-                if (id) focus(id);
-              }}
-            >
-              {log.threadId ? "이어서 대화" : "채팅에서 열기"}
-            </button>
-          </div>}
-        </div>;
-      })}
+        </section>
+      )}
+      <section aria-label="최근 생성">
+        <h3 className="px-1 pt-1 pb-1 text-[11.5px]">최근 생성</h3>
+        {!recent.length && <p className="px-1 py-1 text-fg-faint">아직 생성한 결과가 없습니다</p>}
+        {recent.slice(0, MAX_RECENT).map((item) => (
+          <GenerationRow key={item.id} item={item} spaceDir={board.spaceDir} now={now} onFocus={onFocusArtifact} />
+        ))}
+      </section>
     </div>
   );
 }

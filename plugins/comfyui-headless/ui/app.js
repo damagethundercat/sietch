@@ -588,6 +588,9 @@ function applyTheme({ theme, cssVars }) {
   themeKeys = Object.keys(cssVars || {}).filter((key) => key.startsWith("--"));
   for (const key of themeKeys) root.style.setProperty(key, cssVars[key]);
 }
+document.addEventListener("visibilitychange", () => {
+  if (context && !document.hidden) action("warm_server").catch(() => {});
+});
 window.addEventListener("message", ({ source, origin, data }) => {
   if (source !== window.parent || !data) return;
   if (hostOrigin !== "*" && origin !== hostOrigin) return;
@@ -603,6 +606,7 @@ window.addEventListener("message", ({ source, origin, data }) => {
         }),
       );
   } else if (data.type === "sietch:context") {
+    if (!context) action("warm_server").catch(() => {});
     const changed = !context || context.spaceDir !== data.spaceDir;
     const reload =
       changed || JSON.stringify(context.plugin) !== JSON.stringify(data.plugin);

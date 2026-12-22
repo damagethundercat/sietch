@@ -31,6 +31,9 @@ interface Props {
 /** Below this composer width the toolbar collapses into one button. */
 const COMPACT_W = 430;
 
+/** Unsent messages by Space and session. They outlive the tile, which remounts when it switches sessions. */
+const savedDrafts = new Map<string, string>();
+
 interface Chip {
   key: string;
   index: number;
@@ -44,9 +47,13 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
   const { turns = [], running = false, provider = "codex", usage } = session.get(id) ?? {};
+  const draftKey = JSON.stringify([board?.spaceDir, id]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const input = drafts[id] ?? "";
-  const setInput = (text: string) => setDrafts(prev => ({ ...prev, [id]: text }));
+  const input = drafts[draftKey] ?? savedDrafts.get(draftKey) ?? "";
+  const setInput = (text: string) => {
+    savedDrafts.set(draftKey, text);
+    setDrafts(prev => ({ ...prev, [draftKey]: text }));
+  };
   useEffect(() => { stickRef.current = true; }, [id]);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);

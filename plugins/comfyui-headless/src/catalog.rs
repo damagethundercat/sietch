@@ -53,6 +53,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         "lora_detail" | "list_loras" | "lora_preview" | "list_models" | "list_workflows" => {
             return discovery::local(c, action, p)
         }
+        "warm_server" => return Ok(server::warm(c)),
         "start_server" | "stop_server" | "free_vram" => return server::lifecycle(c, action),
         "search_tags" => return tags::search(c, p),
         "import_workflow" => return import(p),
@@ -143,6 +144,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         .collect::<Vec<_>>();
     let filters = json!([{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","min":1,"max":200,"label":"개수"}]);
     let actions = json!([
+    {"id":"warm_server","label":"?? ??","description":"Start local ComfyUI in the background"},
     {"id":"start_server","resourceGroup":"gpu-vram","label":"서버 시작","description":"Start local ComfyUI"},
     {"id":"stop_server","label":"서버 중지","description":"Stop managed server or unload external models"},
     {"id":"free_vram","label":"VRAM 해제","description":"Unload models without stopping"},

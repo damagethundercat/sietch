@@ -1,4 +1,5 @@
 import type { PluginPanelSpec, SpaceWorkspaceLeaf, SpaceWorkspaceNode, SpaceWorkspaceSplit } from "../types";
+import { isAgentId } from "../agentSession";
 
 // Each WebView owns one dock and receives its own plugin snapshots.
 export const panelSpecs = new Map<string, PluginPanelSpec>();
@@ -21,7 +22,9 @@ export const isSpacer = (node: { id?: unknown; spacer?: unknown }) =>
   node.spacer === true || (typeof node.id === "string" && /^spacer:\d+$/.test(node.id));
 /** The canonical panel shown by a tile. Extra plugin instances have their own tile id. */
 export const leafPanelId = (node: Pick<Leaf, "id" | "panelId">) => node.panelId ?? node.id;
-export const preset = (): TileNode => ({ type: "split", axis: "x", ratio: 0.68, a: leaf("canvas"), b: leaf("agent-1") });
+/** Share kept by the work surface when an agent opens on its right. */
+const MAIN_RATIO = 0.68;
+export const preset = (): TileNode => ({ type: "split", axis: "x", ratio: MAIN_RATIO, a: leaf("canvas"), b: leaf("agent-1") });
 const len = (pct: number, px = 0) => ({ pct, px });
 const add = (a: Len, b: Len) => len(a.pct + b.pct, a.px + b.px);
 const scale = (a: Len, k: number) => len(a.pct * k, a.px * k);
@@ -114,9 +117,9 @@ export function removeTile(tree: Tree, id: string): Tree {
 export function renameLeaf(tree: TileNode, from: string, to: string): TileNode {
   return rewrite(tree, (item) => (item.id === from ? { ...item, id: to } : item))!;
 }
-function beside(tree: TileNode, item: Leaf, target: string, axis: Axis, before: boolean): TileNode {
+function beside(tree: TileNode, item: Leaf, target: string, axis: Axis, before: boolean, ratio = 0.5): TileNode {
   return rewrite(tree, (host) =>
-    host.id !== target ? host : { type: "split", axis, ratio: 0.5, a: before ? item : host, b: before ? host : item },
+    host.id !== target ? host : { type: "split", axis, ratio, a: before ? item : host, b: before ? host : item },
   )!;
 }
 function splitTile(tree: TileNode, focused: string | undefined, item: Leaf, w: number, h: number): TileNode {
@@ -126,7 +129,7 @@ function splitTile(tree: TileNode, focused: string | undefined, item: Leaf, w: n
   const box = pixels(pane.rect, w, h);
   const fits = (axis: Axis, size: number) => size >= minExtent(target, axis) + GAP + minExtent(item, axis);
   const horizontal = box.w >= box.h && (fits("x", box.w) || !fits("y", box.h));
-  return beside(tree, item, target.id, horizontal ? "x" : "y", false);
+  return beside(tree, item, target.id, horizontal ? "x" : "y", false, horizontal && isAgentId(item.id) ? MAIN_RATIO : 0.5);
 }
 /** Adds a tile by splitting the focused pane. */
 export function insertDwindle(tree: Tree, focused: string | undefined, tile: string | Leaf, w: number, h: number): TileNode {
