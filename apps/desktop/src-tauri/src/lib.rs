@@ -4,7 +4,11 @@ use sietch_core::{
     store::{list_spaces as scan, Store},
     *,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tauri::{Emitter, Manager, State};
 #[tauri::command]
 fn get_plugin_panel_session(
@@ -488,6 +492,161 @@ fn apply_platform_chrome<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PanelDockEvent {
+    panel_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance_id: Option<String>,
+    over: bool,
+    rel_x: f64,
+    rel_y: f64,
+}
+
+fn dock_anchor(
+    pop: tauri::PhysicalPosition<i32>,
+    width: u32,
+    main: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+) -> (bool, f64, f64) {
+    if size.width == 0 || size.height == 0 {
+        return (false, 0., 0.);
+    }
+    let x = (pop.x as f64 + width as f64 / 2. - main.x as f64) / size.width as f64;
+    let y = (pop.y as f64 + 24. - main.y as f64) / size.height as f64;
+    (
+        (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y),
+        x.clamp(0., 1.),
+        y.clamp(0., 1.),
+    )
+}
+
+#[test]
+fn dock_anchor_uses_physical_titlebar_center() {
+    use tauri::{PhysicalPosition as Pos, PhysicalSize as Size};
+    let at = |x, y| {
+        dock_anchor(
+            Pos::new(x, y),
+            100,
+            Pos::new(-500, 100),
+            Size::new(400, 200),
+        )
+    };
+    assert_eq!(at(-350, 126), (true, 0.5, 0.25));
+    assert_eq!(at(-550, 76), (true, 0., 0.));
+    assert_eq!(at(-551, 300), (false, 0., 1.));
+    assert_eq!(at(-150, 76), (false, 1., 0.));
+    assert_eq!(
+        dock_anchor(Pos::new(0, 0), 100, Pos::new(0, 0), Size::new(0, 200)),
+        (false, 0., 0.)
+    );
+}
+
+fn dock_target(
+    app: &tauri::AppHandle,
+    panel: &PanelWindowEvent,
+    pos: Option<tauri::PhysicalPosition<i32>>,
+) -> Option<(tauri::WebviewWindow, tauri::WebviewWindow, PanelDockEvent)> {
+    let main = app.get_webview_window("main")?;
+    let win = app.get_webview_window(&panel.window_label)?;
+    if main.is_minimized().ok()? || !main.is_visible().ok()? {
+        return None;
+    }
+    let (over, rel_x, rel_y) = dock_anchor(
+        pos.or_else(|| win.outer_position().ok())?,
+        win.outer_size().ok()?.width,
+        main.outer_position().ok()?,
+        main.outer_size().ok()?,
+    );
+    Some((
+        win,
+        main,
+        PanelDockEvent {
+            panel_id: panel.panel_id.clone(),
+            instance_id: panel.instance_id.clone(),
+            over,
+            rel_x,
+            rel_y,
+        },
+    ))
+}
+
+#[cfg(windows)]
+fn left_pressed() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    // SAFETY: VK_LBUTTON is a valid virtual key and the call takes no pointers.
+    unsafe { GetAsyncKeyState(0x01) < 0 }
+}
+
+#[derive(Default)]
+struct DockDrag {
+    hover: Option<PanelDockEvent>,
+    last_move: Option<Instant>,
+    last_emit: Option<Instant>,
+    polling: bool,
+}
+
+impl DockDrag {
+    fn leave(&mut self, app: &tauri::AppHandle) {
+        if let Some(mut event) = self.hover.take() {
+            event.over = false;
+            let _ = app.emit("sietch:panel-dock-hover", event);
+        }
+    }
+}
+
+fn poll_dock(app: tauri::AppHandle, panel: PanelWindowEvent, drag: Arc<Mutex<DockDrag>>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(40));
+        {
+            let mut state = drag.lock().unwrap();
+            if state.hover.is_none() {
+                state.polling = false;
+                return;
+            }
+            #[cfg(windows)]
+            if left_pressed() {
+                continue;
+            }
+            #[cfg(not(windows))]
+            if state.last_move.unwrap().elapsed() < Duration::from_millis(280) {
+                continue;
+            }
+        }
+        // Serialize the final geometry check with moves and destruction on the UI thread.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let mut state = drag.lock().unwrap();
+            state.polling = false;
+            if state.hover.is_none() {
+                return;
+            }
+            #[cfg(windows)]
+            let moving = left_pressed();
+            #[cfg(not(windows))]
+            let moving = state.last_move.unwrap().elapsed() < Duration::from_millis(280);
+            if moving {
+                state.polling = true;
+                drop(state);
+                poll_dock(handle, panel, drag);
+                return;
+            }
+            state.leave(&handle);
+            drop(state);
+            if let Some((win, main, event)) = dock_target(&handle, &panel, None) {
+                if event.over && handle.emit("sietch:panel-redock", event).is_ok() {
+                    let _ = win.close();
+                    let _ = main.set_focus();
+                }
+            }
+        });
+        return;
+    });
+}
+
 #[tauri::command]
 async fn open_panel_window(
     handle: tauri::AppHandle,
@@ -546,10 +705,41 @@ async fn open_panel_window(
             ..event.clone()
         };
         let app = handle.clone();
-        win.on_window_event(move |e| {
-            if matches!(e, tauri::WindowEvent::Destroyed) {
+        let created = Instant::now();
+        let drag = Arc::new(Mutex::new(DockDrag::default()));
+        win.on_window_event(move |e| match e {
+            tauri::WindowEvent::Moved(pos) if created.elapsed() >= Duration::from_millis(450) => {
+                let target = dock_target(&app, &closed, Some(*pos));
+                let mut state = drag.lock().unwrap();
+                let Some((_, _, hover)) = target.filter(|(_, _, event)| event.over) else {
+                    state.leave(&app);
+                    return;
+                };
+                #[cfg(windows)]
+                if state.hover.is_none() && !left_pressed() {
+                    return;
+                }
+                let now = Instant::now();
+                state.last_move = Some(now);
+                if state.hover.is_none()
+                    || state
+                        .last_emit
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(33))
+                {
+                    let _ = app.emit("sietch:panel-dock-hover", &hover);
+                    state.last_emit = Some(now);
+                }
+                state.hover = Some(hover);
+                if !state.polling {
+                    state.polling = true;
+                    poll_dock(app.clone(), closed.clone(), drag.clone());
+                }
+            }
+            tauri::WindowEvent::Destroyed => {
+                drag.lock().unwrap().leave(&app);
                 let _ = app.emit("sietch:panel-window", &closed);
             }
+            _ => {}
         });
     }
     handle

@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -34,6 +35,8 @@ interface Props {
   setSelection: (s: SelectionSnapshot) => void;
   plugins: PluginInfo[];
   settings: AppSettings | null;
+  /** Height covered by the floating tile header. Overlays and fitting stay below it. */
+  topInset?: number;
   shortcutsEnabled: boolean;
   onImport: (world?: { x: number; y: number }) => void;
   onFocusAgent: () => void;
@@ -120,6 +123,7 @@ export function InfiniteCanvas({
   setSelection,
   plugins,
   settings,
+  topInset = 0,
   shortcutsEnabled,
   onImport,
   onFocusAgent,
@@ -274,15 +278,15 @@ export function InfiniteCanvas({
     const b = boardRef.current;
     const bounds = boundsOf([...b.artifacts, ...b.notes]);
     const cw = el.clientWidth;
-    const ch = el.clientHeight;
+    const ch = el.clientHeight - topInset;
     if (!bounds) {
-      setView({ x: cw / 2, y: ch / 2, z: 1 });
+      setView({ x: cw / 2, y: topInset + ch / 2, z: 1 });
       return;
     }
     const pad = 80;
     const z = clamp(Math.min((cw - pad * 2) / Math.max(bounds.w, 1), (ch - pad * 2) / Math.max(bounds.h, 1), 1.25), ZOOM_MIN, ZOOM_MAX);
-    setView({ x: cw / 2 - (bounds.x + bounds.w / 2) * z, y: ch / 2 - (bounds.y + bounds.h / 2) * z, z });
-  }, []);
+    setView({ x: cw / 2 - (bounds.x + bounds.w / 2) * z, y: topInset + ch / 2 - (bounds.y + bounds.h / 2) * z, z });
+  }, [topInset]);
 
   const centerOn = useCallback((id: string) => {
     const el = containerRef.current;
@@ -291,21 +295,33 @@ export function InfiniteCanvas({
     const item: Rect | undefined = b.artifacts.find((a) => a.id === id) ?? b.notes.find((n) => n.id === id);
     if (!item) return;
     const z = Math.max(viewRef.current.z, 0.6);
-    setView({ x: el.clientWidth / 2 - (item.x + item.w / 2) * z, y: el.clientHeight / 2 - (item.y + item.h / 2) * z, z });
-  }, []);
+    setView({ x: el.clientWidth / 2 - (item.x + item.w / 2) * z, y: (el.clientHeight + topInset) / 2 - (item.y + item.h / 2) * z, z });
+  }, [topInset]);
 
 
 
   // Fit once per space when it is first shown.
   const fittedFor = useRef<string | null>(null);
-  useEffect(() => {
+  const fittedAt = useRef(0);
+  useLayoutEffect(() => {
     if (fittedFor.current === spaceDir) return;
     fittedFor.current = spaceDir;
+    fittedAt.current = performance.now();
     setPlacingNote(false);
     setPopover(null);
     setMenu(null);
-    requestAnimationFrame(fit);
+    // Before paint, so the new board never shows through the old viewport.
+    fit();
   }, [spaceDir, fit]);
+  // The Space's layout can land just after its board. Keep the first fit until the tile has settled.
+  useEffect(() => {
+    const el = containerRef.current!;
+    const observer = new ResizeObserver(() => {
+      if (performance.now() - fittedAt.current < 600) fit();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [fit]);
 
   // ---------------------------------------------------------------- board ops
 
@@ -687,7 +703,7 @@ export function InfiniteCanvas({
     const r = containerRef.current!.getBoundingClientRect();
     return {
       left: clamp(clientX - r.left, 8, Math.max(8, r.width - w - 8)),
-      top: clamp(clientY - r.top, 8, Math.max(8, r.height - h - 8)),
+      top: clamp(clientY - r.top, topInset + 8, Math.max(topInset + 8, r.height - h - 8)),
     };
   };
 
@@ -1100,6 +1116,7 @@ export function InfiniteCanvas({
             spaceDir={board.spaceDir}
             left={popover.left}
             top={popover.top}
+            topInset={topInset}
             generators={generators}
             settings={settings}
             key={JSON.stringify([popover.generateOnly, popover.references.map((a) => a.id)])}

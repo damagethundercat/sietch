@@ -14,6 +14,7 @@ import type {
   WorkspaceFileEntry,
   SelectionChangedEvent,
   PanelWindowEvent,
+  PanelDockEvent,
   SpaceChangedEvent,
   FocusArtifactEvent,
   AppSettings,
@@ -192,6 +193,10 @@ export const onBoardChanged = subscribe<SpaceBoard>(BOARD_CHANGED_EVENT);
 export const onAgentEvent = subscribe<AgentEvent>(AGENT_EVENT);
 export const onSelectionChanged = subscribe<SelectionChangedEvent>("sietch:selection-changed");
 export const onPanelWindow = subscribe<PanelWindowEvent>("sietch:panel-window");
+/** A popped-out panel is dragged over (or away from) the main window. */
+export const onPanelDockHover = subscribe<PanelDockEvent>("sietch:panel-dock-hover");
+/** A popped-out panel was dropped back on the main window. Its window closes right after. */
+export const onPanelRedock = subscribe<PanelDockEvent>("sietch:panel-redock");
 export const onSpaceChanged = subscribe<SpaceChangedEvent>("sietch:space-changed");
 export const onFocusArtifact = subscribe<FocusArtifactEvent>("sietch:focus-artifact");
 
@@ -867,7 +872,7 @@ class MockBackend {
         log.status = "done";
         log.finishedAt = new Date().toISOString();
         this.emit(AGENT_EVENT, { kind: "message_done", runId, text: acc } satisfies AgentEvent);
-        log.usage = { inputTokens: 83512, cachedInputTokens: 77660, outputTokens: 695, reasoningOutputTokens: 212, totalTokens: 84207 };
+        log.usage = { inputTokens: 83512, cachedInputTokens: 77660, outputTokens: 695, reasoningOutputTokens: 212, totalTokens: 84207, contextTokens: 114200, contextWindow: 272000 };
         this.emit(AGENT_EVENT, { kind: "finished", runId, threadId: thread, usage: log.usage } satisfies AgentEvent);
       })();
       return { runId };

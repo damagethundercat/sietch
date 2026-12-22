@@ -1,6 +1,7 @@
-import { Check, ChevronDown, Shield } from "lucide-react";
+import { Brain, Check, ChevronDown, Shield } from "lucide-react";
 import { useId, useRef, useState, type ReactNode } from "react";
 import type { AgentAccessMode, AgentOptions, AgentProvider, AppSettings, SettingsUpdate } from "../types";
+import { ProviderLogo, providerNames } from "./ProviderLogo";
 
 const effortLabels: Record<string, string> = {
   minimal: "최소",
@@ -13,11 +14,11 @@ const effortLabels: Record<string, string> = {
   ultra: "최상",
 };
 export const access = [
-  { value: "default", label: "Default", desc: "파일 읽기 및 기본 응답 중심" },
-  { value: "plan", label: "Plan", desc: "수정 없이 분석과 계획만 제안" },
-  { value: "accept-edits", label: "Accept edits", desc: "작업 공간 내 파일 편집 자동 허용" },
-  { value: "auto", label: "Auto", desc: "작업 공간 안에서 자율 실행" },
-  { value: "full-access", label: "Full Access", desc: "작업 공간 밖 파일·명령까지 전체 허용" },
+  { value: "default", label: "기본", desc: "파일 읽기 및 기본 응답 중심" },
+  { value: "plan", label: "계획", desc: "수정 없이 분석과 계획만 제안" },
+  { value: "accept-edits", label: "편집 허용", desc: "작업 공간 내 파일 편집 자동 허용" },
+  { value: "auto", label: "자동", desc: "작업 공간 안에서 자율 실행" },
+  { value: "full-access", label: "전체 권한", desc: "작업 공간 밖 파일·명령까지 전체 허용" },
 ] satisfies { value: AgentAccessMode; label: string; desc: string }[];
 
 export function accessOptions(provider: AgentProvider) {
@@ -48,14 +49,17 @@ export function modelUpdate(settings: AppSettings, provider: AgentProvider, slug
 }
 
 // Native popovers live in the top layer, outside the tile's clipping boundaries.
-export function Menu({ title, trigger, children, below = false, onClose }: { onClose?: () => void; title: string; trigger: ReactNode; children: ReactNode; below?: boolean }) {
+export function Menu({ title, trigger, children, below = false, chevron = !below, className, onOpen, onClose }: {
+  title: string; trigger: ReactNode; children: ReactNode; below?: boolean; chevron?: boolean; className?: string;
+  onOpen?: () => void; onClose?: () => void;
+}) {
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   return (
     <>
-      <button ref={button} title={title} aria-label={title} popoverTarget={id} className={below ? "icon-btn" : "agent-picker"}>
+      <button ref={button} title={title} aria-label={title} popoverTarget={id} className={className ?? (below ? "icon-btn" : "agent-picker")}>
         {trigger}
-        {!below && <ChevronDown size={11} />}
+        {chevron && <ChevronDown size={11} />}
       </button>
       <div
         popover="auto"
@@ -82,6 +86,7 @@ export function Menu({ title, trigger, children, below = false, onClose }: { onC
         className="menu picker-menu scroll-thin rounded-[10px]!"
         onClick={(e) => e.currentTarget.hidePopover()}
         onBeforeToggle={(e) => {
+          if (e.newState === "open") onOpen?.();
           if (!button.current) return;
           const r = button.current.getBoundingClientRect();
           const down = below ? innerHeight - r.bottom >= 180 || r.top < innerHeight - r.bottom : r.top < 250 && r.top < innerHeight - r.bottom;
@@ -104,13 +109,13 @@ export function Picker({
   value,
   options,
   change,
-  shield = false,
+  icon,
 }: {
   title: string;
   value?: string;
   options: { label: string; value: string; desc?: string }[];
   change: (value: string) => void;
-  shield?: boolean;
+  icon?: ReactNode;
 }) {
   const [query, setQuery] = useState("");
   const search = options.length > 10;
@@ -123,8 +128,8 @@ export function Picker({
       title={selected ? `${title} · ${selected.label}` : title}
       trigger={
         <>
-          {shield && <Shield size={13} />}
-          <span className={shield ? "access-label" : ""}>{selected?.label ?? "기본값"}</span>
+          {icon}
+          <span>{selected?.label ?? "기본값"}</span>
         </>
       }
     >
@@ -146,36 +151,112 @@ export function Picker({
   );
 }
 
-export function AgentControls({ settings, update, provider = "codex", onProviderChange }: {
+interface ControlProps {
   settings: AppSettings;
   update: (u: SettingsUpdate) => void;
-  provider?: AgentProvider;
-  onProviderChange?: (p: AgentProvider) => void;
-}) {
-  const key = provider === "antigravity" ? "agy" : "codex";
-  const { model, reasoningEffort, accessMode } = agentOptions(settings, provider);
-  const models = settings[`${key}Models`];
-  const efforts = models.find((m) => m.slug === model)?.reasoningEfforts ?? [];
+  provider: AgentProvider;
+  /** Running or loading chats keep their provider. */
+  locked: boolean;
+  onProviderChange: (p: AgentProvider) => void;
+}
+
+/** Models of both providers in one list. Picking one switches the provider with it. */
+function ModelList({ settings, update, provider, locked, onProviderChange }: ControlProps) {
+  const [query, setQuery] = useState("");
+  const groups = (["codex", "antigravity"] as const).map((id) => ({
+    id,
+    installed: id === "codex" ? settings.codexAvailable : settings.agyAvailable,
+    models: settings[id === "codex" ? "codexModels" : "agyModels"],
+  }));
+  const search = groups.reduce((n, g) => n + g.models.length, 0) > 10;
+  const needle = query.trim().toLowerCase();
+  const active = agentOptions(settings, provider).model;
   return (
     <>
-      {onProviderChange && (
-        <Picker title="에이전트 제공자" value={provider}
-          options={[
-            { value: "codex", label: "Codex", desc: settings.codexAvailable ? "CLI 감지됨" : "CLI 미감지" },
-            { value: "antigravity", label: "AGY", desc: settings.agyAvailable ? "Antigravity CLI 감지됨" : "Antigravity CLI 미감지" },
-          ]}
-          change={(value) => onProviderChange(value as AgentProvider)} />
+      {search && (
+        <input aria-label="모델 검색" placeholder="검색" value={query}
+          onClick={(e) => e.stopPropagation()} onChange={(e) => setQuery(e.target.value)}
+          className="sticky top-0 z-10 w-full rounded-md bg-sheet px-2 py-1.5 text-xs text-fg outline-none focus:outline-none" />
       )}
-      <Picker title="모델 선택" value={model}
-        options={models.map((m) => ({ value: m.slug, label: m.displayName }))}
-        change={(slug) => update(modelUpdate(settings, provider, slug))} />
-      {efforts.length > 0 && (
-        <Picker title="추론 강도" value={reasoningEffort}
-          options={efforts.map((value) => ({ value, label: effortLabels[value] ?? value }))}
-          change={(value) => update({ [`${key}ReasoningEffort`]: value })} />
-      )}
-      <Picker shield title="실행 모드" value={accessMode} options={accessOptions(provider)}
-        change={(value) => update({ [`${key}AccessMode`]: value })} />
+      {groups.map(({ id, installed, models }) => {
+        const shown = models.filter((m) => `${m.displayName} ${m.slug}`.toLowerCase().includes(needle));
+        const rows = models.length ? shown : needle ? [] : [{ slug: "", displayName: "기본 모델" }];
+        if (!rows.length) return null;
+        return (
+          <div key={id} role="group" aria-label={providerNames[id]}>
+            <div className="flex items-center gap-1.5 px-2.5 pt-2 pb-1 text-[11.5px] text-fg-muted">
+              <ProviderLogo provider={id} size={12} />{providerNames[id]}
+              {!installed && <span className="ml-auto text-fg-faint">CLI 미감지</span>}
+            </div>
+            {rows.map((m) => {
+              const on = id === provider && (m.slug || undefined) === active;
+              return (
+                <button key={m.slug} aria-pressed={on} disabled={id !== provider && (locked || !installed)} className="menu-item disabled:opacity-40"
+                  onClick={() => {
+                    if (id !== provider) onProviderChange(id);
+                    if (m.slug) update(modelUpdate(settings, id, m.slug));
+                  }}>
+                  <span>{m.displayName}</span>
+                  {on && <Check className="ml-auto shrink-0 text-accent" size={14} />}
+                </button>
+              );
+            })}
+          </div>
+        );
+      })}
     </>
+  );
+}
+
+/** Composer toolbar: one combined button when narrow, separate dropdowns when there is room. */
+export function AgentControls({ compact, ...props }: ControlProps & { compact: boolean }) {
+  const { settings, update, provider } = props;
+  const key = provider === "antigravity" ? "agy" : "codex";
+  const { model, reasoningEffort, accessMode } = agentOptions(settings, provider);
+  const current = settings[`${key}Models`].find((m) => m.slug === model);
+  const name = current?.displayName ?? model ?? "기본 모델";
+  const efforts = (current?.reasoningEfforts ?? []).map((value) => ({ value, label: effortLabels[value] ?? value }));
+  const effort = efforts.find((e) => e.value === reasoningEffort)?.label;
+  const setEffort = (value: string) => update({ [`${key}ReasoningEffort`]: value });
+  const setAccess = (value: string) => update({ [`${key}AccessMode`]: value });
+
+  if (!compact)
+    return (
+      <>
+        <Menu title={`모델 · ${name}`} trigger={<><ProviderLogo provider={provider} /><span className="ml-0.5">{name}</span></>}>
+          <ModelList {...props} />
+        </Menu>
+        {efforts.length > 0 && <Picker title="추론 강도" icon={<Brain size={14} />} value={reasoningEffort} options={efforts} change={setEffort} />}
+        <Picker title="실행 모드" icon={<Shield size={14} />} value={accessMode} options={accessOptions(provider)} change={setAccess} />
+      </>
+    );
+  return (
+    <Menu chevron={false} title={["모델", name, effort].filter(Boolean).join(" · ")}
+      trigger={<><ProviderLogo provider={provider} /><span className="ml-0.5">{name}</span>{effort && <span className="shrink-0 text-fg-muted">{effort}</span>}</>}>
+      {/* Several settings are adjusted in one visit, so picking one keeps the menu open. */}
+      <div onClick={(e) => e.stopPropagation()}>
+        <ModelList {...props} />
+        {efforts.length > 0 && (
+          <Segments title="추론 강도" icon={<Brain size={12} />} value={reasoningEffort} options={efforts} change={setEffort} />
+        )}
+        <Segments title="실행 모드" icon={<Shield size={12} />} value={accessMode} options={accessOptions(provider)} change={setAccess} />
+      </div>
+    </Menu>
+  );
+}
+
+function Segments({ title, icon, value, options, change }: {
+  title: string; icon: ReactNode; value?: string; options: { value: string; label: string; desc?: string }[]; change: (value: string) => void;
+}) {
+  return (
+    <div role="group" aria-label={title}>
+      <div className="menu-sep" />
+      <div className="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5 text-[11.5px] text-fg-muted">{icon}{title}</div>
+      <div className="flex flex-wrap gap-1 px-2 pb-1.5">
+        {options.map((o) => (
+          <button key={o.value} aria-pressed={value === o.value} title={o.desc} className="segment" onClick={() => change(o.value)}>{o.label}</button>
+        ))}
+      </div>
+    </div>
   );
 }

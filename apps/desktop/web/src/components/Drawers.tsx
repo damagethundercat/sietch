@@ -1,6 +1,6 @@
 import { AssetChip, MarkdownView } from "./MarkdownView";
 import { useEffect, useState } from "react";
-import { FolderOpen, RefreshCw, Square } from "lucide-react";
+import { FolderOpen, Lock, RefreshCw, Square } from "lucide-react";
 import { api, onAgentEvent, errorText, mediaSrc } from "../api";
 import type { RunLogEntry, SpaceBoard, SpaceSkillEntry, WorkspaceFileEntry } from "../types";
 import type { AgentSession } from "../agentSession";
@@ -8,6 +8,17 @@ import { usageSummary } from "../lib/usage";
 
 function size(n: number) {
   return n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
+}
+
+/** Blocks external agents and cloud image generation for this Space. */
+export function LocalOnlyToggle({ on, toggle }: { on: boolean; toggle: () => void }) {
+  return (
+    <button role="switch" aria-checked={on} title="외부 에이전트 및 클라우드 이미지 생성 차단" className="session-row shrink-0 text-fg-muted!" onClick={toggle}>
+      <Lock size={13} className="shrink-0" />
+      <span className="flex-1">로컬 전용</span>
+      <span className="switch" />
+    </button>
+  );
 }
 
 function Skills({ spaceDir }: { spaceDir: string }) {

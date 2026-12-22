@@ -1,9 +1,10 @@
 import { MarkdownView } from "./MarkdownView";
-import { AgentControls, agentOptions } from "./AgentControls";
-import { ArrowUp, ChevronRight, Loader2, Play, Square, StickyNote, TriangleAlert } from "lucide-react";
+import { AgentControls, agentOptions, Menu } from "./AgentControls";
+import { ArrowUp, ChevronRight, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
-import { fiveHourWindow, pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
+import { contextUsage } from "../lib/usage";
+import { Ring } from "./Ring";
 import type { AgentSession, AssistantItem, Turn, TurnRef } from "../agentSession";
 import type { AppSettings, CanvasArtifact, CanvasNote, SelectionSnapshot, SpaceBoard } from "../types";
 
@@ -21,8 +22,14 @@ interface Props {
   selection: SelectionSnapshot;
   onOpenSettings: () => void;
   onFocusArtifact: (id: string) => void;
+  /** Opens the file picker. Imported files land on the canvas and are attached. */
+  onAttach: () => void;
+  onSelect: (selection: SelectionSnapshot) => void;
   update: (u: import("../types").SettingsUpdate) => void;
 }
+
+/** Below this composer width the toolbar collapses into one button. */
+const COMPACT_W = 430;
 
 interface Chip {
   key: string;
@@ -32,11 +39,11 @@ interface Chip {
   note?: CanvasNote;
 }
 
-export function AgentPanel({ panelButtons, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, update }: Props) {
+export function AgentPanel({ panelButtons, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, onAttach, onSelect, update }: Props) {
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
-  const { turns = [], running = false, provider = "codex" } = session.get(id) ?? {};
+  const { turns = [], running = false, provider = "codex", usage } = session.get(id) ?? {};
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const input = drafts[id] ?? "";
   const setInput = (text: string) => setDrafts(prev => ({ ...prev, [id]: text }));
@@ -121,21 +128,17 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
 
   const available = provider === "codex" ? settings?.codexAvailable : settings?.agyAvailable;
 
-  // Quiet 5h quota pill: shared store, refreshed on mount and after each finished run.
-  const usage = useUsage();
-  const providerUsage = provider === "codex" ? usage.snapshot?.codex : usage.snapshot?.antigravity;
-  const quota = fiveHourWindow(providerUsage);
-  const wasRunning = useRef(running);
-  useEffect(() => {
-    void refreshUsage(5 * 60_000);
+  const context = contextUsage(usage, provider, settings ? agentOptions(settings, provider).model : undefined);
+  const composerRef = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(true);
+  useLayoutEffect(() => {
+    const el = composerRef.current!;
+    const measure = () => setCompact(el.offsetWidth < COMPACT_W);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
   }, []);
-  useEffect(() => {
-    if (wasRunning.current && !running) void refreshUsage(15_000);
-    wasRunning.current = running;
-  }, [running]);
-  const quotaTitle = providerUsage?.windows
-    .map((w) => [`${w.label} · 남음 ${pct(w.remainingPct)}`, resetClock(w.resetsAt), resetIn(w.resetsAt)].filter(Boolean).join(" · "))
-    .join("\n");
   const canSend = !!input.trim() && !!board && !board.localOnly && !loading;
 
   return (
@@ -173,7 +176,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
       </div>
       {/* Floating composer */}
       <div className="shrink-0 px-[12px] pb-[12px]">
-        <div className="composer mx-auto w-full max-w-[760px] p-[10px]">
+        <div ref={composerRef} className="composer mx-auto w-full max-w-[760px] p-[10px]">
           {chips.length > 0 && (
             <div className="scroll-thin flex gap-1.5 overflow-x-auto px-2 pb-1">
               {chips.map((c) => (
@@ -220,21 +223,15 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
             placeholder={loading ? "대화 기록을 불러오는 중…" : chips.length ? `선택 ${chips.length}개 · 무엇을 할까요? (@1, @2)` : "무엇을 만들어 볼까요?"}
             className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[8px] pt-[4px] pb-[6px] text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
-          <div className="composer-footer flex min-w-0 flex-wrap items-center gap-[4px] pt-[6px]">
-            {settings && <AgentControls settings={settings} update={update} provider={provider}
-              onProviderChange={(p) => { if (!loading) void session.setProvider(id, p); }} />}
-            <div className="ml-auto flex shrink-0 items-center gap-1">
-              {quota && (
-                <span className="usage-pill" title={quotaTitle} aria-label={`5시간 한도 ${pct(quota.remainingPct)} 남음`}>
-                  <span className="usage-label">5h</span>
-                  <span className="usage-track">
-                    <span className="usage-fill block" data-level={quota.remainingPct < 15 ? "low" : undefined}
-                      style={{ width: pct(quota.remainingPct) }} />
-                  </span>
-                  {pct(quota.remainingPct)}
-                </span>
-              )}
-              {running && <span className="pulse-dot size-1.5 rounded-full bg-fg-muted" />}
+          <div className="composer-footer flex min-w-0 items-center gap-[2px] pt-[6px]">
+            <AttachMenu board={board} selection={selection} onAttach={onAttach} onSelect={onSelect} />
+            {settings && <AgentControls compact={compact} settings={settings} update={update} provider={provider} locked={loading || running}
+              onProviderChange={(p) => void session.setProvider(id, p)} />}
+            <div className="ml-auto flex shrink-0 items-center gap-2 pl-1">
+              <span role="meter" aria-label={context.label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(context.value * 100)}
+                title={context.label} className="context-ring">
+                <Ring value={context.value} size={18} />
+              </span>
               {running ? (
                 <button className="send-btn" onClick={() => void session.cancelFor(id)} title="중단">
                   <Square size={12} fill="currentColor" />
@@ -249,6 +246,38 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
         </div>
       </div>
     </div>
+  );
+}
+
+/** `+` menu: attach a local file, or pick recent canvas items without leaving the composer. */
+function AttachMenu({ board, selection, onAttach, onSelect }: Pick<Props, "board" | "selection" | "onAttach" | "onSelect">) {
+  // Thumbnails load only while the menu is open.
+  const [open, setOpen] = useState(false);
+  const recent = open && board ? board.artifacts.slice(-12).reverse() : [];
+  return (
+    <Menu title="첨부" trigger={<Plus size={17} />} chevron={false} className="icon-btn rounded-full!" onOpen={() => setOpen(true)} onClose={() => setOpen(false)}>
+      <button className="menu-item" disabled={!board} onClick={onAttach}>
+        <ImageUp size={14} />이미지·영상 첨부
+      </button>
+      {recent.length > 0 && (
+        <div role="group" aria-label="캔버스에서 선택" onClick={(e) => e.stopPropagation()}>
+          <div className="menu-sep" />
+          <div className="px-2.5 pt-1 pb-1.5 text-[11.5px] text-fg-muted">캔버스에서 선택</div>
+          <div className="grid grid-cols-4 gap-1.5 px-2 pb-2">
+            {recent.map((a) => {
+              const at = selection.artifactIds.indexOf(a.id);
+              return (
+                <button key={a.id} title={artifactCaption(a)} aria-label={artifactCaption(a)} aria-pressed={at >= 0} className="attach-thumb"
+                  onClick={() => onSelect({ ...selection, artifactIds: at >= 0 ? selection.artifactIds.filter((x) => x !== a.id) : [...selection.artifactIds, a.id] })}>
+                  <Thumb a={a} size={50} spaceDir={board?.spaceDir} />
+                  {at >= 0 && <span className="absolute top-0.5 right-0.5 rounded-[4px] bg-scrim px-1 text-[11px] text-white tabular-nums">{at + 1}</span>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </Menu>
   );
 }
 

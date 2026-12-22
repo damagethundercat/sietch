@@ -226,6 +226,8 @@ export interface RunLogUsage {
   outputTokens: number;
   reasoningOutputTokens?: number;
   totalTokens: number;
+  contextTokens?: number;
+  contextWindow?: number;
 }
 
 export interface UsageWindow {
@@ -374,6 +376,15 @@ export interface PanelWindowEvent {
   instanceId?: string;
   windowLabel: string;       // e.g. "panel-canvas"
   open: boolean;
+}
+
+export interface PanelDockEvent {
+  panelId: string;
+  instanceId?: string;
+  over: boolean;
+  /** Normalized 0..1 drop coordinate relative to the main window outer rect. */
+  relX: number;
+  relY: number;
 }
 
 export type TileFitMode = "fill" | "contain" | "anchored";

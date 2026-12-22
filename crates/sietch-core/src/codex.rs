@@ -13,6 +13,36 @@ use tokio::{
     sync::oneshot,
 };
 
+pub(crate) fn estimate_context_window(provider: &str, model: Option<&str>) -> u64 {
+    let model = model.unwrap_or_default().to_ascii_lowercase();
+    let provider = provider.to_ascii_lowercase();
+    if model.contains("claude") || provider == "claude" {
+        200_000
+    } else if model.contains("gemini") || matches!(provider.as_str(), "gemini" | "antigravity") {
+        1_000_000
+    } else if model.contains("gpt-6") {
+        400_000
+    } else if provider == "codex" || model.contains("gpt-5") || model.contains("codex") {
+        272_000
+    } else {
+        256_000
+    }
+}
+
+#[test]
+fn estimates_provider_and_model_windows() {
+    assert_eq!(estimate_context_window("codex", None), 272_000);
+    assert_eq!(estimate_context_window("codex", Some("GPT-6.3")), 400_000);
+    assert_eq!(estimate_context_window("openai", Some("gpt-5")), 272_000);
+    assert_eq!(
+        estimate_context_window("antigravity", Some("Claude")),
+        200_000
+    );
+    assert_eq!(estimate_context_window("antigravity", None), 1_000_000);
+    assert_eq!(estimate_context_window("google", Some("gemini")), 1_000_000);
+    assert_eq!(estimate_context_window("other", None), 256_000);
+}
+
 fn collect_text_parts(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::String(s) => {
@@ -228,6 +258,8 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
                     reasoning_output_tokens: count("reasoning_output_tokens"),
                     total_tokens: count("total_tokens")
                         .unwrap_or_else(|| input_tokens.saturating_add(output_tokens)),
+                    context_tokens: count("context_tokens"),
+                    context_window: count("context_window").filter(|n| *n > 0),
                 }
             }),
         },
@@ -784,9 +816,7 @@ impl Backend {
                     result
                 }
                 AgentProvider::Antigravity => {
-                    agy::execute(&app, &run_id, b, prompt, s, thread_id, options, rx)
-                        .await
-                        .map(|thread| (thread, None))
+                    agy::execute(&app, &run_id, b, prompt, s, thread_id, options, rx).await
                 }
             };
 
@@ -824,12 +854,22 @@ impl Backend {
             &b.space_dir,
         )?);
         let keys: Vec<_> = images.iter().filter_map(|p| attachment_key(p)).collect();
-        self.runs
-            .lock()
-            .unwrap()
-            .get_mut(run)
-            .context("Run cancelled")?
-            .pending_images = keys;
+        {
+            let mut runs = self.runs.lock().unwrap();
+            let active = runs.get_mut(run).context("Run cancelled")?;
+            active.pending_images = keys;
+            if active
+                .log
+                .model
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+                && !cfg.codex_model.trim().is_empty()
+            {
+                active.log.model = Some(cfg.codex_model.trim().into());
+            }
+        }
         for path in images {
             cmd.arg("-i").arg(path);
         }

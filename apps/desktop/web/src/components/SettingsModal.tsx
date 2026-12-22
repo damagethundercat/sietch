@@ -9,6 +9,7 @@ import { PluginsSettings } from "./PluginsSettings";
 import type { PluginInfo, AgentProvider, AppSettings, AppTheme, ProviderUsage, SettingsUpdate } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
 import { pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
+import { setQuotaPosition, useQuotaPosition } from "../lib/prefs";
 import { ModalSurface } from "./ModalSurface";
 
 interface Props {
@@ -221,6 +222,7 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
                   </div>
                 </Card>
                 <UsageCard />
+                <QuotaPlacement />
                 <Defaults provider={provider} settings={settings} disabled={locked} save={save} />
                 <Card title="고급 경로">
                   <PathRow title="Codex 실행 파일 경로" description="비워두면 PATH에서 자동 감지합니다."
@@ -388,6 +390,22 @@ function Slider({ title, description, value, min, max, step, format, onChange }:
         <span className="w-11 shrink-0 text-right text-[12px] text-fg-soft tabular-nums">{format(value)}</span>
       </span>
     </label>
+  );
+}
+
+function QuotaPlacement() {
+  const position = useQuotaPosition();
+  return (
+    <Card>
+      <div className={row + " flex-wrap gap-y-2"}>
+        <span className={label}>에이전트 한도 표시 위치</span>
+        <div role="group" aria-label="에이전트 한도 표시 위치" className="flex gap-1">
+          {([["rail", "좌측 하단"], ["topbar", "상단 중앙"]] as const).map(([value, name]) => (
+            <button key={value} aria-pressed={position === value} className="segment" onClick={() => setQuotaPosition(value)}>{name}</button>
+          ))}
+        </div>
+      </div>
+    </Card>
   );
 }
 

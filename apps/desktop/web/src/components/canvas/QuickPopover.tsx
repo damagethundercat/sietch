@@ -21,6 +21,8 @@ interface Props {
   generators: PluginGeneratorSpec[];
   left: number;
   top: number;
+  /** Height covered by the floating tile header. */
+  topInset?: number;
   settings: AppSettings | null;
   references: CanvasArtifact[];
   spaceDir?: string;
@@ -37,7 +39,7 @@ const LS_MODEL = "sietch.quick.model";
 const LS_RATIO = "sietch.quick.ratio";
 const LS_SIZE = "sietch.quick.size";
 
-export function QuickPopover({ localOnly, generators, left, top, settings, references, spaceDir, generateOnly, onGenerate, onAskAgent, onAddNote, onImport, onClose }: Props) {
+export function QuickPopover({ localOnly, generators, left, top, topInset = 0, settings, references, spaceDir, generateOnly, onGenerate, onAskAgent, onAddNote, onImport, onClose }: Props) {
   const available = useMemo(
     () =>
       [...IMAGE_MODELS.filter((m) => !localOnly && (m.provider === "gemini" ? settings?.geminiApiKeyConfigured : settings?.openaiApiKeyConfigured)),
@@ -114,7 +116,7 @@ export function QuickPopover({ localOnly, generators, left, top, settings, refer
     const canvas = el.closest<HTMLElement>(".dot-grid");
     if (!canvas) return;
     const place = () => {
-      el.style.top = Math.max(8, Math.min(top, canvas.clientHeight - el.offsetHeight - 8)) + "px";
+      el.style.top = Math.max(topInset + 8, Math.min(top, canvas.clientHeight - el.offsetHeight - 8)) + "px";
       el.style.left = Math.max(8, Math.min(left, canvas.clientWidth - el.offsetWidth - 8)) + "px";
     };
     const observer = new ResizeObserver(place);

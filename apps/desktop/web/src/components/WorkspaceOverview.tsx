@@ -1,18 +1,80 @@
 import { useEffect, useRef, useState } from "react";
-import { Copy, FlipHorizontal2, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { Pencil, Plus, Puzzle, Trash2 } from "lucide-react";
 import { isAgentId, type AgentSession } from "../agentSession";
-import type { SpaceWorkspaceItem } from "../types";
-import { computeLayout, computePlacedBox, isSpacer, leaves, pixels } from "../lib/tileTree";
-import { Menu } from "./AgentControls";
-import type { Dock } from "./WorkspaceDock";
+import { useArtifactSrc } from "../lib/artifact";
+import { boundsOf } from "../lib/layout";
+import type { CanvasArtifact, SpaceBoard, SpaceWorkspaceItem } from "../types";
+import { computeLayout, full, pixels, type Box } from "../lib/tileTree";
+import { TILE_HEADER_H, zoomOf, type Dock } from "./WorkspaceDock";
 
 type Title = (tile: { id: string; panelId?: string }) => string;
 
-export function WorkspaceOverview({ dock, session, title }: { dock: Dock; session: AgentSession; title: Title }) {
+const HEADER_H = 52;
+const PAD = 16;
+const GAP = 16;
+const NAME_H = 34;
+/** Space between a card's edge and its preview. */
+const INSET = 6;
+const ASPECT = 16 / 10;
+const MAX_PREVIEW_W = 560;
+
+/** A workspace card. `x`, `y` and `k` place the scaled stage inside its preview. */
+export interface Slot {
+  card: Box;
+  preview: Box;
+  x: number;
+  y: number;
+  k: number;
+}
+
+/** The dock scales live tiles into these cards, so the grid always fits the stage without scrolling. */
+export function overviewSlots(count: number, stageW: number, stageH: number): Slot[] {
+  const w = Math.max(1, stageW),
+    h = Math.max(1, stageH);
+  const chromeW = INSET * 2,
+    chromeH = INSET + NAME_H;
+  const fit = (c: number) => {
+    const rows = Math.ceil(count / c);
+    const byWidth = (w - PAD * 2 - GAP * (c - 1)) / c - chromeW;
+    const byHeight = ((h - HEADER_H - PAD - GAP * (rows - 1)) / rows - chromeH) * ASPECT;
+    return Math.min(byWidth, byHeight, MAX_PREVIEW_W);
+  };
+  const options = Array.from({ length: count }, (_, i) => i + 1);
+  const best = Math.max(0, ...options.map(fit));
+  // Workspaces slide sideways, so a wider grid wins unless it costs real preview size.
+  const cols = Math.max(1, ...options.filter((c) => fit(c) >= best * 0.92));
+  const width = Math.max(best && fit(cols), 40);
+  const height = width / ASPECT;
+  const cardW = width + chromeW,
+    cardH = height + chromeH;
+  const rows = Math.ceil(count / cols);
+  const left = (w - cols * cardW - (cols - 1) * GAP) / 2;
+  const top = HEADER_H + Math.max(0, (h - HEADER_H - PAD - rows * cardH - (rows - 1) * GAP) / 2);
+  const k = Math.min(width / w, height / h);
+  return Array.from({ length: count }, (_, i) => {
+    const card = { x: left + (i % cols) * (cardW + GAP), y: top + Math.floor(i / cols) * (cardH + GAP), w: cardW, h: cardH };
+    const preview = { x: card.x + INSET, y: card.y + INSET, w: width, h: height };
+    return { card, preview, k, x: preview.x + (width - w * k) / 2, y: preview.y + (height - h * k) / 2 };
+  });
+}
+
+interface Props {
+  dock: Dock;
+  session: AgentSession;
+  board: SpaceBoard;
+  slots: Slot[];
+  title: Title;
+  /** True when the dock shows the real tile inside this workspace's card. */
+  live: (id: string, workspace: SpaceWorkspaceItem) => boolean;
+}
+
+export function WorkspaceOverview({ dock, session, board, slots, title, live }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const close = useRef(() => {});
   close.current = () => dock.toggleOverview(false);
+  const open = dock.overview;
   useEffect(() => {
+    if (!open) return;
     root.current?.focus({ preventScroll: true });
     function keydown(e: KeyboardEvent) {
       // A rename field or an open menu takes the first Escape for itself.
@@ -23,81 +85,60 @@ export function WorkspaceOverview({ dock, session, title }: { dock: Dock; sessio
     }
     window.addEventListener("keydown", keydown, true);
     return () => window.removeEventListener("keydown", keydown, true);
-  }, []);
+  }, [open]);
 
-  const closed = ["canvas", ...session.sessions.map((s) => s.id)].filter(
-    (id) => !dock.visible.includes(id) && !dock.popped.some((p) => p.id === id),
-  );
   return (
     <div
       ref={root}
       tabIndex={-1}
       role="dialog"
-      aria-label="워크스페이스 오버뷰"
-      className="pop-in scroll-thin absolute inset-0 z-30 overflow-y-auto rounded-[12px] border-[0.5px] border-line bg-band/95 p-4 outline-none!"
+      aria-label="오버뷰"
+      inert={!open}
+      data-open={open}
+      className="overview absolute inset-0 z-30 overflow-hidden rounded-[12px] bg-band/95 outline-none!"
       onClick={(e) => {
         if (!(e.target as Element).closest("[data-keep-open]")) close.current();
       }}
     >
-      <header className="mb-4 flex flex-wrap items-center gap-1.5" data-keep-open>
-        <h2 className="mr-auto text-[13px] font-medium text-fg">워크스페이스 오버뷰</h2>
-        <button className="btn" title="현재 워크스페이스를 기본 배치로 초기화" onClick={() => void dock.reset()}>
-          <RotateCcw size={13} /> 초기화
-        </button>
-        <button className="btn" title="현재 워크스페이스 좌우 반전" disabled={!dock.tree} onClick={dock.flip}>
-          <FlipHorizontal2 size={13} /> 좌우 반전
-        </button>
-        <Menu title="별도 창 분리/복귀" trigger="타일 · 별도 창">
-          {dock.popped.map((p) => (
-            <button key={p.id} className="menu-item" onClick={() => void dock.restore(p.id)}>
-              {title(p)} 복귀
-            </button>
-          ))}
-          {dock.visible.map((id) => (
-            <button key={id} className="menu-item" onClick={() => void dock.detach(id)}>
-              {title({ id, panelId: dock.panelOf(id) })} 별도 창으로 분리
-            </button>
-          ))}
-          {closed.length > 0 && <div className="menu-sep" />}
-          {closed.map((id) => (
-            <button key={id} className="menu-item" onClick={() => dock.open(id)}>
-              {title({ id })} 열기
-            </button>
-          ))}
-        </Menu>
-        <button className="btn" onClick={dock.createWorkspace}>
+      <header className="flex items-center gap-1.5 px-4" style={{ height: HEADER_H }}>
+        <h2 className="mr-auto text-[13px] font-medium text-fg">오버뷰</h2>
+        <button data-keep-open className="btn" onClick={dock.createWorkspace}>
           <Plus size={13} /> 새 워크스페이스
         </button>
       </header>
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(min(230px,100%),1fr))] gap-3">
-        {dock.workspaces.map((w, i) => (
-          <Card key={w.id} dock={dock} workspace={w} index={i} title={title} />
-        ))}
-      </div>
+      {dock.workspaces.map((w, i) => slots[i] && (
+        <Card key={w.id} dock={dock} workspace={w} index={i} slot={slots[i]}>
+          <Preview {...{ dock, session, board, title }} workspace={w} slot={slots[i]} live={live} />
+        </Card>
+      ))}
     </div>
   );
 }
 
-function Card({ dock, workspace, index, title }: { dock: Dock; workspace: SpaceWorkspaceItem; index: number; title: Title }) {
+function Card({ dock, workspace, index, slot, children }: {
+  dock: Dock; workspace: SpaceWorkspaceItem; index: number; slot: Slot; children: React.ReactNode;
+}) {
   const [renaming, setRenaming] = useState(false);
   const active = workspace === dock.workspace;
   const { name } = workspace;
-  const count = leaves(workspace.tree).filter((l) => !isSpacer(l)).length;
+  const { card, preview } = slot;
   return (
     <section
       data-keep-open
       aria-label={name}
-      className={`group flex min-w-0 flex-col gap-1.5 rounded-[10px] border-[0.5px] bg-sheet p-2 ${active ? "border-accent" : "border-line hover:border-line-3"}`}
+      className={`group absolute rounded-[12px] ${active ? "bg-tint/[0.06]" : "hover:bg-tint/[0.04]"}`}
+      style={{ left: card.x, top: card.y, width: card.w, height: card.h }}
     >
       <button
-        className="relative block aspect-[16/10] w-full overflow-hidden rounded-[6px] bg-band"
+        className={`absolute block overflow-hidden rounded-[8px] bg-deep/60 outline-[0.5px] ${active ? "outline-accent" : "outline-line-2 group-hover:outline-line-3"}`}
+        style={{ left: INSET, top: INSET, width: preview.w, height: preview.h }}
         aria-label={name + " 열기"}
         aria-current={active || undefined}
         onClick={() => dock.activate(workspace.id)}
       >
-        <Miniature dock={dock} workspace={workspace} title={title} />
+        {children}
       </button>
-      <div className="flex h-[26px] items-center gap-1 pl-1 text-[12px]">
+      <div className="absolute inset-x-0 bottom-0 flex items-center gap-1 pr-1.5 pl-3 text-[12px]" style={{ height: NAME_H }}>
         {renaming ? (
           <NameInput
             initial={name}
@@ -107,29 +148,20 @@ function Card({ dock, workspace, index, title }: { dock: Dock; workspace: SpaceW
             }}
           />
         ) : (
-          <span className="min-w-0 truncate font-medium text-fg-soft" title="더블클릭해서 이름 변경" onDoubleClick={() => setRenaming(true)}>
-            {name}
-          </span>
-        )}
-        {!renaming && (
           <>
-            <span className="shrink-0 text-[11px] text-fg-faint">타일 {count}개</span>
-            {index < 9 && <span className="ml-auto shrink-0 text-[11px] text-fg-muted tabular-nums">Alt+{index + 1}</span>}
-            <span className={`flex shrink-0 ${index < 9 ? "" : "ml-auto"}`}>
+            <span className="min-w-0 truncate font-medium text-fg-soft" title="더블클릭해서 이름 변경" onDoubleClick={() => setRenaming(true)}>
+              {name}
+            </span>
+            {index < 9 && <span className="ml-1 shrink-0 text-[11px] text-fg-faint tabular-nums">Alt+{index + 1}</span>}
+            <span className="ml-auto flex shrink-0 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
               <button className="icon-btn size-[24px]!" title="이름 변경" onClick={() => setRenaming(true)}>
                 <Pencil size={12} />
               </button>
-              <button className="icon-btn size-[24px]!" title="복제" onClick={() => dock.duplicateWorkspace(workspace.id)}>
-                <Copy size={12} />
-              </button>
-              <button
-                className="icon-btn size-[24px]!"
-                title="삭제"
-                disabled={dock.workspaces.length < 2}
-                onClick={() => dock.deleteWorkspace(workspace.id)}
-              >
-                <Trash2 size={12} />
-              </button>
+              {dock.workspaces.length > 1 && (
+                <button className="icon-btn size-[24px]!" title="삭제" onClick={() => dock.deleteWorkspace(workspace.id)}>
+                  <Trash2 size={12} />
+                </button>
+              )}
             </span>
           </>
         )}
@@ -138,24 +170,91 @@ function Card({ dock, workspace, index, title }: { dock: Dock; workspace: SpaceW
   );
 }
 
-function Miniature({ dock, workspace, title }: { dock: Dock; workspace: SpaceWorkspaceItem; title: Title }) {
-  // Lay out at the real stage size so minimum widths match, then scale to percentages.
-  const w = dock.stageSize.w || 1600,
-    h = dock.stageSize.h || 1000;
+/** Stand-ins for tiles that live in another card or are not running, drawn at stage size and scaled down. */
+function Preview({ dock, session, board, workspace, slot, title, live }: Omit<Props, "slots"> & { workspace: SpaceWorkspaceItem; slot: Slot }) {
+  const { w, h } = dock.stageSize;
+  const zoom = zoomOf(workspace);
   const { panes } = computeLayout(workspace.tree, w, h);
   if (!panes.length) return <span className="absolute inset-0 grid place-items-center text-[11px] text-fg-faint">빈 워크스페이스</span>;
-  return panes.map((pane) => {
-    const box = computePlacedBox(pixels(pane.rect, w, h), pane.spacer ? undefined : pane.placement);
-    return (
-      <span
-        key={pane.id}
-        className={`absolute flex items-center justify-center overflow-hidden rounded-[4px] border-[0.5px] px-1 text-[10px] text-fg-muted ${pane.spacer ? "border-dashed border-line-3" : isAgentId(pane.id) ? "border-line bg-sheet" : "border-line bg-base"}`}
-        style={{ left: (box.x / w) * 100 + "%", top: (box.y / h) * 100 + "%", width: (box.w / w) * 100 + "%", height: (box.h / h) * 100 + "%" }}
-      >
-        {!pane.spacer && <span className="truncate">{title(pane)}</span>}
-      </span>
-    );
+  return (
+    <span
+      aria-hidden
+      className="pointer-events-none absolute block origin-top-left"
+      style={{ width: w, height: h, left: slot.x - slot.preview.x, top: slot.y - slot.preview.y, transform: `scale(${slot.k})` }}
+    >
+      {panes.map((pane) => {
+        if ((zoom && zoom !== pane.id) || live(pane.id, workspace)) return null;
+        const box = pixels(zoom ? full : pane.rect, w, h);
+        const body = { x: 0, y: TILE_HEADER_H, w: box.w, h: box.h - TILE_HEADER_H };
+        return (
+          <span
+            key={pane.id}
+            data-mini={pane.id}
+            className="absolute block overflow-hidden rounded-[12px] border-[0.5px] border-line bg-sheet text-left"
+            style={{ left: box.x, top: box.y, width: box.w, height: box.h }}
+          >
+            {pane.id === "canvas" ? (
+              <CanvasMini board={board} body={body} />
+            ) : isAgentId(pane.id) ? (
+              <AgentMini session={session} id={pane.id} />
+            ) : (
+              <span className="absolute inset-0 grid place-items-center text-fg-faint"><Puzzle size={56} /></span>
+            )}
+            <span className="absolute inset-x-0 top-0 grid place-items-center text-[12.5px] font-medium text-fg-soft" style={{ height: TILE_HEADER_H }}>
+              {title(pane)}
+            </span>
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+function CanvasMini({ board, body }: { board: SpaceBoard; body: Box }) {
+  const bounds = boundsOf([...board.artifacts, ...board.notes]);
+  if (!bounds) return <span className="dot-grid absolute inset-0 block" />;
+  const pad = 60;
+  const z = Math.min((body.w - pad * 2) / Math.max(bounds.w, 1), (body.h - pad * 2) / Math.max(bounds.h, 1), 1.25);
+  const at = (item: Box) => ({
+    left: body.w / 2 + (item.x - bounds.x - bounds.w / 2) * z,
+    top: body.y + body.h / 2 + (item.y - bounds.y - bounds.h / 2) * z,
+    width: item.w * z,
+    height: item.h * z,
   });
+  return (
+    <span className="dot-grid absolute inset-0 block" style={{ backgroundSize: "24px 24px" }}>
+      {z > 0 && board.artifacts.map((a) => <ArtifactMini key={a.id} a={a} spaceDir={board.spaceDir} style={at(a)} />)}
+      {z > 0 && board.notes.map((n) => <span key={n.id} className="absolute block rounded-[8px] border-[0.5px] border-line-2 bg-base" style={at(n)} />)}
+    </span>
+  );
+}
+
+function ArtifactMini({ a, spaceDir, style }: { a: CanvasArtifact; spaceDir: string; style: React.CSSProperties }) {
+  const { src, onError } = useArtifactSrc(a, false, spaceDir);
+  const className = "absolute rounded-[8px] bg-layer-1 object-cover";
+  return a.mediaKind === "video"
+    ? <video src={src} muted playsInline preload="metadata" className={className} style={style} />
+    : <img src={src} onError={onError} alt="" draggable={false} className={className} style={style} />;
+}
+
+function AgentMini({ session, id }: { session: AgentSession; id: string }) {
+  const turns = session.get(id)?.turns.slice(-4) ?? [];
+  return (
+    <span className="absolute inset-0 flex flex-col px-3 pb-3" style={{ paddingTop: TILE_HEADER_H }}>
+      <span className="flex min-h-0 flex-1 flex-col justify-end gap-4 overflow-hidden px-1 pb-4">
+        {turns.map((turn) =>
+          turn.role === "user" ? (
+            <span key={turn.id} className="user-bubble shrink-0 self-end">{turn.text.slice(0, 300)}</span>
+          ) : (
+            <span key={turn.id} className="shrink-0 text-[14px] leading-[23px] whitespace-pre-wrap text-fg">
+              {turn.items.flatMap((item) => (item.type === "text" ? item.text : [])).join("\n").slice(-600)}
+            </span>
+          ),
+        )}
+      </span>
+      <span className="composer block h-[96px] shrink-0" />
+    </span>
+  );
 }
 
 function NameInput({ initial, done }: { initial: string; done: (value: string) => void }) {

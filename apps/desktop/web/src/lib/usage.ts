@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { api, errorText } from "../api";
-import type { ProviderUsage, RunLogUsage, UsageSnapshot, UsageWindow } from "../types";
+import type { AgentProvider, ProviderUsage, RunLogUsage, UsageSnapshot, UsageWindow } from "../types";
 
 interface UsageState {
   snapshot: UsageSnapshot | null;
@@ -152,4 +152,22 @@ export function usageSummary(u: RunLogUsage): string {
   const cache = u.inputTokens > 0 && u.cachedInputTokens > 0 ? ` (캐시 ${pct((u.cachedInputTokens / u.inputTokens) * 100)})` : "";
   const reasoning = u.reasoningOutputTokens ? ` (추론 ${compactTokens(u.reasoningOutputTokens)})` : "";
   return `토큰 입력 ${compactTokens(u.inputTokens)}${cache} · 출력 ${compactTokens(u.outputTokens)}${reasoning}`;
+}
+
+/** Used only when a run did not report its window. Mirrors `estimate_context_window` in sietch-core. */
+function fallbackWindow(provider: AgentProvider, model = ""): number {
+  const name = model.toLowerCase();
+  if (name.includes("claude")) return 200_000;
+  if (name.includes("gemini") || provider === "antigravity") return 1_000_000;
+  return name.includes("gpt-6") ? 400_000 : 272_000;
+}
+
+/** How full the model's context is after the latest turn: `컨텍스트 42% (114k / 272k)`. */
+export function contextUsage(usage: RunLogUsage | undefined, provider: AgentProvider, model?: string) {
+  if (!usage) return { value: 0, label: "컨텍스트 0%" };
+  const used = usage.contextTokens ?? usage.inputTokens + usage.outputTokens;
+  const size = usage.contextWindow || fallbackWindow(provider, model);
+  const value = Math.max(0, Math.min(1, used / size));
+  const short = (n: number) => compactTokens(n).replace("K", "k");
+  return { value, label: `컨텍스트 ${pct(value * 100)} (${short(used)} / ${short(size)})` };
 }

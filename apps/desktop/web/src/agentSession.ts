@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { api, errorText } from "./api";
-import type { AgentOptions, AgentProvider, AgentEvent, CanvasArtifact, RunLogEntry, SelectionSnapshot, SpaceBoard } from "./types";
+import type { AgentOptions, AgentProvider, AgentEvent, CanvasArtifact, RunLogEntry, RunLogUsage, SelectionSnapshot, SpaceBoard } from "./types";
 
 export interface TurnRef {
   index: number; // 1-based display index for artifacts, 0 for notes
@@ -28,6 +28,8 @@ export interface Chat {
   threadId?: string;
   runId: string | null;
   running: boolean;
+  /** Token usage of the latest finished run of this thread. Restored from the run logs, never saved. */
+  usage?: RunLogUsage;
 }
 /** `loading` until sessions.json is read; `error` if it could not be read (never overwrite it then). */
 export type Hydration = "loading" | "ready" | "error";
@@ -110,6 +112,7 @@ function applyEvent(chat: Chat, e: AgentEvent) {
       break;
     case "finished":
       if (e.threadId) chat.threadId = e.threadId;
+      if (e.usage) chat.usage = e.usage;
       patch((items) => {
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
@@ -393,6 +396,20 @@ function createSpaceSessions(dir: string, detached: boolean) {
     }
   }
 
+  /** Restores each thread's context usage from its latest run. Nothing is saved, and live values win. */
+  async function hydrateUsage() {
+    try {
+      const logs = (await api.listRunLogs(dir)).filter((l) => l.usage && l.threadId).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+      const sessions = state.sessions.map((s) => {
+        const log = s.usage || !s.threadId ? undefined : logs.find((l) => l.threadId === s.threadId && l.provider === s.provider);
+        return log ? { ...s, usage: log.usage } : s;
+      });
+      if (sessions.some((s, i) => s !== state.sessions[i])) publish({ ...state, sessions });
+    } catch (err) {
+      console.warn(`[sietch] failed to read context usage for ${dir}: ${errorText(err)}`);
+    }
+  }
+
   async function hydrate() {
     if (detached || !dir || state.hydration !== "loading" || hydrating) return;
     hydrating = true;
@@ -419,6 +436,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       publish({ ...state, hydration: "error" });
     } finally {
       hydrating = false;
+      if (ready()) void hydrateUsage();
     }
   }
   async function dispatch(action: Action) {
@@ -444,7 +462,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       case "provider":
         if (current.running || current.provider === action.provider) return;
         dirty = true;
-        return update({ ...current, provider: action.provider, threadId: undefined }, "immediate");
+        return update({ ...current, provider: action.provider, threadId: undefined, usage: undefined }, "immediate");
       case "select":
         return publish({ ...state, activeSessionId: id }, "debounce");
       case "close": {
@@ -556,6 +574,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         title: agentTitle(id),
         threadId: log.threadId,
         turns: thread.flatMap((entry) => turnsFromLog(entry, board)),
+        usage: thread.at(-1)?.usage,
         runId: null,
         running: false,
       };
