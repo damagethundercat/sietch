@@ -3308,3 +3308,155 @@ async fn panel_sdk_v2_static_assets() {
         }
     }
 }
+
+#[tokio::test]
+async fn marketplace_offline_and_validation() {
+    use marketplace::*;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manager = test_manager(root);
+    assert!(!valid_id("../evil"));
+    assert!(!valid_id("A/B"));
+    for bad in [
+        "../evil",
+        "a/../evil",
+        "/tmp/evil",
+        r"..\evil",
+        "C:/evil",
+        "a:stream",
+    ] {
+        assert!(relative(bad).is_err());
+    }
+    assert!(
+        list_catalog(root, &manager, Some("file:///etc/passwd"), true)
+            .await
+            .is_err()
+    );
+    assert!(
+        install_from_marketplace(root, &manager, "../evil", None, |event| assert_eq!(
+            event.stage,
+            MarketplaceStage::Error
+        ))
+        .await
+        .is_err()
+    );
+    let catalog = list_catalog(root, &manager, Some("http://127.0.0.1:0/"), true)
+        .await
+        .unwrap();
+    assert!(catalog.offline_fallback);
+    assert!(catalog
+        .items
+        .iter()
+        .any(|i| i.id == "shader-lab" && !i.installed));
+}
+
+#[test]
+fn marketplace_repository_subdir_and_checksum() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = root.join("demo-main");
+    let src = repo.join("plugins/demo");
+    fs::create_dir_all(&src).unwrap();
+    let other = repo.join("other");
+    fs::write(&other, "abc").unwrap();
+    marketplace::verify(
+        &other,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )
+    .unwrap();
+    assert!(marketplace::verify(&other, &"0".repeat(64)).is_err());
+    fs::write(src.join("sietch-plugin.json"), "{}").unwrap();
+    let archive = root.join("repo.tar.gz");
+    assert!(std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(root)
+        .arg("demo-main")
+        .status()
+        .unwrap()
+        .success());
+    let out = root.join("out");
+    fs::create_dir(&out).unwrap();
+    let plugin = marketplace::extract(&archive, &out, Some("plugins/demo")).unwrap();
+    assert!(plugin.join("sietch-plugin.json").is_file());
+    assert!(!out.join("demo-main/other").exists());
+}
+
+#[tokio::test]
+async fn marketplace_archive_lifecycle() {
+    use axum::{routing::get, Json, Router};
+    use marketplace::*;
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manager = test_manager(root);
+    let dev = root.join("developer");
+    fs::create_dir(&dev).unwrap();
+    let manifest = dev.join("sietch-plugin.json");
+    let write = |version: &str| {
+        fs::write(&manifest,json!({"protocolVersion":1,"id":"demo","version":version,"name":"Demo","backend":{"type":"ui-only"}}).to_string()).unwrap()
+    };
+    write("0.1.0");
+    manager.install(&dev).await.unwrap();
+    manager
+        .update_config("demo", json!({"theme":"dark"}))
+        .await
+        .unwrap();
+    let src = root.join("release");
+    fs::create_dir(&src).unwrap();
+    let mut m: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    m["version"] = json!("0.2.0");
+    fs::write(src.join("sietch-plugin.json"), m.to_string()).unwrap();
+    let archive = root.join("demo.tar.gz");
+    assert!(std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&src)
+        .arg("sietch-plugin.json")
+        .status()
+        .unwrap()
+        .success());
+    let bytes = fs::read(archive).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let catalog = json!({"items":[{"id":"demo","name":"Demo","description":"demo","category":"viewer","version":"0.2.0","runtime":"ui-only","source":{"archives":{(std::env::consts::OS):{"url":format!("{url}/demo")}}}}]});
+    let router = Router::new()
+        .route("/", get(move || async move { Json(catalog) }))
+        .route("/demo", get(move || async move { bytes }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let registry = Some(url.as_str());
+    let catalog = list_catalog(root, &manager, registry, true).await.unwrap();
+    assert!(!catalog.offline_fallback);
+    let item = &catalog.items[0];
+    assert!(item.installed && item.update_available && !item.managed);
+    assert_eq!(item.installed_version.as_deref(), Some("0.1.0"));
+    let stages = Mutex::new(Vec::new());
+    let info = install_from_marketplace(root, &manager, "demo", registry, |e| {
+        stages.lock().unwrap().push(e.stage)
+    })
+    .await
+    .unwrap();
+    use MarketplaceStage::*;
+    assert_eq!(
+        *stages.lock().unwrap(),
+        [Downloading, Extracting, Registering, Done]
+    );
+    assert_eq!(info.config["theme"], "dark");
+    let installed = root.join("plugins/demo");
+    assert!(installed.join("sietch-plugin.json").is_file());
+    let catalog = list_catalog(root, &manager, registry, false).await.unwrap();
+    assert!(catalog.items[0].managed && !catalog.items[0].update_available);
+    let updated = install_from_marketplace(root, &manager, "demo", registry, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(updated.config["theme"], "dark");
+    uninstall_managed(root, &manager, "demo").await.unwrap();
+    assert!(!installed.exists() && manager.info("demo").is_none());
+    manager.install(&dev).await.unwrap();
+    uninstall_managed(root, &manager, "demo").await.unwrap();
+    assert!(manifest.is_file() && manager.info("demo").is_none());
+    server.abort();
+}

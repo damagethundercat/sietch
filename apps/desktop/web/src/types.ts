@@ -552,3 +552,52 @@ export const IMAGE_MODELS: { id: CloudImageModelId; label: string; provider: "ge
 ];
 
 export const ASPECT_RATIOS = ["auto", "1:1", "4:3", "3:4", "16:9", "9:16", "3:2", "2:3", "21:9"] as const;
+
+export type MarketplaceCategory = "viewer" | "engine" | "tool";
+
+export interface MarketplaceArchive {
+  url: string;
+  sha256?: string;
+}
+
+export interface MarketplaceSource {
+  repo?: string;
+  gitRef?: string;
+  subdir?: string;
+  archives?: Record<string, MarketplaceArchive>;
+}
+
+export interface MarketplaceItem {
+  id: string;
+  name: string;
+  version: string;
+  category: MarketplaceCategory;
+  description: string;
+  author?: string;
+  homepage?: string;
+  tags: string[];
+  platforms: string[];
+  runtime: "ui-only" | "stdio-jsonrpc";
+  requirements: string[];
+  source: MarketplaceSource;
+  installed: boolean;
+  installedVersion?: string;
+  updateAvailable: boolean;
+  managed: boolean;
+}
+
+export interface MarketplaceCatalog {
+  registryUrl: string;
+  updatedAt?: string;
+  offlineFallback: boolean;
+  items: MarketplaceItem[];
+}
+
+export type MarketplaceStage = "downloading" | "extracting" | "building" | "registering" | "done" | "error";
+
+export interface MarketplaceProgressEvent {
+  itemId: string;
+  stage: MarketplaceStage;
+  message: string;
+  percent?: number;
+}

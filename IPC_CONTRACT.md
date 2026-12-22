@@ -540,6 +540,9 @@ export type AgentEvent =
 50. **`save_workspaces`** `({ spaceDir: string, data: SpaceWorkspacesState })` -> `void` (atomic write to `<spaceDir>/workspaces.json`, max 2 MiB)
 51. **`list_space_skills`** `({ spaceDir: string })` -> `SpaceSkillEntry[]` (scans `<spaceDir>/.agents/skills/` subdirectories, parsing optional YAML frontmatter `description` from `SKILL.md`)
 52. **`open_space_skills_folder`** `({ spaceDir: string })` -> `string` (creates `<spaceDir>/.agents/skills/` if missing, opens it in the OS file manager, and returns the canonical folder path)
+53. **`list_marketplace_plugins`** `({ registryUrl?: string, refresh?: boolean })` -> `MarketplaceCatalog` (fetches remote catalog JSON with bundled fallback, annotated with installed/update status)
+54. **`install_marketplace_plugin`** `({ itemId: string, registryUrl?: string })` -> `PluginInfo` (downloads/extracts/builds into managed `~/.sietch/plugins/<id>/` and registers via `PluginManager`; emits `sietch:marketplace-progress`)
+55. **`uninstall_marketplace_plugin`** `({ pluginId: string })` -> `void` (unregisters plugin and removes managed directory under `~/.sietch/plugins/<id>/`; leaves developer-linked external folders untouched)
 
 ## Tauri Events (`listen`)
 
@@ -556,6 +559,7 @@ export type AgentEvent =
 - **`sietch:plugin-doc-changed`**: payload `PluginDocChangedEvent` (emitted when a file under `<spaceDir>/docs/<pluginId>/` is created or modified on disk or via API)
 - **`sietch:gpu-busy`**: payload `GpuBusyEvent` (emitted when a `gpu-vram` plugin operation acquires or releases GPU ownership)
 - **`sietch:panel-snapshot-request`**: payload `PanelSnapshotRequestEvent` (emitted when an agent requests a live frame snapshot from an open plugin panel)
+- **`sietch:marketplace-progress`**: payload `MarketplaceProgressEvent` (`{ itemId, stage, message, percent? }` — emitted during `install_marketplace_plugin`)
 
 ## Pop-out Window URL Convention
 

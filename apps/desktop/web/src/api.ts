@@ -22,6 +22,9 @@ import type {
   CanvasNote,
   GenerateImageArgs,
   ImportBytesArgs,
+  MarketplaceCatalog,
+  MarketplaceItem,
+  MarketplaceProgressEvent,
   MediaKind,
   MoveSpec,
   SelectionSnapshot,
@@ -88,6 +91,10 @@ export interface SietchApi {
   reloadPlugin(pluginId: string): Promise<PluginInfo>;
   updatePluginConfig(pluginId: string, config: Record<string, unknown>): Promise<PluginInfo>;
   getPluginLogs(pluginId: string): Promise<string[]>;
+  listMarketplacePlugins(opts?: { registryUrl?: string; refresh?: boolean }): Promise<MarketplaceCatalog>;
+  installMarketplacePlugin(itemId: string, registryUrl?: string): Promise<PluginInfo>;
+  /** Unregisters the plugin and deletes managed files; externally linked folders stay on disk. */
+  uninstallMarketplacePlugin(pluginId: string): Promise<void>;
   runPluginAction(pluginId: string, action: string, params?: Record<string, unknown>, spaceDir?: string): Promise<unknown>;
   cancelPluginJob(pluginId: string, jobId: string): Promise<void>;
   generateImage(args: GenerateImageArgs): Promise<CanvasArtifact>;
@@ -156,6 +163,9 @@ const tauriApi: SietchApi = {
   reloadPlugin: (pluginId) => invoke("reload_plugin", { pluginId }),
   updatePluginConfig: (pluginId, config) => invoke("update_plugin_config", { pluginId, config }),
   getPluginLogs: (pluginId) => invoke("get_plugin_logs", { pluginId }),
+  listMarketplacePlugins: ({ registryUrl, refresh } = {}) => invoke("list_marketplace_plugins", { registryUrl, refresh }),
+  installMarketplacePlugin: (itemId, registryUrl) => invoke("install_marketplace_plugin", { itemId, registryUrl }),
+  uninstallMarketplacePlugin: (pluginId) => invoke("uninstall_marketplace_plugin", { pluginId }),
   runPluginAction: (pluginId, action, params, spaceDir) => invoke("run_plugin_action", { pluginId, action, params, spaceDir }),
   cancelPluginJob: (pluginId, jobId) => invoke("cancel_plugin_job", { pluginId, jobId }),
   generateImage: (args) => invoke("generate_image", { ...args }),
@@ -179,6 +189,7 @@ function subscribe<T>(event: string) {
 }
 export const onPluginsChanged = subscribe<PluginInfo[]>("sietch:plugins-changed");
 export const onPluginProgress = subscribe<PluginProgressEvent>("sietch:plugin-progress");
+export const onMarketplaceProgress = subscribe<MarketplaceProgressEvent>("sietch:marketplace-progress");
 export const onPluginDocChanged = subscribe<PluginDocChangedEvent>("sietch:plugin-doc-changed");
 export const onGpuBusy = subscribe<GpuBusyEvent>("sietch:gpu-busy");
 export const onPanelSnapshotRequest = subscribe<PanelSnapshotRequestEvent>("sietch:panel-snapshot-request");
@@ -321,6 +332,63 @@ function placeholderSvg(prompt: string, ratio: string): { url: string; width: nu
   return { url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`, width, height };
 }
 
+type MockMarketplaceItem = Omit<MarketplaceItem, "installed" | "installedVersion" | "updateAvailable" | "managed">
+  & { settingsSchema: PluginInfo["settingsSchema"] };
+
+function mockMarketplaceItem(
+  item: Pick<MarketplaceItem, "id" | "name" | "category" | "description" | "tags" | "requirements">
+    & Partial<Pick<MarketplaceItem, "runtime">> & { settingsSchema?: PluginInfo["settingsSchema"] },
+): MockMarketplaceItem {
+  const subdir = `plugins/${item.id}`;
+  return {
+    version: "0.1.0", author: "Sietch", runtime: "stdio-jsonrpc", settingsSchema: [],
+    homepage: `https://github.com/damagethundercat/sietch/tree/master/${subdir}`,
+    platforms: ["windows", "macos", "linux"],
+    source: { repo: "damagethundercat/sietch", gitRef: "master", subdir },
+    ...item,
+  };
+}
+
+/** Mirrors the official entries in plugins/marketplace.json for browser previews. */
+const MOCK_MARKETPLACE: MockMarketplaceItem[] = [
+  mockMarketplaceItem({
+    id: "comfyui-headless", name: "ComfyUI 스튜디오", category: "engine",
+    description: "로컬 ComfyUI 워크플로를 백그라운드에서 자동 관리하며 이미지·LoRA 생성을 통합 실행합니다.",
+    tags: ["ComfyUI", "Anima", "LoRA", "이미지 생성"], requirements: ["ComfyUI"],
+    settingsSchema: [
+      { key: "serverUrl", kind: "text", label: "ComfyUI 서버 URL", defaultValue: "http://127.0.0.1:8188" },
+      { key: "comfyDir", kind: "folder", label: "ComfyUI 폴더" },
+      { key: "autoStart", kind: "boolean", label: "필요 시 자동 기동", defaultValue: true },
+    ],
+  }),
+  mockMarketplaceItem({
+    id: "local-inference", name: "로컬 추론 엔진", category: "engine",
+    description: "로컬 이미지·영상 추론(SD.cpp, MiniMax H3 등)과 모델별 프롬프트 가이드를 제공합니다.",
+    tags: ["로컬 엔진", "SD.cpp", "H3", "영상 생성"], requirements: ["로컬 추론 바이너리"],
+    settingsSchema: [{ key: "modelsRoot", kind: "folder", label: "로컬 모델 폴더" }],
+  }),
+  mockMarketplaceItem({
+    id: "shader-lab", name: "Shader Lab", category: "viewer", runtime: "ui-only",
+    description: "에이전트가 작성한 실시간 GLSL 비주얼·피드백·인스턴싱을 60fps로 미리보는 셰이더 뷰어입니다.",
+    tags: ["GLSL", "WebGL2", "실시간 비주얼"], requirements: [],
+  }),
+  mockMarketplaceItem({
+    id: "blender-stage", name: "Blender Stage", category: "viewer",
+    description: "에이전트가 구성한 Blender 3D 씬을 실시간 3D 뷰포트로 확인하고 Cycles·EEVEE로 렌더링합니다.",
+    tags: ["3D", "Blender", "GLB", "Cycles"], requirements: ["Blender 4.0+"],
+    settingsSchema: [
+      { key: "blenderPath", kind: "path", label: "Blender 실행 파일 (자동 탐지)" },
+      { key: "defaultSamples", kind: "number", label: "샘플", min: 4, max: 512, defaultValue: 32 },
+    ],
+  }),
+  mockMarketplaceItem({
+    id: "motion-timeline", name: "Motion Timeline", category: "viewer",
+    description: "에이전트가 구성한 선언형 모션 그래픽과 멀티트랙 타임라인을 실시간 프리뷰하고 MP4로 렌더링합니다.",
+    tags: ["모션 그래픽", "타임라인", "FFmpeg", "MP4"], requirements: ["FFmpeg"],
+    settingsSchema: [{ key: "defaultFps", kind: "number", label: "기본 FPS", min: 12, max: 60, defaultValue: 30 }],
+  }),
+];
+
 class MockBackend {
   media = new Map<string, string>();
   private selections = new Map<string, SelectionSnapshot>();
@@ -453,6 +521,7 @@ class MockBackend {
   }
 
   private plugins = new Map<string, PluginInfo>();
+  private managedPlugins = new Set<string>();
   private pluginJobs = new Map<string, string>();
   private plugin(id: string) {
     const plugin = this.plugins.get(id);
@@ -540,8 +609,42 @@ class MockBackend {
         }],
       });
     },
+    listMarketplacePlugins: async ({ registryUrl } = {}) => structuredClone({
+      registryUrl: registryUrl ?? "https://raw.githubusercontent.com/damagethundercat/sietch/master/plugins/marketplace.json",
+      updatedAt: "2026-12-23T00:00:00Z",
+      offlineFallback: false,
+      items: MOCK_MARKETPLACE.map(({ settingsSchema: _, ...item }) => {
+        const installedVersion = this.plugins.get(item.id)?.version;
+        return {
+          ...item, installed: installedVersion !== undefined, installedVersion,
+          updateAvailable: installedVersion !== undefined && installedVersion !== item.version,
+          managed: this.managedPlugins.has(item.id),
+        };
+      }),
+    }),
+    installMarketplacePlugin: async itemId => {
+      const item = MOCK_MARKETPLACE.find(i => i.id === itemId);
+      if (!item) throw new Error("마켓플레이스에 없는 플러그인입니다.");
+      const steps = [["downloading", 25], ["extracting", 50], ["building", 75], ["registering", 95]] as const;
+      for (const [stage, percent] of steps) {
+        this.emit("sietch:marketplace-progress", { itemId, stage, percent, message: item.name } satisfies MarketplaceProgressEvent);
+        await new Promise(resolve => setTimeout(resolve, 350));
+      }
+      this.managedPlugins.add(itemId);
+      const plugin = this.savePlugin({
+        id: itemId, name: item.name, version: item.version, description: item.description,
+        path: "C:\\Users\\preview\\.sietch\\plugins\\" + itemId, panels: [], enabled: true, supported: true, healthy: true,
+        status: item.runtime === "ui-only" ? "idle" : "running", platforms: item.platforms, capabilities: [],
+        settingsSchema: structuredClone(item.settingsSchema), config: this.plugins.get(itemId)?.config ?? {},
+        generators: [], actions: [], doctor: [],
+      });
+      this.emit("sietch:marketplace-progress", { itemId, stage: "done", percent: 100, message: item.name } satisfies MarketplaceProgressEvent);
+      return plugin;
+    },
+    uninstallMarketplacePlugin: id => this.api.removePlugin(id),
     removePlugin: async id => {
       this.plugins.delete(id);
+      this.managedPlugins.delete(id);
       this.emit("sietch:plugins-changed", await this.api.listPlugins());
     },
     setPluginEnabled: async (id, enabled) => this.savePlugin({ ...this.plugin(id), enabled, status: enabled ? "running" : "disabled" }),
