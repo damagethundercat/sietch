@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MediaKind {
@@ -196,6 +197,8 @@ pub struct Move {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Generate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide_rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<ArtifactStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,6 +510,8 @@ pub enum PluginFieldKind {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginFieldOption {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide_id: Option<String>,
     pub value: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -540,6 +545,10 @@ pub struct PluginFieldSchema {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginGeneratorSpec {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub prompt_guides: HashMap<String, PromptGuideSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_guide: Option<PromptGuideSpec>,
     #[serde(default = "default_true")]
     pub available: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -666,4 +675,77 @@ pub struct PluginProgressEvent {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptGuideSpec {
+    pub id: String,
+    pub revision: String,
+    pub summary: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginDocSnapshot {
+    pub plugin_id: String,
+    pub path: String,
+    pub content: String,
+    pub revision: String,
+    pub modified_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginDocChangedEvent {
+    pub space_dir: String,
+    pub plugin_id: String,
+    pub path: String,
+    pub revision: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuBusyEvent {
+    pub busy: bool,
+    pub resource_group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_plugin_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelDiagnosticsReport {
+    pub space_dir: String,
+    pub plugin_id: String,
+    pub panel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_path: Option<String>,
+    pub ok: bool,
+    pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uniforms: Option<serde_json::Value>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelSnapshotRequestEvent {
+    pub request_id: String,
+    pub space_dir: String,
+    pub plugin_id: String,
+    pub panel_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPanelSessionInfo {
+    pub panel_url: String,
+    pub media_base_url: String,
+    pub commit_url: String,
+    pub snapshot_url: String,
 }

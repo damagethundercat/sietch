@@ -427,7 +427,7 @@ impl Store {
         opt: Import,
     ) -> Result<CanvasArtifact> {
         let (mime, width, height) = media(&data)?;
-        let video = mime == "video/mp4";
+        let video = mime.starts_with("video/");
         let kind = opt.media_kind.unwrap_or(if video {
             MediaKind::Video
         } else {
@@ -576,6 +576,13 @@ pub(crate) fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
         let (w, h) = mp4_dimensions(data).unwrap_or((320, 180));
         return Ok(("video/mp4", w, h));
     }
+    if data.starts_with(b"\x1a\x45\xdf\xa3")
+        && data[..data.len().min(4096)]
+            .windows(4)
+            .any(|s| s == b"webm")
+    {
+        return Ok(("video/webm", 320, 180));
+    }
     let format = image::guess_format(data)?;
     use image::ImageFormat::*;
     ensure!(
@@ -599,7 +606,7 @@ pub(crate) fn valid_artifact_id(id: &str) -> bool {
 
 const MAX_SOURCE: u64 = 64 * 1024 * 1024;
 
-fn is_linked_dir(path: &Path) -> Result<bool> {
+pub(crate) fn is_linked_dir(path: &Path) -> Result<bool> {
     let meta = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {

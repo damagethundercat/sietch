@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Shader Probe FX</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main id="stage">
+      <canvas id="view" aria-label="셰이더 미리보기"></canvas>
+      <div id="error" role="alert" hidden></div>
+      <section id="drawer" aria-label="GLSL 코드" hidden>
+        <div id="conflict" role="status" hidden>
+          <span>문서가 다른 곳에서 변경되었습니다.</span>
+          <button id="takeTheirs">변경 불러오기</button>
+          <button id="keepMine">내 편집 저장</button>
+        </div>
+        <textarea
+          id="code"
+          aria-label="GLSL 코드"
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          wrap="off"
+        ></textarea>
+      </section>
+    </main>
+    <div id="hud">
+      <span id="fps">– fps</span>
+      <span id="ms">– ms</span>
+      <span id="secure"></span>
+      <span id="wgpu"></span>
+      <span id="gpu"></span>
+      <strong id="busy" hidden>GPU BUSY</strong>
+    </div>
+    <div id="sliders" aria-label="유니폼"></div>
+    <footer>
+      <span id="doc"></span>
+      <button id="toggleCode" aria-pressed="false" aria-controls="drawer">GLSL 코드</button>
+      <button id="reset">피드백 초기화</button>
+      <button id="commit" class="primary" disabled>캔버스에 커밋</button>
+    </footer>
+    <script src="app.js"></script>
+  </body>
+</html>

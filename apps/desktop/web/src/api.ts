@@ -3,6 +3,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   PluginInfo, PluginProgressEvent, AgentEvent, RunLogEntry,
+  GpuBusyEvent,
+  PanelDiagnosticsReport,
+  PanelSnapshotRequestEvent,
+  PluginDocChangedEvent,
+  PluginDocSnapshot,
+  PluginPanelSessionInfo,
   AgentOptions,
   PanelWindowArgs,
   WorkspaceFileEntry,
@@ -27,6 +33,8 @@ import type {
 
 export const BOARD_CHANGED_EVENT = "sietch:board-changed";
 export const AGENT_EVENT = "sietch:agent-event";
+
+export type PanelStorageScope = "space" | "global";
 
 /** True when running inside the Tauri webview (vs. plain `npm run dev` browser preview). */
 export const isTauri: boolean = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -59,6 +67,16 @@ export interface SietchApi {
   broadcastActiveSpace(spaceDir: string): Promise<void>;
   broadcastFocusArtifact(spaceDir: string, artifactId: string): Promise<void>;
   getPluginPanelUrl(pluginId: string, panelId: string): Promise<string>;
+  getPluginPanelSession(pluginId: string, panelId: string): Promise<PluginPanelSessionInfo>;
+  getPanelStorage(spaceDir: string, pluginId: string, scope?: PanelStorageScope): Promise<Record<string, unknown>>;
+  /** A null value deletes the key. */
+  setPanelStorage(spaceDir: string, pluginId: string, key: string, value: unknown, scope?: PanelStorageScope): Promise<void>;
+  listPluginDocs(spaceDir: string, pluginId: string): Promise<string[]>;
+  readPluginDoc(spaceDir: string, pluginId: string, path: string): Promise<PluginDocSnapshot | null>;
+  /** Rejects when expectedRevision is given and stale. */
+  writePluginDoc(spaceDir: string, pluginId: string, path: string, content: string, expectedRevision?: string): Promise<PluginDocSnapshot>;
+  reportPanelDiagnostics(report: Omit<PanelDiagnosticsReport, "updatedAt">): Promise<void>;
+  watchSpaceDocs(spaceDir: string): Promise<void>;
   invokePluginAction: SietchApi["runPluginAction"];
   listPlugins(): Promise<PluginInfo[]>;
   installPlugin(path: string): Promise<PluginInfo>;
@@ -111,6 +129,16 @@ const tauriApi: SietchApi = {
   broadcastActiveSpace: (spaceDir) => invoke("broadcast_active_space", { spaceDir }),
   broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { spaceDir, artifactId }),
   getPluginPanelUrl: (pluginId, panelId) => invoke("get_plugin_panel_url", { pluginId, panelId }),
+  getPluginPanelSession: (pluginId, panelId) => invoke("get_plugin_panel_session", { pluginId, panelId }),
+  getPanelStorage: (spaceDir, pluginId, scope) => invoke("get_panel_storage", { spaceDir, pluginId, scope }),
+  setPanelStorage: (spaceDir, pluginId, key, value, scope) =>
+    invoke("set_panel_storage", { spaceDir, pluginId, key, value: value ?? null, scope }),
+  listPluginDocs: (spaceDir, pluginId) => invoke("list_plugin_docs", { spaceDir, pluginId }),
+  readPluginDoc: (spaceDir, pluginId, path) => invoke("read_plugin_doc", { spaceDir, pluginId, path }),
+  writePluginDoc: (spaceDir, pluginId, path, content, expectedRevision) =>
+    invoke("write_plugin_doc", { spaceDir, pluginId, path, content, expectedRevision }),
+  reportPanelDiagnostics: (report) => invoke("report_panel_diagnostics", { ...report }),
+  watchSpaceDocs: (spaceDir) => invoke("watch_space_docs", { spaceDir }),
   invokePluginAction: (...args) => tauriApi.runPluginAction(...args),
   listPlugins: () => invoke("list_plugins"),
   installPlugin: (path) => invoke("install_plugin", { path }),
@@ -138,6 +166,9 @@ function subscribe<T>(event: string) {
 }
 export const onPluginsChanged = subscribe<PluginInfo[]>("sietch:plugins-changed");
 export const onPluginProgress = subscribe<PluginProgressEvent>("sietch:plugin-progress");
+export const onPluginDocChanged = subscribe<PluginDocChangedEvent>("sietch:plugin-doc-changed");
+export const onGpuBusy = subscribe<GpuBusyEvent>("sietch:gpu-busy");
+export const onPanelSnapshotRequest = subscribe<PanelSnapshotRequestEvent>("sietch:panel-snapshot-request");
 
 export async function pickFile(title = "파일 선택"): Promise<string | null> {
   if (!isTauri) return null;
@@ -412,6 +443,18 @@ class MockBackend {
     return plugin;
   }
 
+  private panelStorage = new Map<string, Record<string, unknown>>();
+  private storageKey = (dir: string, pluginId: string, scope: PanelStorageScope = "space") =>
+    JSON.stringify([scope === "global" ? null : dir, pluginId]);
+  private docs = new Map<string, Map<string, PluginDocSnapshot>>();
+  private docRevision = 0;
+  private pluginDocs(dir: string, pluginId: string) {
+    const key = JSON.stringify([dir, pluginId]);
+    let docs = this.docs.get(key);
+    if (!docs) this.docs.set(key, (docs = new Map()));
+    return docs;
+  }
+
   private savePlugin(plugin: PluginInfo) {
     this.plugins.set(plugin.id, plugin);
     this.emit("sietch:plugins-changed", structuredClone([...this.plugins.values()]));
@@ -420,6 +463,38 @@ class MockBackend {
 
   api: SietchApi = {
     getPluginPanelUrl: async (plugin, panel) => new URL(`/plugin-ui/mock/${plugin}/${panel}/index.html`, location.origin).href,
+    getPluginPanelSession: async (plugin, panel) => {
+      const at = (path: string) => new URL(path, location.origin).href;
+      return {
+        panelUrl: await this.api.getPluginPanelUrl(plugin, panel),
+        mediaBaseUrl: at("/plugin-media/mock"),
+        commitUrl: at("/plugin-commit/mock"),
+        snapshotUrl: at("/plugin-snapshot/mock"),
+      };
+    },
+    getPanelStorage: async (dir, pluginId, scope) => structuredClone(this.panelStorage.get(this.storageKey(dir, pluginId, scope)) ?? {}),
+    setPanelStorage: async (dir, pluginId, key, value, scope) => {
+      const id = this.storageKey(dir, pluginId, scope);
+      const values = { ...this.panelStorage.get(id) };
+      if (value == null) delete values[key];
+      else values[key] = structuredClone(value);
+      this.panelStorage.set(id, values);
+    },
+    listPluginDocs: async (dir, pluginId) => [...this.pluginDocs(dir, pluginId).keys()].sort(),
+    readPluginDoc: async (dir, pluginId, path) => {
+      const doc = this.pluginDocs(dir, pluginId).get(path);
+      return doc ? { ...doc } : null;
+    },
+    writePluginDoc: async (dir, pluginId, path, content, expectedRevision) => {
+      const docs = this.pluginDocs(dir, pluginId);
+      if (expectedRevision !== undefined && docs.get(path)?.revision !== expectedRevision) throw new Error("문서가 이미 변경되었습니다.");
+      const doc: PluginDocSnapshot = { pluginId, path, content, revision: `mock-${++this.docRevision}`, modifiedAt: new Date().toISOString() };
+      docs.set(path, doc);
+      this.emit("sietch:plugin-doc-changed", { spaceDir: dir, pluginId, path, content, revision: doc.revision } satisfies PluginDocChangedEvent);
+      return { ...doc };
+    },
+    reportPanelDiagnostics: async () => {},
+    watchSpaceDocs: async () => {},
     invokePluginAction: (...args) => this.api.runPluginAction(...args),
     listPlugins: async () => structuredClone([...this.plugins.values()]),
     installPlugin: async (path) => {
@@ -677,7 +752,7 @@ class MockBackend {
         parentIds: a.parentIds,
         width: ph.width,
         height: ph.height,
-        recipe: { createdBy: "user", model: a.modelId, pluginId, params: a.params,
+        recipe: { createdBy: "user", model: a.modelId, pluginId, jobId: a.jobId, params: a.params,
           checkpoint: typeof a.params?.checkpoint === "string" ? a.params.checkpoint : undefined,
           steps: typeof a.params?.steps === "number" ? a.params.steps : undefined,
           loras: Array.isArray(a.params?.loras) ? a.params.loras : undefined, prompt: a.prompt, aspectRatio: a.aspectRatio, imageSize: a.imageSize },

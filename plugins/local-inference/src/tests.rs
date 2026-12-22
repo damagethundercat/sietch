@@ -709,6 +709,17 @@ fn describe_reports_generator_capabilities() {
         (1, "sd-cpp", json!(["image", "mask"]), Some(json!(8))),
     ] {
         let spec = generators.iter().find(|g| g["generatorId"] == id).unwrap();
+        if index == 0 {
+            assert_eq!(spec["promptGuide"]["revision"], "h3-v1");
+            assert!(spec["promptGuide"]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(
+                    "Applies only to MiniMax H3 video generation; ignore other models' syntax."
+                ));
+        } else {
+            assert!(spec.get("promptGuide").is_none());
+        }
         assert!(spec["available"].is_boolean());
         assert_eq!(spec["available"], desc["doctor"][index]["ok"]);
         assert_eq!(spec["acceptedReferenceKinds"], kinds);

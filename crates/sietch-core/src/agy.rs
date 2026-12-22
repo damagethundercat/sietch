@@ -211,7 +211,7 @@ impl Client<'_> {
         bail!("Antigravity ACP closed during {method}")
     }
 
-    async fn session(&mut self, cwd: &str, thread: Option<String>) -> Result<String> {
+    async fn session(&mut self, cwd: &str, thread: Option<String>) -> Result<(String, bool)> {
         let params = json!({
             "protocolVersion": 1,
             "clientInfo": {"name": "sietch", "version": "0.2.0"},
@@ -228,10 +228,13 @@ impl Client<'_> {
                 )
                 .await?;
             if reply["error"].is_null() {
-                return Ok(check(reply)?["sessionId"]
-                    .as_str()
-                    .unwrap_or(&sid)
-                    .to_owned());
+                return Ok((
+                    check(reply)?["sessionId"]
+                        .as_str()
+                        .unwrap_or(&sid)
+                        .to_owned(),
+                    true,
+                ));
             }
             id += 1;
         }
@@ -239,18 +242,22 @@ impl Client<'_> {
             self.call(id, "session/new", json!({"cwd":cwd,"mcpServers":[]}))
                 .await?,
         )?;
-        Ok(result["sessionId"]
-            .as_str()
-            .context("Missing ACP sessionId")?
-            .to_owned())
+        Ok((
+            result["sessionId"]
+                .as_str()
+                .context("Missing ACP sessionId")?
+                .to_owned(),
+            false,
+        ))
     }
 }
 
-async fn blocks(input: String, images: Vec<String>) -> Result<Vec<Value>> {
+async fn blocks(input: String, images: Vec<String>) -> Result<(Vec<Value>, Vec<String>)> {
+    let mut attached = Vec::new();
     const LIMIT: u64 = 8 * 1024 * 1024;
     let mut blocks = vec![json!({"type":"text","text":input})];
     for path in images.into_iter().take(4) {
-        let file = tokio::fs::File::open(path).await?;
+        let file = tokio::fs::File::open(&path).await?;
         if file.metadata().await?.len() > LIMIT {
             continue;
         }
@@ -267,18 +274,19 @@ async fn blocks(input: String, images: Vec<String>) -> Result<Vec<Value>> {
             mime,
             "image/png" | "image/jpeg" | "image/webp" | "image/gif"
         ) {
+            attached.extend(codex::attachment_key(&path));
             blocks.push(json!({"type":"image","mimeType":mime,"data":STANDARD.encode(bytes)}));
         }
     }
-    Ok(blocks)
+    Ok((blocks, attached))
 }
 
 pub(crate) async fn execute(
     app: &Backend,
     run: &str,
     b: SpaceBoard,
-    input: String,
-    images: Vec<String>,
+    user_prompt: String,
+    selection: crate::SelectionSnapshot,
     thread: Option<String>,
     options: AgentRunOptions,
     rx: oneshot::Receiver<()>,
@@ -346,7 +354,27 @@ pub(crate) async fn execute(
         titles: HashMap::new(),
     };
     let exchange = async {
-        let sid = client.session(&b.space_dir, thread).await?;
+        let (sid, resumed) = client.session(&b.space_dir, thread).await?;
+        let previous = if resumed {
+            app.attached
+                .lock()
+                .unwrap()
+                .get(&sid)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let (revision, summary) = app.tool_context(&b.space_dir, resumed.then_some(sid.as_str()));
+        let (input, images) = codex::context(
+            &b,
+            &selection,
+            &user_prompt,
+            &app.settings,
+            resumed,
+            &previous,
+            summary.as_deref(),
+        );
         app.emit_event(AgentEvent::Thread {
             run_id: run.into(),
             thread_id: sid.clone(),
@@ -373,7 +401,13 @@ pub(crate) async fn execute(
                 check(reply)?;
             }
         }
-        let prompt = blocks(codex::mode_prompt(mode, input), images).await?;
+        let (prompt, attached) = blocks(codex::mode_prompt(mode, input), images).await?;
+        {
+            let mut runs = app.runs.lock().unwrap();
+            let active = runs.get_mut(run).context("Run cancelled")?;
+            active.resume_thread = resumed.then(|| sid.clone());
+            active.pending_images = attached;
+        }
         check(
             client
                 .call(
@@ -383,6 +417,7 @@ pub(crate) async fn execute(
                 )
                 .await?,
         )?;
+        app.announced.lock().unwrap().insert(sid.clone(), revision);
         Ok(Some(sid))
     };
     let result = tokio::select! {

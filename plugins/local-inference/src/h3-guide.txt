@@ -1,0 +1,15 @@
+Applies only to MiniMax H3 video generation; ignore other models' syntax.
+
+Write a short shot direction in natural language. Identify the subject with the supplied reference number (@1, @2) and state what each reference anchors. Start from a visible pose, place and framing. Give the subject one achievable action, an intermediate beat, and a clear resting position. Fit the action to the requested duration. Set duration and output size in the generator controls.
+
+Describe where the camera starts, how it moves relative to the subject and where it stops. Choose one dominant move, with a speed and direction. For a locked shot, say what moves inside the frame. Preserve screen direction, eyelines, lighting, wardrobe, and the position of props through the movement. Let objects occlude and reappear naturally. When continuing a clip, begin with the previous ending pose and momentum.
+
+Cue sound at its visible cause. Give the ambience a place and distance. For dialogue, identify the speaker, quote the exact words in the intended language, and describe delivery and timing. Leave room for breath and reaction. Specify silence or room tone when appropriate.
+
+Avoid tag piles, weighting syntax, contradictory camera commands, simultaneous scene changes and long negative lists. Describe the desired visible result.
+
+Bad: Epic cinematic, orbit, zoom, static, fast cuts, perfect motion.
+Good: @1 stands beside the train window. From shoulder height the camera slides slowly right as she turns toward the glass. It settles on her reflection. Passing lights cross her coat. Wheels clatter steadily below.
+
+Bad: Everyone talks excitedly, loud music, perfect lip sync, dramatic ending.
+Good: Hold a medium two-shot. @1 lowers the cup. At the soft porcelain tap he whispers, "Did you hear that?" @2 stays silent and glances toward the door. The refrigerator hum continues through the pause.

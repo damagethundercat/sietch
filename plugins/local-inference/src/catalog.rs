@@ -724,7 +724,7 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
         {"id":"save_profile","label":"프로파일 저장","description":"이름, generatorId(h3-ref2va|sd-cpp), params, setDefault로 재사용 프로파일 저장"},
         {"id":"delete_profile","label":"프로파일 삭제","description":"이름으로 저장된 프로파일 삭제"}
         ],"generators":[
-        {"modelId":"local-inference:h3-ref2va","generatorId":"h3-ref2va","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"H3 Ref2VA (로컬 영상)","mediaKind":"video","supportsReferences":true,"supportsMask":false,"available":h3_ok,"acceptedReferenceKinds":["image","video"],"paramsSchema":h3},
+        {"modelId":"local-inference:h3-ref2va","generatorId":"h3-ref2va","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"H3 Ref2VA (로컬 영상)","mediaKind":"video","supportsReferences":true,"supportsMask":false,"available":h3_ok,"acceptedReferenceKinds":["image","video"],"paramsSchema":h3,"promptGuide":{"id":"h3-ref2va","revision":"h3-v1","summary":"Plan a continuous shot with timed action, camera movement and synchronized sound.","content":include_str!("h3-guide.txt")}},
         {"modelId":"local-inference:sd-cpp","generatorId":"sd-cpp","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"SD.cpp (로컬 이미지)","mediaKind":"image","supportsReferences":true,"supportsMask":true,"available":sd_ok,"acceptedReferenceKinds":["image","mask"],"maxReferences":8,"paramsSchema":sd}
         ]}),
     )

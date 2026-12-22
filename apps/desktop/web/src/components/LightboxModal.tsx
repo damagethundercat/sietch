@@ -1,9 +1,21 @@
 import { ModalSurface } from "./ModalSurface";
-import { Brush, Check, ChevronLeft, ChevronRight, Copy, X } from "lucide-react";
+import { Brush, Check, ChevronLeft, ChevronRight, Copy, PanelsTopLeft, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { mediaSrc } from "../api";
 import type { CanvasArtifact } from "../types";
 import { artifactCaption } from "../lib/artifact";
+
+/** The plugin panel tile recorded in an artifact's recipe, if any. */
+export function recipePanel(artifact: CanvasArtifact): { tileId: string; docPath?: string } | null {
+  const { metadata, pluginId: owner } = artifact.recipe ?? {};
+  const panelId = metadata?.panelId;
+  if (typeof panelId !== "string") return null;
+  const pluginId = typeof metadata?.pluginId === "string" ? metadata.pluginId : owner;
+  const tileId = panelId.startsWith("plugin:") ? panelId : `plugin:${pluginId ?? ""}:${panelId}`;
+  if (!/^plugin:[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$/.test(tileId)) return null;
+  const docPath = metadata?.docPath;
+  return { tileId, docPath: typeof docPath === "string" && docPath ? docPath : undefined };
+}
 
 interface Props {
   artifact: CanvasArtifact;
@@ -12,9 +24,11 @@ interface Props {
   onSelect?: (id: string) => void;
   onClose: () => void;
   onOpenMask: (id: string) => void;
+  /** Present when the panel that produced this artifact can be opened. */
+  onOpenPanel?: () => void;
 }
 
-export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, onOpenMask }: Props) {
+export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, onOpenMask, onOpenPanel }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | undefined>(undefined);
   // Measured natural size is keyed by artifact id so a stale measurement never leaks into the next item.
@@ -178,7 +192,12 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
               ))}
           </section>
         </div>
-        <div className="flex gap-2 border-t border-line p-3">
+        <div className="flex flex-wrap gap-2 border-t border-line p-3">
+          {onOpenPanel && (
+            <button className="btn w-full justify-center" onClick={onOpenPanel}>
+              <PanelsTopLeft size={16} /> 패널에서 열기
+            </button>
+          )}
           <button className="btn flex-1 justify-center" onClick={copy} disabled={!prompt}>
             {copied ? <Check size={16} /> : <Copy size={16} />} {copied ? "복사됨" : "프롬프트 복사"}
           </button>

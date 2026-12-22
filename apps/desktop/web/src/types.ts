@@ -1,4 +1,4 @@
-// IPC_CONTRACT.md v0.3
+// IPC_CONTRACT.md v0.6
 
 export type MediaKind = "image" | "video" | "mask";
 
@@ -57,10 +57,18 @@ export interface ArtifactRecipe {
 
 export type PluginFieldKind = "text" | "path" | "folder" | "number" | "boolean" | "select" | "loras";
 
+export interface PromptGuideSpec {
+  id: string;
+  revision: string;
+  summary: string;
+  content: string;
+}
+
 export interface PluginFieldOption {
   value: string;
   label: string;
   hint?: string;
+  guideId?: string;
 }
 
 export interface PluginFieldSchema {
@@ -90,6 +98,8 @@ export interface PluginGeneratorSpec {
   mediaKind: MediaKind;
   supportsReferences: boolean;
   supportsMask?: boolean;
+  promptGuide?: PromptGuideSpec;
+  promptGuides?: Record<string, PromptGuideSpec>;
   paramsSchema: PluginFieldSchema[];
 }
 
@@ -151,6 +161,54 @@ export interface PluginProgressEvent {
   stage?: string;
   message?: string;
   previewPath?: string;
+}
+
+export interface PluginDocSnapshot {
+  pluginId: string;
+  path: string;
+  content: string;
+  revision: string;
+  modifiedAt: string;
+}
+
+export interface PluginDocChangedEvent {
+  spaceDir: string;
+  pluginId: string;
+  path: string;
+  revision: string;
+  content: string;
+}
+
+export interface GpuBusyEvent {
+  busy: boolean;
+  resourceGroup: string;
+  ownerPluginId?: string;
+}
+
+export interface PanelDiagnosticsReport {
+  spaceDir: string;
+  pluginId: string;
+  panelId: string;
+  docPath?: string;
+  ok: boolean;
+  errors: string[];
+  fps?: number;
+  uniforms?: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export interface PanelSnapshotRequestEvent {
+  requestId: string;
+  spaceDir: string;
+  pluginId: string;
+  panelId: string;
+}
+
+export interface PluginPanelSessionInfo {
+  panelUrl: string;
+  mediaBaseUrl: string;
+  commitUrl: string;
+  snapshotUrl: string;
 }
 
 export interface RunLogCommand {

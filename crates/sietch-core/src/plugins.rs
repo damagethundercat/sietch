@@ -53,7 +53,7 @@ struct Manifest {
 struct BackendSpec {
     #[serde(rename = "type")]
     kind: String,
-    command: Executable,
+    command: Option<Executable>,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
@@ -142,11 +142,14 @@ impl Manifest {
             !m.name.trim().is_empty() && !m.version.trim().is_empty(),
             "Missing plugin name or version"
         );
+        if m.backend.kind == "ui-only" {
+            return Ok(m);
+        }
         ensure!(
             m.backend.kind == "stdio-jsonrpc",
             "Expected stdio-jsonrpc backend"
         );
-        match &m.backend.command {
+        match m.backend.command.as_ref().context("Missing command")? {
             Executable::Single(s) => ensure!(!s.trim().is_empty(), "Empty plugin command"),
             Executable::Platforms(map) => ensure!(
                 !map.is_empty()
@@ -166,13 +169,15 @@ impl Manifest {
         self.platforms.is_empty() || self.platforms.iter().any(|s| s == current_platform())
     }
     fn command(&self) -> Result<&str> {
-        Ok(match &self.backend.command {
-            Executable::Single(s) => s,
-            Executable::Platforms(map) => map
-                .get(current_platform())
-                .or_else(|| map.get("default"))
-                .context("No command for this platform")?,
-        })
+        Ok(
+            match self.backend.command.as_ref().context("Missing command")? {
+                Executable::Single(s) => s,
+                Executable::Platforms(map) => map
+                    .get(current_platform())
+                    .or_else(|| map.get("default"))
+                    .context("No command for this platform")?,
+            },
+        )
     }
 }
 #[derive(Serialize)]
@@ -482,6 +487,14 @@ fn reference_limits(op: &mut Value, g: &PluginGeneratorSpec) {
     }
 }
 
+fn option_guide<'a>(
+    g: &'a PluginGeneratorSpec,
+    f: &PluginFieldSchema,
+    v: &str,
+) -> Option<&'a PromptGuideSpec> {
+    g.prompt_guides
+        .get(f.options.iter().find(|o| o.value == v)?.guide_id.as_ref()?)
+}
 impl Discovery {
     fn build(entries: &BTreeMap<String, Entry>) -> Self {
         let mut out = Self::default();
@@ -500,9 +513,29 @@ impl Discovery {
             .values()
             .map(|e| &e.info)
             .filter(|p| matches!(p.status, PluginStatus::Running | PluginStatus::Idle));
-        let mut add = |mut op: Value, fields: &[PluginFieldSchema]| {
+        let mut add = |mut op: Value,
+                       fields: &[PluginFieldSchema],
+                       generator: Option<&PluginGeneratorSpec>| {
             let id = op["id"].as_str().unwrap().to_owned();
+            let guided =
+                generator.filter(|g| g.prompt_guide.is_some() || !g.prompt_guides.is_empty());
+            if guided.is_some() {
+                op["hasPromptGuide"] = json!(true);
+            }
             tools.push(op.clone());
+            if let Some(g) = guided {
+                op["guideEndpoint"] = json!(format!("/tools/{id}/guide"));
+                if let Some(default) = &g.prompt_guide {
+                    op["promptGuide"] = json!(default);
+                }
+                if !g.prompt_guides.is_empty() {
+                    op["promptGuideKeys"] = json!(g
+                        .prompt_guides
+                        .iter()
+                        .map(|(k, v)| (k, &v.summary))
+                        .collect::<BTreeMap<_, _>>());
+                }
+            }
             if op["kind"] == "generator" {
                 op["endpoint"] = json!("/generate");
             }
@@ -530,7 +563,7 @@ impl Discovery {
                     op["resourceGroup"] = json!(group);
                 }
                 reference_limits(&mut op, g);
-                add(op, &g.params_schema);
+                add(op, &g.params_schema, Some(g));
             }
         }
         for p in active {
@@ -542,7 +575,7 @@ impl Discovery {
                 if let Some(group) = &a.resource_group {
                     op["resourceGroup"] = json!(group);
                 }
-                add(op, &a.params_schema);
+                add(op, &a.params_schema, None);
             }
         }
         out.tools = encoded(&Value::Array(tools));
@@ -665,8 +698,25 @@ impl Drop for CancelOnDrop {
     }
 }
 
+type GpuCallback = Arc<dyn Fn(GpuBusyEvent) + Send + Sync>;
+struct GroupGuard {
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    gpu: Option<GpuCallback>,
+}
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = &self.gpu {
+            cb(GpuBusyEvent {
+                busy: false,
+                resource_group: "gpu-vram".into(),
+                owner_plugin_id: None,
+            })
+        }
+    }
+}
 #[derive(Clone)]
 pub struct PluginManager {
+    pub gpu: Arc<Mutex<Option<GpuCallback>>>,
     cache: Arc<DiscoveryCache>,
     usage: Arc<Mutex<Usage>>,
     resource_owners: Arc<Mutex<HashMap<String, String>>>,
@@ -685,6 +735,7 @@ impl PluginManager {
         let cache = Arc::new(DiscoveryCache::default());
         let updates = cache.clone();
         Self {
+            gpu: Default::default(),
             cache,
             usage: Arc::new(Mutex::new(Usage {
                 timestamps: fs::read(settings_dir.join("plugin_usage.json"))
@@ -1004,6 +1055,16 @@ impl PluginManager {
                 info.status = PluginStatus::Unsupported;
                 return Ok(());
             }
+            if m.backend.kind == "ui-only" {
+                info.status = PluginStatus::Running;
+                info.healthy = true;
+                info.doctor = vec![PluginDoctorCheck {
+                    name: "ui-only".into(),
+                    ok: true,
+                    detail: "패널 전용 플러그인".into(),
+                }];
+                return Ok(());
+            }
             let runtime = {
                 let mut entries = self.entries.lock().unwrap();
                 let runtime = self.spawn(&m, dir, logs.clone())?;
@@ -1253,7 +1314,7 @@ impl PluginManager {
         group: &str,
         job: &Job,
         execution: Option<&Execution>,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    ) -> Result<GroupGuard> {
         // Keep generations in one group serialized through completion, including handoff.
         let lock = gate(&self.groups, group).lock_owned();
         let guard = if let Some(exec) = execution {
@@ -1283,6 +1344,19 @@ impl PluginManager {
                 .is_some_and(|r| Arc::ptr_eq(r, &job.0)),
             "Plugin stopped"
         );
+        let gpu = if group == "gpu-vram" {
+            self.gpu.lock().unwrap().clone()
+        } else {
+            None
+        };
+        if let Some(cb) = &gpu {
+            cb(GpuBusyEvent {
+                busy: true,
+                resource_group: group.into(),
+                owner_plugin_id: Some(id.into()),
+            })
+        }
+        let guard = GroupGuard { _lock: guard, gpu };
         let previous = self.resource_owners.lock().unwrap().get(group).cloned();
         if let Some(other) = previous.filter(|owner| owner != id) {
             let _lock = gate(&self.plugin_locks, &other).lock_owned().await;
@@ -1479,6 +1553,44 @@ impl PluginManager {
         for task in self.request_run_cancel(run_id) {
             let _ = task.await;
         }
+    }
+    pub fn prompt_guide(&self, id: &str, key: Option<&str>) -> Option<PromptGuideSpec> {
+        let (_, _, g) = self.find_generator(id)?;
+        key.and_then(|v| {
+            g.params_schema
+                .iter()
+                .find_map(|f| option_guide(&g, f, v))
+                .or_else(|| g.prompt_guides.get(v))
+        })
+        .cloned()
+        .or(g.prompt_guide)
+    }
+    pub fn resolve_prompt_guide(
+        &self,
+        id: &str,
+        params: Option<&Value>,
+    ) -> Option<PromptGuideSpec> {
+        let (_, _, g) = self.find_generator(id)?;
+        for f in &g.params_schema {
+            if let Some(v) = params
+                .and_then(|p| p.get(&f.key))
+                .or(f.default_value.as_ref())
+                .and_then(Value::as_str)
+            {
+                if let Some(guide) = option_guide(&g, f, v).or_else(|| g.prompt_guides.get(v)) {
+                    return Some(guide.clone());
+                }
+            }
+        }
+        params
+            .and_then(Value::as_object)
+            .and_then(|p| {
+                p.values()
+                    .filter_map(Value::as_str)
+                    .find_map(|v| g.prompt_guides.get(v))
+            })
+            .cloned()
+            .or(g.prompt_guide)
     }
     pub fn find_generator(&self, model: &str) -> Option<(String, String, PluginGeneratorSpec)> {
         let (id, generator) = model.split_once(':')?;
