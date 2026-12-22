@@ -36,17 +36,21 @@ function request(type, body) {
   });
 }
 const action = (action, params) => request("action", { action, params });
+const main = document.querySelector("main");
+function setStage(text = "", error = false) {
+  $("stage").textContent = $("stage").title = text;
+  $("stage").classList.toggle("error", error);
+}
 function report(error) {
-  $("stage").textContent = $("stage").title = error.message;
+  setStage(error.message, true);
   if (!error.toasted)
     send({ type: "sietch:toast", kind: "error", message: error.message });
 }
 let activeJob,
   batch = 1,
   lastSeed,
-  online = false,
-  managing = false,
-  booting = false;
+  cancelled = false,
+  shown = true;
 const sampling = ["checkpoint", "steps", "cfg", "sampler", "scheduler"];
 let context,
   recipe,
@@ -120,14 +124,15 @@ function menu(open) {
 $("recipe").onclick = () => menu($("menu").hidden);
 function choose(next, reset) {
   menu(false);
+  closeCombo();
   const changed =
     reset ||
     recipe?.name !== next?.name ||
     JSON.stringify([recipe?.defaultLoras, recipe?.controls]) !==
       JSON.stringify([next?.defaultLoras, next?.controls]);
   recipe = next;
-  $("title").textContent = recipe?.name || "저장된 레시피 없음";
-  $("generate").disabled = busy || managing || !recipe;
+  $("title").textContent = recipe?.name || "";
+  updateActions();
   for (const b of $("menu").children)
     b.setAttribute("aria-current", String(b.textContent === recipe?.name));
   $("embeddedBlock").hidden = !recipe?.embeddedLoras?.length;
@@ -145,13 +150,12 @@ function choose(next, reset) {
     $(id).disabled = sampling.includes(id) && controls[id] == null;
   }
   $("kind").textContent =
-    controls.checkpointKind === "unet" ? "UNET" : "Checkpoint";
+    controls.checkpointKind === "unet" ? "UNET" : "체크포인트";
   $("upscaleRow").hidden = !controls.hasUpscale;
   pressed($("upscale"), true);
   batch = controls.batchCount ?? defaults.batchCount ?? 1;
   updateCounts();
   hideTags();
-  closeModels();
   $("seed").value = defaults.seed ?? -1;
   fixedSeed = Math.max(0, Number($("seed").value));
   $("overrides").value =
@@ -168,73 +172,14 @@ function choose(next, reset) {
   closeSearch();
 }
 
-function serverBar() {
-  $("status").textContent = booting
-    ? "기동 중"
-    : online
-      ? "온라인"
-      : "오프라인";
-  $("status").classList.toggle("online", online && !booting);
-  $("start").hidden = online || booting;
-  $("free").hidden = $("stop").hidden = !online || booting;
-  for (const id of ["start", "stop", "free"]) $(id).disabled = busy || managing;
-  $("generate").disabled = busy || managing || !recipe;
+function updateActions() {
+  $("generate").disabled = busy || !recipe;
+  $("generate").hidden = busy;
+  $("cancel").hidden = !busy;
+  document.querySelector(".track").hidden = !busy;
 }
-let probeId = 0;
-async function checkServer() {
-  const id = ++probeId;
-  try {
-    const data = await action("doctor");
-    if (id === probeId && !managing && !booting) {
-      online = !!data.doctor?.find((t) => t.name === "Server")?.ok;
-      serverBar();
-    }
-  } catch {
-    if (id === probeId && !managing) {
-      online = false;
-      serverBar();
-    }
-  }
-}
-for (const [id, cmd, label] of [
-  ["start", "start_server", "서버 시작 완료"],
-  ["free", "free_vram", "VRAM 해제 요청 완료"],
-  ["stop", "stop_server", "서버 중지 완료"],
-]) {
-  $(id).onclick = async () => {
-    managing = true;
-    booting = id === "start";
-    serverBar();
-    const start = Date.now();
-    const tick = () => {
-      $("stage").textContent = booting
-        ? "서버 기동 중… (" + Math.floor((Date.now() - start) / 1000) + "s)"
-        : "요청 처리 중…";
-    };
-    tick();
-    const timer = setInterval(tick, 1000);
-    try {
-      const data = await action(cmd);
-      online = data.online ?? online;
-      $("stage").textContent =
-        id === "stop" && online ? "외부 서버 VRAM 해제 요청 완료" : label;
-    } catch (e) {
-      report(e);
-    } finally {
-      clearInterval(timer);
-      managing = booting = false;
-      serverBar();
-      checkServer();
-    }
-  };
-}
-// Doctor counts as activity in the host. Polling would defeat idle unload.
-window.addEventListener("focus", () => {
-  if (context && !managing && !busy) checkServer();
-});
 async function refresh() {
   const version = ++revision;
-  checkServer();
   try {
     const data = await action("list_recipes");
     if (version !== revision) return;
@@ -248,7 +193,11 @@ async function refresh() {
         }),
       ),
     );
-    $("recipe").disabled = !recipes.length;
+    document.querySelector("header").hidden = recipes.length < 2;
+    $("empty").hidden = recipes.length > 0;
+    document.querySelector(".layout").hidden = document.querySelector(
+      "footer",
+    ).hidden = !recipes.length;
     const find = (name) => recipes.find((item) => item.name === name);
     choose(
       find(recipe?.name) ||
@@ -257,18 +206,36 @@ async function refresh() {
         recipes[0],
       false,
     );
-    if (!busy && !managing)
-      $("stage").textContent = recipe ? "준비됨" : "먼저 레시피를 저장하세요";
+    if (!busy) setStage();
   } catch (e) {
     if (version === revision) report(e);
   }
 }
-$("refresh").onclick = () => {
-  if (ready) refresh();
-  previews.clear();
-  hydrate();
-  if (!$("results").hidden) search();
+// Without a recipe the last load failed or the store was empty, so try again.
+window.addEventListener("focus", () => {
+  if (ready && !busy && !recipe) refresh();
+});
+// Used until the plugin answers. A live list is never replaced by a fallback.
+let samplingOptions = {
+  samplers: [
+    "euler",
+    "euler_ancestral",
+    "heun",
+    "dpmpp_2m",
+    "dpmpp_2m_sde",
+    "dpmpp_sde",
+    "dpmpp_3m_sde",
+    "ddim",
+    "uni_pc",
+  ],
+  schedulers: ["normal", "karras", "exponential", "sgm_uniform", "simple", "beta"],
 };
+async function loadSampling() {
+  const data = await action("list_sampling_options").catch(() => null);
+  if (!data?.samplers?.length || !data.schedulers?.length) return;
+  if (samplingOptions.source === "live" && data.source !== "live") return;
+  samplingOptions = data;
+}
 function references() {
   const selection = context.selection || [];
   $("restoreBar").hidden = !selection[0]?.recipe;
@@ -333,7 +300,13 @@ function drawStack() {
         l.name + " 삭제",
       );
       remove.className = "remove";
-      top.append(thumbnail(l), nameBlock(l.name), toggle, remove);
+      top.append(
+        thumbnail(l),
+        nameBlock(l.name),
+        infoButton(l),
+        toggle,
+        remove,
+      );
       if (l.trainedWords?.length) {
         const trigger = button(
           "+ 트리거",
@@ -383,21 +356,53 @@ function drawStack() {
   if (!stack.length)
     $("stack").append(el("div", "검색 결과를 눌러 LoRA를 추가하세요", "empty"));
 }
+function setResults(...nodes) {
+  const results = $("results");
+  results
+    .querySelectorAll(".thumb")
+    .forEach((box) => lazy.unobserve(box));
+  results.classList.remove("loading");
+  results.style.minHeight = "";
+  results.replaceChildren(...nodes);
+}
 function closeSearch() {
   clearTimeout(timer);
   ++searchVersion;
   $("results").hidden = true;
-  $("results")
-    .querySelectorAll(".thumb")
-    .forEach((box) => lazy.unobserve(box));
-  $("results").replaceChildren();
+  setResults();
+}
+function resultRow(item) {
+  const row = el("div", null, "result");
+  const add = button(
+    "",
+    () => {
+      stack.push({ ...item, strength: 1, enabled: true });
+      $("search").value = "";
+      closeSearch();
+      drawStack();
+    },
+    item.name,
+  );
+  add.className = "add";
+  const info = nameBlock(item.name);
+  const badge = [item.folder, item.baseModel].filter(Boolean).join(" · ");
+  if (info.lastElementChild) info.lastElementChild.remove();
+  if (badge) info.append(el("small", badge, "badge"));
+  if (item.trainedWords?.length)
+    info.append(el("small", item.trainedWords.join(", "), "words"));
+  add.append(thumbnail(item), info);
+  add.disabled = stack.some((l) => l.name === item.name);
+  row.append(add, infoButton(item));
+  return row;
 }
 function search() {
-  closeSearch();
-  const version = searchVersion;
+  clearTimeout(timer);
+  const version = ++searchVersion;
   const results = $("results");
+  // Previous rows stay in place while loading so the page never collapses.
+  if (results.childElementCount) results.classList.add("loading");
+  else setResults(el("div", "검색 중…", "empty"));
   results.hidden = false;
-  results.replaceChildren(el("div", "검색 중…", "empty"));
   timer = setTimeout(async () => {
     try {
       const data = await action("list_loras", {
@@ -406,35 +411,12 @@ function search() {
         limit: 100,
       });
       if (version !== searchVersion) return;
+      const top = main.scrollTop;
       renderFilters(data);
-      results.replaceChildren(
-        ...data.items.map((item) => {
-          const b = button(
-            "",
-            () => {
-              stack.push({ ...item, strength: 1, enabled: true });
-              $("search").value = "";
-              closeSearch();
-              drawStack();
-            },
-            item.name,
-          );
-          const info = nameBlock(item.name);
-          const badge = [item.folder, item.baseModel]
-            .filter(Boolean)
-            .join(" · ");
-          if (info.lastElementChild) info.lastElementChild.remove();
-          if (badge) info.append(el("small", badge, "badge"));
-          if (item.trainedWords?.length)
-            info.append(el("small", item.trainedWords.join(", "), "words"));
-          b.append(thumbnail(item), info);
-          b.disabled = stack.some((l) => l.name === item.name);
-          return b;
-        }),
-      );
-      if (!data.total) results.append(el("div", "검색 결과 없음", "empty"));
+      const rows = data.items.map(resultRow);
+      if (!data.total) rows.push(el("div", "검색 결과 없음", "empty"));
       if (data.truncated)
-        results.prepend(
+        rows.unshift(
           el(
             "div",
             data.total +
@@ -444,16 +426,25 @@ function search() {
             "empty",
           ),
         );
+      setResults(...rows);
+      results.scrollTop = 0;
+      main.scrollTop = top;
+      // A shorter list can clamp the scroll position. Pad it by the difference.
+      const lost = top - main.scrollTop;
+      if (lost > 0) {
+        results.style.minHeight = results.offsetHeight + lost + "px";
+        main.scrollTop = top;
+      }
     } catch (e) {
-      if (version === searchVersion) results.textContent = e.message;
+      if (version === searchVersion)
+        setResults(el("div", e.message, "empty"));
     }
   }, 150);
 }
 $("search").onfocus = $("search").oninput = search;
 document.addEventListener("click", (e) => {
   if (!e.target.closest("#recipe,#menu")) menu(false);
-  if (!e.target.closest("#search,#results,#filters")) closeSearch();
-  if (!e.target.closest("#checkpoint,#models")) closeModels();
+  if (!e.target.closest("#search,#results,#filters,#detail")) closeSearch();
 });
 let fixedSeed = 0;
 const presets = [
@@ -498,7 +489,8 @@ $("random").onclick = () => {
   updateControls();
 };
 async function generate() {
-  if (!recipe || busy || managing) return;
+  if (!recipe || busy || $("detail").open) return;
+  closeCombo();
   for (const input of document.querySelectorAll("input[type=number]"))
     if (!input.reportValidity()) return;
   try {
@@ -536,11 +528,11 @@ async function generate() {
       .map((a) => a.id);
     hideTags();
     busy = true;
-    serverBar();
-    $("cancel").hidden = false;
+    cancelled = false;
+    updateActions();
     $("cancel").disabled = true;
     $("progress").style.width = "0%";
-    $("stage").textContent = "생성 준비 중…";
+    setStage("생성 준비 중…");
     const result = await request("generate", {
       generatorId: "workflow",
       prompt: $("prompt").value,
@@ -549,27 +541,25 @@ async function generate() {
     });
     if (result?.seed != null || params.seed >= 0)
       setLast(result?.seed ?? params.seed);
-    $("progress").style.width = "100%";
-    $("stage").textContent = "생성 완료";
+    setStage();
   } catch (e) {
-    $("progress").style.width = "0%";
-    report(e);
+    if (cancelled) setStage();
+    else report(e);
   } finally {
     busy = false;
     activeJob = null;
-    booting = false;
-    $("cancel").hidden = true;
-    serverBar();
-    checkServer();
+    updateActions();
+    // The run may have started the engine, even if it failed.
+    loadSampling();
   }
 }
 $("generate").onclick = generate;
 if (/Mac/.test(navigator.platform)) $("shortcut").textContent = "⌘ ↵";
 document.addEventListener("keydown", (e) => {
+  if ($("detail").open) return;
   if (e.key === "Escape") {
     menu(false);
     closeSearch();
-    closeModels();
     hideTags();
   }
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
@@ -586,6 +576,18 @@ window.addEventListener("keydown", (e) => {
   const { key, code, altKey, shiftKey, ctrlKey, metaKey } = e;
   send({ type: "sietch:keydown", key, code, altKey, shiftKey, ctrlKey, metaKey });
 });
+const stageLabels = {
+  sampling: "샘플링",
+  executing: "생성 중…",
+};
+let themeKeys = [];
+function applyTheme({ theme, cssVars }) {
+  const root = document.documentElement;
+  root.dataset.theme = theme || "dark";
+  for (const key of themeKeys) root.style.removeProperty(key);
+  themeKeys = Object.keys(cssVars || {}).filter((key) => key.startsWith("--"));
+  for (const key of themeKeys) root.style.setProperty(key, cssVars[key]);
+}
 window.addEventListener("message", ({ source, origin, data }) => {
   if (source !== window.parent || !data) return;
   if (hostOrigin !== "*" && origin !== hostOrigin) return;
@@ -613,14 +615,12 @@ window.addEventListener("message", ({ source, origin, data }) => {
       $("baseModel").replaceChildren();
       $("search").value = "";
       excluded.clear();
+      $("detail").close();
       lastSeed = null;
       $("last").disabled = true;
       choose(undefined, true);
     }
-    for (const [key, value] of Object.entries(data.cssVars || {}))
-      if (key.startsWith("--"))
-        document.documentElement.style.setProperty(key, value);
-    $("local").hidden = !data.localOnly;
+    applyTheme(data);
     references();
     if (changed) {
       ready = false;
@@ -629,8 +629,17 @@ window.addEventListener("message", ({ source, origin, data }) => {
         studio = saved;
         ready = true;
         refresh();
+        loadSampling();
       });
     } else if (reload && ready) refresh();
+  } else if (data.type === "sietch:lifecycle") {
+    // The host repeats this message on GPU changes. Only a reveal matters.
+    const revealed = data.visible && !shown;
+    shown = !!data.visible;
+    if (revealed && ready && !busy) {
+      refresh();
+      loadSampling();
+    }
   } else if (
     data.type === "sietch:progress" &&
     busy &&
@@ -648,28 +657,35 @@ window.addEventListener("message", ({ source, origin, data }) => {
       setLast(Number(message));
       return;
     }
-    booting = stage === "starting";
-    if (!booting && stage !== "preparing" && stage !== "queued") online = true;
-    serverBar();
     const amount = Number.isFinite(percent)
       ? Math.round(Math.max(0, Math.min(100, percent))) + "%"
       : "";
     if (amount) $("progress").style.width = amount;
-    $("stage").textContent = [message || stage, amount]
-      .filter(Boolean)
-      .join(" · ");
+    // Sampling and node events carry raw stage names or node IDs. Keep the
+    // batch counter only. Preview events add no text.
+    const counter = /^\[\d+\/\d+\]/.exec(message || "")?.[0];
+    const label = stageLabels[stage]
+      ? [counter, stageLabels[stage]].filter(Boolean).join(" ")
+      : message || "생성 중…";
+    if (!cancelled && stage !== "preview")
+      setStage(
+        [label, amount]
+          .filter(Boolean)
+          .join(" "),
+      );
   }
 });
 
 $("cancel").onclick = async () => {
   const jobId = activeJob;
   if (!jobId) return;
-  $("cancel").disabled = true;
-  $("stage").textContent = "취소 중…";
+  $("cancel").disabled = cancelled = true;
+  setStage("취소 중…");
   try {
     await request("cancel", { jobId });
   } catch (e) {
     if (activeJob === jobId) {
+      cancelled = false;
       report(e);
       $("cancel").disabled = false;
     }
@@ -727,50 +743,156 @@ $("restore").onclick = () => {
   updateControls();
   updateCounts();
 };
-let modelTimer,
-  modelVersion = 0;
-function closeModels() {
-  clearTimeout(modelTimer);
-  modelVersion++;
-  $("models").hidden = true;
+// Shared combobox for checkpoint, sampler and scheduler. The value only changes
+// when an option is picked or Enter confirms text that matches nothing.
+const options = $("options");
+let combo = null,
+  comboTimer,
+  comboVersion = 0;
+function setIndex(box, index) {
+  const rows = box.querySelectorAll("[role=option]");
+  if (!rows.length) return -1;
+  index = (index + rows.length) % rows.length;
+  rows.forEach((row, i) =>
+    row.setAttribute("aria-selected", String(i === index)),
+  );
+  const row = rows[index];
+  if (row.offsetTop < box.scrollTop) box.scrollTop = row.offsetTop - 4;
+  else if (
+    row.offsetTop + row.offsetHeight >
+    box.scrollTop + box.clientHeight
+  )
+    box.scrollTop = row.offsetTop + row.offsetHeight - box.clientHeight + 4;
+  return index;
 }
-function findModels() {
-  closeModels();
-  const v = modelVersion;
-  const box = $("models");
-  modelTimer = setTimeout(async () => {
-    try {
-      const data = await action("list_models", {
-        query:
-          $("checkpoint").value === recipe.controls.checkpoint
-            ? ""
-            : $("checkpoint").value,
-      });
-      if (v !== modelVersion) return;
-      const names =
-        recipe.controls.checkpointKind === "unet"
-          ? data.diffusionModels
-          : data.checkpoints;
-      box.replaceChildren(
-        ...names.map((name) =>
-          button(name, () => {
-            $("checkpoint").value = name;
-            closeModels();
-          }),
-        ),
-      );
-      if (!names.length) box.append(el("small", "검색 결과 없음"));
-      box.hidden = false;
-    } catch (e) {
-      if (v === modelVersion) report(e);
+function placePopup(box, anchor) {
+  const rect = anchor.getBoundingClientRect();
+  const below = innerHeight - rect.bottom;
+  const above = rect.top > below;
+  Object.assign(box.style, {
+    left: rect.left + "px",
+    width: rect.width + "px",
+    top: above ? "auto" : rect.bottom + 4 + "px",
+    bottom: above ? innerHeight - rect.top + 4 + "px" : "auto",
+    maxHeight:
+      Math.min(270, Math.max(70, Math.max(below, rect.top) - 10)) + "px",
+  });
+}
+function closeCombo(value) {
+  if (!combo) return;
+  const { input, saved, names } = combo;
+  const typed = input.value.trim().toLowerCase();
+  input.value =
+    value ?? names.find((name) => name.toLowerCase() === typed) ?? saved;
+  input.setAttribute("aria-expanded", "false");
+  input.removeAttribute("aria-activedescendant");
+  combo = null;
+  clearTimeout(comboTimer);
+  comboVersion++;
+  options.hidden = true;
+}
+function moveCombo(index) {
+  combo.index = setIndex(options, index);
+  if (combo.index >= 0)
+    combo.input.setAttribute("aria-activedescendant", "option" + combo.index);
+  else combo.input.removeAttribute("aria-activedescendant");
+}
+function showOptions(names, query) {
+  const { saved } = combo;
+  combo.pending = false;
+  if (!query && saved && !names.includes(saved)) names = [saved, ...names];
+  combo.names = names;
+  options.replaceChildren(
+    ...names.map((name, i) => {
+      const row = button(name, () => closeCombo(name));
+      row.id = "option" + i;
+      row.tabIndex = -1;
+      row.setAttribute("role", "option");
+      row.classList.toggle("current", name === saved);
+      return row;
+    }),
+  );
+  if (!names.length) options.append(el("div", "검색 결과 없음", "empty"));
+  options.hidden = false;
+  placePopup(options, combo.input);
+  moveCombo(query ? 0 : Math.max(0, names.indexOf(saved)));
+}
+function fillCombo(query) {
+  const version = ++comboVersion;
+  clearTimeout(comboTimer);
+  const found = combo.load(query);
+  if (Array.isArray(found)) return showOptions(found, query);
+  combo.pending = true;
+  comboTimer = setTimeout(
+    async () => {
+      try {
+        const names = await found();
+        if (version === comboVersion) showOptions(names, query);
+      } catch (e) {
+        if (version !== comboVersion) return;
+        showOptions([], query);
+        report(e);
+      }
+    },
+    query ? 120 : 0,
+  );
+}
+function bindCombo(id, load) {
+  const input = $(id);
+  const open = (query, saved = input.value) => {
+    if (combo?.input !== input) {
+      closeCombo();
+      combo = { input, load, saved, names: [], index: -1 };
+      input.setAttribute("aria-expanded", "true");
     }
-  }, 120);
+    fillCombo(query);
+  };
+  input.onclick = () => {
+    if (combo?.input === input) return;
+    open("");
+    input.select();
+  };
+  // The value has already changed here, so track the last settled one.
+  let settled = "";
+  input.onbeforeinput = () => {
+    if (combo?.input !== input) settled = input.value;
+  };
+  input.oninput = () => {
+    open(input.value.trim(), settled);
+  };
+  input.onblur = () => {
+    if (combo?.input === input) closeCombo();
+  };
+  input.onkeydown = (e) => {
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const active = combo?.input === input;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!active) open("");
+      else moveCombo(combo.index + (e.key === "ArrowDown" ? 1 : -1));
+    } else if (active && e.key === "Enter") {
+      e.preventDefault();
+      if (combo.pending) return;
+      const typed = input.value.trim();
+      closeCombo(combo.names[combo.index] ?? (typed || undefined));
+    } else if (active && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeCombo(combo.saved);
+    }
+  };
 }
-$("checkpoint").oninput = findModels;
-$("checkpoint").onfocus = () => {
-  $("checkpoint").select();
-  findModels();
-};
+options.onmousedown = (e) => e.preventDefault();
+const matching = (names, query) =>
+  names.filter((name) => name.toLowerCase().includes(query.toLowerCase()));
+bindCombo("sampler", (query) => matching(samplingOptions.samplers, query));
+bindCombo("scheduler", (query) => matching(samplingOptions.schedulers, query));
+bindCombo("checkpoint", (query) => async () => {
+  const data = await action("list_models", { query });
+  return recipe.controls.checkpointKind === "unet"
+    ? data.diffusionModels
+    : data.checkpoints;
+});
 const filters = { folder: "", baseModel: "" };
 function renderFilters(data) {
   for (const [key, list, label] of [
@@ -778,41 +900,56 @@ function renderFilters(data) {
     ["baseModel", data.baseModels, "기반 모델"],
   ]) {
     const bar = $(key);
+    const left = bar.scrollLeft;
+    const focused = bar.contains(document.activeElement);
     bar.replaceChildren();
     if (!list?.length) continue;
     bar.append(el("small", label));
     for (const value of ["", ...list]) {
       const b = button(value || "전체", () => {
         filters[key] = value;
+        for (const other of bar.querySelectorAll("button"))
+          pressed(other, other === b);
         search();
       });
       pressed(b, value === filters[key]);
       bar.append(b);
     }
-    bar
-      .querySelector("[aria-pressed=true]")
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    // scrollIntoView would also move the page, so only shift the bar itself.
+    const current = bar.querySelector("[aria-pressed=true]");
+    bar.scrollLeft = left;
+    if (!current) continue;
+    const start = current.offsetLeft - bar.offsetLeft;
+    const end = start + current.offsetWidth;
+    if (start < bar.scrollLeft) bar.scrollLeft = start - 8;
+    else if (end > bar.scrollLeft + bar.clientWidth)
+      bar.scrollLeft = end - bar.clientWidth + 8;
+    if (focused) current.focus({ preventScroll: true });
   }
 }
 const previews = new Map();
+function preview(name) {
+  if (!previews.has(name))
+    previews.set(
+      name,
+      action("lora_preview", { name })
+        .then((v) => v.dataUrl)
+        .catch(() => null),
+    );
+  return previews.get(name);
+}
+function showImage(box, url) {
+  const image = el("img");
+  image.alt = "";
+  image.onload = () => box.replaceChildren(image);
+  image.src = url;
+}
 const lazy = new IntersectionObserver((entries) => {
   for (const { target, isIntersecting } of entries) {
     if (!isIntersecting) continue;
     lazy.unobserve(target);
-    const name = target.dataset.name;
-    if (!previews.has(name))
-      previews.set(
-        name,
-        action("lora_preview", { name })
-          .then((v) => v.dataUrl)
-          .catch(() => null),
-      );
-    previews.get(name).then((url) => {
-      if (!url || !target.isConnected) return;
-      const image = el("img");
-      image.alt = "";
-      image.src = url;
-      target.replaceChildren(image);
+    preview(target.dataset.name).then((url) => {
+      if (url && target.isConnected) showImage(target, url);
     });
   }
 });
@@ -822,6 +959,137 @@ function thumbnail(item) {
   if (item.hasPreview !== false) lazy.observe(box);
   return box;
 }
+function infoButton(item) {
+  const b = button("", () => openDetail(item), item.name + " 정보");
+  b.className = "info";
+  b.innerHTML =
+    '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7.5V11M8 5v.01"/></svg>';
+  return b;
+}
+const detail = $("detail");
+let detailItem,
+  detailVersion = 0;
+function plainText(text) {
+  if (!/<\/?(p|br|div|span|a|strong|em|b|i|ul|ol|li|h\d|img|code|pre)\b/i.test(text))
+    return text.trim();
+  const breaks = text.replace(/<br\s*\/?>|<\/(p|div|li|h\d|pre)>/gi, "$&\n");
+  const { body } = new DOMParser().parseFromString(breaks, "text/html");
+  body.querySelectorAll("script, style").forEach((node) => node.remove());
+  return body.textContent.replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+function formatSize(bytes) {
+  if (!(bytes > 0)) return "";
+  return bytes >= 1024 ** 3
+    ? (bytes / 1024 ** 3).toFixed(2) + " GB"
+    : (bytes / 1024 ** 2).toFixed(1) + " MB";
+}
+function wordChips(title, words) {
+  const block = el("section");
+  const row = el("div", null, "wrap");
+  block.append(el("h2", title), row);
+  for (const word of words) {
+    const chip = button(word, () => {
+      addTriggers([word]);
+      mark();
+    });
+    chip.title = "프롬프트에 추가";
+    const mark = () => {
+      const used = new Set(tokens($("prompt").value).map(normalize));
+      chip.classList.toggle(
+        "used",
+        tokens(word).every((token) => used.has(normalize(token))),
+      );
+    };
+    mark();
+    row.append(chip);
+  }
+  return block;
+}
+function drawDetail(data) {
+  const civitai = data.civitai || {};
+  const parts = data.name.split(/[\\/]/);
+  const file = data.fileName || parts.at(-1);
+  const title = data.title || civitai.modelName || file;
+  $("detailTitle").textContent = title;
+  $("detailFile").textContent = title === file ? "" : file;
+  $("detailBadges").replaceChildren(
+    ...[
+      data.baseModel || civitai.baseModel,
+      civitai.versionName,
+      formatSize(data.sizeBytes),
+    ]
+      .filter(Boolean)
+      .map((text) => el("span", text, "chip")),
+  );
+  const unique = (words) => [
+    ...new Map(words.map((word) => [normalize(word), word])).values(),
+  ];
+  const trained = unique([
+    ...(data.trainedWords || []),
+    ...(civitai.trainedWords || []),
+  ]);
+  const known = new Set(trained.map(normalize));
+  const tags = unique(data.topTags || []).filter(
+    (tag) => !known.has(normalize(tag)),
+  );
+  const body = [];
+  if (trained.length) body.push(wordChips("트리거", trained));
+  if (tags.length) body.push(wordChips("자주 쓰인 태그", tags));
+  const description = plainText(data.description || "");
+  if (description) body.push(el("p", description));
+  $("detailBody").replaceChildren(...body);
+  const link = $("detailLink");
+  link.hidden = !/^https:\/\//i.test(civitai.url || "");
+  if (link.hidden) link.removeAttribute("href");
+  else link.href = civitai.url;
+}
+async function loadDetail(fetchCivitai) {
+  const version = ++detailVersion;
+  const { name } = detailItem;
+  const current = () => version === detailVersion && detail.open;
+  const merge = (data) => {
+    for (const [key, value] of Object.entries(data))
+      if (value != null) detailItem[key] = value;
+    drawDetail(detailItem);
+  };
+  $("detailFetch").hidden = true;
+  $("detailState").textContent = "";
+  // Local metadata is instant. The Civitai lookup may hash a large file.
+  const local = await action("lora_detail", {
+    name,
+    fetchCivitai: false,
+  }).catch(() => null);
+  if (!current()) return;
+  if (local) merge(local);
+  if (!fetchCivitai || context.localOnly) return;
+  $("detailState").textContent = "Civitai 확인 중…";
+  const data = await action("lora_detail", { name, fetchCivitai: true }).catch(
+    () => null,
+  );
+  if (!current()) return;
+  if (data) merge(data);
+  const failed = !data || !!data.civitaiError;
+  $("detailState").textContent = failed
+    ? "Civitai에 연결하지 못했어요"
+    : data.civitai
+      ? ""
+      : "Civitai에 등록되지 않은 파일이에요";
+  $("detailFetch").hidden = !failed || context.localOnly;
+}
+function openDetail(item) {
+  detailItem = { ...item };
+  $("detailThumb").replaceChildren(thumbnail(item));
+  drawDetail(detailItem);
+  if (!detail.open) detail.showModal();
+  loadDetail(!context.localOnly);
+}
+$("detailFetch").onclick = () => loadDetail(!context.localOnly);
+$("detailClose").onclick = () => detail.close();
+detail.onclick = (e) => {
+  if (e.target === detail) detail.close();
+};
+detail.onclose = () => detailVersion++;
 async function hydrate() {
   const current = stack;
   await Promise.all(
@@ -849,9 +1117,13 @@ function updateCounts() {
   }
 }
 function insert(input, start, end, text) {
-  input.focus();
-  input.setSelectionRange(start, end);
-  if (!document.execCommand?.("insertText", false, text))
+  // The prompt cannot take focus behind the modal, so edit it directly there.
+  const focusable = !$("detail").open;
+  if (focusable) {
+    input.focus();
+    input.setSelectionRange(start, end);
+  }
+  if (!focusable || !document.execCommand?.("insertText", false, text))
     input.setRangeText(text, start, end, "end");
   hideTags();
   remember();
@@ -890,12 +1162,7 @@ function hideTags() {
   suggest.hidden = true;
 }
 function selectTag(i) {
-  const rows = suggest.children;
-  highlight = (i + rows.length) % rows.length;
-  [...rows].forEach((b, j) =>
-    b.setAttribute("aria-selected", String(j === highlight)),
-  );
-  rows[highlight].scrollIntoView({ block: "nearest" });
+  highlight = setIndex(suggest, i);
 }
 function autocomplete(input) {
   hideTags();
@@ -918,17 +1185,7 @@ function autocomplete(input) {
       )
         return;
       const used = new Set(tokens(text).map(normalize));
-      const rect = input.getBoundingClientRect();
-      const below = innerHeight - rect.bottom;
-      const above = rect.top > below;
-      const space = Math.max(below, rect.top);
-      Object.assign(suggest.style, {
-        left: rect.left + "px",
-        width: rect.width + "px",
-        top: above ? "auto" : rect.bottom + 4 + "px",
-        bottom: above ? innerHeight - rect.top + 4 + "px" : "auto",
-        maxHeight: Math.min(270, Math.max(70, space - 10)) + "px",
-      });
+      placePopup(suggest, input);
       suggest.replaceChildren(
         ...data.items.map((t) => {
           const b = button(
@@ -958,7 +1215,7 @@ function autocomplete(input) {
       suggest.hidden = false;
       selectTag(0);
     } catch (e) {
-      if (v === tagVersion && !busy) $("stage").textContent = e.message;
+      if (v === tagVersion && !busy) setStage(e.message, true);
     }
   }, 120);
 }
@@ -987,6 +1244,14 @@ for (const id of ["prompt", "negative"]) {
     else suggest.children[highlight].click();
   };
 }
-document.querySelector("main").addEventListener("scroll", hideTags);
-window.addEventListener("resize", hideTags);
+function followAnchor() {
+  hideTags();
+  if (!combo) return;
+  const rect = combo.input.getBoundingClientRect();
+  const view = main.getBoundingClientRect();
+  if (rect.bottom < view.top || rect.top > view.bottom) closeCombo();
+  else placePopup(options, combo.input);
+}
+main.addEventListener("scroll", followAnchor);
+window.addEventListener("resize", followAnchor);
 send({ type: "sietch:ready" });

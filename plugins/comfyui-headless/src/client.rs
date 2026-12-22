@@ -327,7 +327,7 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         seed %= SEED_RANGE;
     }
     let base = server::base(&r.config);
-    progress(&r.job_id, "preparing", None, "생성 준비 중…", None);
+    progress(&r.job_id, "preparing", None, "엔진 준비 중…", None);
     server::ready(&r.config, cancel, Some(&r.job_id))?;
     fs::create_dir_all(&r.output_dir)?;
     let mut refs = json!({});
@@ -454,4 +454,61 @@ pub(super) fn extract_provenance(graph: &V, injected_loras: &[LoraSpec]) -> V {
     }
     out["loras"] = json!(loras);
     out
+}
+
+fn options(info: &V, node: &str, key: &str) -> Option<Vec<String>> {
+    let spec = &info[node]["input"]["required"][key];
+    let list = if spec[0] == "COMBO" {
+        &spec[1]["options"]
+    } else {
+        &spec[0]
+    };
+    let values = list
+        .as_array()?
+        .iter()
+        .filter_map(V::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then_some(values)
+}
+
+pub fn sampling_options(base: &str) -> V {
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(String, Instant, V)>> = Mutex::new(None);
+    let fallback = || {
+        json!({
+            "samplers":["euler","euler_ancestral","heun","heunpp2","dpm_2","dpm_2_ancestral","lms","dpm_fast","dpm_adaptive","dpmpp_2s_ancestral","dpmpp_sde","dpmpp_sde_gpu","dpmpp_2m","dpmpp_2m_sde","dpmpp_2m_sde_gpu","dpmpp_3m_sde","dpmpp_3m_sde_gpu","ddpm","lcm","res_multistep","res_multistep_ancestral","gradient_estimation","er_sde","ddim","uni_pc","uni_pc_bh2"],
+            "schedulers":["normal","karras","exponential","sgm_uniform","simple","ddim_uniform","beta","linear_quadratic","kl_optimal"],"source":"fallback"
+        })
+    };
+    if !server::reachable(base) {
+        return fallback();
+    }
+    if let Some((url, time, result)) = &*CACHE.lock().unwrap() {
+        if url == base && time.elapsed() < Duration::from_secs(60) {
+            return result.clone();
+        }
+    }
+    let start = Instant::now();
+    let fetch = |node: &str| -> Option<V> {
+        let ms = 3000u64.checked_sub(start.elapsed().as_millis() as u64)?;
+        request("GET", base, &format!("object_info/{node}"), ms.max(1))
+            .call()
+            .ok()?
+            .into_json()
+            .ok()
+    };
+    let info = fetch("KSampler").unwrap_or_default();
+    let get =
+        |key, node| options(&info, "KSampler", key).or_else(|| options(&fetch(node)?, node, key));
+    let (Some(samplers), Some(schedulers)) = (
+        get("sampler_name", "KSamplerSelect"),
+        get("scheduler", "BasicScheduler"),
+    ) else {
+        return fallback();
+    };
+    let result = json!({"samplers":samplers,"schedulers":schedulers,"source":"live"});
+    *CACHE.lock().unwrap() = Some((base.to_owned(), Instant::now(), result.clone()));
+    result
 }
