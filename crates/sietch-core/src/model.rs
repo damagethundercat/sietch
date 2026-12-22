@@ -381,8 +381,20 @@ pub struct SelectionChangedEvent {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SpaceSkillEntry {
+    pub name: String,
+    pub path: String,
+    pub has_skill_md: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PanelWindowEvent {
     pub panel_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     pub window_label: String,
     pub open: bool,
 }

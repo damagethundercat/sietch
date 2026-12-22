@@ -1,5 +1,5 @@
 import { Files, Runs } from "./components/Drawers";
-import { WorkspaceDock, useDock, isPanel, panelTitle } from "./components/WorkspaceDock";
+import { WorkspaceDock, useDock, isInstanceId, isPanel, panelTitle, tileTitle } from "./components/WorkspaceDock";
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -21,6 +21,8 @@ const LS_LAST_SPACE = "sietch.lastSpaceDir";
 const query = new URLSearchParams(window.location.search);
 const requested = query.get("popout");
 const popout = requested === "agent" ? "agent-1" : isPanel(requested) ? requested : null;
+const requestedInstance = query.get("instance");
+const popoutInstance = popout && isInstanceId(requestedInstance) ? requestedInstance : undefined;
 const agentPopout = isAgentId(popout) ? popout : null;
 const drawers = [
   ["Space 목록", Layers],
@@ -510,8 +512,8 @@ export default function App() {
       bus.close();
       return;
     }
-    setOpenDoc({ tileId: target.tileId, spaceDir: board.spaceDir, request: { path: target.docPath, artifactId } });
-    void dock.restore(target.tileId);
+    const tileId = dock.reveal(target.tileId);
+    setOpenDoc({ tileId, spaceDir: board.spaceDir, request: { path: target.docPath, artifactId } });
   };
   const openRecipeRef = useRef(openFromRecipe);
   openRecipeRef.current = openFromRecipe;
@@ -577,13 +579,13 @@ export default function App() {
   const nextTheme = THEMES[(themeIndex + 1) % THEMES.length];
   const ThemeIcon = THEME_ICONS[theme];
 
-  const pluginTile = (id: string) => {
-    const panel = panelSpecs.get(id);
+  const pluginTile = (id: string, visible: boolean) => {
+    const panel = panelSpecs.get(popout ?? dock.panelOf(id));
     const plugin = plugins.find(p => p.id === panel?.pluginId);
     if (!board || !panel || !plugin) return <div className="p-4 text-xs text-fg-muted">{panelsReady ? "사용할 수 없는 패널입니다." : "패널 준비 중…"}</div>;
     return <PluginPanelFrame key={JSON.stringify([board.spaceDir, id, panel.entry])}
       {...{ panel, plugin, board, selection, theme, toast, focusArtifact }}
-      visible={!!popout || !dock.zoom || dock.zoom === id}
+      visible={visible}
       openDoc={openDoc?.tileId === id && openDoc.spaceDir === board.spaceDir ? openDoc.request : undefined}
       onDocOpened={clearOpenDoc}
       generate={async req => {
@@ -611,7 +613,7 @@ export default function App() {
       selection={selection}
       setSelection={setSelection}
       settings={settings}
-      shortcutsEnabled={(!!popout || !dock.zoom || dock.zoom === "canvas") && !modalOpen && !creatingSpace && !renamingDir && !titleEditing}
+      shortcutsEnabled={(!!popout || (dock.isTileVisible("canvas") && !dock.overview)) && !modalOpen && !creatingSpace && !renamingDir && !titleEditing}
       onImport={(at) => void importViaPicker(at)}
       onFocusAgent={() => focusAgent()}
       onOpenMask={(id) => {
@@ -628,7 +630,7 @@ export default function App() {
       panelButtons={[...panelSpecs.values()].map(p => (
         <button key={p.id} className="pill-btn mt-1 mr-1" onClick={() => {
           if (popout && spaceDir) void api.openPanelWindow({ panelId: p.id, title: p.title, spaceDir }).catch(e => toast(errorText(e), "error"));
-          else void dock.restore(p.id);
+          else dock.reveal(p.id);
         }}>{p.title} 타일 열기</button>
       ))}
       sessionId={id}
@@ -651,7 +653,7 @@ export default function App() {
       window.location.assign(window.location.pathname);
       return;
     }
-    void api.closePanelWindow(popout).catch(() => winAction("close"));
+    void api.closePanelWindow(popout, popoutInstance).catch(() => winAction("close"));
   };
 
   return (
@@ -684,7 +686,7 @@ export default function App() {
             className="truncate px-3 text-fg-soft"
             style={{ paddingLeft: IS_MAC && isTauri ? 78 : undefined }}
           >
-            {board?.title ?? "Space"} · {panelTitle(popout, session.get(popout)?.provider)}
+            {board?.title ?? "Space"} · {tileTitle({ id: popoutInstance ?? popout, panelId: popout }, session.get(popout)?.provider)}
           </div>
         ) : (
           <div
@@ -917,7 +919,7 @@ export default function App() {
             ) : popout === "canvas" ? (
               canvas
             ) : (
-              popout ? pluginTile(popout) :
+              popout ? pluginTile(popoutInstance ?? popout, true) :
               <WorkspaceDock plugin={pluginTile} enabled={!modalOpen && !creatingSpace && !renamingDir && !titleEditing} dock={dock} canvas={canvas} agent={agent} session={session} />
             )
           ) : (

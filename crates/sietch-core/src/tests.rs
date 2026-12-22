@@ -3190,3 +3190,109 @@ async fn codex_watermark_across_restart() {
         assert_eq!(json!(counts), json!(usage(expected)));
     }
 }
+
+#[test]
+fn workspace_state_is_atomic_and_bounded() {
+    let (_tmp, _, board, _) = fixture();
+    let dir = &board.space_dir;
+    let file = Path::new(dir).join("workspaces.json");
+    assert!(store::read_workspaces(dir).unwrap().is_none());
+    let state = json!({"version":1,"workspaces":[{"id":"main"}]});
+    store::write_workspaces(dir, &state).unwrap();
+    assert_eq!(store::read_workspaces(dir).unwrap(), Some(state));
+    assert!(store::read_workspaces(file.to_str().unwrap()).is_err());
+    assert!(store::write_workspaces(file.to_str().unwrap(), &Value::Null).is_err());
+    let limit = 2 * 1024 * 1024;
+    let exact = Value::String("a".repeat(limit - 2));
+    store::write_workspaces(dir, &exact).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), limit as u64);
+    assert!(store::write_workspaces(dir, &Value::String("a".repeat(limit - 1))).is_err());
+    assert_eq!(store::read_workspaces(dir).unwrap(), Some(exact));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(store::read_workspaces(dir).is_err());
+}
+
+#[test]
+fn space_skills_scan_only_local_visible_folders() {
+    use std::fs;
+    let (_tmp, _, board, _) = fixture();
+    let dir = &board.space_dir;
+    assert!(store::list_space_skills(dir).unwrap().is_empty());
+    assert!(!Path::new(dir).join(".agents").exists());
+    let root = std::path::PathBuf::from(store::ensure_space_skills_dir(dir).unwrap());
+    assert_eq!(root, Path::new(dir).join(".agents/skills"));
+    assert!(root.is_dir());
+    fs::write(root.join("ignore"), "").unwrap();
+    for (name, content) in [
+        ("z", None),
+        (".hidden", Some("")),
+        ("c", Some("---\ndescription: unclosed\n")),
+        (
+            "a",
+            Some("---\r\nname: a\r\ndescription: \" First \"\r\n---\r\n"),
+        ),
+        ("b", Some("---\ndescription: 'Second'\n---\n")),
+        ("d", Some("body\ndescription: ignored")),
+        ("e", Some("---\ndescription: plain text\n---")),
+    ] {
+        let folder = root.join(name);
+        fs::create_dir(&folder).unwrap();
+        if let Some(text) = content {
+            fs::write(folder.join("SKILL.md"), text).unwrap();
+        }
+    }
+    let entries = store::list_space_skills(dir).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.has_skill_md, e.description.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("a", true, Some("First")),
+            ("b", true, Some("Second")),
+            ("c", true, None),
+            ("d", true, None),
+            ("e", true, Some("plain text")),
+            ("z", false, None)
+        ]
+    );
+    assert_eq!(Path::new(&entries[0].path), root.join("a"));
+    let item = json!(entries.last().unwrap());
+    assert_eq!(item["hasSkillMd"], false);
+    assert!(item.get("description").is_none());
+    let missing = root.join("missing");
+    assert!(store::ensure_space_skills_dir(missing.to_str().unwrap()).is_err());
+    assert!(store::list_space_skills(missing.to_str().unwrap()).is_err());
+}
+
+#[tokio::test]
+async fn panel_sdk_v2_static_assets() {
+    let (tmp, store, _, _) = fixture();
+    let app = Backend::start(
+        store,
+        Settings::new(tmp.path().join("settings")),
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (ext, mime, marker) in [
+        (
+            "js",
+            "application/javascript; charset=utf-8",
+            "window.SietchPanel",
+        ),
+        ("css", "text/css; charset=utf-8", "--bg-sheet"),
+    ] {
+        let response = client
+            .get(format!("{}/plugin-sdk/v2/sietch-panel.{ext}", app.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], mime);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(response.text().await.unwrap().contains(marker));
+    }
+}

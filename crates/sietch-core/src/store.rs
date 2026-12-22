@@ -1037,3 +1037,121 @@ pub(crate) fn card_size(width: u32, height: u32, video: bool) -> (f64, f64) {
     }
     (w, w / ratio)
 }
+const WORKSPACE_LIMIT: usize = 2 * 1024 * 1024;
+
+fn space_root(space_dir: &str) -> Result<PathBuf> {
+    let root = PathBuf::from(absolute(Path::new(space_dir))?);
+    ensure!(root.is_dir(), "Invalid Space directory");
+    Ok(root)
+}
+
+pub fn read_workspaces(space_dir: &str) -> Result<Option<serde_json::Value>> {
+    let path = space_root(space_dir)?.join("workspaces.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(meta.is_file(), "Expected a regular workspaces.json file");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(WORKSPACE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= WORKSPACE_LIMIT,
+        "Workspace data exceeds 2 MiB"
+    );
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+pub fn write_workspaces(space_dir: &str, data: &serde_json::Value) -> Result<()> {
+    let path = space_root(space_dir)?.join("workspaces.json");
+    let bytes = serde_json::to_vec(data)?;
+    ensure!(
+        bytes.len() <= WORKSPACE_LIMIT,
+        "Workspace data exceeds 2 MiB"
+    );
+    atomic(&path, &bytes)
+}
+
+fn skills_dir(space_dir: &str, create: bool) -> Result<PathBuf> {
+    let mut path = space_root(space_dir)?;
+    for part in [".agents", "skills"] {
+        path.push(part);
+        if create {
+            fs::create_dir_all(&path)?;
+        }
+        if path.try_exists()? {
+            ensure!(!is_linked_dir(&path)?, "Expected a local skills directory");
+        }
+    }
+    Ok(path)
+}
+
+pub fn ensure_space_skills_dir(space_dir: &str) -> Result<String> {
+    absolute(&skills_dir(space_dir, true)?)
+}
+
+fn skill_description(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(8193)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 8192 {
+        bytes.truncate(bytes[..8192].iter().rposition(|&b| b == b'\n')? + 1);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut description = None;
+    for line in lines {
+        if line.trim_end() == "---" {
+            return description;
+        }
+        if let Some(value) = line.strip_prefix("description:") {
+            let value = value.trim();
+            let value = ['"', '\'']
+                .into_iter()
+                .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+                .unwrap_or(value)
+                .trim();
+            if !matches!(value, "" | "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                description = Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn list_space_skills(space_dir: &str) -> Result<Vec<SpaceSkillEntry>> {
+    let dir = skills_dir(space_dir, false)?;
+    if !dir.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut skills = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || is_linked_dir(&entry.path())? {
+            continue;
+        }
+        let file = entry.path().join("SKILL.md");
+        let has_skill_md = file.symlink_metadata().is_ok_and(|m| m.is_file());
+        skills.push(SpaceSkillEntry {
+            name,
+            path: absolute(&entry.path())?,
+            has_skill_md,
+            description: if has_skill_md {
+                skill_description(&file)
+            } else {
+                None
+            },
+        });
+    }
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(skills)
+}
