@@ -74,6 +74,20 @@ pub fn write_sessions(space_dir: &str, data: &serde_json::Value, token: &str) ->
     ensure!(raw.len() <= 20 * 1024 * 1024, "Sessions payload too large");
     store::atomic(&dir.join("sessions.json"), raw.as_bytes())
 }
+#[test]
+fn context_usage_roundtrips_and_accepts_legacy_logs() {
+    let mut value = serde_json::to_value(RunLogUsage::default()).unwrap();
+    assert!(value.get("contextTokens").is_none() && value.get("contextWindow").is_none());
+    let legacy: RunLogUsage = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(legacy, RunLogUsage::default());
+    value["contextTokens"] = 123.into();
+    value["contextWindow"] = 272_000.into();
+    let usage: RunLogUsage = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(usage.context_tokens, Some(123));
+    assert_eq!(usage.context_window, Some(272_000));
+    assert_eq!(serde_json::to_value(usage).unwrap(), value);
+}
+
 impl Backend {
     pub(crate) fn usage_delta(&self, thread: &str, resumed: bool, counts: &mut RunLogUsage) {
         let mut map = self.watermarks.lock().unwrap();
@@ -221,6 +235,16 @@ impl Backend {
                             active.resume_thread.as_deref() == Some(thread),
                             counts,
                         );
+                    }
+                    if let Some(counts) = usage.as_mut() {
+                        // Estimate the post-turn footprint after subtracting cumulative totals.
+                        // Cached input is already included in input_tokens.
+                        counts.context_tokens.get_or_insert(
+                            counts.input_tokens.saturating_add(counts.output_tokens),
+                        );
+                        counts.context_window.get_or_insert_with(|| {
+                            codex::estimate_context_window("codex", log.model.as_deref())
+                        });
                     }
                 }
                 log.usage = usage.clone();

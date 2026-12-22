@@ -233,6 +233,10 @@ export interface RunLogUsage {
   outputTokens: number;
   reasoningOutputTokens?: number;
   totalTokens: number;
+  /** Latest turn prompt/context footprint in tokens (if reported by the provider). */
+  contextTokens?: number;
+  /** Provider/model context window limit in tokens (if known). */
+  contextWindow?: number;
 }
 
 export interface UsageWindow {
@@ -543,6 +547,8 @@ export type AgentEvent =
 - **`sietch:selection-changed`**: payload `SelectionChangedEvent` (broadcast to all windows on `sync_selection`)
 - **`sietch:agent-event`**: payload `AgentEvent` (streamed live to all windows during `run_agent`)
 - **`sietch:panel-window`**: payload `PanelWindowEvent` (emitted when a popped-out panel window opens or closes/destroys)
+- **`sietch:panel-dock-hover`**: payload `PanelDockEvent` (`{ panelId, instanceId?, over, relX, relY }` — emitted while a popped-out panel window is dragged over/away from the main window)
+- **`sietch:panel-redock`**: payload `PanelDockEvent` (`{ panelId, instanceId?, over: true, relX, relY }` — emitted when a popped-out panel window is dropped back onto the main window, right before the pop-out closes)
 - **`sietch:space-changed`**: payload `SpaceChangedEvent` (emitted on `broadcast_active_space`)
 - **`sietch:focus-artifact`**: payload `FocusArtifactEvent` (emitted on `broadcast_focus_artifact`)
 - **`sietch:plugins-changed`**: payload `PluginInfo[]` (broadcast whenever plugins are installed, removed, enabled/disabled, configured, reloaded, suspended, or awakened)

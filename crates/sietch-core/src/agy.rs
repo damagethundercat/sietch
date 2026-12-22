@@ -121,7 +121,56 @@ pub(crate) fn detect_image_generation(u: &Value) -> bool {
         None => matches_type(raw),
     }
 }
+fn record_usage(usage: &mut Option<RunLogUsage>, payload: &Value) {
+    let update = payload["sessionUpdate"] == "usage_update";
+    let data = payload.get("usage").unwrap_or(payload);
+    let count = |key: &str| data[key].as_u64();
+    let input = count("inputTokens");
+    let output = count("outputTokens");
+    let total = count("totalTokens");
+    let used = count("contextTokens").or_else(|| if update { count("used") } else { None });
+    let window = count("contextWindow").or_else(|| if update { count("size") } else { None });
+    if input.or(output).or(total).or(used).is_none() {
+        return;
+    }
+    let counts = usage.get_or_insert_with(RunLogUsage::default);
+    counts.input_tokens = input.unwrap_or(counts.input_tokens);
+    counts.output_tokens = output.unwrap_or(counts.output_tokens);
+    counts.cached_input_tokens = count("cachedReadTokens")
+        .or(count("cachedInputTokens"))
+        .unwrap_or(counts.cached_input_tokens);
+    counts.reasoning_output_tokens = count("thoughtTokens")
+        .or(count("reasoningOutputTokens"))
+        .or(counts.reasoning_output_tokens);
+    if total.or(input).or(output).is_some() {
+        counts.total_tokens =
+            total.unwrap_or_else(|| counts.input_tokens.saturating_add(counts.output_tokens));
+    }
+    counts.context_tokens = used.or(counts.context_tokens);
+    counts.context_window = window.filter(|n| *n > 0).or(counts.context_window);
+}
+
+#[test]
+fn acp_usage_preserves_context_across_prompt_reply() {
+    let mut usage = None;
+    record_usage(&mut usage, &json!({"stopReason":"end_turn"}));
+    assert!(usage.is_none());
+    record_usage(
+        &mut usage,
+        &json!({"sessionUpdate":"usage_update","used":123,"size":500}),
+    );
+    record_usage(
+        &mut usage,
+        &json!({"usage":{"inputTokens":20,"outputTokens":3}}),
+    );
+    let counts = usage.unwrap();
+    assert_eq!(counts.total_tokens, 23);
+    assert_eq!(counts.context_tokens, Some(123));
+    assert_eq!(counts.context_window, Some(500));
+}
+
 struct Client<'a> {
+    usage: Option<RunLogUsage>,
     dir: &'a str,
     parents: Vec<String>,
     generating: std::collections::HashSet<String>,
@@ -167,6 +216,7 @@ impl Client<'_> {
             let p = &msg["params"];
             match msg["method"].as_str() {
                 Some("session/update") => {
+                    record_usage(&mut self.usage, &p["update"]);
                     if let Some(event) = update(self.run, &p["update"], &mut self.titles) {
                         match &event {
                             AgentEvent::CommandStart { id, .. }
@@ -290,7 +340,7 @@ pub(crate) async fn execute(
     thread: Option<String>,
     options: AgentRunOptions,
     rx: oneshot::Receiver<()>,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, Option<RunLogUsage>)> {
     use AgentAccessMode::{AcceptEdits, Auto, FullAccess, Plan};
     let cfg = app.settings.config()?;
     let mode = options.access_mode.unwrap_or(cfg.agy_access_mode);
@@ -337,6 +387,7 @@ pub(crate) async fn execute(
         .spawn()
         .context("Cannot launch Antigravity CLI (agy)")?;
     let mut client = Client {
+        usage: None,
         dir: &b.space_dir,
         parents: app
             .runs
@@ -408,7 +459,8 @@ pub(crate) async fn execute(
             active.resume_thread = resumed.then(|| sid.clone());
             active.pending_images = attached;
         }
-        check(
+        client.usage = None;
+        let reply = check(
             client
                 .call(
                     7,
@@ -417,8 +469,15 @@ pub(crate) async fn execute(
                 )
                 .await?,
         )?;
+        record_usage(&mut client.usage, &reply);
+        if let Some(counts) = &mut client.usage {
+            counts.context_tokens.get_or_insert(counts.total_tokens);
+            counts
+                .context_window
+                .get_or_insert_with(|| codex::estimate_context_window("antigravity", Some(model)));
+        }
         app.announced.lock().unwrap().insert(sid.clone(), revision);
-        Ok(Some(sid))
+        Ok((Some(sid), client.usage.take()))
     };
     let result = tokio::select! {
         _ = rx => Err(anyhow::anyhow!("취소되었습니다")),

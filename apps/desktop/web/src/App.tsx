@@ -1,5 +1,5 @@
-import { Files, Runs } from "./components/Drawers";
-import { WorkspaceDock, useDock, isInstanceId, isPanel, panelTitle, tileTitle } from "./components/WorkspaceDock";
+import { Files, LocalOnlyToggle, Runs } from "./components/Drawers";
+import { WorkspaceDock, useDock, isInstanceId, isPanel, panelTitle, TILE_HEADER_H, tileTitle } from "./components/WorkspaceDock";
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -14,6 +14,8 @@ import { AgentPanel, type AgentPanelHandle } from "./components/AgentPanel";
 import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
 import { LightboxModal, recipePanel } from "./components/LightboxModal";
 import { MaskEditorModal } from "./components/MaskEditorModal";
+import { QuotaRings } from "./components/QuotaRings";
+import { useQuotaPosition } from "./lib/prefs";
 import { SettingsModal } from "./components/SettingsModal";
 import type { PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
 
@@ -578,6 +580,14 @@ export default function App() {
   const themeIndex = THEMES.findIndex((t) => t.id === theme);
   const nextTheme = THEMES[(themeIndex + 1) % THEMES.length];
   const ThemeIcon = THEME_ICONS[theme];
+  const quotaPosition = useQuotaPosition();
+  const quota = <QuotaRings settings={settings} position={quotaPosition} running={session.sessions.filter((s) => s.running).length} />;
+  const toggleLocalOnly = () => {
+    if (!board) return;
+    void api.setSpaceLocalOnly(board.spaceDir, !board.localOnly)
+      .then(next => setBoard(b => b.spaceDir === next.spaceDir && b.seq <= next.seq ? { ...b, localOnly: next.localOnly } : b))
+      .catch(err => toast(errorText(err), "error"));
+  };
 
   const pluginTile = (id: string, visible: boolean) => {
     const panel = panelSpecs.get(popout ?? dock.panelOf(id));
@@ -613,6 +623,7 @@ export default function App() {
       selection={selection}
       setSelection={setSelection}
       settings={settings}
+      topInset={popout ? 0 : TILE_HEADER_H}
       shortcutsEnabled={(!!popout || (dock.isTileVisible("canvas") && !dock.overview)) && !modalOpen && !creatingSpace && !renamingDir && !titleEditing}
       onImport={(at) => void importViaPicker(at)}
       onFocusAgent={() => focusAgent()}
@@ -645,6 +656,8 @@ export default function App() {
       selection={selection}
       onOpenSettings={() => setSettingsOpen(true)}
       onFocusArtifact={focusArtifact}
+      onAttach={() => void importViaPicker()}
+      onSelect={setSelection}
     />
   );
   const returnPanel = () => {
@@ -686,7 +699,7 @@ export default function App() {
             className="truncate px-3 text-fg-soft"
             style={{ paddingLeft: IS_MAC && isTauri ? 78 : undefined }}
           >
-            {board?.title ?? "Space"} · {tileTitle({ id: popoutInstance ?? popout, panelId: popout }, session.get(popout)?.provider)}
+            {board?.title ?? "Space"} · {tileTitle({ id: popoutInstance ?? popout, panelId: popout })}
           </div>
         ) : (
           <div
@@ -716,22 +729,24 @@ export default function App() {
                   {board.title}
                 </span>
               ))}
-            {board && (
+            {board?.localOnly && (
               <button
-                data-tauri-drag-region="false"
-                aria-pressed={!!board.localOnly}
-                title="외부 에이전트 및 클라우드 이미지 생성 차단"
-                className="flex shrink-0 items-center gap-1 rounded-full border-[0.5px] border-tint/10 px-2 py-1 text-xs text-fg-muted outline-none hover:bg-hover focus-visible:border-tint/40 aria-pressed:bg-base aria-pressed:text-fg"
-                onClick={() => void api.setSpaceLocalOnly(board.spaceDir, !board.localOnly)
-                  .then(next => setBoard(b => b.spaceDir === next.spaceDir && b.seq <= next.seq ? { ...b, localOnly: next.localOnly } : b))
-                  .catch(err => toast(errorText(err), "error"))}
+                className="icon-btn size-[22px]!"
+                title="로컬 전용 Space · 설정 위치 열기"
+                aria-label="로컬 전용 Space"
+                onClick={() => {
+                  setDrawer(0);
+                  setSidebarOpen(true);
+                }}
               >
-                <Lock size={12} /> 로컬 전용
+                <Lock size={12} />
               </button>
             )}
           </div>
         )}
-        <div className="h-full min-w-0 flex-1" data-tauri-drag-region />
+        <div className="flex h-full min-w-0 flex-1 items-center justify-center" data-tauri-drag-region>
+          {!popout && quotaPosition === "topbar" && quota}
+        </div>
         <div className="flex h-full items-center gap-0.5 pr-1.5">
           {popout ? (
             <>
@@ -792,8 +807,10 @@ export default function App() {
                   {i === 2 && session.sessions.some(s => s.running) && <span className="pulse-dot absolute top-1 right-1 size-1.5 rounded-full bg-fg" />}
                 </button>
               ))}
+              <div className="mt-auto" />
+              {quotaPosition === "rail" && quota}
               <button
-                className="rail-btn theme-btn mt-auto"
+                className="rail-btn theme-btn"
                 title={`테마: ${THEMES[themeIndex].label} · 클릭하면 ${nextTheme.label}`}
                 aria-label={`테마 전환 (현재 ${THEMES[themeIndex].label}, 다음 ${nextTheme.label})`}
                 onClick={cycleTheme}
@@ -906,6 +923,7 @@ export default function App() {
                         </button>
                       )}
                     </div>
+                    {board && <div className="px-2 pb-3"><LocalOnlyToggle on={!!board.localOnly} toggle={toggleLocalOnly} /></div>}
                   </>
                 )}
               </aside>
@@ -920,7 +938,7 @@ export default function App() {
               canvas
             ) : (
               popout ? pluginTile(popoutInstance ?? popout, true) :
-              <WorkspaceDock plugin={pluginTile} enabled={!modalOpen && !creatingSpace && !renamingDir && !titleEditing} dock={dock} canvas={canvas} agent={agent} session={session} />
+              <WorkspaceDock plugin={pluginTile} enabled={!modalOpen && !creatingSpace && !renamingDir && !titleEditing} dock={dock} board={board} canvas={canvas} agent={agent} session={session} />
             )
           ) : (
             <div className="flex h-full items-center justify-center text-[13px] text-fg-muted">

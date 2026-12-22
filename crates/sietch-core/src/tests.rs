@@ -215,7 +215,9 @@ async fn bridge_roundtrip() {
             cached_input_tokens: 80,
             output_tokens: 21,
             reasoning_output_tokens: Some(5),
-            total_tokens: 121
+            total_tokens: 121,
+            context_tokens: Some(121),
+            context_window: Some(272_000),
         })
     );
     assert_eq!(log.status, "done");
@@ -3181,6 +3183,7 @@ async fn codex_watermark_across_restart() {
         output_tokens: n / 2,
         reasoning_output_tokens: Some(n / 4),
         total_tokens: n + n / 2,
+        ..Default::default()
     };
     app.usage_delta("t", false, &mut usage(100));
     let next = start(Store::new(Arc::new(|_| {}))).await.unwrap();

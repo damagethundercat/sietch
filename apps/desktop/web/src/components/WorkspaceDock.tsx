@@ -1,25 +1,22 @@
-import { type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { LayoutGrid, Plus, Proportions, SquareDashed, X } from "lucide-react";
-import { api, errorText, isTauri, onPanelWindow } from "../api";
+import { type CSSProperties, type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Bot, Images, LayoutGrid, Plus, Puzzle, X } from "lucide-react";
+import { api, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow } from "../api";
 import { agentTitle, isAgentId, type AgentSession } from "../agentSession";
-import type { AgentProvider, SpaceWorkspaceItem, SpaceWorkspacesState, TileAlign, TilePlacement } from "../types";
+import type { PanelDockEvent, SpaceBoard, SpaceWorkspaceItem, SpaceWorkspacesState } from "../types";
 import { Menu } from "./AgentControls";
-import { WorkspaceOverview } from "./WorkspaceOverview";
+import { overviewSlots, WorkspaceOverview } from "./WorkspaceOverview";
 import {
   panelSpecs,
   clampRatioAt,
   computeLayout,
-  computePlacedBox,
   full,
   GAP,
+  insertBeside,
   insertDwindle,
-  insertSpacer,
   isSpacer,
-  isSpacerId,
   leaf,
   leafPanelId,
   leaves,
-  mirror,
   movePaneDwindle,
   moveTileToTarget,
   neighborInDirection,
@@ -28,8 +25,7 @@ import {
   removeTile,
   renameLeaf,
   resize,
-  spacerLeaf,
-  updateLeafPlacement,
+  type Box,
   type Direction,
   type Leaf,
   type Len,
@@ -44,12 +40,17 @@ const LEGACY_KEY = "sietch.tileLayout.v2";
 const SAVE_DELAY = 250;
 /** Plugin tiles own WebGL contexts and iframes, so only this many stay alive across workspaces. */
 const MAX_LIVE_PLUGIN_TILES = 4;
+/** Matches the tile transition in index.css, plus a frame. */
+const MOTION_MS = 240;
+/** How far outside the window a dragged tile tears off. */
+const TEAR_OFF_PX = 24;
+export const TILE_HEADER_H = 34;
 
-export const panelTitle = (id: string, provider?: AgentProvider) =>
-  id.startsWith("plugin:") ? panelSpecs.get(id)?.title ?? id : id === "canvas" ? "캔버스" : agentTitle(id) + (provider ? provider === "codex" ? " · Codex" : " · AGY" : "");
+export const panelTitle = (id: string) =>
+  id.startsWith("plugin:") ? panelSpecs.get(id)?.title ?? id : id === "canvas" ? "캔버스" : agentTitle(id);
 /** Extra plugin instances carry their number at the end of the tile id. */
-export const tileTitle = ({ id, panelId = id }: { id: string; panelId?: string }, provider?: AgentProvider) =>
-  panelTitle(panelId, provider) + (id === panelId ? "" : ` (${/-(\d+)$/.exec(id)?.[1] ?? id})`);
+export const tileTitle = ({ id, panelId = id }: { id: string; panelId?: string }) =>
+  panelTitle(panelId) + (id === panelId ? "" : ` (${/-(\d+)$/.exec(id)?.[1] ?? id})`);
 const isPluginPanel = (id: unknown): id is string => typeof id === "string" && /^plugin:[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$/.test(id);
 export const isPanel = (id: unknown): id is string => id === "canvas" || isAgentId(id) || isPluginPanel(id);
 export const isInstanceId = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]+$/.test(id);
@@ -57,23 +58,7 @@ export const isInstanceId = (id: unknown): id is string => typeof id === "string
 // ------------------------------------------------------------------ stored layouts
 
 type Data = SpaceWorkspacesState;
-const aligns: TileAlign[] = ["top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right"];
-
-function readPlacement(raw: unknown): TilePlacement | undefined {
-  if (!raw || typeof raw !== "object") return;
-  const p = raw as Record<string, unknown>;
-  if (p.fit !== "contain" && p.fit !== "anchored") return;
-  const placement: TilePlacement = { fit: p.fit };
-  for (const key of ["aspectRatio", "maxWidth", "maxHeight"] as const) {
-    const n = p[key];
-    if (typeof n === "number" && Number.isFinite(n) && n > 0) placement[key] = n;
-  }
-  const align = aligns.find((a) => a === p.align);
-  if (align) placement.align = align;
-  return placement;
-}
-
-/** Keeps every usable leaf of a stored tree and drops the rest. */
+/** Keeps every usable leaf of a stored tree and drops the rest, including the empty slots of older layouts. */
 function readTree(raw: unknown, seen = new Set<string>()): Tree {
   if (!raw || typeof raw !== "object") return null;
   const node = raw as Record<string, unknown>;
@@ -84,19 +69,10 @@ function readTree(raw: unknown, seen = new Set<string>()): Tree {
     const ratio = typeof node.ratio === "number" && node.ratio > 0 && node.ratio < 1 ? node.ratio : 0.5;
     return { type: "split", axis: node.axis === "y" ? "y" : "x", ratio, a, b };
   }
-  if (node.type !== "leaf" || typeof node.id !== "string") return null;
-  let item: Leaf;
-  if (node.spacer === true || isSpacerId(node.id)) {
-    let id = node.id;
-    for (let n = 1; !isSpacerId(id) || seen.has(id); n++) id = "spacer:" + n;
-    item = spacerLeaf(id);
-  } else if (isPanel(node.id)) item = leaf(node.id);
-  else if (isInstanceId(node.id) && isPluginPanel(node.panelId)) item = leaf(node.id, { panelId: node.panelId });
-  else return null;
-  if (seen.has(item.id)) return null;
-  seen.add(item.id);
-  const placement = isSpacer(item) ? undefined : readPlacement(node.placement);
-  return placement ? { ...item, placement } : item;
+  if (node.type !== "leaf" || typeof node.id !== "string" || isSpacer(node) || seen.has(node.id)) return null;
+  seen.add(node.id);
+  if (isPanel(node.id)) return leaf(node.id);
+  return isInstanceId(node.id) && isPluginPanel(node.panelId) ? leaf(node.id, { panelId: node.panelId }) : null;
 }
 
 function readWorkspaces(raw: unknown): Data {
@@ -132,6 +108,8 @@ function readLegacy(): Tree {
 
 const newWorkspaceId = () => "ws-" + crypto.randomUUID().slice(0, 8);
 const activeOf = (data: Data) => data.workspaces.find((w) => w.id === data.activeWorkspaceId) ?? data.workspaces[0];
+/** A zoom target must be a live tile, or every pane would be hidden. */
+export const zoomOf = (w: SpaceWorkspaceItem | null) => (w?.zoomTileId && has(w.tree, w.zoomTileId) ? w.zoomTileId : null);
 const has = (tree: Tree, id: string) => leaves(tree).some((l) => l.id === id);
 const patchWorkspace = (data: Data, id: string, fn: (w: SpaceWorkspaceItem) => SpaceWorkspaceItem): Data => {
   let changed = false;
@@ -175,9 +153,8 @@ const giveBack = (data: Data, { homes }: Popped, w = 1600, h = 1000) =>
 
 interface DockState {
   dir?: string;
-  /** Holds the previous Space until `ready`, so the canvas and its pending jobs stay mounted. */
+  /** Stays on the previous Space until the next one's layout is read, then swaps in one step. */
   data: Data | null;
-  ready: boolean;
   /** False when workspaces.json could not be read. It must not be overwritten then. */
   savable: boolean;
   /** Workspace ids, most recently used first. */
@@ -187,7 +164,7 @@ interface DockState {
 type Save = { dir: string; data: Data; json: string; timer: number };
 
 export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?: "error") => void, session: AgentSession, panelsReady: boolean) {
-  const [state, setState] = useState<DockState>({ data: null, ready: false, savable: false, recent: [], popped: [] });
+  const [state, setState] = useState<DockState>({ data: null, savable: false, recent: [], popped: [] });
   // Callbacks run between renders (IPC events, awaits), so they read and write through this ref.
   const latest = useRef(state);
   function commit(next: DockState) {
@@ -197,6 +174,8 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   const dirRef = useRef(spaceDir);
   dirRef.current = spaceDir;
   const [overview, setOverview] = useState(false);
+  /** The last workspace switch: tiles slide in from this side (-1 left, 1 right). */
+  const slide = useRef({ side: 0, at: -Infinity });
   const stage = useRef<HTMLDivElement>(null);
   const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
   const error = (e: unknown) => toast(errorText(e), "error");
@@ -205,6 +184,8 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
 
   const pending = useRef<Save | null>(null);
   const saved = useRef(new Map<string, string>());
+  /** Layouts of the Spaces visited so far, so returning to one never waits for the disk. */
+  const cache = useRef(new Map<string, Data>());
   const writes = useRef<Promise<void>>(Promise.resolve());
   const legacyOwner = useRef<string | undefined>(undefined);
   function flush() {
@@ -227,10 +208,11 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   }
   // Declared before the loader, so a change made just before switching Spaces is queued for the old Space.
   useEffect(() => {
-    const { dir, data, ready, savable, popped } = state;
-    if (!dir || !data || !ready || !savable) return;
+    const { dir, data, savable, popped } = state;
+    if (!dir || !data || !savable) return;
     // Popped-out tiles are saved in their slots. The windows do not survive a restart.
     const settled = popped.reduceRight((next, p) => giveBack(next, p), data);
+    cache.current.set(dir, settled);
     const json = JSON.stringify(settled);
     if (pending.current && pending.current.dir !== dir) flush();
     if (json === (pending.current?.json ?? saved.current.get(dir))) return;
@@ -246,42 +228,47 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   }, []);
 
   const loadVersion = useRef(0);
-  useEffect(() => {
+  // A layout effect, so a visited Space swaps in before the browser paints.
+  useLayoutEffect(() => {
     const version = ++loadVersion.current;
     flush();
     setOverview(false);
-    const s = latest.current;
-    commit({ ...s, ready: false, recent: [], popped: s.popped.map((p) => ({ ...p, homes: [] })) });
     if (!spaceDir) return;
-    void (async () => {
-      let data: Data | null = null;
-      let savable = true;
-      try {
-        await writes.current;
-        const raw = await api.getWorkspaces(spaceDir);
-        if (raw) data = readWorkspaces(raw);
-      } catch (e) {
-        savable = false;
-        if (version === loadVersion.current)
-          toast("워크스페이스를 불러오지 못해 이번 변경은 저장되지 않습니다: " + errorText(e), "error");
-      }
-      if (version !== loadVersion.current) return;
-      if (data) saved.current.set(spaceDir, JSON.stringify(data));
-      else {
-        saved.current.delete(spaceDir);
-        const legacy = savable ? readLegacy() : null;
-        if (legacy) legacyOwner.current = spaceDir;
-        const id = newWorkspaceId();
-        data = { version: 1, activeWorkspaceId: id, workspaces: [{ id, name: "기본", tree: legacy ?? preset() }] };
-      }
+    function swap(dir: string, data: Data, savable: boolean) {
       // Pop-out windows follow the active Space, so their tiles stay out of the new layout too.
       const popped = latest.current.popped.map((p) => {
-        const taken = withdraw(data!, p.id);
+        const taken = withdraw(data, p.id);
         data = taken.data;
         return { ...p, homes: taken.homes };
       });
-      commit({ dir: spaceDir, data, ready: true, savable, recent: [data.activeWorkspaceId], popped });
-    })();
+      commit({ dir, data, savable, recent: [data.activeWorkspaceId], popped });
+    }
+    const known = cache.current.get(spaceDir);
+    if (known) swap(spaceDir, known, true);
+    else
+      void (async () => {
+        let data: Data | null = null;
+        let savable = true;
+        try {
+          await writes.current;
+          const raw = await api.getWorkspaces(spaceDir);
+          if (raw) data = readWorkspaces(raw);
+        } catch (e) {
+          savable = false;
+          if (version === loadVersion.current)
+            toast("워크스페이스를 불러오지 못해 이번 변경은 저장되지 않습니다: " + errorText(e), "error");
+        }
+        if (version !== loadVersion.current) return;
+        if (data) saved.current.set(spaceDir, JSON.stringify(data));
+        else {
+          saved.current.delete(spaceDir);
+          const legacy = savable ? readLegacy() : null;
+          if (legacy) legacyOwner.current = spaceDir;
+          const id = newWorkspaceId();
+          data = { version: 1, activeWorkspaceId: id, workspaces: [{ id, name: "기본", tree: legacy ?? preset() }] };
+        }
+        swap(spaceDir, data, savable);
+      })();
     return () => {
       loadVersion.current++;
     };
@@ -289,17 +276,16 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
 
   // ---------------------------------------------------------------- derived view
 
-  const ready = state.ready && !!spaceDir && state.dir === spaceDir;
+  /** False while the shown layout still belongs to the previous Space. It is displayed but not editable then. */
+  const ready = !!state.data && !!spaceDir && state.dir === spaceDir;
   const current = ready ? state.data : null;
   const workspaces = state.data?.workspaces ?? [];
   const workspace = state.data ? activeOf(state.data) : null;
   const tree = workspace?.tree ?? null;
-  const items = current ? leaves(tree) : [];
-  const visible = items.filter((l) => !isSpacer(l)).map((l) => l.id);
+  const visible = leaves(tree).map((l) => l.id);
   const selected = workspace?.selectedTileId;
-  const focused = items.some((l) => l.id === selected) ? selected : visible[0] ?? items[0]?.id;
-  // Invariant: a zoom target must be a live tile, or every pane would be hidden.
-  const zoom = visible.find((id) => id === workspace?.zoomTileId) ?? null;
+  const focused = selected && visible.includes(selected) ? selected : visible[0];
+  const zoom = zoomOf(workspace);
   /** Active workspace first, then by recent use. */
   const stack = [...new Set([workspace?.id, ...state.recent, ...workspaces.map((w) => w.id)])].flatMap(
     (id) => workspaces.find((w) => w.id === id) ?? [],
@@ -311,7 +297,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   /** Null while a Space is loading, which turns every edit into a no-op. */
   const live = () => {
     const s = latest.current;
-    return s.ready && s.dir === dirRef.current ? s.data : null;
+    return s.dir === dirRef.current ? s.data : null;
   };
   function edit(fn: (data: Data) => Data) {
     const data = live();
@@ -360,6 +346,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   });
 
   function select(id: string) {
+    if (!live()) return;
     editActive((w) => {
       if (!has(w.tree, id)) return w;
       const zoomTileId = w.zoomTileId === id ? id : null;
@@ -374,7 +361,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       if (!data) return;
       const w = activeOf(data);
       const id = w.selectedTileId && has(w.tree, w.selectedTileId) ? w.selectedTileId : leaves(w.tree)[0]?.id;
-      const target = id && stage.current?.querySelector<HTMLElement>(`[data-tile="${id}"] > header, [data-spacer="${id}"]`);
+      const target = id && stage.current?.querySelector<HTMLElement>(`[data-tile="${id}"] > header`);
       (target || stage.current)?.focus({ preventScroll: true });
     });
   }
@@ -390,8 +377,11 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     setOverview(false);
     if (!data?.workspaces.some((w) => w.id === id)) return;
     const s = latest.current;
-    if (data.activeWorkspaceId !== id)
-      commit({ ...s, data: { ...data, activeWorkspaceId: id }, recent: [id, ...s.recent.filter((r) => r !== id)] });
+    if (data.activeWorkspaceId === id) return focusStage();
+    const at = (target: string) => data.workspaces.findIndex((w) => w.id === target);
+    // The overview zooms into the target instead of sliding.
+    slide.current = overview ? { side: 0, at: -Infinity } : { side: Math.sign(at(id) - at(data.activeWorkspaceId)), at: performance.now() };
+    commit({ ...s, data: { ...data, activeWorkspaceId: id }, recent: [id, ...s.recent.filter((r) => r !== id)] });
     focusStage();
   }
   /** Finds a tile on the active workspace first, then on the most recently used one. */
@@ -429,11 +419,12 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   }
   function mark(id: string, panelId: string, away: boolean) {
     const s = latest.current;
-    const data = live();
+    // Between Spaces this still edits the layout on screen, which keeps the previous Space's slots intact.
+    const data = s.data;
     const entry = s.popped.find((p) => p.id === id);
     if (away) {
       if (entry) return;
-      const taken = data ? withdraw(data, id) : { data: s.data, homes: [] };
+      const taken = data ? withdraw(data, id) : { data, homes: [] };
       commit({ ...s, data: taken.data, popped: [...s.popped, { id, panelId, homes: taken.homes }] });
       return;
     }
@@ -443,6 +434,27 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     commit({ ...s, data: data ? giveBack(data, { ...entry, homes }, w, h) : s.data, popped: s.popped.filter((p) => p !== entry) });
     if (data && !homes.length) open(id === panelId ? id : leaf(id, { panelId }));
     else select(id);
+  }
+  /** Puts a popped-out tile where it was dropped. `target` is null on an empty workspace. */
+  function redock(id: string, panelId: string, target: string | null, side: Direction) {
+    const s = latest.current;
+    const data = live();
+    const entry = s.popped.find((p) => p.id === id);
+    if (!data) return mark(id, panelId, false);
+    const { w, h } = area();
+    const elsewhere = entry?.homes.filter((home) => home.workspaceId !== data.activeWorkspaceId) ?? [];
+    const item = id === panelId ? leaf(id) : leaf(id, { panelId });
+    commit({
+      ...s,
+      popped: s.popped.filter((p) => p !== entry),
+      data: patchWorkspace(giveBack(data, { id, panelId, homes: elsewhere }, w, h), data.activeWorkspaceId, (ws) => ({
+        ...ws,
+        zoomTileId: null,
+        tree: target && has(ws.tree, target) ? insertBeside(ws.tree, item, target, side) : insertDwindle(ws.tree, undefined, item, w, h),
+      })),
+    });
+    if (isAgentId(id)) session.ensure(id);
+    select(id);
   }
   const markRef = useRef(mark);
   markRef.current = mark;
@@ -462,7 +474,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     for (const w of workspaces) for (const l of leaves(w.tree)) if (l.id === id) return leafPanelId(l);
     return popped.find((p) => p.id === id)?.panelId ?? id;
   };
-  async function detach(id: string, position?: { width: number; height: number; x: number; y: number }) {
+  async function detach(id: string, position: { width: number; height: number; x: number; y: number }) {
     if (!isTauri) return toast("별도 창은 데스크톱 앱에서 열 수 있습니다");
     if (!spaceDir) return;
     const panelId = panelOf(id);
@@ -488,20 +500,8 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       error(e);
     }
   }
-  async function reset() {
-    const workspaceId = live()?.activeWorkspaceId;
-    if (!workspaceId) return;
-    const base = preset();
-    try {
-      for (const p of latest.current.popped)
-        if (has(base, p.id) || p.homes.some((home) => home.workspaceId === workspaceId)) await bringBack(p);
-    } catch (e) {
-      return error(e);
-    }
-    edit((d) => patchWorkspace(d, workspaceId, (w) => ({ ...w, tree: base, selectedTileId: "canvas", zoomTileId: null })));
-  }
-  async function add(target = focused, provider = session.get(target ?? "")?.provider) {
-    const id = await session.create(provider);
+  async function add(target = focused) {
+    const id = await session.create(session.get(target ?? "")?.provider ?? session.provider);
     if (!id) return toast("대화 기록을 불러오는 중입니다. 잠시 후 다시 시도하세요");
     if (dirRef.current === spaceDir) open(id, target);
   }
@@ -515,12 +515,6 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     while (used.has(`${base}-${n}`)) n++;
     open(leaf(`${base}-${n}`, { panelId }), target);
   }
-  function addSpacer(target = focused) {
-    const { w, h } = area();
-    setZoom(null);
-    setTree((t) => insertSpacer(t, target, w, h));
-  }
-
   // ---------------------------------------------------------------- workspaces
 
   function freeName(taken: string[]) {
@@ -535,14 +529,6 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   }
   const renameWorkspace = (id: string, name: string) =>
     edit((d) => patchWorkspace(d, id, (w) => (name.trim() && name.trim() !== w.name ? { ...w, name: name.trim() } : w)));
-  /** The copy shows the same live tiles, so plugin state is shared instead of started twice. */
-  const duplicateWorkspace = (id: string) =>
-    edit((d) => ({
-      ...d,
-      workspaces: d.workspaces.flatMap((w) =>
-        w.id === id ? [w, { ...structuredClone(w), id: newWorkspaceId(), name: w.name + " 복사본" }] : w,
-      ),
-    }));
   function deleteWorkspace(id: string) {
     const data = live();
     if (!data || data.workspaces.length < 2) return;
@@ -557,44 +543,29 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
 
   // ---------------------------------------------------------------- top bar
 
-  const addItems = (target?: string) => (
-    <>
-      {(["codex", "antigravity"] as const).map((provider) => (
-        <button key={provider} className="menu-item" onClick={() => void add(target, provider)}>
-          <Plus size={14} />새 {provider === "codex" ? "Codex" : "Antigravity"} 타일
-        </button>
-      ))}
-      {panelSpecs.size > 0 && <div className="menu-sep" />}
-      {[...panelSpecs.values()].flatMap((p) => {
-        const away = popped.some((x) => x.id === p.id);
-        const here = visible.includes(p.id);
-        const used = away || workspaces.some((w) => has(w.tree, p.id));
-        return [
-          !here && (
-            <button key={p.id} className="menu-item" onClick={() => (away ? void restore(p.id) : open(p.id, target))}>
-              {p.title}
-              {away && " 복귀"}
-            </button>
-          ),
-          used && (
-            <button key={p.id + "+"} className="menu-item" onClick={() => addInstance(p.id, target)}>
-              {p.title} · 새 인스턴스
-            </button>
-          ),
-        ];
-      })}
-    </>
-  );
+  function openPanel(panelId: string) {
+    if (popped.some((p) => p.id === panelId)) void restore(panelId);
+    else if (visible.includes(panelId)) addInstance(panelId);
+    else open(panelId);
+  }
   // Alt+1..9 reaches nine workspaces. Later ones appear here only while active.
   const pills = workspaces.map((w, i) => ({ w, i })).filter(({ w, i }) => i < 9 || w === workspace);
-  const menu = ready && (
+  const menu = state.data && (
     <>
       <Menu below title="타일 추가" trigger={<Plus size={16} />}>
-        {addItems()}
-        <div className="menu-sep" />
-        <button className="menu-item" onClick={() => addSpacer()}>
-          <SquareDashed size={14} />빈 여백 슬롯 추가
+        <button className="menu-item" onClick={() => void add()}>
+          <Bot size={14} />에이전트
         </button>
+        {!visible.includes("canvas") && (
+          <button className="menu-item" onClick={() => void restore("canvas")}>
+            <Images size={14} />캔버스
+          </button>
+        )}
+        {[...panelSpecs.values()].map((p) => (
+          <button key={p.id} className="menu-item" onClick={() => openPanel(p.id)}>
+            <Puzzle size={14} />{p.title}
+          </button>
+        ))}
       </Menu>
       <div role="group" aria-label="워크스페이스 전환" className="mx-1 flex items-center gap-0.5">
         {pills.map(({ w, i }) => (
@@ -612,7 +583,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       </div>
       <button
         className={"icon-btn" + (overview ? " is-active" : "")}
-        title="워크스페이스 오버뷰 (Alt+`)"
+        title="오버뷰 (Alt+`)"
         aria-pressed={overview}
         onClick={() => toggleOverview()}
       >
@@ -628,6 +599,9 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   return {
     dir: state.dir,
     ready,
+    /** False only until the first layout of this window is read. */
+    shown: !!state.data,
+    slide,
     workspaces,
     workspace,
     stack,
@@ -644,7 +618,6 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     overview,
     toggleOverview,
     menu,
-    addItems,
     isTileVisible: (id: string) => visible.includes(id) && (!zoom || zoom === id),
     panelOf,
     select,
@@ -652,20 +625,13 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     reveal,
     open,
     add,
-    addSpacer,
+    redock,
     detach,
     hide,
     restore,
-    reset,
-    flip: () => {
-      setZoom(null);
-      setTree((t) => t && mirror(t));
-    },
-    place: (id: string, placement?: TilePlacement) => setTree((t) => t && updateLeafPlacement(t, id, placement)),
     activate,
     createWorkspace,
     renameWorkspace,
-    duplicateWorkspace,
     deleteWorkspace,
     focusStage,
   };
@@ -693,98 +659,6 @@ function reconcileTiles(data: Data, session: AgentSession, popped: Set<string>):
   return { data: { ...data, workspaces }, id };
 }
 
-// ------------------------------------------------------------------ placement popover
-
-const fits = [
-  ["fill", "채움"],
-  ["contain", "비율 맞춤"],
-  ["anchored", "여백 배치"],
-] as const;
-const ratios: [string, number | undefined][] = [["16:9", 16 / 9], ["4:3", 4 / 3], ["1:1", 1], ["9:16", 9 / 16], ["자유", undefined]];
-const limits: [string, number | undefined][] = [["제한 없음", undefined], ["480", 480], ["640", 640], ["840", 840], ["1080", 1080]];
-const alignLabels: Record<TileAlign, string> = {
-  "top-left": "왼쪽 위", top: "위", "top-right": "오른쪽 위", left: "왼쪽", center: "가운데", right: "오른쪽",
-  "bottom-left": "왼쪽 아래", bottom: "아래", "bottom-right": "오른쪽 아래",
-};
-const pillClass = (on: boolean) =>
-  `h-[22px] rounded-[6px] border-[0.5px] px-1.5 text-[11.5px] ${on ? "border-accent/60 bg-hover text-fg" : "border-line text-fg-muted hover:bg-hover hover:text-fg"}`;
-const near = (a?: number, b?: number) => a === b || (a !== undefined && b !== undefined && Math.abs(a - b) < 0.001);
-
-function PillRow({ label, value, options, change }: {
-  label: string; value?: number; options: [string, number | undefined][]; change: (value?: number) => void;
-}) {
-  return (
-    <div role="group" aria-label={label}>
-      <div className="mb-1 text-[11px] text-fg-muted">{label}</div>
-      <div className="flex flex-wrap gap-1">
-        {options.map(([text, n]) => (
-          <button key={text} aria-pressed={near(value, n)} className={pillClass(near(value, n))} onClick={() => change(n)}>
-            {text}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function PlacementMenu({ placement, change, split }: {
-  placement?: TilePlacement; change: (placement?: TilePlacement) => void; split: () => void;
-}) {
-  const fit = placement?.fit ?? "fill";
-  const align = placement?.align ?? "center";
-  const patch = (next: Partial<TilePlacement>) => change({ fit, ...placement, ...next });
-  const start: Record<string, TilePlacement | undefined> = {
-    contain: { fit: "contain", aspectRatio: 16 / 9 },
-    anchored: { fit: "anchored", maxWidth: 640 },
-  };
-  return (
-    <Menu below title="타일 배치" trigger={<Proportions size={14} className={placement ? "text-fg" : "text-fg-muted/70"} />}>
-      {/* The menu closes on any click it sees, and these controls are adjusted in place. */}
-      <div className="flex flex-col gap-2 p-1.5" onClick={(e) => e.stopPropagation()}>
-        <div role="group" aria-label="배치 방식" className="grid grid-cols-3 gap-1">
-          {fits.map(([mode, label]) => (
-            <button
-              key={mode}
-              aria-pressed={fit === mode}
-              className={pillClass(fit === mode)}
-              onClick={() => change(placement && mode !== "fill" ? { ...placement, fit: mode } : start[mode])}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        {fit !== "fill" && (
-          <>
-            <PillRow label="비율" value={placement?.aspectRatio} options={ratios} change={(aspectRatio) => patch({ aspectRatio })} />
-            <PillRow label="최대 너비" value={placement?.maxWidth} options={limits} change={(maxWidth) => patch({ maxWidth })} />
-            <PillRow label="최대 높이" value={placement?.maxHeight} options={limits} change={(maxHeight) => patch({ maxHeight })} />
-            <div role="group" aria-label="정렬">
-              <div className="mb-1 text-[11px] text-fg-muted">정렬</div>
-              <div className="grid w-[78px] grid-cols-3 gap-0.5 rounded-[6px] border-[0.5px] border-line p-0.5">
-                {aligns.map((a) => (
-                  <button
-                    key={a}
-                    title={alignLabels[a]}
-                    aria-label={alignLabels[a]}
-                    aria-pressed={align === a}
-                    className="flex h-[22px] items-center justify-center rounded-[4px] hover:bg-hover"
-                    onClick={() => patch({ align: a })}
-                  >
-                    <span className={`size-[6px] rounded-[2px] ${align === a ? "bg-accent" : "bg-fg-muted/40"}`} />
-                  </button>
-                ))}
-              </div>
-            </div>
-          </>
-        )}
-      </div>
-      <div className="menu-sep" />
-      <button className="menu-item" onClick={split}>여백 슬롯으로 분할</button>
-      <button className="menu-item disabled:opacity-40" disabled={!placement} onClick={() => change()}>기본값(채움)</button>
-    </Menu>
-  );
-}
-
 // ------------------------------------------------------------------ stage
 
 const isEditable = (t: EventTarget | null) =>
@@ -793,15 +667,38 @@ const isEditable = (t: EventTarget | null) =>
 const css = (v: Len) => `calc(${v.pct}% + ${v.px}px)`;
 const style = (r: Rect) => ({ left: css(r.left), top: css(r.top), width: css(r.width), height: css(r.height) });
 const directions: Record<string, Direction> = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "top", ArrowDown: "bottom" };
-function outside(x: number, y: number) {
-  return x < 0 || y < 0 || x >= innerWidth || y >= innerHeight;
-}
+/** How far a point is outside the window. */
+const outside = (x: number, y: number) => Math.max(-x, -y, x - innerWidth, y - innerHeight);
 function zoneAt(x: number, y: number, w: number, h: number): Zone {
   if (Math.min(x / w, 1 - x / w, y / h, 1 - y / h) > 0.26) return "center";
   const distances = [x, w - x, y, h - y];
   return (["left", "right", "top", "bottom"] as const)[distances.indexOf(Math.min(...distances))];
 }
+type Drop = { target: string | null; side: Direction; box: Box };
+/** The slot a dropped window would take, for a point relative to the stage. */
+function dropAt(panes: Pane[], x: number, y: number, w: number, h: number): Drop {
+  let best: Drop = { target: null, side: "right", box: { x: 0, y: 0, w, h } };
+  let nearest = Infinity;
+  for (const pane of panes) {
+    const box = pixels(pane.rect, w, h);
+    const u = Math.max(0, Math.min(box.w, x - box.x)),
+      v = Math.max(0, Math.min(box.h, y - box.y));
+    const distance = Math.hypot(x - box.x - u, y - box.y - v);
+    if (distance >= nearest) continue;
+    nearest = distance;
+    const gaps = [u / box.w, 1 - u / box.w, v / box.h, 1 - v / box.h];
+    const side = (["left", "right", "top", "bottom"] as const)[gaps.indexOf(Math.min(...gaps))];
+    const half = side === "left" || side === "right" ? { w: (box.w - GAP) / 2, h: box.h } : { w: box.w, h: (box.h - GAP) / 2 };
+    best = {
+      target: pane.id,
+      side,
+      box: { x: side === "right" ? box.x + box.w - half.w : box.x, y: side === "bottom" ? box.y + box.h - half.h : box.y, ...half },
+    };
+  }
+  return best;
+}
 type Props = {
+  board: SpaceBoard;
   canvas: ReactNode;
   plugin: (id: string, visible: boolean) => ReactNode;
   agent: (id: string) => ReactNode;
@@ -809,14 +706,26 @@ type Props = {
   dock: Dock;
   enabled: boolean;
 };
-type Tile = { pane: Pane; inActive: boolean; full: boolean };
+type Tile = { pane: Pane; owner: SpaceWorkspaceItem; inActive: boolean; zoom: string | null };
 type Drag = { id: string; x: number; y: number; live: TileNode; moving: boolean; until: number };
-export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }: Props) {
+export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, enabled }: Props) {
   const { tree, setTree, stage, focused, zoom, setZoom } = dock;
   const drag = useRef<Drag | null>(null);
   const gutter = useRef<{ start: number; length: number; live: TileNode } | null>(null);
   const [liveTree, setLiveTree] = useState<Tree>(null);
-  const [pill, setPill] = useState<{ x: number; y: number } | null>(null);
+  const [drop, setDrop] = useState<Drop | null>(null);
+  // The overview outlives its flag for one transition, so tiles zoom back over it.
+  const [leaving, setLeaving] = useState(false);
+  const [wasOverview, setWasOverview] = useState(dock.overview);
+  if (wasOverview !== dock.overview) {
+    setWasOverview(dock.overview);
+    setLeaving(!dock.overview);
+  }
+  useEffect(() => {
+    if (!leaving) return;
+    const timer = setTimeout(() => setLeaving(false), MOTION_MS);
+    return () => clearTimeout(timer);
+  }, [leaving]);
   const { stageSize, setStageSize } = dock;
   useLayoutEffect(() => {
     const el = stage.current!;
@@ -826,6 +735,13 @@ export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }:
     observer.observe(el);
     return () => observer.disconnect();
   }, [stage, setStageSize]);
+  // Another Space's tiles take over in one frame. Nothing should fly between two unrelated layouts.
+  useLayoutEffect(() => {
+    const el = stage.current!;
+    el.dataset.instant = "";
+    let frame = requestAnimationFrame(() => (frame = requestAnimationFrame(() => delete el.dataset.instant)));
+    return () => cancelAnimationFrame(frame);
+  }, [stage, dock.dir]);
   const { w: stageW, h: stageH } = stageSize;
   const { panes, dividers } = computeLayout(liveTree ?? tree, stageW, stageH);
 
@@ -836,36 +752,67 @@ export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }:
   for (const w of dock.stack) {
     const inActive = w === dock.workspace;
     for (const pane of inActive ? panes : computeLayout(w.tree, stageW, stageH).panes) {
-      if (pane.spacer || tiles.has(pane.id)) continue;
-      // Between Spaces only the canvas stays up. It holds the cards of running generations.
-      if (!dock.ready && pane.id !== "canvas") continue;
+      if (tiles.has(pane.id)) continue;
       if (pane.panelId.startsWith("plugin:")) {
         // Hidden plugin tiles are kept alive, never started. Past the limit the least recent ones unmount.
         const alive = mounted.current.dir === dock.dir && mounted.current.ids.has(pane.id);
         if (!inActive && (!alive || plugins >= MAX_LIVE_PLUGIN_TILES)) continue;
         plugins++;
       }
-      tiles.set(pane.id, { pane, inActive, full: (inActive ? zoom : w.zoomTileId) === pane.id });
+      tiles.set(pane.id, { pane, owner: w, inActive, zoom: zoomOf(w) });
     }
   }
   useLayoutEffect(() => {
     mounted.current = { dir: dock.dir, ids: new Set(tiles.keys()) };
   });
-  function place({ pane, full: whole }: Tile) {
-    if (whole) return style(full);
-    if (!pane.placement || !(stageW > 0 && stageH > 0)) return style(pane.rect);
-    const { x, y, w, h } = computePlacedBox(pixels(pane.rect, stageW, stageH), pane.placement);
-    return { left: x, top: y, width: w, height: h };
+  const slots = overviewSlots(dock.workspaces.length, stageW, stageH);
+  const activeIndex = dock.workspaces.findIndex((w) => w === dock.workspace);
+  function place({ pane, owner, inActive, zoom }: Tile): CSSProperties {
+    const rect = zoom === pane.id ? full : pane.rect;
+    const index = dock.workspaces.indexOf(owner);
+    let transform: string | undefined;
+    if (dock.overview) {
+      // The live tile itself shrinks into its workspace card.
+      const { x, y, k } = slots[index];
+      const box = pixels(rect, stageW, stageH);
+      transform = `translate(${x + box.x * (k - 1)}px, ${y + box.y * (k - 1)}px) scale(${k})`;
+    } else if (!inActive) {
+      // Other workspaces wait next to the stage, so a switch slides them in from their side.
+      transform = `translateX(${Math.sign(index - activeIndex) * (stageW + GAP)}px)`;
+    }
+    return { ...style(rect), transform };
   }
+  const sliding = performance.now() - dock.slide.current.at < 100 ? dock.slide.current.side : 0;
   function cancel() {
     drag.current = null;
     gutter.current = null;
     setLiveTree(null);
-    setPill(null);
   }
   useEffect(() => {
     cancel();
   }, [tree]);
+
+  // ---------------------------------------------------------------- windows dragged back in
+
+  function resolve(e: PanelDockEvent) {
+    const r = stage.current!.getBoundingClientRect();
+    return dropAt(zoom ? [] : panes, e.relX * innerWidth - r.left, e.relY * innerHeight - r.top, r.width, r.height);
+  }
+  const docking = useRef({ hover: (_e: PanelDockEvent) => {}, drop: (_e: PanelDockEvent) => {} });
+  docking.current = {
+    hover: (e) => setDrop(e.over && dock.ready && !dock.overview && isPanel(e.panelId) ? resolve(e) : null),
+    drop: (e) => {
+      setDrop(null);
+      if (!isPanel(e.panelId)) return;
+      const { target, side } = resolve(e);
+      dock.redock(e.instanceId ?? e.panelId, e.panelId, target, side);
+    },
+  };
+  useEffect(() => {
+    const listeners = [onPanelDockHover((e) => docking.current.hover(e)), onPanelRedock((e) => docking.current.drop(e))];
+    return () => listeners.forEach((off) => void off.then((f) => f()));
+  }, []);
+  useEffect(() => setDrop(null), [dock.popped]);
   useEffect(() => {
     function keydown(e: KeyboardEvent) {
       if (e.key === "Escape" && (drag.current || gutter.current)) {
@@ -933,11 +880,20 @@ export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }:
       s.moving = true;
       setLiveTree(s.live);
     }
-    if (outside(x, y)) {
-      setPill({ x, y });
+    if (outside(x, y) > 0) {
+      if (outside(x, y) <= TEAR_OFF_PX) return;
+      // Ends the drag first: more moves arrive before the window opens.
+      const r = e.currentTarget.parentElement!.getBoundingClientRect();
+      cancel();
+      e.currentTarget.releasePointerCapture(e.pointerId);
+      void dock.detach(s.id, {
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+        x: Math.round(e.screenX - r.width / 2),
+        y: Math.round(e.screenY - 24),
+      });
       return;
     }
-    setPill(null);
     if (zoom || performance.now() < s.until || Math.hypot(x - s.x, y - s.y) < 6) return;
     // Hit-test settled geometry so animated edges cannot chase a stationary cursor.
     for (const pane of computeLayout(s.live, host.width, host.height).panes) {
@@ -961,51 +917,23 @@ export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }:
     const s = drag.current;
     if (!s || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
     move(e);
+    if (!drag.current) return;
     cancel();
-    if (!s.moving) return;
-    if (outside(e.clientX, e.clientY)) {
-      const r = e.currentTarget.parentElement!.getBoundingClientRect();
-      void dock.detach(s.id, {
-        width: Math.round(r.width),
-        height: Math.round(r.height),
-        x: Math.round(e.screenX),
-        y: Math.round(e.screenY),
-      });
-    } else setTree(s.live);
+    if (s.moving) setTree(s.live);
   }
   return (
     <div className="dock-shell h-full bg-band pr-[8px] pb-[8px]">
-      <div ref={stage} tabIndex={-1} className="relative isolate h-full outline-none!" data-resizing={!!gutter.current}>
-        {!zoom && dock.ready &&
-          panes.filter((p) => p.spacer).map(({ id, rect }) => (
-            <div
-              key={id}
-              data-spacer={id}
-              tabIndex={-1}
-              role="group"
-              aria-label="여백 슬롯"
-              inert={dock.overview}
-              style={style(rect)}
-              onPointerDownCapture={() => dock.select(id)}
-              onFocusCapture={() => dock.select(id)}
-              className={`spacer-slot group absolute flex items-center justify-center overflow-hidden rounded-[12px] border-[0.5px] border-dashed bg-band/40 outline-none! ${focused === id ? "border-line-3" : "border-line/70"}`}
-            >
-              <div className="flex flex-wrap items-center justify-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 has-[:popover-open]:opacity-100">
-                <Menu title="타일 추가" trigger={<><Plus size={13} />타일 추가</>}>{dock.addItems(id)}</Menu>
-                <button className="agent-picker" onClick={() => dock.hide(id)}>
-                  <X size={13} />여백 닫기
-                </button>
-              </div>
-            </div>
-          ))}
+      <div ref={stage} tabIndex={-1} className="relative isolate h-full outline-none!" data-resizing={!!gutter.current}
+        style={{ "--slide-from": `${sliding * (stageW + GAP)}px`, "--tile-ms": sliding ? "200ms" : undefined } as CSSProperties}>
         {/* Sorted by id: reordering would move elements and reload their iframes. */}
         {[...tiles.values()]
           .sort((a, b) => (a.pane.id < b.pane.id ? -1 : 1))
           .map((tile) => {
-            const { id, panelId, placement } = tile.pane;
+            const { id, panelId } = tile.pane;
             const active = drag.current?.moving && drag.current.id === id;
-            const hidden = !tile.inActive || (!!zoom && zoom !== id);
-            const title = tileTitle({ id, panelId }, session.get(id)?.provider);
+            const hidden = (!tile.inActive && !dock.overview) || (!!tile.zoom && tile.zoom !== id);
+            const title = tileTitle({ id, panelId });
+            const floating = id === "canvas";
             return (
               <section
                 key={id}
@@ -1016,11 +944,11 @@ export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }:
                 aria-hidden={hidden || undefined}
                 onPointerDownCapture={() => dock.select(id)}
                 onFocusCapture={() => dock.select(id)}
-                className={`tile absolute flex flex-col overflow-hidden rounded-[12px] border-[0.5px] bg-sheet ${active ? "z-20 border-accent/60 shadow-lg ring-1 ring-accent/20" : focused === id ? "border-tint/[0.14]" : "border-line"} ${hidden ? "pointer-events-none invisible" : ""}`}
+                className={`tile absolute flex flex-col overflow-hidden rounded-[12px] border-[0.5px] bg-sheet ${dock.overview || leaving ? "z-[31]" : tile.zoom === id ? "z-10" : ""} ${active ? "z-20 border-accent/60 shadow-lg ring-1 ring-accent/20" : focused === id ? "border-tint/[0.14]" : "border-line"} ${hidden ? "pointer-events-none invisible" : ""}`}
               >
                 <header
                   tabIndex={-1}
-                  className="grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[1fr_auto_1fr] items-center px-2.5 select-none active:cursor-grabbing"
+                  className={`grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[1fr_auto_1fr] items-center px-2.5 select-none active:cursor-grabbing ${floating ? "canvas-header absolute inset-x-0 top-0 z-20" : ""}`}
                   onPointerDown={(e) => {
                     if (!tree || e.button !== 0 || !e.isPrimary || (e.target as Element).closest("button, [popover]")) return;
                     e.currentTarget.setPointerCapture(e.pointerId);
@@ -1046,7 +974,6 @@ export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }:
                         <Plus size={15} />
                       </button>
                     )}
-                    <PlacementMenu placement={placement} change={(next) => dock.place(id, next)} split={() => dock.addSpacer(id)} />
                     <button
                       className="icon-btn text-fg-muted/70 hover:bg-hover hover:text-fg"
                       title={title + " 닫기"}
@@ -1056,7 +983,7 @@ export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }:
                     </button>
                   </div>
                 </header>
-                <div className="relative min-h-0 flex-1">{id === "canvas" ? canvas : isAgentId(id) ? agent(id) : plugin(id, dock.isTileVisible(id))}</div>
+                <div className="relative min-h-0 flex-1">{id === "canvas" ? canvas : isAgentId(id) ? agent(id) : dock.ready && plugin(id, dock.overview ? !hidden : dock.isTileVisible(id))}</div>
               </section>
             );
           })}
@@ -1097,19 +1024,15 @@ export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }:
               </div>
             );
           })}
-        {pill && (
+        {drop && (
           <div
-            className="pointer-events-none fixed z-50 whitespace-nowrap rounded-full border-[0.5px] border-line-2 bg-base px-3 py-1 text-[12px] shadow-lg"
-            style={{
-              left: Math.max(8, Math.min(innerWidth - 170, pill.x + 12)),
-              top: Math.max(8, Math.min(innerHeight - 38, pill.y + 12)),
-            }}
-          >
-            놓으면 별도 창으로 분리
-          </div>
+            data-drop-preview
+            className="drop-preview pointer-events-none absolute z-40 rounded-[12px] border-[0.5px] border-accent bg-accent/15"
+            style={{ left: drop.box.x, top: drop.box.y, width: drop.box.w, height: drop.box.h }}
+          />
         )}
         {dock.ready && !tree && (
-          <div className="absolute inset-0 flex items-center justify-center gap-2 rounded-xl bg-sheet">
+          <div key={dock.workspace?.id} className="slide-in absolute inset-0 flex items-center justify-center gap-2 rounded-xl bg-sheet">
             {["canvas", "agent-1"].map((id) => (
               <button key={id} className="btn" onClick={() => void dock.restore(id)}>
                 {panelTitle(id)} 열기
@@ -1117,7 +1040,16 @@ export function WorkspaceDock({ dock, session, canvas, agent, plugin, enabled }:
             ))}
           </div>
         )}
-        {dock.ready && dock.overview && <WorkspaceOverview dock={dock} session={session} title={tileTitle} />}
+        {(dock.overview || leaving) && (
+          <WorkspaceOverview
+            dock={dock}
+            session={session}
+            board={board}
+            slots={slots}
+            title={tileTitle}
+            live={(id, workspace) => tiles.get(id)?.owner === workspace}
+          />
+        )}
       </div>
     </div>
   );
