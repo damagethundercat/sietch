@@ -451,9 +451,19 @@ fn managed_command() -> Result<()> {
             "--port",
             "1234",
             "--disable-auto-launch",
-            "--lowvram"
+            "--lowvram",
+            "--preview-method",
+            "auto"
         ]
     );
+    for extra in ["--preview-method latent2rgb", "--preview-method=none"] {
+        config["extraArgs"] = json!(extra);
+        let cmd = server::command(&config)?;
+        assert_eq!(
+            cmd.get_args().skip(6).collect::<Vec<_>>(),
+            extra.split_whitespace().collect::<Vec<_>>()
+        );
+    }
     config["extraArgs"] = json!("--listen 0.0.0.0");
     assert!(server::command(&config).is_err());
     config["extraArgs"] = V::Null;
@@ -749,11 +759,63 @@ fn controls_and_shared_upscale() -> Result<()> {
 }
 
 #[test]
+fn warm_unavailable() -> Result<()> {
+    let _guard = NETWORK.lock().unwrap();
+    let tmp = tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let config =
+        json!({"serverUrl":format!("http://{}",listener.local_addr()?), "comfyDir":tmp.path()});
+    let mock = thread::spawn(move || http(listener.accept()?.0, "GET /system_stats", "null"));
+    assert_eq!(
+        catalog::query(&config, "warm_server", &V::Null)?,
+        json!({"status":"unavailable"})
+    );
+    mock.join().unwrap()?;
+    Ok(())
+}
+
+#[test]
+fn managed_fixture() {
+    if std::env::var_os("SIETCH_TEST_CHILD").is_some() {
+        thread::sleep(Duration::from_secs(20));
+    }
+}
+
+#[test]
+fn managed_warm_reuse_and_unload() -> Result<()> {
+    let _guard = NETWORK.lock().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let config = json!({"serverUrl":format!("http://{}",listener.local_addr()?)});
+    let mock = thread::spawn(move || -> Result<()> {
+        for response in ["null", "null", "{}"] {
+            http(listener.accept()?.0, "GET /system_stats", response)?;
+        }
+        let body = http(listener.accept()?.0, "POST /free", "{}")?;
+        assert!(body.contains("\"free_memory\":true") && body.contains("\"unload_models\":true"));
+        http_status(listener.accept()?.0, "POST /free", "503 Error", "")?;
+        Ok(())
+    });
+    server::install_fixture(server::base(&config))?;
+    assert_eq!(
+        catalog::query(&config, "warm_server", &V::Null)?["status"],
+        "starting"
+    );
+    server::ready(&config, &AtomicBool::new(false), None)?;
+    let pid = server::managed_pid().unwrap();
+    server::unload(0)?;
+    assert_eq!(server::managed_pid(), Some(pid));
+    server::unload(0)?;
+    assert_eq!(server::managed_pid(), None);
+    mock.join().unwrap()
+}
+
+#[test]
 fn external_server_lifecycle() -> Result<()> {
     let _guard = NETWORK.lock().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let config = json!({"serverUrl":format!("http://{}",listener.local_addr()?),"autoStart":false});
     let mock = thread::spawn(move || -> Result<()> {
+        http(listener.accept()?.0, "GET /system_stats", "{}")?;
         http(listener.accept()?.0, "GET /system_stats", "{}")?;
         for _ in 0..2 {
             let request = http(listener.accept()?.0, "POST /free", "{}")?;
@@ -766,6 +828,7 @@ fn external_server_lifecycle() -> Result<()> {
         Ok(())
     });
     let call = |a| catalog::query(&config, a, &V::Null);
+    assert_eq!(call("warm_server")?, json!({"status":"ready"}));
     let started = call("start_server")?;
     assert_eq!(started["managed"], false);
     assert_eq!(started["online"], true);

@@ -1,9 +1,10 @@
-import { Files, LocalOnlyToggle, Runs } from "./components/Drawers";
+import { ActivityDrawer, Files, LocalOnlyToggle } from "./components/Drawers";
 import { WorkspaceDock, useDock, isInstanceId, isPanel, panelTitle, TILE_HEADER_H, tileTitle } from "./components/WorkspaceDock";
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Lock, FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Pencil, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
+import { isCancelling, trackGenerationEnd, trackGenerationStart, useActivityRunning } from "./lib/activity";
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
@@ -29,7 +30,7 @@ const agentPopout = isAgentId(popout) ? popout : null;
 const drawers = [
   ["Space 목록", Layers],
   ["작업실", FolderKanban],
-  ["실행 이력", Activity],
+  ["생성 활동", Activity],
 ] as const;
 const LS_SIDEBAR_OPEN = "sietch.sidebarOpen";
 const RAIL_W = 48;
@@ -581,6 +582,7 @@ export default function App() {
   const nextTheme = THEMES[(themeIndex + 1) % THEMES.length];
   const ThemeIcon = THEME_ICONS[theme];
   const quotaPosition = useQuotaPosition();
+  const generating = useActivityRunning();
   const quota = <QuotaRings settings={settings} position={quotaPosition} running={session.sessions.filter((s) => s.running).length} />;
   const toggleLocalOnly = () => {
     if (!board) return;
@@ -605,12 +607,16 @@ export default function App() {
           const latest = await api.getBoard(board.spaceDir).catch(() => null);
           return latest?.artifacts.find(a => a.recipe?.jobId === req.jobId);
         }
+        const activity = trackGenerationStart({ ...req, spaceDir: board.spaceDir });
         try {
           return await api.generateImage({ spaceDir: board.spaceDir, modelId: req.modelId, prompt: req.prompt,
             jobId: req.jobId, params: req.params, parentIds: req.referenceIds });
         } catch (err) {
-          toast(`생성 실패: ${errorText(err)}`, "error");
+          if (isCancelling(activity)) toast("생성을 취소했습니다.");
+          else toast(`생성 실패: ${errorText(err)}`, "error");
           throw err;
+        } finally {
+          trackGenerationEnd(activity);
         }
       }} />;
   };
@@ -703,17 +709,20 @@ export default function App() {
           </div>
         ) : (
           <div
-            className="flex h-full min-w-0 shrink-0 items-center gap-1.5 pl-[10px]"
+            className="flex h-full min-w-0 shrink-0 items-center"
             style={{ width: sidebarOpen ? RAIL_W + SIDEBAR_W : undefined, paddingLeft: IS_MAC && isTauri ? 78 : undefined }}
           >
-            <button className="icon-btn" title={sidebarOpen ? "사이드바 숨기기" : "사이드바 보이기"} onClick={() => setSidebarOpen((o) => !o)}>
-              <PanelLeft size={16} />
-            </button>
+            {/* As wide as the rail, so the toggle sits above its icons and the title above the drawer heading. */}
+            <span className="flex shrink-0 justify-center" style={{ width: IS_MAC && isTauri ? undefined : RAIL_W }}>
+              <button className="icon-btn" title={sidebarOpen ? "사이드바 숨기기" : "사이드바 보이기"} onClick={() => setSidebarOpen((o) => !o)}>
+                <PanelLeft size={16} />
+              </button>
+            </span>
             {board &&
               (titleEditing ? (
                 <InlineEditor
                   initial={board.title}
-                  className="h-[24px] w-[200px] text-[13px] font-medium"
+                  className="ml-[3px] h-[24px] w-[168px] text-[13px] font-medium"
                   onDone={(t) => {
                     setTitleEditing(false);
                     void renameSpace(board.spaceDir, t);
@@ -722,16 +731,16 @@ export default function App() {
               ) : (
                 <span
                   data-tauri-drag-region="false"
-                  className="min-w-0 truncate rounded-[6px] px-1.5 py-[3px] text-[13px] font-medium text-fg-soft hover:bg-hover"
+                  className="ml-[calc(0.125rem+4px)] flex min-w-0 rounded-[6px] px-1.5 py-[3px] text-[13px] font-medium text-fg-soft hover:bg-hover"
                   title="더블클릭해서 이름 변경"
                   onDoubleClick={() => setTitleEditing(true)}
                 >
-                  {board.title}
+                  <span className="truncate">{board.title}</span>
                 </span>
               ))}
             {board?.localOnly && (
               <button
-                className="icon-btn size-[22px]!"
+                className="icon-btn ml-1 size-[22px]!"
                 title="로컬 전용 Space · 설정 위치 열기"
                 aria-label="로컬 전용 Space"
                 onClick={() => {
@@ -804,7 +813,7 @@ export default function App() {
                   }}
                 >
                   <Icon size={20} />
-                  {i === 2 && session.sessions.some(s => s.running) && <span className="pulse-dot absolute top-1 right-1 size-1.5 rounded-full bg-fg" />}
+                  {i === 2 && generating && <span className="pulse-dot absolute top-1 right-1 size-1.5 rounded-full bg-fg" />}
                 </button>
               ))}
               <div className="mt-auto" />
@@ -836,7 +845,7 @@ export default function App() {
                     />
                   )
                 ) : drawer === 2 ? (
-                  board && <Runs key={board.spaceDir} board={board} session={session} focus={focusAgent} onFocusArtifact={focusArtifact} />
+                  board && <ActivityDrawer board={board} plugins={plugins} onFocusArtifact={focusArtifact} onError={(msg) => toast(msg, "error")} />
                 ) : (
                   <>
                     <div className="drawer-heading mx-2">

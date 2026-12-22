@@ -853,6 +853,7 @@ class MockBackend {
         if (!plugin.enabled || !plugin.generators.some(g => g.modelId === a.modelId)) throw new Error("사용할 수 없는 생성기입니다.");
         const jobId = a.jobId ?? crypto.randomUUID();
         this.pluginJobs.set(jobId, pluginId);
+        this.emit("sietch:gpu-busy", { busy: true, resourceGroup: "gpu-vram", ownerPluginId: pluginId } satisfies GpuBusyEvent);
         try {
           for (let percent = 0; percent <= 100; percent += 10) {
             await new Promise(resolve => setTimeout(resolve, 250));
@@ -863,6 +864,7 @@ class MockBackend {
           }
         } finally {
           this.pluginJobs.delete(jobId);
+          this.emit("sietch:gpu-busy", { busy: false, resourceGroup: "gpu-vram" } satisfies GpuBusyEvent);
         }
       } else await new Promise((r) => setTimeout(r, 1400));
       const b = this.board(a.spaceDir);
@@ -876,7 +878,9 @@ class MockBackend {
         recipe: { createdBy: "user", model: a.modelId, pluginId, jobId: a.jobId, params: a.params,
           checkpoint: typeof a.params?.checkpoint === "string" ? a.params.checkpoint : undefined,
           steps: typeof a.params?.steps === "number" ? a.params.steps : undefined,
-          loras: Array.isArray(a.params?.loras) ? a.params.loras : undefined, prompt: a.prompt, aspectRatio: a.aspectRatio, imageSize: a.imageSize },
+          loras: Array.isArray(a.params?.loras) ? a.params.loras : undefined, prompt: a.prompt, aspectRatio: a.aspectRatio, imageSize: a.imageSize,
+          method: pluginId && "Local · 미리보기",
+          metadata: pluginId ? { recipe: "ANIMA", sampler: "er_sde_cns", scheduler: "sgm_uniform", batchCount: 1, batchIndex: 0, outputCount: 1, promptId: a.jobId } : undefined },
       });
     },
     listRunLogs: async (dir) => structuredClone([...this.logs.values()].filter(r => r.spaceDir === dir).reverse().slice(0, 50)),
