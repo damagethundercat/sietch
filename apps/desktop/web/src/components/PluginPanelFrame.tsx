@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, errorText, onGpuBusy, onPanelSnapshotRequest, onPluginDocChanged, onPluginProgress } from "../api";
 import type { CanvasArtifact, PluginDocSnapshot, PluginInfo, PluginPanelSessionInfo, PluginPanelSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import type { QuickGenerateRequest } from "./canvas/QuickPopover";
+import { useTheme } from "../lib/theme";
 
 /** A request to reopen a source document. Each request object is delivered once. */
 export interface OpenDocRequest {
@@ -38,20 +39,31 @@ function storageScope(value: unknown) {
   throw new Error("저장소 범위를 확인하세요.");
 }
 
-function themeVariables() {
+function themeVariables(theme: string) {
   const style = getComputedStyle(document.documentElement);
   const vars: Record<string, string> = {};
   for (const key of Array.from(style)) {
+    if (key.startsWith("--mx-radius-") || key.startsWith("--radius-")) {
+      vars[key] = style.getPropertyValue(key).trim();
+    }
     if (!key.startsWith("--color-")) continue;
     const name = key.slice("--color-".length);
     const prefix = name.startsWith("fg") ? "text-" : name.startsWith("line") ? "border-" :
       /^(band|sheet|base|layer-|hover|pressed|composer|deep|stage)/.test(name) ? "bg-" : "";
     vars[key] = vars["--" + prefix + name] = style.getPropertyValue(key).trim();
   }
+  vars["--font-sans"] = style.fontFamily;
+  vars["--font-mono"] = style.getPropertyValue("--font-mono").trim() ||
+    "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+  vars["--bg-panel-glass"] = style.getPropertyValue("--bg-panel-glass").trim() ||
+    vars["--color-sheet"] || vars["--color-band"];
+  // Both glass themes use dark surfaces and light ink in index.css.
+  vars["--is-light"] = theme === "light" ? "1" : "0";
   return vars;
 }
 
 export function PluginPanelFrame({ panel, plugin, board, selection, theme, generate, focusArtifact, toast, visible = true, openDoc, onDocOpened }: Props) {
+  const themeSettings = useTheme();
   const frame = useRef<HTMLIFrameElement>(null);
   const [url, setUrl] = useState("");
   const [session, setSession] = useState<PluginPanelSessionInfo | null>(null);
@@ -118,11 +130,11 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
     const { config: _config, path: _path, settingsSchema: _settingsSchema, ...publicPlugin } = plugin;
     frame.current?.contentWindow?.postMessage({
       type: "sietch:context", sdkVersion: 2, spaceDir: board.spaceDir, spaceTitle: board.title,
-      localOnly: !!board.localOnly, theme, cssVars: themeVariables(), plugin: publicPlugin, selection: selected,
+      localOnly: !!board.localOnly, theme, cssVars: themeVariables(theme), plugin: publicPlugin, selection: selected,
       urls: session ? { mediaBaseUrl: session.mediaBaseUrl, commitUrl: session.commitUrl, snapshotUrl: session.snapshotUrl } : undefined,
       activeDocPath, gpuBusy,
     }, origin);
-  }, [ready, board, theme, plugin, selection, origin, session, activeDocPath, gpuBusy]);
+  }, [ready, board, theme, themeSettings, plugin, selection, origin, session, activeDocPath, gpuBusy]);
 
   // Declared after the context effect so a freshly opened panel receives its context first.
   useEffect(() => {

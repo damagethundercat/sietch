@@ -116,7 +116,7 @@
     return { pos, normal, index };
   }
   function scene(doc) {
-    const parts = doc.objects.map((o) => {
+    const parts = (doc.objects ?? []).map((o) => {
       const m = o.material || {};
       const matrix = product(
         product(trs(o.position), euler(o.rotation)),
@@ -327,9 +327,9 @@ void main(){
  vec2 line=abs(fract(P.xy+.5)-.5)/max(fwidth(P.xy),vec2(.0001));
  float fade=1.-smoothstep(4.,17.,length(P.xy));
  float a=(1.-min(min(line.x,line.y),1.))*fade;
- pixel=vec4(mix(vec3(34,34,37),vec3(44,44,48),step(.5,mod(floor(P.x+.5)+floor(P.y+.5),2.)))/255.,a);return;
+ pixel=vec4(base,a*.65);return;
  }
- if(mode==2){pixel=vec4(.68,.7,.73,1.);return;}
+ if(mode==2){pixel=vec4(base,1.);return;}
  vec3 n=normalize(N),v=normalize(eye-P);
  if(dot(n,v)<0.)n=-n;
  vec3 c=mode==1?vec3(.5):base;
@@ -386,7 +386,11 @@ void main(){
       Object.assign(this, {
         parts: [],
         showGrid: true,
-        mode: 0,
+        wireframe: false,
+        bg: [0.067, 0.067, 0.075],
+        accent: [0.36, 0.69, 1],
+        rotation: identity,
+        intensity: 1,
         light: 0,
         visible: true,
         busy: false,
@@ -524,7 +528,6 @@ void main(){
     }
     load(input) {
       const doc = input.parts ? input : scene(input);
-      const bg = color(doc.background || "#151518").map((x) => x ** (1 / 2.2));
       const lights = doc.lights
         ?.slice(0, 4)
         .map((l) => [
@@ -557,13 +560,31 @@ void main(){
       const parts = doc.parts.map((p) => this.upload(p));
       this.parts.forEach((p) => p.dispose());
       this.parts = parts;
-      this.bg = bg;
+      this.fit = !!input.parts;
       this.lights = lights;
       this.initial = camera;
       this.reset();
     }
+    setThemePalette({ bg, grid, accent }) {
+      this.bg = bg;
+      this.grid.color = grid;
+      this.accent = accent;
+      this.dirty = true;
+    }
+    setParams({ lightIntensity, rotationY }) {
+      this.intensity = Number.isFinite(lightIntensity) ? Math.max(0, lightIntensity) : 1;
+      const pivot = this.initial.target;
+      this.rotation = Number.isFinite(rotationY) && rotationY
+        ? product(product(trs(pivot), euler([0, rotationY, 0])), trs(mul(pivot, -1)))
+        : identity;
+      this.dirty = true;
+    }
     reset(preset) {
       this.camera = { ...this.initial, ...preset };
+      if (this.fit) {
+        const { clientWidth, clientHeight } = this.canvas;
+        this.camera.distance *= Math.max(1, clientHeight / Math.max(1, clientWidth));
+      }
       this.dirty = true;
     }
     basis() {
@@ -642,14 +663,16 @@ void main(){
       gl.uniform3fv(
         u.tints,
         [0, 1, 2, 3].flatMap((i) =>
-          mul(lights[i]?.[1] ?? [0, 0, 0], powers[i]),
+          mul(lights[i]?.[1] ?? [0, 0, 0], powers[i] * this.intensity),
         ),
       );
-      function render(p, mode) {
+      const render = (p, mode) => {
         gl.bindVertexArray(p.vao);
-        gl.uniformMatrix4fv(u.model, false, p.matrix);
+        gl.uniformMatrix4fv(u.model, false,
+          mode === 3 || this.rotation === identity ? p.matrix : product(this.rotation, p.matrix),
+        );
         gl.uniform1i(u.mode, mode);
-        gl.uniform3fv(u.base, p.color);
+        gl.uniform3fv(u.base, mode === 2 ? this.accent : p.color);
         gl.uniform1f(u.metal, p.metallic ?? 0);
         gl.uniform1f(u.rough, p.roughness ?? 0.5);
         gl.uniform1i(u.textured, !!p.texture);
@@ -657,7 +680,7 @@ void main(){
         if (mode === 2)
           gl.drawElements(gl.LINES, p.count * 2, gl.UNSIGNED_INT, p.count * 4);
         else gl.drawElements(gl.TRIANGLES, p.count, gl.UNSIGNED_INT, 0);
-      }
+      };
       if (this.showGrid) {
         gl.enable(gl.BLEND);
         gl.depthMask(false);
@@ -665,7 +688,15 @@ void main(){
         gl.depthMask(true);
         gl.disable(gl.BLEND);
       }
-      for (const part of this.parts) render(part, this.mode);
+      if (this.wireframe) {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1, 1);
+      }
+      for (const part of this.parts) render(part, 0);
+      if (this.wireframe) {
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        for (const part of this.parts) render(part, 2);
+      }
     }
     png() {
       this.draw();

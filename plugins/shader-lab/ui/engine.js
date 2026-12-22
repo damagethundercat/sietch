@@ -11,8 +11,6 @@
   const LAYERS = 16;
   const RING_W = 960; // history layers never exceed 960 x 540 pixels
   const RING_H = 540;
-  const THUMB_H = 72;
-  const THUMB_MS = 125;
   const MAX_INSTANCES = 70000;
 
   // Sliders with these names drive engine passes. Documents may leave them out.
@@ -44,7 +42,7 @@ void main() {
   fragColor = vec4(texture(uTex, vec2(vUv.x, mix(vUv.y, 1.0 - vUv.y, uFlip))).rgb, 1.0);
 }`;
 
-  // Shown while no Canvas media is selected. It moves so time effects have input.
+  // uSource for a document that reads it while no Canvas media is available. It moves so time effects have input.
   const PROCEDURAL = `#version 300 es
 precision highp float;
 uniform float uTime;
@@ -163,7 +161,7 @@ void main() {
     "gm",
   );
 
-  /** Reads "// @uniform uName min max default Label" lines. */
+  /** Reads the older "// @uniform uName min max default Label" lines, for their defaults. */
   lab.parseUniforms = function parseUniforms(text) {
     const found = new Map();
     for (const [, name, a, b, c, label] of text.matchAll(DIRECTIVE)) {
@@ -208,13 +206,10 @@ void main() {
     let noise = null;
     let instances = null;
     let ring = null;
-    let atlas = null;
     let live = null;
     let clock = 0;
     let frame = 0;
     let noisePhase = 0;
-    let thumbs = false;
-    let thumbsAt = 0;
 
     // ---------------------------------------------------------- GL helpers
 
@@ -341,7 +336,7 @@ void main() {
       blankArray = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, blankArray);
       gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, 1, 1, 1);
-      sourceTarget = sourceTexture = targets = noise = instances = ring = atlas = live = null;
+      sourceTarget = sourceTexture = targets = noise = instances = ring = live = null;
       layout = "";
     }
 
@@ -357,7 +352,6 @@ void main() {
       canvas.height = h;
       freeRing();
       freeInstances();
-      freeAtlas();
       if (live) allocate();
     }
 
@@ -517,50 +511,6 @@ void main() {
       ring.elapsed = 0;
     }
 
-    // ---------------------------------------------------------- thumbnails
-
-    function freeAtlas() {
-      if (!atlas) return;
-      release(atlas);
-      gl.deleteBuffer(atlas.buffer);
-      if (atlas.fence) gl.deleteSync(atlas.fence);
-      atlas = null;
-    }
-    /** Collects a finished readback. Never waits for the GPU. */
-    function pollThumbs() {
-      if (!atlas?.fence) return;
-      const status = gl.clientWaitSync(atlas.fence, 0, 0);
-      if (status === gl.TIMEOUT_EXPIRED) return;
-      gl.deleteSync(atlas.fence);
-      atlas.fence = null;
-      if (status === gl.WAIT_FAILED) return;
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, atlas.buffer);
-      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, atlas.pixels);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      hooks.onThumbs?.(atlas.image, atlas.cell, THUMB_H);
-    }
-    function drawThumbs(textures) {
-      if (!atlas) {
-        const cell = Math.round(Math.min(180, Math.max(32, (THUMB_H * canvas.width) / canvas.height)));
-        atlas = target(cell * textures.length, THUMB_H, { color: { location: 0, format: gl.RGBA8 } });
-        atlas.cell = cell;
-        atlas.pixels = new Uint8ClampedArray(atlas.width * THUMB_H * 4);
-        atlas.image = new ImageData(atlas.pixels, atlas.width, THUMB_H);
-        atlas.buffer = gl.createBuffer();
-      }
-      const { framebuffer, cell } = atlas;
-      textures.forEach((tex, i) =>
-        blit(tex, { framebuffer, x: i * cell, width: cell, height: THUMB_H }, 1));
-      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, atlas.buffer);
-      // Fresh storage per readback avoids a sync with the previous one.
-      gl.bufferData(gl.PIXEL_PACK_BUFFER, atlas.pixels.byteLength, gl.STREAM_READ);
-      gl.readPixels(0, 0, atlas.width, THUMB_H, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      atlas.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-      gl.flush();
-    }
-
     // ---------------------------------------------------------- frames
 
     function reset() {
@@ -578,10 +528,7 @@ void main() {
       const values = input.values;
       clock += dt;
       noisePhase += dt * (values.uNoiseSpeed ?? DEFAULTS.uNoiseSpeed);
-      pollThumbs();
 
-      const now = performance.now();
-      const preview = thumbs && !input.busy && !atlas?.fence && now - thumbsAt >= THUMB_MS;
       const src = currentSource();
       const builtins = {
         uResolution: [canvas.width, canvas.height],
@@ -589,7 +536,7 @@ void main() {
         uPointer: input.pointer, uAudio: input.audio, uBeat: input.beat,
         uLfo: input.lfo, uLfoOut: input.lfoOut,
       };
-      const field = live.uses("uNoise") || preview ? drawNoise(values, src) : blank;
+      const field = live.uses("uNoise") ? drawNoise(values, src) : blank;
       const points = live.uses("uInstances") ? drawInstances(values, builtins, src) : blank;
 
       const keeps = live.uses("uHistory");
@@ -615,10 +562,6 @@ void main() {
 
       // Allow for frame jitter so a one-step interval stores every 60 Hz frame.
       if (keeps && (!ring.count || ring.elapsed >= interval - 0.005)) store(next.history || next.color);
-      if (preview) {
-        thumbsAt = now;
-        drawThumbs([src, field, next.feedback || last.color, next.color]);
-      }
       return true;
     }
 
@@ -685,8 +628,6 @@ void main() {
       gl, canvas, compile, step, present, reset, setSource,
       MAX_SOURCE: Math.min(MAX_SOURCE, gl.getParameter(gl.MAX_TEXTURE_SIZE)),
       finish: () => gl.finish(),
-      isInteger: (name) => [gl.INT, gl.BOOL, gl.UNSIGNED_INT].includes(live?.uniforms.get(name)?.type),
-      set thumbs(on) { thumbs = on; if (!on) freeAtlas(); },
       get ready() { return !!live && !gl.isContextLost(); },
       get frame() { return frame; },
       get ring() { return ring && { width: ring.width, height: ring.height, count: ring.count }; },
