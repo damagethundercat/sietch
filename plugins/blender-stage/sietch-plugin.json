@@ -1,0 +1,22 @@
+{
+  "protocolVersion": 1,
+  "id": "blender-stage",
+  "name": "Blender Stage",
+  "version": "0.1.0",
+  "resourceGroup": "gpu-vram",
+  "idleTimeoutSecs": 600,
+  "platforms": ["windows", "macos", "linux"],
+  "capabilities": ["generate", "action", "panel"],
+  "panels": [{"id":"stage","title":"Blender Stage","entry":"ui/index.html","minWidth":420,"minHeight":320}],
+  "backend": {
+    "type": "stdio-jsonrpc",
+    "command": {"windows":"target/release/sietch-plugin-blender-stage.exe","default":"target/release/sietch-plugin-blender-stage"}
+  },
+  "settingsSchema": [
+    {"key":"blenderPath","kind":"path","label":"Blender 실행 파일 (자동 탐지)"},
+    {"key":"ffmpegPath","kind":"path","label":"FFmpeg 실행 파일 (턴테이블 MP4용, 자동 탐지)"},
+    {"key":"defaultEngine","kind":"select","label":"렌더 엔진","options":[{"value":"CYCLES","label":"Cycles"},{"value":"BLENDER_EEVEE_NEXT","label":"EEVEE"}],"defaultValue":"CYCLES"},
+    {"key":"defaultSamples","kind":"number","label":"샘플","min":4,"max":512,"defaultValue":32},
+    {"key":"useGpu","kind":"boolean","label":"Cycles GPU 사용","defaultValue":true}
+  ]
+}

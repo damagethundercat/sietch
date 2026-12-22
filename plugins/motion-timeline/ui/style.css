@@ -1,0 +1,259 @@
+body {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  background: #18181b;
+  color: #ededee;
+  font:
+    12px system-ui,
+    sans-serif;
+  --line: 0.5px solid #39393e;
+  --rail: clamp(82px, 19vw, 155px);
+  overflow: auto;
+  color-scheme: dark;
+}
+header,
+nav,
+#tools,
+footer,
+#progress:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-bottom: var(--line);
+}
+button,
+input,
+textarea {
+  background: #222225;
+  color: inherit;
+  padding: 4px 7px;
+  border: var(--line);
+  white-space: nowrap;
+}
+button:hover:enabled,
+button[aria-pressed="true"] {
+  background: #39393e;
+  border-color: #64646c;
+}
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 1px solid #aaa;
+  outline-offset: -1px;
+}
+#mp4,
+#apply {
+  background: #e4e4e7;
+  color: #18181b;
+  font-weight: 600;
+}
+.spacer,
+progress {
+  flex: 1;
+}
+small,
+.label {
+  color: #aaaab3;
+  font-size: 11px;
+}
+strong,
+small,
+.label,
+.clip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+main {
+  flex: 1 0 90px;
+  min-height: 0;
+  position: relative;
+  background: #111113;
+}
+canvas {
+  position: absolute;
+  inset: 6px;
+  width: calc(100% - 12px);
+  height: calc(100% - 12px);
+  object-fit: contain;
+}
+output,
+#ruler {
+  font:
+    11px ui-monospace,
+    monospace;
+  font-variant-numeric: tabular-nums;
+}
+#status {
+  max-width: 46%;
+  cursor: help;
+}
+#tools button,
+nav button {
+  border-color: transparent;
+}
+#timeline {
+  position: relative;
+  height: 28vh;
+  min-height: 76px;
+  overflow: auto;
+  background: #111113;
+  flex-shrink: 0;
+  user-select: none;
+  touch-action: none;
+}
+#ruler,
+.lane {
+  margin-left: var(--rail);
+  position: relative;
+  cursor: crosshair;
+}
+#ruler {
+  height: 22px;
+  color: #aaaab3;
+  position: sticky;
+  top: 0;
+  background: #18181b;
+  z-index: 2;
+}
+#ruler span {
+  position: absolute;
+  bottom: 3px;
+  border-left: var(--line);
+  padding-left: 3px;
+}
+.row {
+  height: 31px;
+  border-top: var(--line);
+  background: linear-gradient(
+    90deg,
+    #18181b var(--rail),
+    transparent var(--rail)
+  );
+}
+.label {
+  float: left;
+  width: var(--rail);
+  padding: 7px 9px;
+}
+.lane {
+  height: 100%;
+  background: linear-gradient(90deg, #27272b 1px, transparent 1px) 0 0/10%;
+}
+.clip {
+  position: absolute;
+  top: 3px;
+  height: 24px;
+  min-width: 4px;
+  padding: 0 10px;
+  text-align: left;
+  background: #323237;
+  border-radius: 4px;
+  cursor: grab;
+  font-size: 11px;
+}
+.clip.selected {
+  outline: 1px solid #5bb0ff;
+  outline-offset: -1px;
+}
+.clip i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: ew-resize;
+  background: #ffffff10;
+}
+.clip i:first-child {
+  left: 0;
+}
+.clip i:last-child {
+  right: 0;
+}
+#head {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  background: #5bb0ff;
+  z-index: 3;
+  pointer-events: none;
+}
+#head:before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 0;
+  border: 4px solid transparent;
+  border-top: 7px solid #5bb0ff;
+}
+footer {
+  min-height: 38px;
+  flex-wrap: wrap;
+  border-top: var(--line);
+}
+footer label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #c4c4ca;
+  font-size: 11px;
+}
+footer input {
+  width: 58px;
+  padding: 3px;
+}
+footer input[type="text"] {
+  width: 115px;
+}
+footer input[type="color"] {
+  width: 28px;
+}
+footer button {
+  font-size: 11px;
+  padding: 3px 5px;
+}
+aside:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  position: fixed;
+  inset: 6px;
+  background: #18181b;
+  z-index: 5;
+  border: var(--line);
+  border-radius: 8px;
+  padding: 6px;
+}
+textarea {
+  flex: 1;
+  resize: none;
+  background: #111113;
+  font: 12px/1.6 monospace;
+  white-space: pre;
+}
+#issue {
+  white-space: normal;
+}
+progress {
+  accent-color: #d4d4d8;
+}
+@media (max-width: 550px) {
+  header,
+  nav,
+  #tools,
+  footer {
+    gap: 3px;
+    padding: 4px;
+  }
+  button {
+    padding: 4px 5px;
+  }
+  #badge {
+    font-size: 10px;
+  }
+  strong {
+    max-width: 88px;
+  }
+}

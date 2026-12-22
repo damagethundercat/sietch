@@ -1,0 +1,13 @@
+{
+  "protocolVersion": 1,
+  "id": "shader-lab",
+  "name": "Shader Lab",
+  "version": "0.1.0",
+  "description": "이미지·영상·오디오에 반응하는 실시간 GLSL 비주얼 패널",
+  "platforms": ["windows", "macos", "linux"],
+  "capabilities": ["panel"],
+  "backend": { "type": "ui-only" },
+  "panels": [
+    { "id": "lab", "title": "Shader Lab", "entry": "ui/index.html", "minWidth": 400, "minHeight": 320 }
+  ]
+}

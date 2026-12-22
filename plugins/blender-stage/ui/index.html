@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Blender Stage</title>
+    <link rel="stylesheet" href="/plugin-sdk/v2/sietch-panel.css" />
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="/plugin-sdk/v2/sietch-panel.js"></script>
+    <script defer src="viewport3d.js"></script>
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <canvas
+      aria-label="3D 장면 · 드래그 회전, Shift 드래그 이동, 휠 확대, 더블클릭 초기화"
+    ></canvas>
+    <header>
+      <button id="source" title="Space 장면 열기">scene.json</button
+      ><span id="stats"></span
+      ><span class="badge" id="health">Blender 확인 중</span>
+    </header>
+    <section id="files" hidden></section>
+    <aside hidden>
+      <textarea aria-label="장면 JSON" spellcheck="false"></textarea>
+      <footer>
+        <button id="reload">다시 읽기</button
+        ><button id="sync">GLB 동기화</button><button id="save">저장</button
+        ><button id="close">닫기</button>
+      </footer>
+    </aside>
+    <div id="bottom">
+      <output hidden></output>
+      <div id="job" hidden>
+        <span></span><progress max="100"></progress
+        ><button id="cancel">취소</button>
+      </div>
+      <nav aria-label="뷰포트 도구">
+        <div>
+          <button id="spin" title="턴테이블 회전" aria-pressed="false">
+            회전
+          </button>
+          <button id="reset" title="카메라 초기화">리셋</button>
+          <button id="view" title="카메라 프리셋 순환">아이소</button>
+          <i></i
+          ><button id="mode" title="셰이딩 · Lit / Clay / Wireframe">
+            Lit
+          </button>
+          <button id="light" title="조명 · Studio / Rim / Soft">Studio</button>
+          <button id="grid" aria-pressed="true">그리드</button>
+        </div>
+        <div>
+          <button id="open" title="로컬 GLB 열기">GLB ↗</button>
+          <button id="edit" title="장면 편집">JSON</button>
+          <i></i
+          ><button id="capture" title="PNG 캡처를 캔버스에 추가">
+            PNG 캡처
+          </button>
+          <button id="still" disabled>Cycles 스틸</button>
+          <button id="movie" disabled>120f 턴테이블</button>
+        </div>
+      </nav>
+    </div>
+    <input type="file" accept=".glb" hidden />
+  </body>
+</html>

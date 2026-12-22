@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Shader Lab</title>
+    <link rel="stylesheet" href="/plugin-sdk/v2/sietch-panel.css" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <div id="presets" role="group" aria-label="프리셋"></div>
+      <button id="reset" title="피드백과 시간 기록을 비웁니다">리셋</button>
+      <button id="pause" aria-pressed="false">정지</button>
+    </header>
+
+    <main id="stage">
+      <canvas id="view" aria-label="셰이더 출력"></canvas>
+      <div id="hud">
+        <span id="busy" class="badge" hidden title="다른 작업이 GPU를 쓰는 동안 15fps로 낮춥니다">GPU 양보 중</span>
+        <span id="fps" class="badge">– fps</span>
+      </div>
+      <div id="error" role="alert" hidden></div>
+      <div id="notice" role="status" hidden>
+        <span></span>
+        <button id="undo">되돌리기</button>
+        <button id="dismiss" aria-label="알림 닫기">닫기</button>
+      </div>
+      <div id="exitBar" hidden>
+        <span>라이브 출력</span>
+        <button id="exitLive">나가기 (Esc)</button>
+      </div>
+    </main>
+
+    <div id="thumbs" aria-label="중간 패스" hidden></div>
+
+    <section id="panel">
+      <div id="tab-uniforms" hidden>
+        <div id="sliders"></div>
+        <div class="row end"><button id="defaults">기본값으로</button></div>
+      </div>
+
+      <div id="tab-react" hidden>
+        <div class="row">
+          <button id="audioFile">오디오 열기</button>
+          <button id="audioPlay" disabled>재생</button>
+          <button id="mic" aria-pressed="false">마이크</button>
+          <span id="audioName" class="muted grow"></span>
+          <input id="audioInput" type="file" accept="audio/*" hidden />
+        </div>
+        <p id="audioError" role="alert" hidden></p>
+        <canvas id="meter" width="560" height="64" aria-label="오디오 스펙트럼"></canvas>
+        <div class="row">
+          <button id="tap" title="비트를 직접 보냅니다">비트</button>
+          <button id="beatReset" aria-pressed="false" title="비트마다 피드백을 비웁니다">비트 리셋</button>
+        </div>
+        <label class="slider">
+          <span>LFO</span>
+          <input id="lfoHz" type="range" min="0.05" max="4" step="0.05" aria-label="LFO 주파수" />
+          <output id="lfoValue"></output>
+        </label>
+        <div class="row" id="lfoWaves" role="group" aria-label="LFO 파형">
+          <button data-wave="sin">사인</button>
+          <button data-wave="tri">삼각</button>
+          <button data-wave="saw">톱니</button>
+        </div>
+      </div>
+
+      <div id="tab-code" hidden>
+        <div id="conflict" class="row" role="status" hidden>
+          <span class="grow">문서가 다른 곳에서 변경되었습니다.</span>
+          <button id="takeTheirs">변경 불러오기</button>
+          <button id="keepMine">내 편집 유지</button>
+        </div>
+        <textarea id="code" aria-label="GLSL 코드" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+        <div class="row status"><span id="docName" class="muted grow"></span><span id="docState" class="muted"></span></div>
+      </div>
+    </section>
+
+    <footer>
+      <div id="tabs" role="group" aria-label="패널">
+        <button data-tab="uniforms">조절</button>
+        <button data-tab="react">반응</button>
+        <button data-tab="code">GLSL</button>
+        <button id="toggleThumbs" aria-pressed="false" title="중간 패스 미리보기">패스</button>
+      </div>
+      <button id="record" title="최대 30초 클립을 녹화해 캔버스에 추가합니다" hidden>녹화</button>
+      <button id="goLive" title="풀스크린 라이브 출력 (F)">라이브</button>
+      <button id="commit" class="primary" disabled title="현재 프레임을 PNG로 캔버스에 커밋">커밋</button>
+    </footer>
+
+    <script src="/plugin-sdk/v2/sietch-panel.js"></script>
+    <script src="presets.js"></script>
+    <script src="audio.js"></script>
+    <script src="engine.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
