@@ -107,6 +107,8 @@ function readLegacy(): Tree {
 }
 
 const newWorkspaceId = () => "ws-" + crypto.randomUUID().slice(0, 8);
+/** False for the names Sietch gives on its own. */
+const isNamed = (w: SpaceWorkspaceItem) => !/^(기본|워크스페이스 \d+)$/.test(w.name);
 const activeOf = (data: Data) => data.workspaces.find((w) => w.id === data.activeWorkspaceId) ?? data.workspaces[0];
 /** A zoom target must be a live tile, or every pane would be hidden. */
 export const zoomOf = (w: SpaceWorkspaceItem | null) => (w?.zoomTileId && has(w.tree, w.zoomTileId) ? w.zoomTileId : null);
@@ -620,9 +622,10 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
             aria-label={w.name}
             aria-pressed={w === workspace}
             onClick={() => activate(w.id)}
-            className={`h-[22px] min-w-[22px] rounded-[6px] border-[0.5px] px-1 text-[11.5px] tabular-nums ${w === workspace ? "border-accent/60 bg-base text-fg" : "border-transparent text-fg-muted hover:bg-hover hover:text-fg"}`}
+            className={`workspace-pill inline-flex h-[22px] min-w-[22px] items-center justify-center rounded-[6px] border-[0.5px] px-1 text-[11.5px] tabular-nums ${w === workspace ? "border-accent/60 bg-base text-fg" : "border-transparent text-fg-muted hover:bg-hover hover:text-fg"}`}
           >
             {i + 1}
+            {w === workspace && isNamed(w) && <span className="ml-1 max-w-[120px] truncate max-sm:hidden">· {w.name}</span>}
           </button>
         ))}
       </div>

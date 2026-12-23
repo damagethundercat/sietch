@@ -139,8 +139,21 @@ input[type="range"]::-moz-range-thumb {
   display: grid;
   place-content: center;
   text-align: center;
+  padding: 24px;
   color: var(--text-fg-faint);
   pointer-events: none;
+}
+/* Glass tiles can sit on a bright wallpaper, so the hint brings its own scrim. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) .sietch-empty-hint {
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 7px 14px;
+  color: var(--text-fg);
+  background: rgb(var(--glass-tint) / 0.72);
+  border: 0.5px solid var(--border-line-2);
+  border-radius: 10px;
 }
 .sietch-floating-bar, .sietch-controls-tray {
   position: absolute;
@@ -171,10 +184,16 @@ input[type="range"]::-moz-range-thumb {
 }
 .sietch-icon-btn { display: grid; place-items: center; width: 26px; height: 26px; }
 .sietch-controls-tray {
-  width: 282px;
+  width: 252px;
   flex-direction: column;
   font-size: 12px;
   gap: 0;
+}
+.sietch-controls-tray:has(> .sietch-controls-body[hidden]) { width: auto; }
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) .sietch-controls-tray {
+  background: rgb(var(--glass-tint) / 0.56);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
 }
 .sietch-controls-header, .sietch-controls-title, .sietch-controls-field,
 .sietch-controls-segments, .sietch-controls-color {
@@ -196,20 +215,32 @@ input[type="range"]::-moz-range-thumb {
 .sietch-controls-title[aria-expanded="true"]::before { transform: translateY(-1px) rotate(45deg); }
 .sietch-controls-count, .sietch-controls-tray .sietch-controls-reset,
 .sietch-controls-heading { font-size: 11px; color: var(--text-fg-muted); font-weight: 400; }
-.sietch-controls-body { overflow: auto; padding: 4px 7px; border-top: .5px solid var(--border-line); }
-.sietch-controls-heading { margin: 7px 0 3px; text-transform: uppercase; letter-spacing: .06em; overflow-wrap: anywhere; }
+.sietch-controls-body { overflow: auto; padding: 2px 7px 4px; border-top: .5px solid var(--border-line); }
+.sietch-controls-heading { margin: 5px 0 1px; text-transform: uppercase; letter-spacing: .06em; overflow-wrap: anywhere; }
 .sietch-controls-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
   align-items: center;
   gap: 8px;
-  min-height: 30px;
-  padding: 2px 0;
+  min-height: 26px;
+  padding: 1px 0;
   overflow-wrap: anywhere;
 }
 .sietch-controls-label { color: var(--text-fg-soft); user-select: none; }
 .sietch-controls-field { justify-content: flex-end; flex-wrap: wrap; }
-.sietch-controls-range { min-width: 32px; flex: 1; }
+.sietch-controls-tray .sietch-controls-range { min-width: 32px; flex: 1; height: 24px; touch-action: none; }
+/* A 13px dot inside a 24px grab area. */
+.sietch-controls-tray .sietch-controls-range::-webkit-slider-thumb {
+  width: 24px;
+  height: 24px;
+  background: radial-gradient(circle, var(--text-fg) 6px, transparent 7px);
+}
+.sietch-controls-tray .sietch-controls-range::-moz-range-thumb {
+  width: 24px;
+  height: 24px;
+  background: radial-gradient(circle, var(--text-fg) 6px, transparent 7px);
+}
+.sietch-controls-tray .sietch-controls-range:active { cursor: grabbing; }
 .sietch-controls-value, .sietch-controls-color {
   font: 11px var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -257,7 +288,7 @@ input[type="range"]::-moz-range-thumb {
 .sietch-controls-xy {
   position: relative;
   width: 100%;
-  height: 64px;
+  height: 56px;
   cursor: crosshair;
   touch-action: none;
   background:

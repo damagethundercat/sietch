@@ -206,7 +206,7 @@ function JobCard({ job, plugins, elsewhere, onError }: { job: ActivityJob; plugi
           </button>
         )}
       </div>
-      {job.prompt && <div className="truncate text-fg-soft" title={job.prompt}>{job.prompt}</div>}
+      {job.prompt && <div className="line-clamp-2 leading-[17px] text-fg-soft [overflow-wrap:anywhere]" title={job.prompt}>{job.prompt}</div>}
       <div className="flex gap-2 text-[11.5px]">
         <span className="min-w-0 flex-1 truncate" title={status}>{elsewhere ? `다른 Space · ${status}` : status}</span>
         {percent !== undefined && <span className="shrink-0">{Math.round(percent)}%</span>}
@@ -236,20 +236,18 @@ function GenerationThumb({ a, spaceDir }: { a: CanvasArtifact; spaceDir: string 
 function GenerationRow({ item, spaceDir, now, onFocus }: { item: Generation; spaceDir: string; now: number; onFocus: (id: string) => void }) {
   return (
     <button
-      className="flex w-full items-center gap-2 rounded-[6px] px-1 py-1.5 text-left hover:bg-hover"
+      className="flex w-full items-start gap-2 rounded-[6px] px-1 py-2 text-left hover:bg-hover"
       title={`${item.name}\n${item.prompt}`}
       onClick={() => onFocus(item.artifact.id)}
     >
       <GenerationThumb a={item.artifact} spaceDir={spaceDir} />
       <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1.5">
+        <span className="line-clamp-2 text-[12.5px] leading-[17px] text-fg [overflow-wrap:anywhere]">{item.prompt}</span>
+        <span className="mt-1 flex items-center gap-1.5 text-[11px]">
           <SourceBadge source={item.source} />
-          <span className="min-w-0 truncate text-[12.5px] text-fg">{item.name}</span>
-          {item.count > 1 && <span className="shrink-0 text-[11px] text-fg-soft">×{item.count}</span>}
-        </span>
-        <span className="flex gap-2 text-[11.5px]">
-          <span className="min-w-0 flex-1 truncate">{item.prompt}</span>
-          <time className="shrink-0 text-fg-faint" dateTime={item.createdAt} title={new Date(item.createdAt).toLocaleString("ko-KR")}>
+          <span className="min-w-0 truncate">{item.name}</span>
+          {item.count > 1 && <span className="shrink-0 text-fg-soft">×{item.count}</span>}
+          <time className="ml-auto shrink-0 text-fg-faint" dateTime={item.createdAt} title={new Date(item.createdAt).toLocaleString("ko-KR")}>
             {timeAgo(item.createdAt, now)}
           </time>
         </span>

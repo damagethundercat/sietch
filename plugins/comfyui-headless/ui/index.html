@@ -26,8 +26,11 @@
         </div>
         <button id="addNegative" class="quiet" hidden>+ 네거티브</button>
         <div id="negativeField" class="field" hidden>
-          <textarea id="negative" rows="2" aria-label="네거티브 프롬프트" placeholder="네거티브 · 제외할 요소"></textarea>
-          <button id="negativeClear" class="clear" aria-label="네거티브 프롬프트 지우기" title="지우기">×</button>
+          <div class="line">
+            <label class="tag" for="negative">제외</label>
+            <button id="negativeClear" class="icon">×</button>
+          </div>
+          <textarea id="negative" rows="2" aria-label="네거티브 프롬프트" placeholder="제외할 요소"></textarea>
         </div>
         <div id="refs" class="wrap" hidden></div>
         <div id="bar">

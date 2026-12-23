@@ -17,15 +17,57 @@ pub fn request(method: &str, base: &str, path: &str, ms: u64) -> ureq::Request {
         .build()
         .request(method, &format!("{base}/{path}"))
 }
-fn probe(base: &str, ms: u64) -> bool {
+fn probe(base: &str, ms: u64) -> Option<V> {
     request("GET", base, "system_stats", ms)
         .call()
         .ok()
         .and_then(|r| r.into_json::<V>().ok())
-        .is_some_and(|v| v.is_object())
+        .filter(|v| v.is_object())
+}
+/// The `/system_stats` payload, or nothing when the server is offline.
+pub fn stats(base: &str) -> Option<V> {
+    probe(base, 1500)
 }
 pub fn reachable(base: &str) -> bool {
-    probe(base, 1500)
+    stats(base).is_some()
+}
+/// The `--preview-method` a running server was started with.
+fn preview_flag(stats: &V) -> Option<&str> {
+    let args = stats["system"]["argv"].as_array()?;
+    args.iter().enumerate().rev().find_map(|(i, arg)| {
+        let rest = arg.as_str()?.strip_prefix("--preview-method")?;
+        if rest.is_empty() {
+            args.get(i + 1)?.as_str()
+        } else {
+            rest.strip_prefix('=')
+        }
+    })
+}
+/// ComfyUI sends no previews by default. Ask for them with each prompt, unless
+/// whoever started the server chose a method.
+pub fn preview_method(stats: &V) -> &'static str {
+    if preview_flag(stats).is_some() {
+        "default"
+    } else {
+        "auto"
+    }
+}
+/// Whether this plugin started the server at `url` and it is still running.
+fn managed(url: &str) -> bool {
+    CHILD.try_lock().is_ok_and(|mut slot| {
+        slot.resolve()
+            .as_mut()
+            .is_some_and(|m| m.url == url && matches!(m.child.try_wait(), Ok(None)))
+    })
+}
+pub fn preview_note(url: &str, stats: &V) -> String {
+    let source = if managed(url) { "Managed" } else { "External" };
+    let note = match preview_flag(stats) {
+        Some("none") => "Off: the server was started with --preview-method none".into(),
+        Some(method) => format!("Set by the server: --preview-method {method}"),
+        None => "Requested per prompt. If none appear, update ComfyUI or start it with --preview-method auto".into(),
+    };
+    format!("{source} server. {note}")
 }
 struct Managed {
     child: Child,
@@ -331,11 +373,12 @@ pub fn lifecycle(c: &V, action: &str) -> Result<V> {
     }
     Ok(json!({"online":reachable(url),"stopped":true}))
 }
-pub fn ready(c: &V, cancel: &AtomicBool, job_id: Option<&str>) -> Result<()> {
+/// Waits for the server and returns its `/system_stats` payload.
+pub fn ready(c: &V, cancel: &AtomicBool, job_id: Option<&str>) -> Result<V> {
     remember(c);
     let url = base(c);
-    if reachable(url) {
-        return Ok(());
+    if let Some(stats) = stats(url) {
+        return Ok(stats);
     }
     ensure!(c["autoStart"] != false, "ComfyUI offline");
     let mut slot = CHILD.lock().unwrap();
@@ -361,8 +404,9 @@ pub fn ready(c: &V, cancel: &AtomicBool, job_id: Option<&str>) -> Result<()> {
     let interval = Duration::from_millis(250);
     thread::spawn(move || loop {
         let start = Instant::now();
-        let online = probe(&endpoint, 240);
-        if tx.send(online).is_err() || online {
+        let stats = probe(&endpoint, 240);
+        let online = stats.is_some();
+        if tx.send(stats).is_err() || online {
             break;
         }
         thread::sleep(interval.saturating_sub(start.elapsed()));
@@ -396,8 +440,8 @@ pub fn ready(c: &V, cancel: &AtomicBool, job_id: Option<&str>) -> Result<()> {
             }
             next = secs + 2;
         }
-        if rx.try_iter().any(|online| online) {
-            return Ok(());
+        if let Some(stats) = rx.try_iter().flatten().next() {
+            return Ok(stats);
         }
         thread::sleep(interval.saturating_sub(start.elapsed()))
     }
@@ -443,14 +487,15 @@ pub(super) fn managed_pid() -> Option<u32> {
 
 pub fn status(c: &V, p: &V) -> V {
     let url = base(c);
-    let running = reachable(url);
+    let stats = stats(url);
+    let running = stats.is_some();
     let mut status = json!({"url":url,"running":running});
+    if let Some(stats) = &stats {
+        status["livePreview"] = json!(preview_note(url, stats));
+    }
     if !running && p["ensureRunning"] == true {
         status["status"] = warm(c)["status"].take();
     }
-    status["managed"] = json!(CHILD.try_lock().is_ok_and(|mut slot| slot
-        .resolve()
-        .as_mut()
-        .is_some_and(|m| m.url == url && matches!(m.child.try_wait(), Ok(None)))));
+    status["managed"] = json!(managed(url));
     status
 }

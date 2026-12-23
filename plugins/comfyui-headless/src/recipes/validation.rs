@@ -30,6 +30,48 @@ fn compatible(from: &str, to: &str) -> bool {
     })
 }
 
+/// Whether ComfyUI would reject the node for lacking this required input.
+fn is_missing(inputs: &V, key: &str, spec: &V) -> bool {
+    let kind = spec[0].as_str().unwrap_or_default();
+    let autogrow = kind.starts_with("COMFY_AUTOGROW");
+    if autogrow || kind.starts_with("COMFY_DYNAMICGROUP") {
+        // These arrive as `key.<slot>` entries, never under the bare key.
+        let min = if !autogrow {
+            &spec[1]["min"]
+        } else if spec[1]["template"]["input"]["required"]
+            .as_object()
+            .is_some_and(|o| !o.is_empty())
+        {
+            &spec[1]["template"]["min"]
+        } else {
+            &V::Null
+        };
+        return min.as_u64().unwrap_or(0) > 0
+            && !inputs.as_object().is_some_and(|o| {
+                o.keys()
+                    .any(|k| k.strip_prefix(key).is_some_and(|k| k.starts_with('.')))
+            });
+    }
+    inputs[key].is_null()
+}
+fn range_error(spec: &V, value: &V) -> Option<String> {
+    if !matches!(spec[0].as_str(), Some("INT" | "FLOAT")) {
+        return None;
+    }
+    // ComfyUI also converts numeric strings before comparing.
+    let number = value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())?;
+    let (min, max) = (&spec[1]["min"], &spec[1]["max"]);
+    if min.as_f64().is_some_and(|min| number < min) {
+        Some(format!("{value} is below the minimum {min}"))
+    } else if max.as_f64().is_some_and(|max| number > max) {
+        Some(format!("{value} is above the maximum {max}"))
+    } else {
+        None
+    }
+}
+
 pub fn validate(c: &V, p: &V) -> Result<V> {
     let raw = match json_param(&p["recipe"]) {
         Ok(raw) => raw,
@@ -89,6 +131,24 @@ pub fn validate(c: &V, p: &V) -> Result<V> {
             report.missing_models.insert(name.to_owned());
         }
     };
+    let bound = |key: &str, id: &str, input: &str| {
+        let b = &raw["bindings"][key];
+        field(b, "node") == Some(id) && field(b, "input") == Some(input)
+    };
+    // Generation always overwrites these, so their saved values never run.
+    let replaced = |id: &str, input: &str| {
+        ["prompt", "seed", "batchCount"]
+            .iter()
+            .any(|key| bound(key, id, input))
+    };
+    // A saved default fills a bound input that is null in the graph.
+    let filled = |id: &str, input: &str| {
+        raw["defaults"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(key, v)| !v.is_null() && bound(key, id, input))
+    };
     for (id, node) in graph.as_object().into_iter().flatten() {
         let Some(class) = field(node, "class_type") else {
             report.errors.push(format!("Missing class_type at {id}"));
@@ -97,9 +157,28 @@ pub fn validate(c: &V, p: &V) -> Result<V> {
         if info.as_ref().is_some_and(|i| i.get(class).is_none()) {
             report.missing_nodes.insert(class.into());
         }
+        let schema = info.as_ref().map_or(&V::Null, |i| &i[class]);
+        let inputs = &node["inputs"];
+        for (key, spec) in schema["input"]["required"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            let supplied = inputs.get(key).is_some() && (replaced(id, key) || filled(id, key));
+            if !supplied && is_missing(inputs, key, spec) {
+                report
+                    .errors
+                    .push(format!("Missing required input {id}.{key} ({class})"));
+            }
+        }
         for (key, value) in node["inputs"].as_object().into_iter().flatten() {
             if let Some(name) = value.as_str() {
                 check_model(class, key, name);
+            }
+            if !replaced(id, key) {
+                if let Some(e) = range_error(client::input_spec(schema, key), value) {
+                    report.errors.push(format!("{id}.{key} ({class}): {e}"));
+                }
             }
             if !value.is_array() {
                 continue;
@@ -151,6 +230,14 @@ pub fn validate(c: &V, p: &V) -> Result<V> {
         }
         if let Some(name) = field(&raw["defaults"], key) {
             check_model(class, input, name);
+        }
+        if let Some(info) = info.as_ref().filter(|_| !replaced(id, input)) {
+            let spec = client::input_spec(&info[class], input);
+            if let Some(e) = range_error(spec, &raw["defaults"][key]) {
+                report
+                    .errors
+                    .push(format!("defaults.{key} for {id}.{input} ({class}): {e}"));
+            }
         }
     }
     if let Some(name) = field(&raw["defaults"], "upscaleModel") {

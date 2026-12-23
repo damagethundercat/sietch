@@ -3060,6 +3060,177 @@ async fn panel_documents_and_storage() {
     assert_eq!(put(Some(&doc.revision)).await.unwrap().status(), 409);
 }
 #[tokio::test]
+async fn panel_plugins_are_discoverable() {
+    let (tmp, store, b, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let dir = tmp.path().join("private-install-sentinel");
+    std::fs::create_dir(&dir).unwrap();
+    let manifest = |panels: Value| {
+        let m = json!({"protocolVersion":1,"id":"glsl","name":"GLSL","version":"1","description":"실시간 패널",
+            "backend":{"type":"ui-only"},"panels":panels});
+        std::fs::write(dir.join("sietch-plugin.json"), m.to_string()).unwrap();
+    };
+    manifest(json!([{"id":"lab","title":"Lab","entry":"ui/index.html"}]));
+    let readme = format!(
+        "# GLSL\n\nWrite `docs/glsl/main.glsl` or `docs/glsl/controls.json`. See [SDK](../../docs/SDK.md).\n{}\nTAIL",
+        "가나다라\n".repeat(1000)
+    );
+    std::fs::write(dir.join("README.md"), readme).unwrap();
+    app.plugins.install(&dir).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |route: &str| {
+        let request = client
+            .get(format!("{}/{route}", app.url))
+            .bearer_auth(&app.token);
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap();
+            assert!(!body.contains("private-install-sentinel") && !body.contains("../"));
+            (
+                status,
+                serde_json::from_str::<Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+    let (_, list) = get("tools").await;
+    assert_eq!(
+        list,
+        json!([{"id":"panel:glsl","kind":"panel","pluginId":"glsl","panelId":"lab","title":"Lab",
+            "uiOnly":true,"docPatterns":["main.glsl","controls.json"],"summary":"실시간 패널"}])
+    );
+    let (status, contract) = get("tools/panel:glsl").await;
+    assert_eq!(status, 200);
+    assert_eq!(get("tools/glsl").await.1, contract);
+    assert_eq!(get("tools/panel:glsl:lab").await.1, contract);
+    assert_eq!(get("tools/panel:missing").await.0, 404);
+    let endpoints = &contract["endpoints"];
+    assert_eq!(endpoints["writeDoc"]["url"], "/docs/glsl/{relPath}");
+    assert_eq!(endpoints["snapshot"]["url"], "/panels/glsl/lab/snapshot");
+    assert_eq!(
+        endpoints["diagnostics"]["url"],
+        "/panels/glsl/lab/diagnostics?spaceDir=<spaceDir>"
+    );
+    assert_eq!(contract["controls"]["types"][0], "range");
+    let guide = contract["guide"].as_str().unwrap();
+    assert!(guide.chars().count() <= 2400 && guide.ends_with("가나다라"));
+    assert_eq!(contract["guideTruncated"], true);
+    let (_, full) = get(&contract["guideEndpoint"].as_str().unwrap()[1..]).await;
+    assert!(full["guide"].as_str().unwrap().ends_with("TAIL"));
+    let summary = app.plugins.prompt_summary_for_space(&b.space_dir).unwrap();
+    assert!(summary.starts_with("Panels: panel:glsl. GET /tools/panel:<pluginId>"));
+
+    manifest(json!([
+        {"id":"lab","title":"Lab","entry":"ui/index.html"},
+        {"id":"two","title":"Two","entry":"ui/index.html"}
+    ]));
+    app.plugins.reload("glsl").await.unwrap();
+    assert_eq!(get("tools").await.1[1]["id"], "panel:glsl:two");
+    assert_eq!(get("tools/panel:glsl:two").await.1["panelId"], "two");
+    assert_eq!(get("tools/panel:glsl").await.1["panelId"], "lab");
+
+    app.plugins.set_enabled("glsl", false).await.unwrap();
+    assert_eq!(get("tools").await.1, json!([]));
+    assert!(app.plugins.prompt_summary().is_none());
+}
+#[tokio::test]
+async fn multi_command_usage_keeps_totals_and_bounds_context() {
+    let (tmp, store, b, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    // An explicit count wins over the estimate.
+    for (run, explicit, expected) in [("est", None, 50_763), ("exact", Some(98_527), 98_527)] {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: run.into(),
+                space_dir: b.space_dir.clone(),
+                model: Some("gpt-6.3".into()),
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+        for i in 0..16 {
+            app.emit_event(AgentEvent::CommandStart {
+                run_id: run.into(),
+                id: i.to_string(),
+                command: "ls".into(),
+            });
+        }
+        app.emit_event(AgentEvent::Finished {
+            run_id: run.into(),
+            thread_id: Some(run.into()),
+            usage: Some(RunLogUsage {
+                input_tokens: 859_299,
+                output_tokens: 3_675,
+                total_tokens: 862_974,
+                context_tokens: explicit,
+                ..Default::default()
+            }),
+        });
+        let usage = runs::get(&b.space_dir, run).unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, 859_299);
+        assert_eq!(usage.total_tokens, 862_974);
+        assert_eq!(usage.context_tokens, Some(expected));
+        assert_eq!(usage.context_window, Some(400_000));
+    }
+}
+#[test]
+fn webm_dimensions_come_from_the_video_track() {
+    fn element(id: &[u8], data: &[u8]) -> Vec<u8> {
+        let size = 0x4000 | data.len() as u16;
+        [id, &size.to_be_bytes(), data].concat()
+    }
+    const SEGMENT: &[u8] = b"\x18\x53\x80\x67";
+    let header = element(b"\x1a\x45\xdf\xa3", &element(b"\x42\x82", b"webm"));
+    let audio = element(b"\xae", &element(b"\xe1", &element(b"\x9f", &[2])));
+    let size = [
+        element(b"\xb0", &1280u16.to_be_bytes()),
+        element(b"\xba", &720u16.to_be_bytes()),
+    ]
+    .concat();
+    let video = element(
+        b"\xae",
+        &[element(b"\x83", &[1]), element(b"\xe0", &size)].concat(),
+    );
+    let body = [
+        element(b"\xec", &[0; 200]),
+        element(b"\x15\x49\xa9\x66", &[]),
+        element(b"\x16\x54\xae\x6b", &[audio.clone(), video].concat()),
+    ]
+    .concat();
+    let known = [header.clone(), element(SEGMENT, &body)].concat();
+    let live = [
+        &header[..],
+        SEGMENT,
+        b"\x01\xff\xff\xff\xff\xff\xff\xff",
+        &body,
+        // An open-ended cluster follows the tracks.
+        b"\x1f\x43\xb6\x75\xff\xe7\x81\x00",
+    ]
+    .concat();
+    for file in [&known, &live] {
+        assert_eq!(store::media(file).unwrap(), ("video/webm", 1280, 720));
+    }
+    let silent = [
+        header.clone(),
+        element(SEGMENT, &element(b"\x16\x54\xae\x6b", &audio)),
+    ]
+    .concat();
+    assert_eq!(store::media(&silent).unwrap(), ("video/webm", 320, 180));
+    // No cut may panic. Losing the height falls back.
+    for end in header.len()..known.len() - 2 {
+        assert_eq!(
+            store::media(&known[..end]).unwrap(),
+            ("video/webm", 320, 180)
+        );
+    }
+}
+#[tokio::test]
 async fn ui_only_commit_media_snapshot() {
     let (tmp, store, b, changes) = fixture();
     let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))

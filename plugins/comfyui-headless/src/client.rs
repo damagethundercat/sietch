@@ -132,6 +132,34 @@ impl BatchProgress {
     }
 }
 
+/// Splits a binary preview frame into its file extension and image bytes.
+/// Type 1 is `type, format, image`. Type 4 is `type, length, JSON, image`.
+pub(super) fn preview_frame<'a>(b: &'a [u8], prompt_id: &str) -> Option<(&'static str, &'a [u8])> {
+    let (head, rest) = b.split_at_checked(8)?;
+    let word = u32::from_be_bytes(head[4..].try_into().ok()?);
+    let (ext, image) = match head[..4] {
+        [0, 0, 0, 1] => match word {
+            1 => ("jpg", rest),
+            2 => ("png", rest),
+            _ => return None,
+        },
+        [0, 0, 0, 4] => {
+            let (meta, image) = rest.split_at_checked(word as usize)?;
+            let meta: V = serde_json::from_slice(meta).ok()?;
+            if field(&meta, "prompt_id").is_some_and(|id| id != prompt_id) {
+                return None;
+            }
+            match field(&meta, "image_type")? {
+                "image/jpeg" => ("jpg", image),
+                "image/png" => ("png", image),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (!image.is_empty()).then_some((ext, image))
+}
+
 fn event(r: &Request, id: &str, msg: Message, batch: &mut BatchProgress) -> Result<bool> {
     match msg {
         Message::Text(s) => {
@@ -167,11 +195,9 @@ fn event(r: &Request, id: &str, msg: Message, batch: &mut BatchProgress) -> Resu
                 _ => {}
             }
         }
-        Message::Binary(b) if b.len() > 8 && b[..4] == 1u32.to_be_bytes() => {
-            let ext = match b[4..8] {
-                [0, 0, 0, 1] => "jpg",
-                [0, 0, 0, 2] => "png",
-                _ => return Ok(false),
+        Message::Binary(b) => {
+            let Some((ext, image)) = preview_frame(&b, id) else {
+                return Ok(false);
             };
             batch.preview_step += 1;
             let step = batch.preview_step;
@@ -179,7 +205,7 @@ fn event(r: &Request, id: &str, msg: Message, batch: &mut BatchProgress) -> Resu
                 .output_dir
                 .join("previews")
                 .join(format!("preview_step{step:03}.{ext}"));
-            recipes::write_atomic(&path, &b[8..])?;
+            recipes::write_atomic(&path, image)?;
             batch.report(r, "preview", None, "", Some(&path))
         }
         _ => {}
@@ -326,7 +352,8 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
     }
     let base = server::base(&r.config);
     progress(&r.job_id, "preparing", None, "엔진 준비 중…", None);
-    server::ready(&r.config, cancel, Some(&r.job_id))?;
+    let stats = server::ready(&r.config, cancel, Some(&r.job_id))?;
+    let preview = server::preview_method(&stats);
     fs::create_dir_all(&r.output_dir)?;
     let mut refs = json!({});
     for reference in &r.references {
@@ -368,7 +395,7 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
         let submitted =
             response(request("POST", base, "prompt", 30000).send_json(
-                json!({"prompt":graph,"client_id":r.job_id,"extra_data":{"sietch":true}}),
+                json!({"prompt":graph,"client_id":r.job_id,"extra_data":{"sietch":true,"preview_method":preview}}),
             ))?;
         let id = field(&submitted, "prompt_id").context("Missing prompt_id")?;
         ensure!(
@@ -518,7 +545,8 @@ pub fn sampling_options(base: &str) -> V {
 
 pub fn object_info(c: &V) -> Option<V> {
     use io::Read;
-    let response = request("GET", server::base(c), "object_info", 5000)
+    // Installs with many custom nodes answer with 15 MB or more.
+    let response = request("GET", server::base(c), "object_info", 15000)
         .call()
         .ok()?;
     let data: V = serde_json::from_reader(io::BufReader::new(

@@ -3,6 +3,7 @@ import { AgentControls, agentOptions, Menu } from "./AgentControls";
 import { ArrowUp, ChevronRight, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
+import { commandLabel } from "../lib/commandLabel";
 import { contextUsage } from "../lib/usage";
 import { Ring } from "./Ring";
 import type { AgentSession, AssistantItem, Turn, TurnRef } from "../agentSession";
@@ -124,6 +125,35 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     if (el && stickRef.current) el.scrollTop = el.scrollHeight;
   }, [turns]);
 
+  // A narrower tile wraps text taller. Keep the latest reply, or the line being read, in place.
+  const seenRef = useRef({ w: 0, h: 0, top: 0 });
+  const readingRef = useRef<{ el: Element; ratio: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = scrollRef.current!;
+    const observer = new ResizeObserver(() => {
+      const reading = readingRef.current;
+      if (stickRef.current) el.scrollTop = el.scrollHeight;
+      else if (reading?.el.isConnected && el.clientWidth !== seenRef.current.w) {
+        const r = reading.el.getBoundingClientRect();
+        el.scrollTop += r.top + r.height * reading.ratio - el.getBoundingClientRect().top;
+      }
+      seenRef.current = { w: el.clientWidth, h: el.clientHeight, top: el.scrollTop };
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const onScroll = () => {
+    const el = scrollRef.current!;
+    const seen = seenRef.current;
+    // Mid-resize the content has already reflowed: the observer above settles it.
+    if (el.clientWidth !== seen.w || el.clientHeight !== seen.h) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 40) stickRef.current = true;
+    // Only the user moves up. Growing content alone never lets go of the bottom.
+    else if (el.scrollTop < seen.top) stickRef.current = false;
+    seen.top = el.scrollTop;
+    readingRef.current = stickRef.current ? null : readingAnchor(el);
+  };
+
   const send = () => {
     const text = input.trim();
     if (!text || !board || board.localOnly || running || loading) return;
@@ -162,10 +192,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
       <div
         ref={scrollRef}
         className="scroll-thin min-h-0 flex-1 overflow-y-auto px-[16px] py-[16px] [overflow-wrap:anywhere]"
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-        }}
+        onScroll={onScroll}
       >
         <div className="mx-auto flex min-h-full w-full max-w-[760px] flex-col gap-[16px]">
           {loading && turns.length === 0 ? (
@@ -254,6 +281,20 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
       </div>
     </div>
   );
+}
+
+/** The innermost element crossing the top edge of the transcript, and how far down it the edge is. */
+function readingAnchor(scroller: Element): { el: Element; ratio: number } | null {
+  const top = scroller.getBoundingClientRect().top;
+  let found: { el: Element; ratio: number } | null = null;
+  for (let el: Element | undefined = scroller; el; ) {
+    el = [...el.children].find((child) => child.getBoundingClientRect().bottom > top + 1);
+    if (!el) break;
+    const r = el.getBoundingClientRect();
+    found = { el, ratio: r.height ? (top - r.top) / r.height : 0 };
+    if (r.top >= top) break;
+  }
+  return found;
 }
 
 /** `+` menu: attach a local file, or pick recent canvas items without leaving the composer. */
@@ -378,7 +419,7 @@ function Steps({ items, running, ...props }: ItemProps & { items: Step[]; runnin
       {running ? <>
         <Loader2 size={12} className="shrink-0 animate-spin" />
         <span className="shrink-0">작업 중 · {items.length}단계</span>
-        <span className="truncate">{last.type === "thinking" ? last.text : last.command}</span>
+        <span className="truncate">{last.type === "thinking" ? last.text : commandLabel(last.command)}</span>
       </> : <>작업 과정 · 명령 {commands}개 · 생각 {items.length - commands}개</>}
     </button>
     {open && items.map((item, i) => <AssistantItemView key={i} item={item} {...props} />)}

@@ -7,8 +7,14 @@ const eases = {
   spring: (u) => (u === 1 ? 1 : 1 - Math.exp(-7 * u) * Math.cos(11 * u)),
 };
 const clamp = (n, a, b) => Math.max(a, Math.min(n, b));
+const isRecord = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+/** Usable keyframes. Malformed input counts as no keys, validation reports it. */
+const keysOf = (track) =>
+  Array.isArray(track?.keyframes)
+    ? track.keyframes.filter((f) => isRecord(f) && Number.isFinite(f.t))
+    : [];
 function evaluateTrack(track, t) {
-  const keys = track.keyframes || [],
+  const keys = keysOf(track),
     state = {};
   for (const key of [
     "x",
@@ -29,7 +35,8 @@ function evaluateTrack(track, t) {
       }
     }
     if (a && b) {
-      const u = eases[a.ease || track.ease || "linear"](
+      const ease = a.ease || track.ease;
+      const u = (Object.hasOwn(eases, ease) ? eases[ease] : eases.linear)(
         (t - a.t) / (b.t - a.t),
       );
       state[key] = a[key] + (b[key] - a[key]) * u;
@@ -42,13 +49,55 @@ function evaluateTrack(track, t) {
   state.opacity = clamp(state.opacity, 0, 1);
   return state;
 }
-function renderFrame(ctx, doc, t, imageCache) {
+/** Fills in what a track may leave out: `duration` for `end`, and a full-canvas video box. */
+function prepareTrack(track, doc) {
+  if (!isRecord(track)) return track;
+  const a = { ...track },
+    video = a.type === "video";
+  if (a.end == null && a.duration != null) a.end = a.start + a.duration;
+  else if (a.end == null && video && a.trimEnd != null)
+    a.end = a.start + (a.trimEnd - (a.trimStart ?? 0)) / (a.playbackRate ?? 1);
+  // Absorb rounding such as 0.1 + 0.2.
+  if (a.end > doc.duration && a.end - doc.duration < 1e-6) a.end = doc.duration;
+  if (video) {
+    a.x ??= doc.width / 2;
+    a.y ??= doc.height / 2;
+    a.width ??= doc.width;
+    a.height ??= doc.height;
+  }
+  return a;
+}
+/** Position in the source file at timeline time t. */
+const videoTime = (track, t) =>
+  (track.trimStart ?? 0) + (t - track.start) * (track.playbackRate ?? 1);
+/** Where the source runs out. The clip is hidden from there, like in the FFmpeg export. */
+const videoEnd = (track, video) =>
+  Math.min(
+    track.trimEnd ?? Infinity,
+    Number.isFinite(video?.duration) ? video.duration : Infinity,
+  );
+const videoActive = (track, t, video) =>
+  t >= track.start && t < track.end && videoTime(track, t) < videoEnd(track, video) - 1e-6;
+/** Draws an image, video or canvas centred on the origin, clipped to the track box. */
+function drawMedia(ctx, tr, media, mw, mh, w, h) {
+  let sx = w / mw,
+    sy = h / mh;
+  if (tr.fit !== "fill")
+    sx = sy = (tr.fit === "cover" ? Math.max : Math.min)(sx, sy);
+  ctx.beginPath();
+  ctx.roundRect(-w / 2, -h / 2, w, h, tr.borderRadius || 0);
+  ctx.clip();
+  ctx.drawImage(media, (-mw * sx) / 2, (-mh * sy) / 2, mw * sx, mh * sy);
+}
+/** `videos` maps track ids to { video, still }. The still covers for a seeking element. */
+function renderFrame(ctx, doc, t, imageCache, videos) {
   ctx.save();
   ctx.resetTransform();
   ctx.fillStyle = doc.background;
   ctx.fillRect(0, 0, doc.width, doc.height);
   for (const tr of doc.tracks) {
-    if (t < tr.start || t >= tr.end || tr.type === "audio") continue;
+    if (!isRecord(tr) || !(t >= tr.start && t < tr.end) || tr.type === "audio")
+      continue;
     const k = evaluateTrack(tr, t),
       w = tr.width ?? 180,
       h = tr.height ?? w;
@@ -71,17 +120,14 @@ function renderFrame(ctx, doc, t, imageCache) {
       ctx.fillText(tr.text, 0, 0);
     } else if (tr.type === "image") {
       const img = imageCache.get(tr.artifactId);
-      if (img?.naturalWidth) {
-        const factor = (tr.fit === "cover" ? Math.max : Math.min)(
-          w / img.naturalWidth,
-          h / img.naturalHeight,
-        );
-        const iw = img.naturalWidth * factor,
-          ih = img.naturalHeight * factor;
-        ctx.beginPath();
-        ctx.roundRect(-w / 2, -h / 2, w, h, tr.borderRadius || 0);
-        ctx.clip();
-        ctx.drawImage(img, -iw / 2, -ih / 2, iw, ih);
+      if (img?.naturalWidth)
+        drawMedia(ctx, tr, img, img.naturalWidth, img.naturalHeight, w, h);
+    } else if (tr.type === "video") {
+      const { video, still } = videos?.get(tr.id) || {};
+      if (video && videoActive(tr, t, video)) {
+        if (video.readyState >= 2 && video.videoWidth)
+          drawMedia(ctx, tr, video, video.videoWidth, video.videoHeight, w, h);
+        else if (still) drawMedia(ctx, tr, still, still.width, still.height, w, h);
       }
     } else {
       ctx.beginPath();

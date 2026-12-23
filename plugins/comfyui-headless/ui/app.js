@@ -410,6 +410,8 @@ const saveDefaults = () =>
     await action("update_recipe_defaults", { name: recipe.name, defaults });
     toast("현재 설정을 기본값으로 저장했습니다");
     await refresh();
+    // The saved values are the new baseline, so the draft no longer pins them.
+    remember();
   });
 const deleteRecipe = (name) =>
   run("레시피 삭제 중…", async () => {
@@ -544,7 +546,9 @@ function placePopup(box, anchor, width) {
   const wide = Math.min(width ?? rect.width, innerWidth - 16);
   // The host titlebar covers the top of a docked panel.
   const top = rect.top - parseFloat(getComputedStyle(main).paddingTop);
-  const below = innerHeight - rect.bottom;
+  // Stay clear of the footer, which keeps the generate button in reach.
+  const floor = footer.hidden ? innerHeight : footer.getBoundingClientRect().top;
+  const below = floor - rect.bottom;
   const above = top > below && below < 260;
   Object.assign(box.style, {
     left: Math.max(8, Math.min(rect.left, innerWidth - wide - 8)) + "px",
@@ -611,7 +615,10 @@ function draw() {
   const negative = caps.hasNegative && (negativeOpen || !!form.negative);
   $("negativeField").hidden = !negative;
   $("addNegative").hidden = !caps.hasNegative || negative;
-  for (const id of ["prompt", "negative"]) $(id + "Clear").disabled = !form[id];
+  $("promptClear").disabled = !form.prompt;
+  const clearLabel = form.negative ? "네거티브 프롬프트 지우기" : "네거티브 프롬프트 닫기";
+  $("negativeClear").title = clearLabel;
+  $("negativeClear").setAttribute("aria-label", clearLabel);
 
   $("size").hidden = !caps.hasSize;
   $("size").firstElementChild.textContent = (form.width ?? "–") + "×" + (form.height ?? "–");
@@ -1216,6 +1223,29 @@ async function hydrate() {
   if (recipe) drawStack();
 }
 const filters = { folder: "", baseModel: "" };
+// Matches the fade width in style.css.
+const FADE = 28;
+/** Fades the edges that hide more filters. */
+function fadeFilters(bar) {
+  const rest = bar.scrollWidth - bar.clientWidth - bar.scrollLeft;
+  bar.classList.toggle("before", bar.scrollLeft > 1);
+  bar.classList.toggle("after", rest > 1);
+}
+for (const key of Object.keys(filters)) {
+  const bar = $(key);
+  bar.onscroll = () => fadeFilters(bar);
+  new ResizeObserver(() => fadeFilters(bar)).observe(bar);
+  // A plain mouse wheel has no horizontal axis.
+  bar.addEventListener(
+    "wheel",
+    (e) => {
+      if (e.deltaX || e.ctrlKey || bar.scrollWidth <= bar.clientWidth) return;
+      e.preventDefault();
+      bar.scrollLeft += e.deltaY;
+    },
+    { passive: false },
+  );
+}
 function renderFilters(data) {
   for (const [key, list, label] of [
     ["folder", data.folders, "모든 폴더"],
@@ -1240,11 +1270,11 @@ function renderFilters(data) {
     const current = bar.querySelector("[aria-pressed=true]");
     bar.scrollLeft = left;
     if (!current) continue;
-    const start = current.offsetLeft - bar.offsetLeft;
-    const end = start + current.offsetWidth;
-    if (start < bar.scrollLeft) bar.scrollLeft = start - 8;
-    else if (end > bar.scrollLeft + bar.clientWidth)
-      bar.scrollLeft = end - bar.clientWidth + 8;
+    const start = current.offsetLeft - bar.offsetLeft - FADE;
+    const end = start + current.offsetWidth + 2 * FADE;
+    if (start < bar.scrollLeft) bar.scrollLeft = start;
+    else if (end > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = end - bar.clientWidth;
+    fadeFilters(bar);
     if (focused) current.focus({ preventScroll: true });
   }
 }
@@ -1727,7 +1757,13 @@ function autocomplete(input) {
 }
 for (const id of ["prompt", "negative"]) {
   const input = $(id);
-  $(id + "Clear").onclick = () => insert(input, 0, input.value.length, "");
+  $(id + "Clear").onclick = () => {
+    if (id === "negative" && !form.negative) {
+      negativeOpen = false;
+      draw();
+      $("addNegative").focus();
+    } else insert(input, 0, input.value.length, "");
+  };
   input.oninput = (e) => {
     readPrompts();
     if (!e.isComposing) autocomplete(input);
@@ -1749,6 +1785,8 @@ for (const id of ["prompt", "negative"]) {
     else suggest.children[highlight].click();
   };
 }
+// Emptying the field while editing must not make it vanish.
+$("negative").onfocus = () => (negativeOpen = true);
 $("addNegative").onclick = () => {
   negativeOpen = true;
   draw();

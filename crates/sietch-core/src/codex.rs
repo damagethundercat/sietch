@@ -3,6 +3,9 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -41,6 +44,140 @@ fn estimates_provider_and_model_windows() {
     assert_eq!(estimate_context_window("antigravity", None), 1_000_000);
     assert_eq!(estimate_context_window("google", Some("gemini")), 1_000_000);
     assert_eq!(estimate_context_window("other", None), 256_000);
+}
+
+fn sessions_dir() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|p| p.join(".codex")))
+        .map(|p| p.join("sessions"))
+}
+/// Finds `sessions/YYYY/MM/DD/rollout-<time>-<thread>.jsonl` by name, newest day first.
+/// Resumed threads keep the file from the day they started.
+fn rollout_file(sessions: &Path, thread: &str) -> Option<PathBuf> {
+    fn find(dir: &Path, suffix: &str, depth: u8, budget: &mut usize) -> Option<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            *budget = budget.checked_sub(1)?;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file()
+                && entry.file_name().to_str().is_some_and(|n| {
+                    // The timestamp is always 19 bytes, so a partial ID cannot match.
+                    n.starts_with("rollout-") && n.ends_with(suffix) && n.len() == 27 + suffix.len()
+                })
+            {
+                files.push(entry.path());
+            }
+        }
+        if let Some(file) = files.into_iter().max() {
+            return Some(file);
+        }
+        if depth == 0 {
+            return None;
+        }
+        dirs.sort();
+        dirs.iter()
+            .rev()
+            .find_map(|d| find(d, suffix, depth - 1, budget))
+    }
+    if thread.is_empty() {
+        return None;
+    }
+    find(sessions, &format!("-{thread}.jsonl"), 3, &mut 50_000)
+}
+/// Returns the occupancy after the last model call and the model's window.
+fn rollout_context(sessions: &Path, thread: &str) -> Option<(u64, Option<u64>)> {
+    let mut file = fs::File::open(rollout_file(sessions, thread)?).ok()?;
+    let len = file.metadata().ok()?.len();
+    // The last count sits near the end unless a large tool result follows it.
+    for tail in [256 * 1024, 8 * 1024 * 1024] {
+        let start = len.saturating_sub(tail);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::new();
+        Read::by_ref(&mut file)
+            .take(tail)
+            .read_to_end(&mut buf)
+            .ok()?;
+        let found = buf.rsplit(|b| *b == b'\n').find_map(token_count);
+        if found.is_some() || start == 0 {
+            return found;
+        }
+    }
+    None
+}
+fn token_count(line: &[u8]) -> Option<(u64, Option<u64>)> {
+    if !line.windows(16).any(|w| w == b"last_token_usage") {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let payload = &v["payload"];
+    if v["type"] != "event_msg" || payload["type"] != "token_count" {
+        return None;
+    }
+    let last = &payload["info"]["last_token_usage"];
+    let used = match (
+        last["input_tokens"].as_u64(),
+        last["output_tokens"].as_u64(),
+    ) {
+        (Some(input), Some(output)) => input.saturating_add(output),
+        _ => last["total_tokens"].as_u64()?,
+    };
+    let window = payload["info"]["model_context_window"].as_u64();
+    (used > 0).then_some((used, window.filter(|n| *n > 0)))
+}
+#[test]
+fn rollout_reports_last_call_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let day = root.join("2026/12/22");
+    fs::create_dir_all(&day).unwrap();
+    fs::create_dir_all(root.join("2026/12/23")).unwrap();
+    let count = |total: u64, last: Value| {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"input_tokens":total,"output_tokens":9},
+            "last_token_usage":last,"model_context_window":258_400}}})
+        .to_string()
+    };
+    let write = |thread: &str, lines: &[String]| {
+        let name = format!("rollout-2026-12-22T10-00-00-{thread}.jsonl");
+        fs::write(day.join(name), lines.join("\n")).unwrap();
+    };
+    let first = count(50_000, json!({"input_tokens":50_000,"output_tokens":10}));
+    let last = count(
+        859_299,
+        json!({"input_tokens":98_000,"cached_input_tokens":90_000,"output_tokens":527,"total_tokens":98_527}),
+    );
+    let limits =
+        json!({"type":"event_msg","payload":{"type":"token_count","info":null}}).to_string();
+    // A quoted event inside tool output is not an event.
+    let quoted = json!({"type":"response_item","payload":{"output":first}}).to_string();
+    write(
+        "thread-a",
+        &[
+            first.clone(),
+            last.clone(),
+            limits,
+            quoted,
+            "{\"last_token_usage".into(),
+        ],
+    );
+    write("thread-b", &[count(7, json!({"total_tokens":7}))]);
+    let filler = json!({"type":"response_item","text":"x".repeat(300 * 1024)}).to_string();
+    write("thread-c", &[first, last, filler]);
+    let window = Some(258_400);
+    assert_eq!(rollout_context(root, "thread-a"), Some((98_527, window)));
+    assert_eq!(rollout_context(root, "thread-b"), Some((7, window)));
+    assert_eq!(rollout_context(root, "thread-c"), Some((98_527, window)));
+    for missing in ["", "a", "thread", "thread-d"] {
+        assert!(rollout_context(root, missing).is_none(), "{missing}");
+    }
+    assert!(rollout_context(&root.join("none"), "thread-a").is_none());
 }
 
 fn collect_text_parts(v: &Value, out: &mut Vec<String>) {
@@ -903,7 +1040,7 @@ impl Backend {
         let collect = async {
             let mut responded = false;
             let mut failure = None;
-            let mut usage = None;
+            let mut usage: Option<RunLogUsage> = None;
             while let Some(line) = lines.next_line().await? {
                 if let Some(event) = parse(&line.replace(&self.token, "[redacted]"), run) {
                     match &event {
@@ -942,6 +1079,20 @@ impl Backend {
                 responded,
                 "Codex ended without a response or turn.completed"
             );
+            if let (Some(id), Some(counts)) = (thread.clone(), usage.as_mut()) {
+                if counts.context_tokens.is_none() {
+                    // turn.completed only has totals. The session log has each call.
+                    let last =
+                        tokio::task::spawn_blocking(move || rollout_context(&sessions_dir()?, &id))
+                            .await
+                            .ok()
+                            .flatten();
+                    if let Some((used, window)) = last {
+                        counts.context_tokens = Some(used);
+                        counts.context_window = counts.context_window.or(window);
+                    }
+                }
+            }
             Ok((thread, usage))
         };
         tokio::select! {

@@ -167,9 +167,10 @@
     for (const item of list) {
       const id = clean(item?.id);
       if (!id || seen.has(id)) continue;
-      const spec = { id, label: clean(item.label) || id, type: item.type };
+      const type = item.type === "slider" ? "range" : item.type;
+      const spec = { id, label: clean(item.label) || id, type };
       if (clean(item.group)) spec.group = clean(item.group);
-      switch (item.type) {
+      switch (type) {
         case "range":
         case "xy": {
           spec.min = Number.isFinite(item.min) ? item.min : 0;

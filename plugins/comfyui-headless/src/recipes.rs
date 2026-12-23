@@ -88,6 +88,32 @@ pub struct Store {
     #[serde(default)]
     pub space_active: BTreeMap<String, String>,
 }
+/// Accepts a guide object or plain text, which is summarized by its first line.
+fn guide<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Guide>, D::Error> {
+    let content = match V::deserialize(d)? {
+        V::Null => return Ok(None),
+        V::String(s) => s,
+        v => {
+            return serde_json::from_value(v)
+                .map(Some)
+                .map_err(|e| serde::de::Error::custom(format!("Invalid promptGuide: {e}")))
+        }
+    };
+    let Some(line) = content.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return Ok(None);
+    };
+    let mut summary: String = line.chars().take(120).collect();
+    if summary.len() < line.len() {
+        summary.pop();
+        summary.push('…');
+    }
+    Ok(Some(Guide {
+        id: None,
+        revision: None,
+        summary,
+        content,
+    }))
+}
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Guide {
@@ -118,7 +144,11 @@ pub struct Recipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_hook: Option<OutputHook>,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "guide",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub prompt_guide: Option<Guide>,
     pub name: String,
     description: Option<String>,

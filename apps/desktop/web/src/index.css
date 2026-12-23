@@ -160,7 +160,7 @@
     scrollbar-color: var(--mx-scrollbar) transparent;
   }
   .dot-grid {
-    container-type: inline-size;
+    container-type: size;
     background-color: var(--mx-workspace-sheet);
     background-image: radial-gradient(circle, var(--mx-dot) 1px, transparent 1.2px);
   }
@@ -579,6 +579,8 @@
   overflow-y: auto;
   color: var(--mx-text);
 }
+/* Scoped to the open state: a closed popover must stay display: none. */
+.picker-split:popover-open { display: flex; flex-direction: column; }
 .picker-menu .menu-item {
   min-height: 30px;
   height: auto;
@@ -629,13 +631,34 @@
   word-break: keep-all;
 }
 .floating-pill { white-space: nowrap; }
-@container (max-width: 540px) {
-  .selection-bar { bottom: 52px; }
+/* Canvas footer: the zoom pill always keeps its column. The selection bar is centered while there is
+   room, then moves right, then shrinks. */
+.canvas-bar {
+  position: absolute;
+  inset: auto 12px 12px;
+  z-index: 30;
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(0, 1fr);
+  align-items: center;
+  column-gap: 8px;
+  pointer-events: none;
 }
-@container (max-width: 390px) {
-  .selection-bar .pill-btn { padding-inline: 6px; }
-  .selection-bar .pill-btn span { display: none; }
-  .selection-bar .pill-btn { min-width: 26px; justify-content: center; }
+.canvas-bar > * { pointer-events: auto; justify-self: start; }
+.selection-bar { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.selection-bar > * { flex-shrink: 0; }
+.bar-short { display: none; }
+@container (max-width: 640px) {
+  .bar-long { display: none; }
+  .bar-short { display: inline; }
+}
+@container (max-width: 430px) {
+  .bar-short { display: none; }
+  .selection-bar .pill-btn { min-width: 26px; padding-inline: 6px; justify-content: center; }
+}
+@container (max-height: 420px) {
+  .canvas-bar { inset: auto 8px 8px; }
+  .canvas-bar .floating-pill { height: 26px; }
+  .canvas-bar .pill-btn { height: 20px; }
 }
 .modal-surface {
   width: 100%;
@@ -958,7 +981,10 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   --glass-ink-shadow: 0 1px 2px rgb(0 0 0 / 45%);
   --glass-rim: rgba(255, 255, 255, 0.14);
   --glass-tint: 17 17 21;
-  --glass-filter: blur(var(--glass-blur, 22px)) saturate(165%);
+  /* Dims what shines through, more so on thinner glass, so bright clouds cannot wash out the text. */
+  --glass-dim: brightness(calc(0.58 + 0.36 * var(--glass-opacity, 0.62)));
+  --glass-text-shadow: 0 1px 2px rgb(0 0 0 / 38%);
+  --glass-filter: blur(var(--glass-blur, 22px)) saturate(165%) var(--glass-dim);
   --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   --glass-shadow: 0 18px 40px -12px rgb(0 0 0 / 45%), 0 2px 6px rgb(0 0 0 / 22%);
   --glass-surface: rgb(var(--glass-tint) / var(--glass-opacity, 0.62));
@@ -974,7 +1000,8 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   --mx-border-muted: rgba(255, 255, 255, 0.09);
   --mx-border: rgba(255, 255, 255, 0.15);
   --mx-border-strong: rgba(255, 255, 255, 0.26);
-  --mx-text-muted: #b4b4bb;
+  --mx-text-soft: rgba(240, 240, 243, 0.92);
+  --mx-text-muted: #cfcfd6;
   --mx-popup-bg: var(--glass-surface-strong);
   --mx-popup-border: 0.5px solid var(--glass-rim);
   --mx-popup-shadow: var(--glass-specular), var(--glass-shadow);
@@ -992,8 +1019,9 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   --color-layer-2: rgba(255, 255, 255, 0.13);
   --color-layer-3: rgba(255, 255, 255, 0.18);
   --color-composer: var(--glass-surface-strong);
-  --color-fg-muted: #b4b4bb;
-  --color-fg-faint: #a3a3ab;
+  --color-fg-soft: rgba(240, 240, 243, 0.92);
+  --color-fg-muted: #cfcfd6;
+  --color-fg-faint: #bebec7;
   --color-line: rgba(255, 255, 255, 0.1);
   --color-line-2: rgba(255, 255, 255, 0.15);
   --color-line-3: rgba(255, 255, 255, 0.26);
@@ -1017,7 +1045,7 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   color: #f4f4f6;
   text-shadow: var(--glass-ink-shadow);
 }
-:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(.topbar, .app-rail) :is(.icon-btn, .rail-btn, .agent-picker, .caption-btn) {
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(.topbar, .app-rail) :is(.icon-btn, .rail-btn, .agent-picker, .caption-btn, .workspace-pill, .quota-ring) {
   color: rgba(244, 244, 246, 0.9);
   filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 40%));
 }
@@ -1027,6 +1055,12 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   -webkit-backdrop-filter: var(--glass-filter);
   backdrop-filter: var(--glass-filter);
 }
+
+/* A hairline shadow keeps muted ink crisp on glass. Dark ink on light buttons goes without. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(.tile, .app-sidebar, .glass-panel, .menu, .floating-pill, .overview) {
+  text-shadow: var(--glass-text-shadow);
+}
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(.btn-primary, .send-btn) { text-shadow: none; }
 
 /* Floating glass: tiles, sidebar card, composer, menus, modals. */
 :root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(.tile, .overview, .glass-panel, .menu, .floating-pill, .lightbox-nav, .lightbox-index) {
@@ -1100,18 +1134,18 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   --glass-tint: 13 19 36;
   --mx-on-primary: #0a1628;
   --glass-rim: rgba(255, 255, 255, 0.22);
-  --glass-filter: blur(calc(var(--glass-blur, 22px) * 1.15)) saturate(200%) brightness(1.06);
+  --glass-filter: blur(calc(var(--glass-blur, 22px) * 1.15)) saturate(190%) var(--glass-dim);
   --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(255, 255, 255, 0.08);
   --glass-shadow: 0 22px 48px -14px rgb(6 12 32 / 55%), 0 2px 8px rgb(6 12 32 / 25%);
   --glass-ink-shadow: 0 1px 2px rgb(6 12 32 / 60%), 0 0 12px rgb(6 12 32 / 35%);
   --mx-text: #f2f5fb;
-  --mx-text-soft: rgba(242, 245, 251, 0.88);
-  --mx-text-muted: #bcc4d6;
+  --mx-text-soft: rgba(242, 245, 251, 0.93);
+  --mx-text-muted: #d0d7e6;
   --mx-border: rgba(255, 255, 255, 0.18);
   --color-fg: #f2f5fb;
-  --color-fg-soft: rgba(242, 245, 251, 0.88);
-  --color-fg-muted: #bcc4d6;
-  --color-fg-faint: #a9b2c6;
+  --color-fg-soft: rgba(242, 245, 251, 0.93);
+  --color-fg-muted: #d0d7e6;
+  --color-fg-faint: #bfc7d9;
   --color-line-2: rgba(255, 255, 255, 0.18);
   --color-stage: rgba(8, 14, 30, 0.58);
   --color-scrim: rgba(8, 14, 30, 0.34);

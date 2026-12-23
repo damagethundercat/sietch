@@ -567,6 +567,56 @@ fn mp4_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         .max_by_key(|&(enabled, w, h)| (enabled, u64::from(w) * u64::from(h)))
         .map(|(_, w, h)| (w, h))
 }
+// Reads an EBML variable-length integer as (raw, value, length).
+fn vint(data: &[u8]) -> Option<(u64, u64, usize)> {
+    let len = data.first()?.leading_zeros() as usize + 1;
+    if len > 8 {
+        return None;
+    }
+    let raw = data
+        .get(..len)?
+        .iter()
+        .fold(0, |n, b| (n << 8) | u64::from(*b));
+    Some((raw, raw & ((1 << (7 * len)) - 1), len))
+}
+// Live recorders leave the Segment size unknown, and files may be cut short.
+// Both cases extend to the end of the parent.
+fn ebml_of(mut data: &[u8], id: u64) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || loop {
+        let (tag, _, n) = vint(data)?;
+        let (_, size, m) = vint(&data[n..])?;
+        let body = &data[n + m..];
+        let unknown = size == (1 << (7 * m)) - 1;
+        let end = if unknown {
+            body.len()
+        } else {
+            usize::try_from(size).map_or(body.len(), |s| s.min(body.len()))
+        };
+        let (payload, rest) = body.split_at(end);
+        data = rest;
+        if tag == id {
+            return Some(payload);
+        }
+    })
+}
+fn webm_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    const SEGMENT: u64 = 0x1853_8067;
+    const TRACKS: u64 = 0x1654_AE6B;
+    const TRACK_ENTRY: u64 = 0xAE;
+    const VIDEO: u64 = 0xE0;
+    const PIXEL_WIDTH: u64 = 0xB0;
+    const PIXEL_HEIGHT: u64 = 0xBA;
+    let size = |video: &[u8], id| {
+        let raw = ebml_of(video, id).next().filter(|v| v.len() <= 8)?;
+        let n = raw.iter().fold(0, |n, b| (n << 8) | u64::from(*b));
+        u32::try_from(n).ok().filter(|n| *n > 0)
+    };
+    ebml_of(data, SEGMENT)
+        .flat_map(|s| ebml_of(s, TRACKS))
+        .flat_map(|t| ebml_of(t, TRACK_ENTRY))
+        .flat_map(|t| ebml_of(t, VIDEO))
+        .find_map(|v| Some((size(v, PIXEL_WIDTH)?, size(v, PIXEL_HEIGHT)?)))
+}
 pub(crate) fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
     if data.len() >= 24
         && &data[4..8] == b"ftyp"
@@ -581,7 +631,8 @@ pub(crate) fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
             .windows(4)
             .any(|s| s == b"webm")
     {
-        return Ok(("video/webm", 320, 180));
+        let (w, h) = webm_dimensions(data).unwrap_or((320, 180));
+        return Ok(("video/webm", w, h));
     }
     let format = image::guess_format(data)?;
     use image::ImageFormat::*;

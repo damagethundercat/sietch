@@ -157,6 +157,7 @@ fn main() {
     }
 }
 mod ffmpeg;
+mod video;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 fn describe(c: &V) -> Result<V> {
     let version = ffmpeg::detect(c).map(|(_, v)| v);
@@ -167,11 +168,12 @@ fn describe(c: &V) -> Result<V> {
         "inspect_space",
         "import_audio",
         "read_audio",
+        "read_video",
     ]
     .map(|id| json!({"id":id,"label":id,"description":id.replace('_'," ")}));
     Ok(
         json!({"healthy":true,"doctor":[{"name":"FFmpeg","ok":version.is_some(),"detail":version.as_deref().unwrap_or("FFmpeg unavailable")}],"actions":actions,
-"generators":[{"modelId":"motion-timeline:export_mp4","pluginId":"motion-timeline","generatorId":"export_mp4","label":"Motion MP4","mediaKind":"video","available":version.is_some(),"description":"Panel frames or headless background and audio only","paramsSchema":[{"key":"docPath","kind":"text","label":"문서","defaultValue":"motion.json"},{"key":"crf","kind":"number","label":"CRF","min":10,"max":35}]}]}),
+"generators":[{"modelId":"motion-timeline:export_mp4","pluginId":"motion-timeline","generatorId":"export_mp4","label":"Motion MP4","mediaKind":"video","available":version.is_some(),"description":"Panel frames, or headless background, video tracks and audio","paramsSchema":[{"key":"docPath","kind":"text","label":"문서","defaultValue":"motion.json"},{"key":"crf","kind":"number","label":"CRF","min":10,"max":35}]}]}),
     )
 }
 fn uuid() -> String {
@@ -243,6 +245,8 @@ struct Session {
     received: u64,
     ext: String,
     sound: Option<PathBuf>,
+    /// Video tracks whose audio joins the mix. Their picture is in the frames.
+    clips: Vec<video::Clip>,
 }
 impl Session {
     fn check(&self) -> Result<()> {
@@ -285,10 +289,23 @@ fn action(request: &V, map: &mut HashMap<String, Session>) -> Result<V> {
     match field(request, "action").unwrap_or("") {
         "export_begin" => {
             let root = root()?;
-            dimensions(p)?;
+            let (w, h, _) = dimensions(p)?;
             doc_path(p)?;
             let total = p["totalFrames"].as_u64().unwrap_or(0);
             ensure!((1..=216000).contains(&total), "Invalid frame count");
+            let tracks = match &p["videos"] {
+                V::Null => &[][..],
+                v => v.as_array().context("videos must be an array")?,
+            };
+            ensure!(
+                tracks.len() <= video::MAX_TRACKS,
+                "At most {} video tracks",
+                video::MAX_TRACKS
+            );
+            let clips = tracks
+                .iter()
+                .map(|t| video::resolve(&root, t, (w, h)))
+                .collect::<Result<_>>()?;
             let id = uuid();
             let dir = scratch(&root)?.join(format!(".motion-export-{id}"));
             fs::create_dir(&dir)?;
@@ -300,6 +317,7 @@ fn action(request: &V, map: &mut HashMap<String, Session>) -> Result<V> {
                 received: 0,
                 ext: String::new(),
                 sound: None,
+                clips,
             };
             session.check()?;
             session.sound = if let Some(data) = field(p, "audioBase64") {
@@ -401,6 +419,18 @@ fn action(request: &V, map: &mut HashMap<String, Session>) -> Result<V> {
                 "Audio exceeds 32 MiB"
             );
             Ok(json!({"dataBase64":B64.encode(fs::read(file)?)}))
+        }
+        "read_video" => {
+            let file = video::source(&root()?, field(p, "src").context("Missing src")?)?;
+            ensure!(
+                file.metadata()?.len() <= 64 * 1024 * 1024,
+                "Video exceeds 64 MiB. Import it to the Canvas and use artifactId"
+            );
+            let mime = match file.extension().and_then(|e| e.to_str()) {
+                Some(e) if e.eq_ignore_ascii_case("webm") => "video/webm",
+                _ => "video/mp4",
+            };
+            Ok(json!({"mimeType":mime,"dataBase64":B64.encode(fs::read(file)?)}))
         }
         _ => bail!("Unknown action"),
     }

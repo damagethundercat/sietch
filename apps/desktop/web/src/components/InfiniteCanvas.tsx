@@ -12,9 +12,11 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
+import { flushSync } from "react-dom";
 import { api, errorText, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
 import { isCancelling, trackGenerationEnd, trackGenerationStart } from "../lib/activity";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
+import { fitView, resizeView, type Size, type View, type ViewMode } from "../lib/viewport";
 import type { PluginInfo, PluginProgressEvent, AppSettings, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import { ArtifactCard, type ResizeCorner } from "./canvas/ArtifactCard";
 import { NoteCard } from "./canvas/NoteCard";
@@ -44,12 +46,6 @@ interface Props {
   onOpenMask: (id: string) => void;
   onOpenLightbox: (id: string) => void;
   onToast: (msg: string, kind?: "info" | "error") => void;
-}
-
-interface View {
-  x: number;
-  y: number;
-  z: number;
 }
 
 type Drag =
@@ -136,6 +132,10 @@ export function InfiniteCanvas({
   const [view, setView] = useState<View>({ x: 0, y: 0, z: 1 });
   const viewRef = useRef(view);
   viewRef.current = view;
+  /** The last view that did not come from a resize, and the viewport size it belongs to. */
+  const baseRef = useRef<{ view: View; size: Size; mode: ViewMode }>({ view, size: { w: 0, h: 0 }, mode: "fit" });
+  /** The viewport size the current view was made for. */
+  const sizeRef = useRef<Size>({ w: 0, h: 0 });
   const boardRef = useRef(board);
   boardRef.current = board;
   const selRef = useRef(selection);
@@ -273,21 +273,20 @@ export function InfiniteCanvas({
     return () => { active = false; void off.then(stop => stop()); };
   }, [viewportCenter]);
 
+  const moveView = useCallback((next: View, mode: ViewMode) => {
+    const el = containerRef.current;
+    viewRef.current = next;
+    sizeRef.current = { w: el?.clientWidth ?? 0, h: el?.clientHeight ?? 0 };
+    baseRef.current = { view: next, size: sizeRef.current, mode };
+    setView(next);
+  }, []);
+
   const fit = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
     const b = boardRef.current;
-    const bounds = boundsOf([...b.artifacts, ...b.notes]);
-    const cw = el.clientWidth;
-    const ch = el.clientHeight - topInset;
-    if (!bounds) {
-      setView({ x: cw / 2, y: topInset + ch / 2, z: 1 });
-      return;
-    }
-    const pad = 80;
-    const z = clamp(Math.min((cw - pad * 2) / Math.max(bounds.w, 1), (ch - pad * 2) / Math.max(bounds.h, 1), 1.25), ZOOM_MIN, ZOOM_MAX);
-    setView({ x: cw / 2 - (bounds.x + bounds.w / 2) * z, y: topInset + ch / 2 - (bounds.y + bounds.h / 2) * z, z });
-  }, [topInset]);
+    moveView(fitView(boundsOf([...b.artifacts, ...b.notes]), { w: el.clientWidth, h: el.clientHeight }, topInset), "fit");
+  }, [topInset, moveView]);
 
   const centerOn = useCallback((id: string) => {
     const el = containerRef.current;
@@ -296,33 +295,51 @@ export function InfiniteCanvas({
     const item: Rect | undefined = b.artifacts.find((a) => a.id === id) ?? b.notes.find((n) => n.id === id);
     if (!item) return;
     const z = Math.max(viewRef.current.z, 0.6);
-    setView({ x: el.clientWidth / 2 - (item.x + item.w / 2) * z, y: (el.clientHeight + topInset) / 2 - (item.y + item.h / 2) * z, z });
-  }, [topInset]);
-
+    moveView({ x: el.clientWidth / 2 - (item.x + item.w / 2) * z, y: (el.clientHeight + topInset) / 2 - (item.y + item.h / 2) * z, z }, "follow");
+  }, [topInset, moveView]);
 
 
   // Fit once per space when it is first shown.
   const fittedFor = useRef<string | null>(null);
-  const fittedAt = useRef(0);
   useLayoutEffect(() => {
     if (fittedFor.current === spaceDir) return;
     fittedFor.current = spaceDir;
-    fittedAt.current = performance.now();
     setPlacingNote(false);
     setPopover(null);
     setMenu(null);
     // Before paint, so the new board never shows through the old viewport.
     fit();
   }, [spaceDir, fit]);
-  // The Space's layout can land just after its board. Keep the first fit until the tile has settled.
-  useEffect(() => {
+  // A resize starts from the view the user last saw, with the cards and selection they see now.
+  const known = useRef<{ dir: string; ids: Set<string> }>({ dir: "", ids: new Set() });
+  useLayoutEffect(() => {
+    const base = baseRef.current;
+    const ids = new Set(board.artifacts.map((a) => a.id));
+    const arrived = known.current.dir === spaceDir && board.artifacts.some((a) => !known.current.ids.has(a.id));
+    known.current = { dir: spaceDir, ids };
+    baseRef.current = { view: viewRef.current, size: sizeRef.current, mode: arrived && base.mode === "manual" ? "follow" : base.mode };
+  }, [spaceDir, board.artifacts, board.notes, selection]);
+  // Tiles resize when they are split, dragged or zoomed. Keep the artwork framed instead of the top-left corner.
+  useLayoutEffect(() => {
     const el = containerRef.current!;
     const observer = new ResizeObserver(() => {
-      if (performance.now() - fittedAt.current < 600) fit();
+      const size = { w: el.clientWidth, h: el.clientHeight };
+      const seen = sizeRef.current;
+      if (!size.w || !size.h || (size.w === seen.w && size.h === seen.h)) return;
+      sizeRef.current = size;
+      if (dragRef.current?.kind === "pan") return;
+      const { view: from, size: old, mode } = baseRef.current;
+      const { artifacts, notes } = boardRef.current;
+      const { artifactIds, noteIds } = selRef.current;
+      const selected = [...artifacts.filter((a) => artifactIds.includes(a.id)), ...notes.filter((n) => noteIds.includes(n.id))];
+      const next = resizeView(from, old, size, topInset, mode, [...artifacts, ...notes], selected);
+      viewRef.current = next;
+      // Observers run before paint, so the view moves in the same frame as the tile's edge.
+      flushSync(() => setView(next));
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [fit]);
+  }, [topInset]);
 
   // ---------------------------------------------------------------- board ops
 
@@ -530,7 +547,7 @@ export function InfiniteCanvas({
       if (!d.moved) setPanning(true);
       d.moved = true;
       if (spaceRef.current.held) spaceRef.current.used = true;
-      setView((v) => ({ ...v, x: d.ox + dx, y: d.oy + dy }));
+      moveView({ ...viewRef.current, x: d.ox + dx, y: d.oy + dy }, "manual");
     } else if (d.kind === "pending") {
       if (!pendingPosRef.current.has(d.id)) return;
       const world = screenToWorld(e.clientX, e.clientY);
@@ -779,15 +796,14 @@ export function InfiniteCanvas({
       const my = e.clientY - r.top;
       const unit = e.deltaMode === 1 ? 16 : 1;
       const factor = Math.exp(-e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.0015));
-      setView((v) => {
-        const z = clamp(v.z * factor, ZOOM_MIN, ZOOM_MAX);
-        const k = z / v.z;
-        return { x: mx - (mx - v.x) * k, y: my - (my - v.y) * k, z };
-      });
+      const v = viewRef.current;
+      const z = clamp(v.z * factor, ZOOM_MIN, ZOOM_MAX);
+      const k = z / v.z;
+      moveView({ x: mx - (mx - v.x) * k, y: my - (my - v.y) * k, z }, "manual");
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, []);
+  }, [moveView]);
 
   // ---------------------------------------------------------------- keyboard
 
@@ -1210,58 +1226,54 @@ export function InfiniteCanvas({
         </div>
       )}
 
-      {/* Selection pill */}
-      {selCount > 0 && (
-        <div
+      {/* Zoom and selection share one row, so neither can cover the other. */}
+      <div className="canvas-bar">
+        <button
           data-overlay
-          className="floating-pill selection-bar pop-in absolute max-w-[calc(100%-16px)] overflow-x-auto [&>*]:shrink-0 bottom-4 left-1/2 z-30 -translate-x-1/2 gap-0.5 pr-[3px] pl-3"
+          className="floating-pill px-3 text-fg-muted tabular-nums transition-colors hover:text-fg"
           onPointerDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
+          onClick={fit}
+          title="화면에 맞춤 (F)"
         >
-          <span className="mr-1.5 text-[12.5px] text-fg-muted">
-            선택 <span className="font-medium text-fg tabular-nums">{selCount}</span>개
-          </span>
-          <button
-            className="pill-btn"
-            onClick={onFocusAgent}
-            aria-label="에이전트에 첨부됨"
-            title="에이전트 입력창으로 이동"
+          {Math.round(view.z * 100)}%
+        </button>
+        {selCount > 0 && (
+          <div
+            data-overlay
+            role="toolbar"
+            aria-label="선택 항목"
+            className="floating-pill selection-bar pop-in gap-0.5 pr-[3px] pl-3"
+            onPointerDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
           >
-            <MessageSquare size={14} /> <span>에이전트에 첨부됨</span>
-          </button>
-          {selectedArtifacts.length > 0 && (
-            <button className="pill-btn" title="레퍼런스로 생성" aria-label="레퍼런스로 생성" onClick={() => generateFromRef()}>
-              <Wand2 size={14} /> <span>레퍼런스로 생성</span>
-            </button>
-          )}
-          {selCount >= 2 && (
-            <button className="pill-btn" aria-label="그리드 정렬" title="그리드 정렬" onClick={arrangeGrid}>
-              <LayoutGrid size={14} /> <span>그리드 정렬</span>
-            </button>
-          )}
-          {singleImage && (
-            <button className="pill-btn" aria-label="마스크" title="마스크" onClick={() => onOpenMask(singleImage.id)}>
-              <Brush size={14} /> <span>마스크</span>
-            </button>
-          )}
-          <button className="pill-btn hover:text-danger!" aria-label="삭제" title="삭제" onClick={deleteSelected}>
-            <Trash2 size={14} /> <span>삭제</span>
-          </button>
-        </div>
-      )}
-
-      {/* Zoom pill */}
-      <button
-        data-overlay
-        className="floating-pill absolute bottom-4 left-4 z-30 px-3 text-fg-muted tabular-nums transition-colors hover:text-fg"
-        onPointerDown={(e) => e.stopPropagation()}
-        onDoubleClick={(e) => e.stopPropagation()}
-        onClick={fit}
-        title="화면에 맞춤 (F)"
-      >
-        {Math.round(view.z * 100)}%
-      </button>
+            <span className="mr-1.5 text-[12.5px] text-fg-muted">
+              <span className="bar-long">선택 </span><span className="font-medium text-fg tabular-nums">{selCount}</span>개
+            </span>
+            <BarButton icon={<MessageSquare size={14} />} label="에이전트에 첨부됨" short="첨부됨" title="에이전트 입력창으로 이동" onClick={onFocusAgent} />
+            {selectedArtifacts.length > 0 && (
+              <BarButton icon={<Wand2 size={14} />} label="레퍼런스로 생성" short="생성" onClick={() => generateFromRef()} />
+            )}
+            {selCount >= 2 && <BarButton icon={<LayoutGrid size={14} />} label="그리드 정렬" short="정렬" onClick={arrangeGrid} />}
+            {singleImage && <BarButton icon={<Brush size={14} />} label="마스크" onClick={() => onOpenMask(singleImage.id)} />}
+            <BarButton icon={<Trash2 size={14} />} label="삭제" className="hover:text-danger!" onClick={deleteSelected} />
+          </div>
+        )}
+      </div>
     </div>
+  );
+}
+
+/** Selection action. Its text shortens, then hides, as the canvas gets narrower. */
+function BarButton({ icon, label, short = label, title = label, className = "", onClick }: {
+  icon: ReactNode; label: string; short?: string; title?: string; className?: string; onClick: () => void;
+}) {
+  return (
+    <button className={`pill-btn ${className}`} aria-label={label} title={title} onClick={onClick}>
+      {icon}
+      <span className="bar-long">{label}</span>
+      <span className="bar-short">{short}</span>
+    </button>
   );
 }
 
