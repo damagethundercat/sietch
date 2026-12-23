@@ -1473,6 +1473,24 @@ fn preview_frames() {
 }
 
 #[test]
+fn doctor_reports_models_dir() -> Result<()> {
+    let tmp = tempdir()?;
+    let c = studio_config(tmp.path())?;
+    let doctor = catalog::query(&c, "doctor", &V::Null)?;
+    let models = tmp.path().join("models");
+    assert_eq!(doctor["modelsDir"], json!(models));
+    assert!(doctor["doctor"].as_array().unwrap().iter().any(|v| {
+        v["name"] == "modelsDir" && v["ok"] == true && v["detail"] == doctor["modelsDir"]
+    }));
+    fs::rename(&models, tmp.path().join("hidden"))?;
+    assert_eq!(
+        catalog::query(&c, "doctor", &V::Null)?["modelsDir"],
+        V::Null
+    );
+    Ok(())
+}
+
+#[test]
 fn preview_method_follows_server_flags() -> Result<()> {
     let stats = |args: V| json!({"system":{"argv":args}});
     for (args, method, note) in [

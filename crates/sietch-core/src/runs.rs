@@ -189,6 +189,34 @@ impl Backend {
         }
         true
     }
+    pub(crate) fn emit_pending_progress(
+        &self,
+        run: &str,
+        pid: &str,
+        dir: &str,
+        percent: Option<f64>,
+        stage: Option<String>,
+        message: Option<String>,
+        preview_path: Option<String>,
+    ) -> bool {
+        let runs = self.runs.lock().unwrap();
+        if !runs
+            .get(run)
+            .is_some_and(|active| active.log.space_dir == dir && active.pending.contains(pid))
+        {
+            return false;
+        }
+        (self.emit)(AgentEvent::ArtifactPendingProgress {
+            run_id: run.into(),
+            pending_id: pid.into(),
+            space_dir: dir.into(),
+            percent,
+            stage,
+            message,
+            preview_path,
+        });
+        true
+    }
     pub(crate) fn finish_pending(&self, run: &str, pid: &str, artifact_id: Option<String>) {
         let mut runs = self.runs.lock().unwrap();
         if let Some(active) = runs.get_mut(run) {
@@ -318,6 +346,7 @@ impl Backend {
             | MessageDone { run_id, .. }
             | ArtifactCommitted { run_id, .. }
             | ArtifactPending { run_id, .. }
+            | ArtifactPendingProgress { run_id, .. }
             | ArtifactPendingDone { run_id, .. } => run_id,
             Finished { run_id, .. } | Error { run_id, .. } => {
                 return self.end_run(&run_id.clone(), event, false)

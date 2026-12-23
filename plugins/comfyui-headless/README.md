@@ -12,6 +12,8 @@ ComfyUI sends no live previews by default. Managed startup adds `--preview-metho
 
 Sietch schedules generation and inspection in `gpu-vram` with a 300-second idle timeout. When idle, unload requests model and memory release through `/free` and stops any server started by this plugin. External servers stay running.
 
+The `doctor` action returns `modelsDir` for the configured or detected ComfyUI installation, or `null` if its `models/` directory is missing. Keep reusable checkpoints in `checkpoints/`, diffusion models in `diffusion_models/`, text encoders in `text_encoders/`, VAEs in `vae/` and LoRAs in `loras/` under `modelsDir`. ComfyUI can load these files directly in workflows through `POST /generate`. Reserve Space `scratch/` for temporary work.
+
 ## Recipes
 
 1. Call `import_workflow` with `{"path":"…"}`. Copy the returned API graph into `workflow`. A UI export returns active nodes, widgets and links for conversion. Use `inspect_nodes` with optional `query` and `limit` to check input names.

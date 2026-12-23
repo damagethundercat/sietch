@@ -1,5 +1,5 @@
-import { Brush, Maximize2, Play, Trash2 } from "lucide-react";
-import { memo, type MouseEvent, type PointerEvent } from "react";
+import { Brush, Film, Maximize2, Play, Trash2 } from "lucide-react";
+import { memo, useState, type MouseEvent, type PointerEvent } from "react";
 import { artifactCaption, useArtifactSrc } from "../../lib/artifact";
 import type { CanvasArtifact } from "../../types";
 
@@ -47,6 +47,9 @@ export const ArtifactCard = memo(function ArtifactCard({
   const isMask = a.mediaKind === "mask";
   const isVideo = a.mediaKind === "video";
   const { src, onError } = useArtifactSrc(a, preferFullRes, spaceDir);
+  // Keyed by source, so a replaced file gets another try.
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const unplayable = isVideo && failedSrc === src;
 
   const stop = (e: PointerEvent | MouseEvent) => e.stopPropagation();
 
@@ -83,8 +86,31 @@ export const ArtifactCard = memo(function ArtifactCard({
               : "border-line shadow-[0_4px_16px_rgba(0,0,0,0.28)]"
         }`}
       >
-        {isVideo ? (
-          <video src={src} className="pointer-events-none h-full w-full object-contain" muted loop playsInline preload="metadata" />
+        {unplayable ? (
+          <div className="flex h-full w-full items-center justify-center p-2">
+            <button
+              title="크게 보기"
+              className="flex max-w-full items-center gap-1.5 rounded-[6px] border-[0.5px] border-line-2 bg-base px-2 py-1 text-[12px] text-fg-muted hover:text-fg"
+              onPointerDown={stop}
+              onDoubleClick={stop}
+              onClick={() => onOpenLightbox(a.id)}
+            >
+              <Film size={13} className="shrink-0" />
+              <span className="truncate">영상 · 외부 앱에서 재생</span>
+            </button>
+          </div>
+        ) : isVideo ? (
+          <video
+            src={src}
+            className="pointer-events-none h-full w-full object-contain"
+            muted
+            loop
+            playsInline
+            preload="metadata"
+            onError={() => setFailedSrc(src)}
+            // Audio-only decoding raises no error but has no picture either.
+            onLoadedMetadata={(e) => !e.currentTarget.videoWidth && setFailedSrc(src)}
+          />
         ) : (
           <img
             src={src}
@@ -99,7 +125,7 @@ export const ArtifactCard = memo(function ArtifactCard({
         {/* Kind badges */}
         <div className="pointer-events-none absolute right-2 bottom-1 z-10 flex gap-1">
           {a.recipe?.stage === "draft" && <span className="stage-pill">시안</span>}
-          {isVideo && (
+          {isVideo && !unplayable && (
             <span className="flex h-[20px] items-center gap-1 rounded-[4px] bg-black/60 px-1.5 text-[12px] text-white">
               <Play size={10} fill="currentColor" /> 영상
             </span>

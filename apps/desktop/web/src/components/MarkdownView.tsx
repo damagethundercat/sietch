@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import { api, errorText } from "../api";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
 import type { CanvasArtifact, SpaceBoard } from "../types";
 
@@ -23,7 +24,11 @@ function normalize(value: string) {
 }
 
 function Link({ href, label, board, onFocusArtifact }: Context & { href: string; label: string }) {
-  if (/^https:\/\//i.test(href)) return <a href={href} target="_blank" rel="noreferrer">{label}</a>;
+  // The webview blocks new windows, so web links go through the host. `href` stays for hover and "copy link".
+  if (/^https?:\/\//i.test(href)) return <a href={href} title={href} target="_blank" rel="noreferrer" onClick={(e) => {
+    e.preventDefault();
+    void api.openExternalUrl(href).catch((err) => console.warn("[sietch] could not open link:", errorText(err)));
+  }}>{label}</a>;
   if (!/^(file:\/\/|[a-z]:[\\/]|[\\/])/i.test(href)) return <>{label}</>;
   const path = normalize(href);
   const filename = path.split("/").at(-1);

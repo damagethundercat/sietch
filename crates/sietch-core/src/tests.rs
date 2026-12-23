@@ -83,6 +83,51 @@ fn claude_initialize_fallbacks() {
 }
 
 #[test]
+fn external_urls_are_http_only() {
+    for url in ["https://example.org/?x=1&y=2", "http://localhost:8080/"] {
+        assert!(store::validated_external_url(url).is_ok());
+    }
+    for url in [
+        "file:///test",
+        "javascript:alert(1)",
+        "https:///missing",
+        "https://",
+        "https://example.org/a\nb",
+        "http://host/a b",
+        "https://host/\"",
+        "https://host/'",
+    ] {
+        assert!(store::validated_external_url(url).is_err(), "{url:?}");
+    }
+}
+
+#[test]
+fn quicktime_import_preserves_mov() {
+    let (_tmp, store, b, _) = fixture();
+    for (name, brand) in [("clip.mp4", b"qt  "), ("clip.MOV", b"isom")] {
+        let data = [
+            b"\0\0\0\x10ftyp".as_slice(),
+            brand,
+            b"\0\0\0\0\0\0\0\x08mdat\0\0\0\x08moov",
+        ]
+        .concat();
+        let a = store
+            .commit(&b.space_dir, name.into(), data, Import::default())
+            .unwrap();
+        assert_eq!(a.mime_type, "video/quicktime");
+        assert_eq!(a.media_kind, MediaKind::Video);
+        assert!(a.filename.ends_with(".mov"));
+        assert_eq!(
+            store.external_artifact_path(&b.space_dir, &a.id).unwrap(),
+            a.file_path
+        );
+    }
+    assert!(store
+        .external_artifact_path(&b.space_dir, "missing")
+        .is_err());
+}
+
+#[test]
 fn board_lifecycle() {
     let (tmp, store, b, changes) = fixture();
     let d = &b.space_dir;
@@ -205,12 +250,71 @@ async fn bridge_roundtrip() {
     assert!(
         matches!(events.try_recv(),Ok(AgentEvent::ArtifactPending{pending_id,stage:Some(ArtifactStage::Draft),..}) if pending_id==pid)
     );
+    let progress = format!("pending/{pid}/progress");
+    for (target, expected) in [
+        (json!({"spaceDir":b.space_dir,"percent":42.5}), 42.5),
+        (json!({"runId":"run","percent":123}), 100.0),
+        (json!({"runId":"run","percent":-1}), 0.0),
+    ] {
+        let mut body = target;
+        body["stage"] = json!("render");
+        body["message"] = json!("frame");
+        body["previewPath"] = json!("scratch/sample.png");
+        let reply = post(&progress, body).await.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.json::<Value>().await.unwrap(), json!({"ok":true}));
+        let AgentEvent::ArtifactPendingProgress {
+            run_id,
+            pending_id,
+            space_dir,
+            percent,
+            stage,
+            message,
+            preview_path,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("expected progress")
+        };
+        assert_eq!(run_id, "run");
+        assert_eq!(pending_id, pid);
+        assert_eq!(space_dir, b.space_dir);
+        assert_eq!(percent, Some(expected));
+        assert_eq!(stage.as_deref(), Some("render"));
+        assert_eq!(message.as_deref(), Some("frame"));
+        assert_eq!(
+            Path::new(&preview_path.unwrap()),
+            Path::new(&b.scratch_dir).join("sample.png")
+        );
+    }
+    assert_eq!(
+        post("pending/unknown/progress", json!({"runId":"run"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    for preview in ["../other/board.json", "scratch"] {
+        assert_eq!(
+            post(&progress, json!({"runId":"run","previewPath":preview}))
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
     let a=post("commit",json!({"runId":"run","pendingId":pid,"method":"Python","summary":"합성","stage":"draft","path":"scratch/sample.png","mediaKind":"mask","maskForId":"original","parentIds":["original"],"prompt":"paint"})).await.unwrap().json::<CanvasArtifact>().await.unwrap();
     assert!(
         matches!(events.try_recv(),Ok(AgentEvent::ArtifactCommitted{run_id,artifact,pending_id:Some(p)}) if p==pid && run_id=="run" && artifact.id==a.id)
     );
     assert!(
         matches!(events.try_recv(),Ok(AgentEvent::ArtifactPendingDone{pending_id,artifact_id:Some(id),..}) if pending_id==pid && id==a.id)
+    );
+    assert_eq!(
+        post(&progress, json!({"runId":"run"}))
+            .await
+            .unwrap()
+            .status(),
+        400
     );
     assert_eq!(a.recipe.unwrap().prompt.unwrap(), "paint");
     assert_eq!(a.mask_for_id.unwrap(), "original");
@@ -1504,6 +1608,7 @@ fn thumbnail_sources_are_contained_and_bounded() {
         .status()
         .unwrap()
         .success());
+    assert!(store.external_artifact_path(d, &a.id).is_err());
     reject();
     #[cfg(unix)]
     fs::remove_file(&b.assets_dir).unwrap();
@@ -1525,6 +1630,7 @@ fn thumbnail_sources_are_contained_and_bounded() {
             .unwrap()
             .success());
     }
+    assert!(store.external_artifact_path(d, &a.id).is_err());
     reject();
     fs::remove_file(&a.file_path)
         .or_else(|_| fs::remove_dir(&a.file_path))

@@ -127,8 +127,29 @@ export function isCancelError(err: unknown) {
   return /^(?:.*:\s*)?(?:(?:job|run) )?cancell?ed\.?$/i.test(text) || /취소(?:했습니다|되었습니다|됐습니다|됨)?\.?$/.test(text);
 }
 
-export async function cancelActivity({ id, pluginId, jobId, owner }: ActivityJob) {
-  if (!pluginId || !jobId || isCancelling(id)) return;
+const isPluginJob = (job: ActivityJob) => !!job.pluginId && !!job.jobId;
+/** Work an agent does itself has no job to stop, so cancelling it stops the agent's run. */
+export const cancelsRun = (job: ActivityJob) => !isPluginJob(job) && job.owner === "run" && !!job.runId;
+export const canCancel = (job: ActivityJob) => isPluginJob(job) || cancelsRun(job);
+
+async function cancelRun(runId: string) {
+  const mark = (cancelling: boolean) =>
+    publish({ jobs: state.jobs.map((j) => (j.owner === "run" && j.runId === runId ? { ...j, cancelling } : j)) });
+  mark(true);
+  try {
+    await api.cancelAgent(runId);
+    endRun(runId);
+  } catch (err) {
+    mark(false);
+    throw err;
+  }
+}
+
+export async function cancelActivity(job: ActivityJob) {
+  const { id, pluginId, jobId, owner } = job;
+  if (isCancelling(id)) return;
+  if (cancelsRun(job)) return cancelRun(job.runId!);
+  if (!pluginId || !jobId) return;
   patch(id, { cancelling: true });
   try {
     await api.cancelPluginJob(pluginId, jobId);
@@ -174,14 +195,29 @@ void onGpuBusy((e) => {
   for (const j of state.jobs) if (j.owner === "none" && j.pluginId === previous.pluginId) expire(j.id, SETTLE_MS);
 }).catch(warn);
 
+function endRun(runId: string) {
+  for (const j of state.jobs) if (j.owner === "run" && j.runId === runId) end(j.id);
+}
+
 void onAgentEvent((e) => {
   switch (e.kind) {
-    case "artifact_pending":
+    case "artifact_pending": {
       if (ended.has(e.pendingId)) return;
+      const named = { prompt: e.label, modelLabel: cleanMethod(e.method) };
+      // `/generate` reports a plugin's job here and as plugin progress. Both carry the pending id, so they
+      // share a row whichever comes first. A run id alone is no match: one run can have several jobs going.
+      if (state.jobs.some((j) => j.id === e.pendingId)) return patch(e.pendingId, named);
       return start({
-        id: e.pendingId, spaceDir: e.spaceDir, runId: e.runId, prompt: e.label, startedAt: Date.now(), owner: "run",
-        source: isCloudName(e.method) ? "cloud" : "local", modelLabel: cleanMethod(e.method),
+        id: e.pendingId, spaceDir: e.spaceDir, runId: e.runId, startedAt: Date.now(), owner: "run",
+        source: isCloudName(e.method) ? "cloud" : "local", ...named,
       });
+    }
+    case "artifact_pending_progress": {
+      const job = state.jobs.find((j) => j.id === e.pendingId);
+      // A plugin reports its own progress.
+      if (job && !job.pluginId) patch(job.id, mergeProgress(job, e));
+      return;
+    }
     case "artifact_pending_done":
       return end(e.pendingId);
     case "artifact_committed":
@@ -189,7 +225,7 @@ void onAgentEvent((e) => {
       return settle([e.artifact]);
     case "finished":
     case "error":
-      for (const j of state.jobs) if (j.owner === "run" && j.runId === e.runId) end(j.id);
+      endRun(e.runId);
   }
 }).catch(warn);
 
@@ -212,9 +248,9 @@ export const useActivity = () => useSyncExternalStore(subscribe, () => state);
 /** Rerenders only when the first job starts or the last one ends. */
 export const useActivityRunning = () => useSyncExternalStore(subscribe, () => state.jobs.length > 0);
 
-/** Job ids being cancelled, joined with spaces so the value only changes when the set does. */
+/** Ids of jobs being cancelled (pending ids for an agent's own work), joined with spaces so the value only changes when the set does. */
 export const useCancellingJobs = () =>
-  useSyncExternalStore(subscribe, () => state.jobs.flatMap((j) => (j.cancelling && j.jobId ? [j.jobId] : [])).join(" "));
+  useSyncExternalStore(subscribe, () => state.jobs.flatMap((j) => (j.cancelling ? [j.jobId ?? j.id] : [])).join(" "));
 
 /** Current time, refreshed every half minute for relative labels. */
 let now = Date.now();

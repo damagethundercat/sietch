@@ -106,6 +106,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     }
     let dir = discovery::dir(c);
     let python = discovery::python(c, dir.as_deref());
+    let models = dir.as_deref().and_then(discovery::models_dir);
     let count = dir.as_deref().and_then(|d| discovery::count(d).ok());
     let url = server::base(c);
     let stats = server::stats(url);
@@ -121,6 +122,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     };
     let doctor = [
         check("ComfyUI", dir.is_some(), location(&dir)),
+        check("modelsDir", models.is_some(), location(&models)),
         check("Python", python.is_some(), location(&python)),
         check("Server", online, url.into()),
         check(
@@ -146,7 +148,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         ),
     ];
     if action == "doctor" {
-        return Ok(json!({"doctor":doctor,"healthy":healthy}));
+        return Ok(json!({"doctor":doctor,"healthy":healthy,"modelsDir":models}));
     }
     let manifest: V = serde_json::from_str(include_str!("../sietch-plugin.json"))?;
     let mut settings = manifest["settingsSchema"].clone();
@@ -218,7 +220,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     {"id":"list_sampling_options","label":"Sampling options","description":"List sampler and scheduler names without starting the engine"},
     {"id":"lora_detail","label":"LoRA details","description":"Read local metadata and optionally look up the file hash on Civitai","paramsSchema":[{"key":"name","kind":"text","label":"LoRA","required":true},{"key":"fetchCivitai","kind":"boolean","label":"Civitai","defaultValue":false}]},
     {"id":"list_loras","label":"LoRA 검색","description":"Search LoRA relative paths","paramsSchema":[{"key":"folder","kind":"text","label":"폴더"},{"key":"baseModel","kind":"text","label":"기반 모델"},{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","min":1,"max":200,"defaultValue":50}]},
-    {"id":"doctor","label":"진단","description":"Probe installation and server without launching"},
+    {"id":"doctor","label":"진단","description":"Probe installation and server without launching. Store reusable checkpoints, diffusion models, text encoders, VAEs and LoRAs under modelsDir (checkpoints/, diffusion_models/, text_encoders/, vae/, loras/) outside Space scratch/ so ComfyUI can load them via POST /generate."},
     {"id":"list_recipes","label":"레시피 목록","description":"Read saved recipes and default"},
     {"id":"save_recipe","label":"레시피 저장","description":"Save API workflow with name, mediaKind, bindings and optional defaults. Optional promptGuide tells agents how to write prompts for the recipe. Pass plain text or {summary, content} with optional id and revision. Optional promptStyle is tags (Danbooru autocomplete in the Studio) or natural (plain sentences). Omit it to infer the style from promptGuide","paramsSchema":[{"key":"recipe","kind":"text","label":"Recipe JSON","required":true},{"key":"setDefault","kind":"boolean","label":"기본값"}]},
     {"id":"delete_recipe","label":"레시피 삭제","description":"Remove a recipe by name","paramsSchema":[{"key":"name","kind":"text","label":"이름","required":true}]},

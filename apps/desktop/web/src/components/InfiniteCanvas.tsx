@@ -13,11 +13,11 @@ import {
   type Ref,
 } from "react";
 import { flushSync } from "react-dom";
-import { api, errorText, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
-import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, mergeProgress, trackGenerationEnd, trackGenerationStart, useCancellingJobs } from "../lib/activity";
+import { api, errorText, isTauri, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
+import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, mergeProgress, trackGenerationEnd, trackGenerationStart, useCancellingJobs, type ProgressState } from "../lib/activity";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import { cardSize, fitView, freeSlot, resizeView, revealView, type Size, type View, type ViewMode } from "../lib/viewport";
-import type { PluginProgressEvent, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
+import type { CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import { ArtifactCard, type ResizeCorner } from "./canvas/ArtifactCard";
 import { NoteCard } from "./canvas/NoteCard";
 import { QuickPopover, type QuickGenerateRequest } from "./canvas/QuickPopover";
@@ -90,10 +90,22 @@ function expectedSize({ params, aspectRatio }: QuickGenerateRequest): Size {
   return cardSize(1, 1);
 }
 
+interface CardProgress extends ProgressState {
+  previewPath?: string;
+  /** Set when an agent reports a preview: scripts tend to rewrite one file in place. */
+  previewRev?: number;
+}
+function previewSrc({ previewPath, previewRev }: CardProgress) {
+  if (!previewPath) return undefined;
+  const url = mediaSrc(previewPath);
+  // Only asset protocol URLs take a query; browser preview uses data and blob URLs.
+  return previewRev && isTauri ? `${url}${url.includes("?") ? "&" : "?"}v=${previewRev}` : url;
+}
+
 interface Pending {
   pluginId?: string;
   jobId?: string;
-  progress?: PluginProgressEvent;
+  progress?: CardProgress;
   runId?: string;
   method?: string;
   stage?: string;
@@ -256,6 +268,14 @@ export function InfiniteCanvas({
         agents.set(p.id, p);
         positions.set(p.id, { x: p.x, y: p.y });
         setJobs(old => [...old, p]);
+        return;
+      }
+      if (e.kind === "artifact_pending_progress") {
+        setJobs(old => old.map(p => p.id !== e.pendingId || p.runId !== e.runId ? p : { ...p, progress: {
+          ...mergeProgress(p.progress, e),
+          previewPath: e.previewPath ?? p.progress?.previewPath,
+          previewRev: e.previewPath ? Date.now() : p.progress?.previewRev,
+        } }));
         return;
       }
       if (e.kind !== "artifact_committed" && e.kind !== "artifact_pending_done" &&
@@ -1043,11 +1063,13 @@ export function InfiniteCanvas({
         })}
 
         {pending.map((p) => {
-          const stopping = !!p.jobId && cancellingJobs.has(p.jobId);
+          const stopping = cancellingJobs.has(p.jobId ?? p.id);
+          const preview = p.progress && previewSrc(p.progress);
+          const percent = p.progress?.percent == null ? undefined : Math.max(0, Math.min(100, p.progress.percent));
           const status = p.progress || stopping ? formatProgressStatus({ ...p.progress, cancelling: stopping }) : undefined;
           return (
           <div key={p.id} data-item="pending"
-            className={`absolute cursor-grab touch-none overflow-hidden rounded-[10px] border-[0.5px] border-line-2 active:cursor-grabbing ${p.progress?.previewPath ? "bg-sheet" : "shimmer"}`}
+            className={`absolute cursor-grab touch-none overflow-hidden rounded-[10px] border-[0.5px] border-line-2 active:cursor-grabbing ${preview ? "bg-sheet" : "shimmer"}`}
             style={{ left: p.x, top: p.y, width: p.w, height: p.h }}
             onPointerDown={(e) => {
               if (e.button !== 0 || spaceRef.current.held) return;
@@ -1058,11 +1080,11 @@ export function InfiniteCanvas({
               beginDrag({ kind: "pending", id: p.id, offsetX: world.x - p.x, offsetY: world.y - p.y });
             }}
           >
-            {p.progress?.previewPath && <img draggable={false} alt="생성 미리보기" src={mediaSrc(p.progress.previewPath)} className="size-full object-contain" />}
-            <div className={`absolute inset-x-0 top-0 flex items-center gap-1.5 px-2.5 py-2 text-xs ${p.progress?.previewPath ? "bg-gradient-to-b from-black/65 to-transparent text-white" : "text-fg"}`}>
+            {preview && <img draggable={false} alt="생성 미리보기" src={preview} className="size-full object-contain" />}
+            <div className={`absolute inset-x-0 top-0 flex items-center gap-1.5 px-2.5 py-2 text-xs ${preview ? "bg-gradient-to-b from-black/65 to-transparent text-white" : "text-fg"}`}>
               {p.stage === "draft" && <span className="stage-pill shrink-0">시안</span>}
               {p.method && <span className="stage-pill truncate">{p.method}</span>}
-              <span className="ml-auto shrink-0 tabular-nums">{p.progress?.percent != null && `${Math.round(p.progress.percent)}%`}</span>
+              <span className="ml-auto shrink-0 tabular-nums">{percent !== undefined && `${Math.round(percent)}%`}</span>
               {p.pluginId && p.jobId && (
                 <button className="shrink-0 cursor-pointer rounded-md border-[0.5px] border-current/30 bg-sheet/50 px-1.5 py-0.5 text-[11px] hover:bg-sheet disabled:opacity-60"
                   disabled={stopping} onPointerDown={e => e.stopPropagation()} onClick={() => cancelJob(p)}>
@@ -1070,22 +1092,23 @@ export function InfiniteCanvas({
                 </button>
               )}
             </div>
-            {p.progress?.previewPath ? (
+            {preview ? (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/35 to-transparent px-2.5 pb-2 pt-5 text-white">
-                {p.progress.percent != null && (
+                {percent !== undefined && (
                   <div className="mb-1 h-[2px] overflow-hidden rounded-full bg-white/25">
-                    <div className="h-full bg-white/90" style={{ width: `${Math.max(0, Math.min(100, p.progress.percent))}%` }} />
+                    <div className="h-full bg-white/90" style={{ width: `${percent}%` }} />
                   </div>
                 )}
                 <div className="truncate text-[11px]">{status}</div>
               </div>
             ) : (
               <div className="absolute inset-x-0 bottom-0 p-2.5">
+                {percent !== undefined && <div className="activity-track mb-1.5"><div style={{ width: `${percent}%` }} /></div>}
                 <div className="flex items-center gap-1.5 text-[12px] text-fg-soft">
                   <Loader2 size={13} className="shrink-0 animate-spin" />
                   <span className="line-clamp-2">{status ?? (p.runId ? p.prompt : "생성 중…")}</span>
                 </div>
-                {!p.runId && <div className="line-clamp-2 text-[12px] text-fg-muted">{p.prompt}</div>}
+                {(status || !p.runId) && <div className="line-clamp-2 text-[12px] text-fg-muted">{p.prompt}</div>}
               </div>
             )}
           </div>

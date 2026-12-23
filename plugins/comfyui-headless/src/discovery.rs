@@ -57,6 +57,11 @@ fn scan(roots: Vec<PathBuf>) -> Option<PathBuf> {
     }
     None
 }
+pub fn models_dir(root: &Path) -> Option<PathBuf> {
+    let models = std::path::absolute(root.join("models")).ok()?;
+    models.is_dir().then_some(models)
+}
+
 pub fn dir(c: &V) -> Option<PathBuf> {
     if let Some(p) = configured(c, "comfyDir", "COMFYUI_DIR") {
         return valid(&p).then_some(p);

@@ -1,7 +1,7 @@
 import { ModalSurface } from "./ModalSurface";
-import { Brush, Check, ChevronLeft, ChevronRight, Copy, PanelsTopLeft, X } from "lucide-react";
+import { Brush, Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, PanelsTopLeft, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { mediaSrc } from "../api";
+import { api, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact, PluginPanelSpec } from "../types";
 import { artifactCaption } from "../lib/artifact";
 
@@ -44,6 +44,7 @@ const META_HIDDEN = new Set(["promptId", "batchIndex", "pluginId", "panelId", "g
 
 interface Props {
   artifact: CanvasArtifact;
+  spaceDir: string;
   /** Ordered browse list (canvas reading order). Arrow navigation is enabled when it holds more than one item. */
   artifacts?: CanvasArtifact[];
   onSelect?: (id: string) => void;
@@ -53,12 +54,15 @@ interface Props {
   onOpenPanel?: () => void;
 }
 
-export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, onOpenMask, onOpenPanel }: Props) {
+export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect, onClose, onOpenMask, onOpenPanel }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | undefined>(undefined);
   // Measured natural size is keyed by artifact id so a stale measurement never leaks into the next item.
   const [measured, setMeasured] = useState<{ id: string; w: number; h: number } | null>(null);
   const dims = measured?.id === a.id ? measured : { w: a.width, h: a.height };
+  // Also keyed by artifact id: a video this webview cannot decode, and a failed hand-off to the OS.
+  const [unplayable, setUnplayable] = useState<string | null>(null);
+  const [openError, setOpenError] = useState<{ id: string; message: string } | null>(null);
   const src = mediaSrc(a.filePath); // always full resolution, never the canvas thumbnail
   const prompt = a.recipe?.prompt;
 
@@ -75,6 +79,8 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
   useEffect(() => {
     setMeasured(null);
     setCopied(false);
+    setUnplayable(null);
+    setOpenError(null);
     window.clearTimeout(copiedTimer.current);
   }, [a.id, a.width, a.height]);
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
@@ -110,6 +116,11 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
     } catch {
       /* clipboard unavailable */
     }
+  };
+
+  const openExternal = () => {
+    setOpenError(null);
+    api.openArtifactExternal(spaceDir, a.id).catch((err) => setOpenError({ id: a.id, message: errorText(err) }));
   };
 
   const navBtn = (dir: -1 | 1) => (
@@ -166,7 +177,17 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
   return (
     <ModalSurface aria-label="크게 보기" className="pop-in fixed inset-0 z-[60] flex bg-stage" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="relative flex min-w-0 flex-1 items-center justify-center p-8" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-        {a.mediaKind === "video" ? (
+        {a.mediaKind === "video" && unplayable === a.id ? (
+          <div role="status" className="glass-panel flex w-[400px] max-w-full flex-col items-center rounded-[12px] border-[0.5px] border-line-2 bg-base px-6 py-7 text-center break-keep">
+            <Film size={24} strokeWidth={1.5} className="mb-3 text-fg-muted" />
+            <div className="max-w-full truncate text-[12px] text-fg-muted" title={a.filename}>{a.filename}</div>
+            <div className="mt-1 text-[14px] font-medium text-fg">이 영상 코덱은 앱 내에서 재생할 수 없습니다</div>
+            <div className="mt-1 text-[12px] text-fg-muted">ProRes 등 특수 코덱은 외부 플레이어에서 확인할 수 있습니다.</div>
+            <button className="btn mt-4" onClick={openExternal}>
+              <ExternalLink size={16} /> 기본 앱으로 열기
+            </button>
+          </div>
+        ) : a.mediaKind === "video" ? (
           <video
             key={a.id}
             src={src}
@@ -175,7 +196,13 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
             loop
             playsInline
             className="max-h-full max-w-full rounded-[6px] shadow-[0_24px_80px_rgba(0,0,0,0.6)]"
-            onLoadedMetadata={(e) => setMeasured({ id: a.id, w: e.currentTarget.videoWidth, h: e.currentTarget.videoHeight })}
+            onError={() => setUnplayable(a.id)}
+            onLoadedMetadata={(e) => {
+              const { videoWidth: w, videoHeight: h } = e.currentTarget;
+              // Only the audio track was decodable: no error fires, the picture just stays black.
+              if (!w || !h) setUnplayable(a.id);
+              else setMeasured({ id: a.id, w, h });
+            }}
           />
         ) : (
           <img
@@ -200,11 +227,21 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
 
       <aside className="glass-panel flex w-[320px] shrink-0 flex-col border-l border-line bg-band">
         <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line pr-2 pl-4">
-          <span className="truncate text-[13px] font-medium text-fg">{artifactCaption(a)}</span>
+          <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{artifactCaption(a)}</span>
+          {a.mediaKind === "video" && (
+            <button className="icon-btn" onClick={openExternal} title="기본 앱으로 열기" aria-label="기본 앱으로 열기">
+              <ExternalLink size={15} />
+            </button>
+          )}
           <button className="icon-btn" onClick={onClose} title="닫기 (Esc)">
             <X size={16} />
           </button>
         </div>
+        {openError?.id === a.id && (
+          <div role="alert" className="border-b border-line bg-danger-bg px-4 py-2 text-[12px] text-fg [overflow-wrap:anywhere]">
+            기본 앱으로 열지 못했습니다. {openError.message}
+          </div>
+        )}
         <div className="scroll-thin flex-1 space-y-5 overflow-y-auto p-4">
           {a.recipe?.summary && <section>
             <div className="mb-1.5 text-xs text-fg-muted">작업 요약</div>

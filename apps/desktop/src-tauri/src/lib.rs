@@ -449,21 +449,54 @@ async fn list_space_skills(space_dir: String) -> Result<Vec<SpaceSkillEntry>, St
 #[tauri::command]
 async fn open_space_skills_folder(space_dir: String) -> Result<String, String> {
     let path = store::ensure_space_skills_dir(&space_dir).map_err(|e| e.to_string())?;
-    let opener = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
+    open_default(&path)?;
+    Ok(path)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let url = store::validated_external_url(&url).map_err(|e| e.to_string())?;
+    open_default(url.as_str())
+}
+
+#[tauri::command]
+async fn open_artifact_external(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    artifact_id: String,
+) -> Result<(), String> {
+    let path = app
+        .store
+        .external_artifact_path(&space_dir, &artifact_id)
+        .map_err(|e| e.to_string())?;
+    open_default(&path)
+}
+
+fn open_default(target: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = if std::path::Path::new(target).is_absolute() {
+            std::process::Command::new("explorer.exe")
+        } else {
+            let mut opener = std::process::Command::new("rundll32.exe");
+            opener.arg("url.dll,FileProtocolHandler");
+            opener
+        };
+        command.creation_flags(0x08000000);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = std::process::Command::new(if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
-    };
-    let mut child = std::process::Command::new(opener)
-        .arg(&path)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    });
+    let mut child = command.arg(target).spawn().map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(path)
+    Ok(())
 }
 
 fn panel_label(id: &str, instance_id: Option<&str>) -> Result<String, String> {
@@ -1144,6 +1177,8 @@ pub fn run() {
             save_workspaces,
             list_space_skills,
             open_space_skills_folder,
+            open_external_url,
+            open_artifact_external,
             list_workspace_files,
             open_panel_window,
             close_panel_window,
