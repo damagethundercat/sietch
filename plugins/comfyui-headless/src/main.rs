@@ -51,6 +51,12 @@ struct Request {
 fn field<'a>(v: &'a V, key: &str) -> Option<&'a str> {
     v[key].as_str().filter(|s| !s.trim().is_empty())
 }
+fn json_param(v: &V) -> Result<V> {
+    match v.as_str() {
+        Some(s) => Ok(serde_json::from_str(s)?),
+        None => Ok(v.clone()),
+    }
+}
 fn send(v: V) {
     let mut out = io::stdout().lock();
     if writeln!(out, "{v}").and_then(|_| out.flush()).is_err() {

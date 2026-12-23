@@ -1,7 +1,6 @@
 ﻿body {
   padding: 0;
   overflow: hidden;
-  background: var(--bg-sheet);
   font-family: var(--font-sans, system-ui, sans-serif);
 }
 canvas {
@@ -12,6 +11,8 @@ canvas {
   cursor: grab;
 }
 canvas:active { cursor: grabbing; }
+/* The WebGL context clears to an opaque sheet, so let the tile glass through the element. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) canvas { opacity: 0.8; }
 #hint {
   position: fixed;
   inset: 50% auto auto 50%;
@@ -24,10 +25,10 @@ canvas:active { cursor: grabbing; }
 }
 #controls {
   position: fixed;
-  top: 12px;
+  top: calc(12px + var(--host-header-inset, 0px));
   right: 12px;
   width: min(260px, 100vw - 24px);
-  max-height: calc(100vh - 88px);
+  max-height: calc(100vh - 88px - var(--host-header-inset, 0px));
   overflow: auto;
 }
 nav, progress {

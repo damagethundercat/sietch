@@ -268,6 +268,18 @@ impl Rpc {
             }
         } else if msg["method"] == "plugin.progress" {
             let mut p = msg["params"].take();
+            if p["jobId"] == "" && p["stage"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                p["pluginId"] = json!(plugin);
+                p["jobId"] = json!("");
+                // PluginProgressEvent requires a string even for unscoped notifications.
+                p["spaceDir"] = json!("");
+                p["runId"] = Value::Null;
+                p["pendingId"] = Value::Null;
+                if let Ok(event) = serde_json::from_value(p) {
+                    progress(event)
+                }
+                return;
+            }
             let ctx = p["jobId"]
                 .as_str()
                 .and_then(|id| self.jobs.lock().unwrap().get(id).cloned());
@@ -1668,4 +1680,45 @@ impl PluginManager {
         }
         self.changed();
     }
+}
+
+#[test]
+fn rpc_routes_plugin_and_job_events() {
+    let rpc = Rpc::default();
+    rpc.jobs.lock().unwrap().insert(
+        "job".into(),
+        ProgressContext {
+            space_dir: "space".into(),
+            run_id: Some("run".into()),
+            pending_id: Some("card".into()),
+        },
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let progress: Progress = Arc::new(move |event| tx.send(event).unwrap());
+    for (job, stage) in [
+        ("", "recipes_changed"),
+        ("", ""),
+        ("unknown", "work"),
+        ("job", "work"),
+    ] {
+        let params = json!({
+            "stage":stage,"jobId":job,"pluginId":"fake",
+            "spaceDir":"fake","runId":"fake","pendingId":"fake"
+        });
+        rpc.receive(
+            json!({"method":"plugin.progress","params":params}),
+            "plugin",
+            &progress,
+        );
+    }
+    let global = rx.try_recv().unwrap();
+    assert_eq!(global.plugin_id, "plugin");
+    assert!(global.job_id.is_empty() && global.space_dir.is_empty());
+    assert!(global.run_id.is_none() && global.pending_id.is_none());
+    let job = rx.try_recv().unwrap();
+    assert_eq!(job.job_id, "job");
+    assert_eq!(job.space_dir, "space");
+    assert_eq!(job.run_id.as_deref(), Some("run"));
+    assert_eq!(job.pending_id.as_deref(), Some("card"));
+    assert!(rx.try_recv().is_err());
 }

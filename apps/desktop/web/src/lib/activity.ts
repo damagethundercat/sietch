@@ -126,6 +126,8 @@ export async function cancelActivity({ id, pluginId, jobId, owner }: ActivityJob
 const warn = (err: unknown) => console.warn("[sietch] activity listener failed:", errorText(err));
 
 void onPluginProgress((e) => {
+  // Plugin-wide notices such as "recipes_changed" carry no job.
+  if (!e.jobId) return;
   let job = state.jobs.find((j) => j.jobId === e.jobId || j.id === e.jobId || (!!e.pendingId && j.id === e.pendingId));
   if (!job) {
     if (ended.has(e.jobId) || (e.pendingId && ended.has(e.pendingId))) return;

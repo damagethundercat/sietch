@@ -4,193 +4,105 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>ComfyUI 스튜디오</title>
+    <link rel="stylesheet" href="/plugin-sdk/v2/sietch-panel.css" />
     <link rel="stylesheet" href="style.css" />
+    <script defer src="/plugin-sdk/v2/sietch-panel.js"></script>
     <script defer src="app.js"></script>
   </head>
   <body>
-    <header hidden>
-      <button id="recipe" aria-expanded="false" aria-controls="menu">
-        <span id="title"></span
-        ><svg viewBox="0 0 16 16"><path d="m4 6 4 4 4-4" /></svg>
-      </button>
-      <div id="menu" hidden></div>
-    </header>
     <main>
       <div id="empty" hidden>
-        <strong>아직 레시피가 없어요</strong>
-        <small>에이전트에게 ComfyUI 워크플로 저장을 요청해 보세요</small>
+        <strong id="emptyTitle"></strong>
+        <small id="emptyHint"></small>
+        <div id="emptyActions"></div>
       </div>
-      <div class="layout">
-        <div>
-          <section>
-            <div class="row caption">
-              <label for="prompt">프롬프트</label
-              ><small id="promptCount"></small
-              ><button id="promptClear" aria-label="프롬프트 지우기">
-                지우기
-              </button>
-            </div>
-            <textarea
-              id="prompt"
-              rows="6"
-              placeholder="만들고 싶은 장면을 입력하세요"
-            ></textarea>
-            <div class="row caption">
-              <label for="negative">네거티브 프롬프트</label
-              ><small id="negativeCount"></small
-              ><button id="negativeClear" aria-label="네거티브 프롬프트 지우기">
-                지우기
-              </button>
-            </div>
-            <textarea
-              id="negative"
-              rows="3"
-              placeholder="제외할 요소"
-            ></textarea>
-          </section>
-          <section>
-            <h2>캔버스 참조 <small id="refCount"></small></h2>
-            <div id="refs" class="wrap"></div>
-            <div id="restoreBar" class="row" hidden>
-              <button id="restore">선택 카드 설정 불러오기</button
-              ><button id="seedOnly">시드만</button>
-            </div>
-          </section>
-          <section>
-            <h2>해상도 <small>px</small></h2>
-            <div class="row">
-              <input
-                aria-label="너비"
-                id="width"
-                type="number"
-                min="1"
-                placeholder="너비"
-              /><span>×</span
-              ><input
-                id="height"
-                aria-label="높이"
-                type="number"
-                min="1"
-                placeholder="높이"
-              />
-              <button
-                id="swap"
-                title="가로/세로 전환"
-                aria-label="가로/세로 전환"
-              >
-                ⇄
-              </button>
-            </div>
-            <div id="presets" class="row"></div>
-            <h2 class="sub">배치</h2>
-            <div id="batch" class="row"></div>
-            <div class="row fields">
-              <label
-                >시드<input
-                  type="number"
-                  id="seed"
-                  min="-1"
-                  max="9007199254740991"
-                  required
-                  value="-1"
-              /></label>
-              <button id="random" aria-pressed="true">무작위</button
-              ><button id="last" disabled>직전 시드</button>
-            </div>
-          </section>
-          <details>
-            <summary>추가 바인딩 JSON</summary>
-            <textarea
-              aria-label="추가 바인딩 JSON"
-              rows="4"
-              id="overrides"
-              placeholder="{}"
-              spellcheck="false"
-            ></textarea>
-          </details>
+      <div class="layout" hidden>
+        <button id="recipe" class="drop" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">
+          <span id="title"></span>
+        </button>
+        <div class="field">
+          <textarea id="prompt" rows="6" aria-label="프롬프트" placeholder="만들고 싶은 장면을 입력하세요"></textarea>
+          <button id="promptClear" class="clear" aria-label="프롬프트 지우기" title="지우기">×</button>
         </div>
-        <div>
-          <section id="sampling">
-            <h2>모델 · 샘플링</h2>
-            <label class="sub"
-                ><span id="kind">체크포인트</span><span class="combo"
-                  ><input
-                    id="checkpoint"
-                    role="combobox"
-                    aria-autocomplete="list"
-                    aria-expanded="false"
-                    aria-controls="options"
-                    autocomplete="off"
-                    spellcheck="false"
-                    placeholder="모델 검색"
-                  /><svg viewBox="0 0 16 16" aria-hidden="true">
-                    <path d="m4 6 4 4 4-4" /></svg></span
-              ></label>
-            <div class="pairs">
-              <label>스텝<input id="steps" type="number" min="1" /></label>
-              <label>CFG<input id="cfg" type="number" step="any" /></label>
-              <label
-                >샘플러<span class="combo"
-                  ><input
-                    id="sampler"
-                    role="combobox"
-                    aria-autocomplete="list"
-                    aria-expanded="false"
-                    aria-controls="options"
-                    autocomplete="off"
-                    spellcheck="false"
-                  /><svg viewBox="0 0 16 16" aria-hidden="true">
-                    <path d="m4 6 4 4 4-4" /></svg></span
-              ></label>
-              <label
-                >스케줄러<span class="combo"
-                  ><input
-                    id="scheduler"
-                    role="combobox"
-                    aria-autocomplete="list"
-                    aria-expanded="false"
-                    aria-controls="options"
-                    autocomplete="off"
-                    spellcheck="false"
-                  /><svg viewBox="0 0 16 16" aria-hidden="true">
-                    <path d="m4 6 4 4 4-4" /></svg></span
-              ></label>
-            </div>
-            <div class="row sub" id="upscaleRow" hidden>
-              <label for="upscale">업스케일</label
-              ><button
-                id="upscale"
-                class="switch"
-                aria-pressed="true"
-                aria-label="업스케일"
-              ></button>
-            </div>
-          </section>
-          <section id="loras">
-            <h2>LoRA <small id="count"></small></h2>
-            <div id="embeddedBlock" hidden>
-              <small>레시피 내장 LoRA · 읽기 전용</small>
-              <div id="embedded" class="wrap"></div>
-            </div>
-            <input
-              id="search"
-              type="search"
-              autocomplete="off"
-              placeholder="파일명, 모델, 트리거 검색"
-              aria-label="LoRA 검색"
-            />
-            <div id="filters">
-              <div id="folder" class="row"></div>
-              <div id="baseModel" class="row"></div>
-            </div>
-            <div id="results" hidden></div>
-            <div id="stack"></div>
-          </section>
+        <button id="addNegative" class="quiet" hidden>+ 네거티브</button>
+        <div id="negativeField" class="field" hidden>
+          <textarea id="negative" rows="2" aria-label="네거티브 프롬프트" placeholder="네거티브 · 제외할 요소"></textarea>
+          <button id="negativeClear" class="clear" aria-label="네거티브 프롬프트 지우기" title="지우기">×</button>
         </div>
+        <div id="refs" class="wrap" hidden></div>
+        <div id="bar">
+          <button id="size" class="drop" title="해상도" aria-expanded="false" aria-controls="sizePop"><span></span></button>
+          <button id="batch" class="drop" title="배치" aria-haspopup="menu" aria-expanded="false" aria-controls="batchPop"><span></span></button>
+          <button id="seed" class="drop" title="시드" aria-expanded="false" aria-controls="seedPop"><span></span></button>
+        </div>
+        <hr />
+        <div id="modelRow" class="line" hidden>
+          <span id="modelThumb" class="thumb" hidden></span>
+          <span class="combo"
+            ><input id="checkpoint" aria-label="모델" /><small id="modelFolder"></small
+          ></span>
+        </div>
+        <div id="loraRow" class="line" hidden>
+          <span class="tag">LoRA</span>
+          <div id="stack" class="wrap"></div>
+          <button id="addLora" class="icon" title="LoRA 추가" aria-label="LoRA 추가" aria-expanded="false" aria-controls="loraPop">+</button>
+        </div>
+        <div id="loraEdit" hidden></div>
+        <details id="settings">
+          <summary>설정 <small id="summary"></small></summary>
+          <div class="pairs">
+            <label id="stepsField">스텝<input id="steps" type="number" min="1" step="1" /></label>
+            <label id="cfgField">CFG<input id="cfg" type="number" min="0" step="any" /></label>
+            <label id="samplerField">샘플러<span class="combo"><input id="sampler" /></span></label>
+            <label id="schedulerField">스케줄러<span class="combo"><input id="scheduler" /></span></label>
+          </div>
+          <div id="upscale" hidden>
+            <div class="line">
+              <span class="tag">업스케일</span>
+              <div id="upscaleMode" class="segments" role="group" aria-label="업스케일"></div>
+            </div>
+            <div id="upscaleDetail" hidden>
+              <span class="combo"><input id="upscaleModel" aria-label="업스케일 모델" /></span>
+              <div id="upscaleScale" class="segments" role="group" aria-label="최종 배율"></div>
+            </div>
+          </div>
+          <div id="exposed" hidden></div>
+        </details>
       </div>
     </main>
+    <footer hidden>
+      <div class="track" hidden><div id="progress"></div></div>
+      <span id="stage" role="status"></span>
+      <button id="cancel" hidden>취소</button
+      ><button id="generate" disabled>생성 <kbd id="shortcut">Ctrl ↵</kbd></button>
+    </footer>
+
+    <div id="menu" class="popup" role="menu" hidden></div>
+    <div id="sizePop" class="popup" role="group" aria-label="해상도" hidden>
+      <div id="sizes"></div>
+      <div class="row custom">
+        <input id="width" aria-label="너비" type="number" min="1" step="1" /><span>×</span
+        ><input id="height" aria-label="높이" type="number" min="1" step="1" />
+        <button id="swap" class="icon" title="가로/세로 전환" aria-label="가로/세로 전환">⇄</button>
+      </div>
+    </div>
+    <div id="batchPop" class="popup" role="menu" hidden></div>
+    <div id="seedPop" class="popup" role="group" aria-label="시드" hidden>
+      <div id="seedChoices"></div>
+      <div class="row custom">
+        <input id="seedValue" aria-label="고정 시드" placeholder="고정 시드" type="number" min="0" max="9007199254740991" step="1" />
+      </div>
+    </div>
+    <div id="loraPop" class="popup" role="group" aria-label="LoRA 추가" hidden>
+      <input id="search" type="search" autocomplete="off" placeholder="LoRA 검색" aria-label="LoRA 검색" />
+      <div id="folder" class="filters"></div>
+      <div id="baseModel" class="filters"></div>
+      <div id="results"></div>
+    </div>
     <div id="suggest" class="popup" role="listbox" hidden></div>
     <div id="options" class="popup" role="listbox" hidden></div>
+    <input id="file" type="file" accept=".json,.png,application/json,image/png" hidden />
+
     <dialog id="detail" aria-labelledby="detailTitle">
       <article>
         <div id="detailHead">
@@ -200,25 +112,15 @@
             <small id="detailFile"></small>
             <div id="detailBadges" class="wrap"></div>
           </div>
-          <button id="detailClose" class="remove" aria-label="닫기">×</button>
+          <button id="detailClose" class="icon" aria-label="닫기">×</button>
         </div>
         <div id="detailBody"></div>
         <div id="detailFoot" class="row">
           <small id="detailState" role="status"></small>
           <button id="detailFetch" hidden>Civitai 정보 불러오기</button>
-          <a id="detailLink" target="_blank" rel="noopener noreferrer" hidden
-            >Civitai에서 보기 ↗</a
-          >
+          <a id="detailLink" target="_blank" rel="noopener noreferrer" hidden>Civitai에서 보기 ↗</a>
         </div>
       </article>
     </dialog>
-    <footer>
-      <div class="track" hidden><div id="progress"></div></div>
-      <span id="stage" role="status"></span>
-      <button id="cancel" hidden>취소</button
-      ><button id="generate" disabled>
-        생성 <kbd id="shortcut">Ctrl ↵</kbd>
-      </button>
-    </footer>
   </body>
 </html>

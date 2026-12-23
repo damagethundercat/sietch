@@ -440,3 +440,17 @@ pub(super) fn managed_pid() -> Option<u32> {
     let m = slot.resolve().as_mut()?;
     m.child.try_wait().unwrap().is_none().then(|| m.child.id())
 }
+
+pub fn status(c: &V, p: &V) -> V {
+    let url = base(c);
+    let running = reachable(url);
+    let mut status = json!({"url":url,"running":running});
+    if !running && p["ensureRunning"] == true {
+        status["status"] = warm(c)["status"].take();
+    }
+    status["managed"] = json!(CHILD.try_lock().is_ok_and(|mut slot| slot
+        .resolve()
+        .as_mut()
+        .is_some_and(|m| m.url == url && matches!(m.child.try_wait(), Ok(None)))));
+    status
+}

@@ -317,6 +317,7 @@ fn run_mock(mode: &'static str) -> Result<()> {
             let prompt = serve("POST /prompt", r#"{"prompt_id":"pid"}"#)?;
             let data: V = serde_json::from_str(prompt.split_once("\r\n\r\n").unwrap().1)?;
             assert_eq!(data["client_id"], "job");
+            assert_eq!(data["extra_data"]["sietch"], true);
             assert_eq!(data["prompt"]["3"]["inputs"]["model"], json!(["4", 0]));
             assert_eq!(data["prompt"]["1"]["inputs"]["image"], "uploaded.png");
             assert_eq!(data["prompt"]["1"]["inputs"]["text"], "sky");
@@ -1022,4 +1023,330 @@ fn civitai_cache() -> Result<()> {
         found
     );
     Ok(())
+}
+
+fn studio_config(dir: &Path) -> Result<V> {
+    for sub in [
+        "comfy",
+        "custom_nodes",
+        "models/checkpoints",
+        "models/upscale_models",
+    ] {
+        fs::create_dir_all(dir.join(sub))?;
+    }
+    fs::write(dir.join("main.py"), "")?;
+    Ok(
+        json!({"serverUrl":"http://127.0.0.1:1","comfyDir":dir,"recipesPath":dir.join("recipes.json"),"autoStart":false}),
+    )
+}
+
+fn mock_studio(
+    c: &mut V,
+    responses: Vec<(&'static str, V)>,
+) -> Result<thread::JoinHandle<Result<()>>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    c["serverUrl"] = json!(format!("http://{}", listener.local_addr()?));
+    Ok(thread::spawn(move || {
+        for (path, data) in responses {
+            http(listener.accept()?.0, path, &data.to_string())?;
+        }
+        Ok(())
+    }))
+}
+
+#[test]
+fn studio_crud_and_space_priority() -> Result<()> {
+    let t = tempdir()?;
+    let c = studio_config(t.path())?;
+    let space = t.path().join("art");
+    fs::create_dir(&space)?;
+    let call = |a, p: V| catalog::query(&c, a, &p);
+    call("save_recipe", sample("first"))?;
+    let mut other = sample("other");
+    other["family"] = json!("anything");
+    other["promptStyle"] = json!("natural");
+    other["sizes"] = json!([[512, 768]]);
+    other["exposedControls"] = json!([{"id":"gain","type":"range","label":"Gain"}]);
+    call("save_recipe", other.clone())?;
+    let update = call(
+        "update_recipe_defaults",
+        json!({"name":"other","defaults":{"width":640}}),
+    )?;
+    assert_eq!(
+        update["recipe"]["defaults"],
+        json!({"height":128,"width":640})
+    );
+    assert_eq!(
+        call("get_recipe", json!({"name":"other"}))?["recipe"],
+        update["recipe"]
+    );
+    call(
+        "set_active_recipe",
+        json!({"spaceDir":space,"recipe":"other"}),
+    )?;
+    let store = recipes::load(&recipes::store_path(&c))?;
+    let out = space.join("scratch/jobs/1");
+    assert_eq!(store.resolve(&V::Null, &out)?.name, "other");
+    assert_eq!(
+        store.resolve(&json!({"recipe":"first"}), &out)?.name,
+        "first"
+    );
+    assert_eq!(
+        store.resolve(&V::Null, &t.path().join("artist"))?.name,
+        "first"
+    );
+    call("save_recipe", other)?;
+    let backup = recipes::load(&t.path().join("recipes.json.bak"))?;
+    assert_eq!(backup.recipes["other"].defaults["width"], 640);
+    let listed = call("list_recipes", V::Null)?;
+    assert_eq!(listed["recipes"][0]["promptStyle"], "tags");
+    assert_eq!(listed["recipes"][1]["capabilities"]["hasSize"], true);
+    call("delete_recipe", json!({"name":"other"}))?;
+    assert!(recipes::load(&recipes::store_path(&c))?
+        .space_active
+        .is_empty());
+    Ok(())
+}
+
+fn studio_info() -> V {
+    json!({
+    "Loader":{"display_name":"Custom Loader","category":"load","input":{"required":{"choice":[["one.safetensors","two.gguf"]]},"optional":{"gain":["FLOAT",{"default":1,"min":0,"max":2,"step":0.1,"tooltip":"Weight"}]}},"output":["MODEL","VAE"],"output_name":["model","vae"]},
+    "Sample":{"input":{"required":{"model":["MODEL"],"method":["COMBO",{"options":["custom"]}],"schedule":[["short","long"]]}},"output":["IMAGE"]},
+    "UpscaleModelLoader":{"input":{"required":{"model_name":[["4x.png.pth"]]}}}
+    })
+}
+fn studio_raw() -> V {
+    json!({"name":"custom","mediaKind":"image","bindings":{"checkpoint":{"node":"1","input":"choice"},"sampler":{"node":"2","input":"method"},"scheduler":{"node":"2","input":"schedule"}},
+ "workflow":{"1":{"class_type":"Loader","inputs":{"choice":"one.safetensors"}},"2":{"class_type":"Sample","inputs":{"model":["1",0],"method":"custom","schedule":"short"}}}})
+}
+
+#[test]
+fn studio_live_schema_and_options() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut c = studio_config(tmp.path())?;
+    let mut info = studio_info();
+    info["Huge"] = json!({"input":{"required":{"list":[(0..500).collect::<Vec<_>>() ]}}});
+    let mock = mock_studio(&mut c, vec![("GET /object_info ", info); 3])?;
+    let run = |a, p: V| catalog::query(&c, a, &p);
+    let exact = run("inspect_nodes", json!({"exact":"Loader"}))?;
+    let item = &exact["items"][0];
+    assert_eq!(
+        item["outputs"][1],
+        json!({"index":1,"name":"vae","type":"VAE"})
+    );
+    assert_eq!(item["inputs"]["optional"]["gain"]["tooltip"], "Weight");
+    assert_eq!(
+        item["inputs"]["required"]["choice"]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let big = run("inspect_nodes", json!({"names":["Huge","Sample"]}))?;
+    assert_eq!(
+        big["items"][0]["inputs"]["required"]["list"]["optionsTotal"],
+        500
+    );
+    assert_eq!(
+        big["items"][0]["inputs"]["required"]["list"]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        60
+    );
+    run("save_recipe", studio_raw())?;
+    let options = run("list_node_options", json!({"recipe":"custom"}))?;
+    assert_eq!(options["source"], "live");
+    assert_eq!(options["models"][1]["precision"], "GGUF");
+    assert_eq!(options["samplers"], json!(["custom"]));
+    assert_eq!(options["schedulers"], json!(["short", "long"]));
+    assert_eq!(options["upscalers"], json!(["4x.png.pth"]));
+    mock.join().unwrap()
+}
+
+#[test]
+fn studio_validation() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut c = studio_config(tmp.path())?;
+    let mock = mock_studio(&mut c, vec![("GET /object_info ", studio_info()); 2])?;
+    let mut raw = studio_raw();
+    let v = catalog::query(&c, "validate_recipe", &json!({"recipe":raw.to_string()}))?;
+    assert_eq!(v["serverChecked"], true);
+    assert_eq!(v["ok"], true, "{v}");
+    raw["workflow"]["2"]["inputs"] =
+        json!({"model":["1",1],"wrong":["1",3],"bad":["99",0],"broken":["1",-1]});
+    raw["workflow"]["3"] = json!({"class_type":"Absent","inputs":{"ckpt_name":"missing.ckpt"}});
+    raw["exposedControls"] = json!([{"id":"missing","type":"toggle"}]);
+    let v = catalog::query(&c, "validate_recipe", &json!({"recipe":raw}))?;
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["invalidLinks"].as_array().unwrap().len(), 4);
+    assert_eq!(v["missingNodes"], json!(["Absent"]));
+    assert_eq!(v["missingModels"], json!(["missing.ckpt"]));
+    assert!(v["errors"].as_array().unwrap().len() >= 3);
+    mock.join().unwrap()?;
+    fs::write(tmp.path().join("models/checkpoints/one.safetensors"), "")?;
+    let offline = catalog::query(
+        &c,
+        "validate_recipe",
+        &json!({"recipe":studio_raw(),"checkServer":false}),
+    )?;
+    assert_eq!(offline["serverChecked"], false);
+    assert_eq!(offline["ok"], true);
+    Ok(())
+}
+
+#[test]
+fn studio_starter_models_and_preview() -> Result<()> {
+    let tmp = tempdir()?;
+    let c = studio_config(tmp.path())?;
+    let dir = tmp.path().join("models/checkpoints/art");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("scene_FP16.safetensors"), "")?;
+    fs::write(
+        dir.join("scene_FP16.metadata.json"),
+        r#"{"preview_url":"cover.png","base_model":"Scene"}"#,
+    )?;
+    fs::write(dir.join("cover.png"), "image")?;
+    fs::write(tmp.path().join("models/upscale_models/4x.pth"), "")?;
+    let call = |a, p: V| catalog::query(&c, a, &p);
+    let recipe = call("create_starter_recipe", json!({}))?["recipe"].take();
+    assert_eq!(recipe["workflow"].as_object().unwrap().len(), 7);
+    assert_eq!(recipe["bindings"].as_object().unwrap().len(), 11);
+    assert_eq!(recipe["loraHook"]["clip"], json!(["1", 1]));
+    assert_eq!(recipe["defaults"]["loras"], json!([]));
+    assert_eq!(
+        call("create_starter_recipe", json!({}))?["recipe"]["name"],
+        "Starter 2"
+    );
+    assert_eq!(
+        call("validate_recipe", json!({"recipe":recipe}))?["ok"],
+        true
+    );
+    let opts = call("list_node_options", V::Null)?;
+    assert_eq!(opts["source"], "fallback");
+    assert_eq!(opts["samplers"][0], "euler");
+    let m = &opts["models"][0];
+    assert_eq!(m["label"], "scene_FP16");
+    assert_eq!(m["precision"], "FP16");
+    assert_eq!(m["baseModel"], "Scene");
+    assert_eq!(m["hasPreview"], true);
+    assert_eq!(
+        call("model_preview", json!({"name":m["name"]}))?["dataUrl"],
+        "data:image/png;base64,aW1hZ2U="
+    );
+    assert!(call("model_preview", json!({"name":"../evil.ckpt"})).is_err());
+    assert_eq!(
+        call("list_upscalers", V::Null)?["upscalers"],
+        json!(["4x.pth"])
+    );
+    assert_eq!(call("comfyui_url", V::Null)?["running"], false);
+    Ok(())
+}
+
+#[test]
+fn studio_upscale_modes() -> Result<()> {
+    let mut raw = json!({"name":"image","mediaKind":"image","bindings":{},"workflow":{
+    "1":{"class_type":"Decode","inputs":{}},
+    "2":{"class_type":"UpscaleModelLoader","inputs":{"model_name":"old.pth"}},
+    "3":{"class_type":"ImageUpscaleWithModel","inputs":{"image":["1",1],"upscale_model":["2",0]}},
+    "4":{"class_type":"ImageScaleBy","inputs":{"image":["3",0]}},
+    "5":{"class_type":"SaveImage","inputs":{"images":["4",0]}}
+    }});
+    let run = |r: &V, p: V| -> Result<V> {
+        Ok(recipes::apply_bindings(&serde_json::from_value(r.clone())?, "", &p, &V::Null, 1)?.0)
+    };
+    assert_eq!(
+        run(
+            &raw,
+            json!({"upscaleMode":"workflow","upscaleEnabled":false})
+        )?,
+        raw["workflow"]
+    );
+    let off = run(&raw, json!({"upscaleMode":"off"}))?;
+    assert_eq!(off["5"]["inputs"]["images"], json!(["1", 1]));
+    assert_eq!(off.as_object().unwrap().len(), 2);
+    let g = run(
+        &raw,
+        json!({"upscaleMode":"model","upscaleModel":"4x-new.pth","upscaleTargetScale":2.0}),
+    )?;
+    let get = |link: &V| &g[link[0].as_str().unwrap()];
+    let scale = get(&g["5"]["inputs"]["images"]);
+    assert_eq!(scale["inputs"]["scale_by"], 0.5);
+    let up = get(&scale["inputs"]["image"]);
+    assert_eq!(up["inputs"]["image"], json!(["1", 1]));
+    assert_eq!(
+        get(&up["inputs"]["upscale_model"])["inputs"]["model_name"],
+        "4x-new.pth"
+    );
+    assert_eq!(g.as_object().unwrap().len(), 5);
+    assert!(run(&raw, json!({"upscaleMode":"model"})).is_err());
+    assert!(run(
+        &raw,
+        json!({"upscaleMode":"model","upscaleModel":"a","upscaleScale":9})
+    )
+    .is_err());
+    raw["workflow"]["4"]["class_type"] = json!("Custom");
+    raw["outputHook"] = json!({"node":"5","input":"images","upscaleNode":"4","preUpscale":["1",1]});
+    let g = run(
+        &raw,
+        json!({"upscaleMode":"model","upscaleModel":"2x.pth","upscaleScale":2}),
+    )?;
+    assert_eq!(g.as_object().unwrap().len(), 4);
+    assert_eq!(
+        g[g["5"]["inputs"]["images"][0].as_str().unwrap()]["inputs"]["image"],
+        json!(["1", 1])
+    );
+    Ok(())
+}
+
+#[test]
+fn studio_png_and_history() -> Result<()> {
+    use base64::Engine;
+    let tmp = tempdir()?;
+    let mut c = studio_config(tmp.path())?;
+    let g = catalog::query(
+        &c,
+        "create_starter_recipe",
+        &json!({"checkpoint":"base.ckpt"}),
+    )?["recipe"]["workflow"]
+        .take();
+    for (kind, header) in [
+        (b"tEXt", b"prompt\0".as_slice()),
+        (b"iTXt", b"prompt\0\0\0\0\0".as_slice()),
+    ] {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let text = [header, g.to_string().as_bytes()].concat();
+        png.extend((text.len() as u32).to_be_bytes());
+        png.extend(kind);
+        png.extend(text);
+        png.extend([0; 4]);
+        let out = catalog::query(
+            &c,
+            "import_workflow",
+            &json!({"base64Png":base64::engine::general_purpose::STANDARD.encode(png),"filename":"sample.png"}),
+        )?;
+        assert_eq!(out["suggestedName"], "sample");
+        assert_eq!(out["workflow"], g);
+        assert_eq!(out["suggestedBindings"]["negativePrompt"]["node"], "3");
+        assert_eq!(out["suggestedLoraHook"]["model"], json!(["1", 0]));
+    }
+    let ui = catalog::query(
+        &c,
+        "import_workflow",
+        &json!({"content":"{\"nodes\":[],\"links\":[]}"}),
+    )?;
+    assert_eq!(ui["format"], "ui");
+    assert!(ui["message"].as_str().unwrap().contains("ComfyUI"));
+    let history = json!({"aaa":{"prompt":[10,"aaa",g,{}]},"bbb":{"prompt":[11,"bbb",g,{"sietch":true}]},"ccc":{"prompt":[12,"ccc",{},{}]},"zzz":{"prompt":[3,"zzz",g,{}]}});
+    let mock = mock_studio(
+        &mut c,
+        vec![
+            ("GET /history?max_items=20 ", history),
+            ("GET /object_info ", studio_info()),
+        ],
+    )?;
+    let result = catalog::query(&c, "import_last_run", &V::Null)?;
+    assert_eq!(result["promptId"], "aaa");
+    assert_eq!(result["suggestedName"], "base");
+    mock.join().unwrap()
 }

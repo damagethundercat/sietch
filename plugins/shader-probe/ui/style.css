@@ -51,7 +51,7 @@ body {
 #error {
   position: absolute;
   z-index: 2;
-  inset: 8px 8px auto;
+  inset: calc(8px + var(--host-header-inset, 0px)) 8px auto;
   max-height: 45%;
   overflow: auto;
   padding: 7px 10px;
