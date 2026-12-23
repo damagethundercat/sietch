@@ -204,7 +204,7 @@
       $("#capture").disabled = !stage.parts.length || !ctx.urls?.commitUrl;
     }
   }));
-  panel.onOpenDoc(safe(({ path }) => open(path)));
+  panel.onOpenDoc(safe(({ path }) => path && open(path)));
   panel.onDocChanged(safe(async doc => {
     const s = current;
     if (!s) return;

@@ -392,7 +392,7 @@ fn run_mock(mode: &'static str) -> Result<()> {
         );
         assert_eq!(
             v["metadata"],
-            json!({"outputCount":4,"promptId":"pid","sampler":"s","scheduler":"t","recipe":"a"})
+            json!({"panelId":"studio","pluginId":"comfyui-headless","genHeight":128,"upscaleMode":"off","outputCount":4,"promptId":"pid","sampler":"s","scheduler":"t","recipe":"a"})
         );
         assert_eq!(v["jobId"], "job");
         assert_eq!(v["model"], "comfyui-headless:workflow (a)");
@@ -1616,4 +1616,51 @@ fn studio_png_and_history() -> Result<()> {
     assert_eq!(result["promptId"], "aaa");
     assert_eq!(result["suggestedName"], "base");
     mock.join().unwrap()
+}
+
+#[test]
+fn generation_settings_record_applied_inputs() -> Result<()> {
+    let mut raw = sample("resize");
+    raw["defaults"]["upscaleTargetScale"] = json!(2);
+    raw["workflow"]["2"] = json!({"class_type":"ImageScaleBy","inputs":{"image":["1",0]}});
+    raw["workflow"]["3"] = json!({"class_type":"SaveImage","inputs":{"images":["2",0]}});
+    let recipe = serde_json::from_value(raw)?;
+    let settings =
+        |params: V| -> Result<V> { Ok(recipes::prepare_run(&recipe, "", &params, &V::Null, 1)?.2) };
+    let meta = settings(
+        json!({"width":512,"overrides":{"width":768,"negativePrompt":"  fog  "},
+        "upscaleMode":"model","upscaleModel":"4x.pth","upscaleScale":1.5}),
+    )?;
+    assert_eq!(
+        meta,
+        json!({"recipe":"resize","negativePrompt":"fog","genWidth":768,"genHeight":128,
+        "upscaleMode":"model","upscaleModel":"4x.pth","upscaleTargetScale":1.5})
+    );
+    assert_eq!(settings(V::Null)?["upscaleMode"], "workflow");
+    let native =
+        settings(json!({"upscaleMode":"model","upscaleModel":"4x.pth","upscaleScale":null}))?;
+    assert!(native.get("upscaleTargetScale").is_none());
+    assert_eq!(
+        settings(json!({"upscaleEnabled":false,"negativePrompt":" ","upscaleModel":"unused"}))?,
+        json!({"recipe":"resize","genHeight":128,"upscaleMode":"off"})
+    );
+    Ok(())
+}
+
+#[test]
+fn executing_node_phases() {
+    for (class, stage, label) in [
+        ("CheckpointLoaderSimple", "loading", "모델 불러오는 중…"),
+        ("CLIPTextEncode", "encoding", "프롬프트 처리 중…"),
+        ("KSamplerAdvanced", "sampling", "샘플링 중…"),
+        ("ImageUpscaleWithModel", "upscaling", "업스케일 중…"),
+        ("ImageScaleBy", "upscaling", "업스케일 중…"),
+        ("PiDImageDecode", "upscaling", "업스케일 중…"),
+        ("ResShiftSampler", "upscaling", "업스케일 중…"),
+        ("VAEDecodeTiled", "decoding", "디코딩 중…"),
+        ("SaveImage", "saving", "저장 중…"),
+        ("Other", "executing", "생성 중…"),
+    ] {
+        assert_eq!(client::node_phase(class), (stage, label));
+    }
 }

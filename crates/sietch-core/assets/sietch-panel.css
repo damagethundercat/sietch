@@ -67,6 +67,18 @@
   background: transparent;
 }
 [hidden] { display: none !important; }
+/* For a scroll container that starts at the top of the panel: its content fades out under the host's titlebar.
+   The fade is a mask because glass panels have no background to paint over text with. A mask also clips fixed
+   popovers, so keep those outside the container, and never put this on body or a full-bleed canvas.
+   With no titlebar (0px) every stop collapses and nothing fades. */
+.sietch-scroll-fade {
+  overflow: auto;
+  padding-top: var(--host-header-inset);
+  scroll-padding-top: var(--host-header-inset);
+  --scroll-fade: linear-gradient(to bottom, transparent calc(var(--host-header-inset) * 0.75), #000 var(--host-header-inset));
+  -webkit-mask-image: var(--scroll-fade);
+  mask-image: var(--scroll-fade);
+}
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: var(--border-line-2); border-radius: 6px; }
 @supports not selector(::-webkit-scrollbar) {

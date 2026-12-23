@@ -4,7 +4,7 @@ import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Lock, FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Pencil, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
-import { isCancelling, trackGenerationEnd, trackGenerationStart, useActivityRunning } from "./lib/activity";
+import { isCancelError, isCancelling, trackGenerationEnd, trackGenerationStart, useActivityRunning } from "./lib/activity";
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
@@ -612,7 +612,7 @@ export default function App() {
           return await api.generateImage({ spaceDir: board.spaceDir, modelId: req.modelId, prompt: req.prompt,
             jobId: req.jobId, params: req.params, parentIds: req.referenceIds });
         } catch (err) {
-          if (isCancelling(activity)) toast("생성을 취소했습니다.");
+          if (isCancelling(activity) || isCancelError(err)) toast("생성을 취소했습니다.");
           else toast(`생성 실패: ${errorText(err)}`, "error");
           throw err;
         } finally {
@@ -979,8 +979,8 @@ export default function App() {
             </div>
           )}
 
-          {/* Toasts */}
-          <div className="pointer-events-none absolute right-4 bottom-4 z-50 flex max-w-[min(420px,calc(100%_-_2rem))] flex-col items-end gap-2">
+          {/* Toasts sit below the tile headers: composers, canvas tools and panel actions all live along the bottom edge. */}
+          <div className="toasts pointer-events-none absolute left-1/2 z-50 flex w-max max-w-[min(420px,calc(100%_-_2rem))] -translate-x-1/2 flex-col items-center gap-2">
             {toasts.map((t) => (
               <div
                 key={t.id}

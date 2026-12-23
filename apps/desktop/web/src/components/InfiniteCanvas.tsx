@@ -14,9 +14,9 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { api, errorText, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
-import { isCancelling, trackGenerationEnd, trackGenerationStart } from "../lib/activity";
+import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, mergeProgress, trackGenerationEnd, trackGenerationStart, useCancellingJobs } from "../lib/activity";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
-import { fitView, resizeView, type Size, type View, type ViewMode } from "../lib/viewport";
+import { cardSize, fitView, freeSlot, resizeView, revealView, type Size, type View, type ViewMode } from "../lib/viewport";
 import type { PluginInfo, PluginProgressEvent, AppSettings, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import { ArtifactCard, type ResizeCorner } from "./canvas/ArtifactCard";
 import { NoteCard } from "./canvas/NoteCard";
@@ -81,12 +81,22 @@ function artifactRect(d: Extract<Drag, { kind: "resize-artifact" }>, e: PointerE
 }
 
 const GENERATION_WIDTH = 280;
+const REVEAL_MS = 260;
+
+/** Expected size of a generated card: the requested pixels, else the requested ratio, else a square. */
+function expectedSize({ params, aspectRatio }: QuickGenerateRequest): Size {
+  const pairs = [[params?.width, params?.height], aspectRatio?.split(":") ?? []];
+  for (const pair of pairs) {
+    const [w, h] = pair.map(Number);
+    if (w > 0 && h > 0 && Number.isFinite(w / h)) return cardSize(w, h);
+  }
+  return cardSize(1, 1);
+}
 
 interface Pending {
   pluginId?: string;
   jobId?: string;
   progress?: PluginProgressEvent;
-  cancelling?: boolean;
   runId?: string;
   method?: string;
   stage?: string;
@@ -194,11 +204,11 @@ export function InfiniteCanvas({
 
   useEffect(() => {
     const listener = onPluginProgress(e => {
+      if (!e.jobId) return;
       setJobs(old => old.map(p => {
         if (p.spaceDir !== e.spaceDir || (p.jobId !== e.jobId && p.id !== e.pendingId && p.id !== e.jobId)) return p;
         return { ...p, pluginId: e.pluginId, jobId: e.jobId, progress: {
-          ...e, previewPath: e.previewPath ?? p.progress?.previewPath,
-          percent: e.percent ?? p.progress?.percent, stage: e.stage ?? p.progress?.stage,
+          ...e, ...mergeProgress(p.progress, e), previewPath: e.previewPath ?? p.progress?.previewPath,
         } };
       }));
     }).catch(err => toastRef.current(errorText(err), "error"));
@@ -206,12 +216,14 @@ export function InfiniteCanvas({
   }, []);
 
   async function cancelJob(p: Pending) {
-    if (!p.pluginId || !p.jobId || p.cancelling) return;
-    const mark = (cancelling: boolean) => setJobs(old => old.map(j => j.id === p.id ? { ...j, cancelling } : j));
-    mark(true);
+    if (!p.pluginId || !p.jobId || cancellingJobs.has(p.jobId)) return;
+    markJobCancelling(p.jobId);
     try { await api.cancelPluginJob(p.pluginId, p.jobId); }
-    catch (err) { mark(false); onToast(errorText(err), "error"); }
+    catch (err) { markJobCancelling(p.jobId, false); onToast(errorText(err), "error"); }
   }
+  // Shared with the panel and the activity drawer, so a cancel from any of them shows here too.
+  const cancelling = useCancellingJobs();
+  const cancellingJobs = useMemo(() => new Set(cancelling.split(" ")), [cancelling]);
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
 
@@ -298,6 +310,26 @@ export function InfiniteCanvas({
     moveView({ x: el.clientWidth / 2 - (item.x + item.w / 2) * z, y: (el.clientHeight + topInset) / 2 - (item.y + item.h / 2) * z, z }, "follow");
   }, [topInset, moveView]);
 
+  /** Slides a card that landed out of view into view. Any other movement of the view stops it. */
+  const reveal = useCallback((card: Rect) => {
+    const el = containerRef.current;
+    if (!el?.clientWidth || dragRef.current) return;
+    const from = viewRef.current;
+    const to = revealView(from, { w: el.clientWidth, h: el.clientHeight }, topInset, card);
+    if (!to) return;
+    if (document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return moveView(to, "follow");
+    const began = performance.now();
+    let last = from;
+    const step = (now: number) => {
+      if (viewRef.current !== last || dragRef.current) return;
+      const t = clamp((now - began) / REVEAL_MS, 0, 1);
+      const k = 1 - (1 - t) ** 3;
+      last = t === 1 ? to : { x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k, z: from.z + (to.z - from.z) * k };
+      moveView(last, "follow");
+      if (t < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }, [topInset, moveView]);
 
   // Fit once per space when it is first shown.
   const fittedFor = useRef<string | null>(null);
@@ -444,17 +476,18 @@ export function InfiniteCanvas({
   const generate = useCallback(
     async (req: QuickGenerateRequest, wx: number, wy: number) => {
       const parentIds = req.referenceIds;
-      const w = GENERATION_WIDTH;
-      let h = w;
-      if (req.aspectRatio?.includes(":")) {
-        const [rw, rh] = req.aspectRatio.split(":").map(Number);
-        if (rw > 0 && rh > 0) h = clamp(Math.round((w * rh) / rw), 140, 480);
-      }
-      const x = Math.round(wx - w / 2);
-      const y = Math.round(wy - h / 2);
+      const { w, h } = expectedSize(req);
+      const waiting = jobsRef.current.filter((j) => j.spaceDir === spaceDir).map((j) => ({ ...j, ...pendingPosRef.current.get(j.id) }));
+      const { x, y } = freeSlot(
+        { x: Math.round(wx - w / 2), y: Math.round(wy - h / 2), w, h },
+        [...boardRef.current.artifacts, ...boardRef.current.notes, ...waiting],
+      );
       const pid = `pending-${req.jobId ?? crypto.randomUUID()}`;
       pendingPosRef.current.set(pid, { x, y });
-      setJobs((p) => [...p, { id: pid, jobId: req.jobId, pluginId: req.pluginId, spaceDir, parentIds, x, y, w, h, prompt: req.prompt }]);
+      const job: Pending = { id: pid, jobId: req.jobId, pluginId: req.pluginId, spaceDir, parentIds, x, y, w, h, prompt: req.prompt };
+      // A second request before the next render must see this one.
+      jobsRef.current = [...jobsRef.current, job];
+      setJobs((p) => [...p, job]);
       const activity = trackGenerationStart({ ...req, spaceDir });
       try {
         const art = await api.generateImage({
@@ -490,13 +523,16 @@ export function InfiniteCanvas({
           });
           return { ...b, artifacts: [...artifacts, ...missing.values()] };
         });
-        if (boardRef.current.spaceDir === spaceDir) setSelection({ artifactIds: results.map(a => a.id), noteIds: [] });
+        if (boardRef.current.spaceDir === spaceDir) {
+          setSelection({ artifactIds: results.map(a => a.id), noteIds: [] });
+          reveal(results[0]);
+        }
         if (moved) {
           void api.moveArtifacts(spaceDir, results.map(({ id, x, y }) => ({ id, x, y }))).catch((err) =>
             onToast("위치를 저장하지 못했습니다. " + errorText(err), "error"));
         }
       } catch (err) {
-        if (isCancelling(activity) || jobsRef.current.find(j => j.id === pid)?.cancelling) onToast("생성을 취소했습니다.");
+        if (isCancelling(activity) || isCancelError(err)) onToast("생성을 취소했습니다.");
         else onToast(`생성 실패: ${errorText(err)}`, "error");
         throw err;
       } finally {
@@ -505,7 +541,7 @@ export function InfiniteCanvas({
         setJobs((p) => p.filter((x) => x.id !== pid));
       }
     },
-    [spaceDir, setBoard, setSelection, onToast],
+    [spaceDir, setBoard, setSelection, onToast, reveal],
   );
   useImperativeHandle(ref, () => ({
     screenToWorld, viewportCenter, centerOn, fit,
@@ -1036,7 +1072,10 @@ export function InfiniteCanvas({
           );
         })}
 
-        {pending.map((p) => (
+        {pending.map((p) => {
+          const stopping = !!p.jobId && cancellingJobs.has(p.jobId);
+          const status = p.progress || stopping ? formatProgressStatus({ ...p.progress, cancelling: stopping }) : undefined;
+          return (
           <div key={p.id} data-item="pending"
             className={`absolute cursor-grab touch-none overflow-hidden rounded-[10px] border-[0.5px] border-line-2 active:cursor-grabbing ${p.progress?.previewPath ? "bg-sheet" : "shimmer"}`}
             style={{ left: p.x, top: p.y, width: p.w, height: p.h }}
@@ -1056,8 +1095,8 @@ export function InfiniteCanvas({
               <span className="ml-auto shrink-0 tabular-nums">{p.progress?.percent != null && `${Math.round(p.progress.percent)}%`}</span>
               {p.pluginId && p.jobId && (
                 <button className="shrink-0 cursor-pointer rounded-md border-[0.5px] border-current/30 bg-sheet/50 px-1.5 py-0.5 text-[11px] hover:bg-sheet disabled:opacity-60"
-                  disabled={p.cancelling} onPointerDown={e => e.stopPropagation()} onClick={() => cancelJob(p)}>
-                  {p.cancelling ? "취소 중…" : "취소"}
+                  disabled={stopping} onPointerDown={e => e.stopPropagation()} onClick={() => cancelJob(p)}>
+                  {stopping ? "취소 중…" : "취소"}
                 </button>
               )}
             </div>
@@ -1068,19 +1107,20 @@ export function InfiniteCanvas({
                     <div className="h-full bg-white/90" style={{ width: `${Math.max(0, Math.min(100, p.progress.percent))}%` }} />
                   </div>
                 )}
-                <div className="truncate text-[11px]">{[p.progress.stage, p.progress.message].filter(Boolean).join(" · ") || p.prompt}</div>
+                <div className="truncate text-[11px]">{status}</div>
               </div>
             ) : (
               <div className="absolute inset-x-0 bottom-0 p-2.5">
                 <div className="flex items-center gap-1.5 text-[12px] text-fg-soft">
                   <Loader2 size={13} className="shrink-0 animate-spin" />
-                  <span className="line-clamp-2">{[p.progress?.stage, p.progress?.message].filter(Boolean).join(" · ") || (p.runId ? p.prompt : "생성 중…")}</span>
+                  <span className="line-clamp-2">{status ?? (p.runId ? p.prompt : "생성 중…")}</span>
                 </div>
                 {!p.runId && <div className="line-clamp-2 text-[12px] text-fg-muted">{p.prompt}</div>}
               </div>
             )}
           </div>
-        ))}
+          );
+        })}
 
         {marquee && (
           <div

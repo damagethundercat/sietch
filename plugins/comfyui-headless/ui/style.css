@@ -53,7 +53,12 @@ main {
   min-height: 0;
   overflow: auto;
   overflow-anchor: none;
-  padding-top: var(--host-header-inset, 0px);
+  --inset: var(--host-header-inset, 0px);
+  padding-top: var(--inset);
+  /* Keep the host controls clear. Popups are siblings of this scrollport. */
+  --header-fade: linear-gradient(transparent max(0px, calc(var(--inset) - 6px)), black var(--inset));
+  -webkit-mask-image: var(--header-fade);
+  mask-image: var(--header-fade);
   scroll-padding-top: calc(var(--host-header-inset, 0px) + 8px);
 }
 .layout {
@@ -244,6 +249,12 @@ summary:hover {
 .field:focus-within .clear:enabled {
   opacity: 0.8;
 }
+#refs .selection {
+  color: var(--text-fg-muted);
+  background: var(--control);
+  border-radius: 6px;
+}
+#refs .selection,
 #refs button {
   font-size: 12px;
   padding: 3px 8px;
@@ -623,6 +634,13 @@ summary::before {
   --after: 0px;
   -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--before), #000 calc(100% - var(--after)), transparent);
   mask-image: linear-gradient(to right, transparent, #000 var(--before), #000 calc(100% - var(--after)), transparent);
+}
+.modelFilters {
+  position: sticky;
+  top: 0;
+  background: var(--bg-composer);
+  z-index: 1;
+  padding-block: 3px;
 }
 .filters.before {
   --before: 28px;

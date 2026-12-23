@@ -26,9 +26,14 @@ const META_LABELS: Record<string, string> = {
   docPath: "문서",
   engine: "엔진",
   samples: "샘플 수",
+  negativePrompt: "네거티브",
+  upscaleMode: "업스케일",
+  upscaleModel: "업스케일러",
+  upscaleTargetScale: "업스케일 배율",
 };
+const UPSCALE_MODES: Record<string, string> = { off: "끔", workflow: "워크플로우", model: "모델" };
 /** Bookkeeping that means nothing to a reader. */
-const META_HIDDEN = new Set(["promptId", "batchIndex", "pluginId", "panelId"]);
+const META_HIDDEN = new Set(["promptId", "batchIndex", "pluginId", "panelId", "genWidth", "genHeight"]);
 
 interface Props {
   artifact: CanvasArtifact;
@@ -120,6 +125,9 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
 
   const provider = a.recipe?.provider?.toLowerCase();
   const agent = provider === "antigravity" || provider === "agy" ? " · AGY" : provider === "codex" ? " · Codex" : "";
+  const { genWidth, genHeight, upscaleMode } = a.recipe?.metadata ?? {};
+  const generated = Number(genWidth) > 0 && Number(genHeight) > 0 && (genWidth !== dims.w || genHeight !== dims.h)
+    ? `${genWidth} × ${genHeight}` : undefined;
   const meta: [string, string | undefined][] = [
     ["주체", a.recipe?.createdBy === "agent" ? "에이전트" + agent : "사용자"],
     ["단계", a.recipe?.stage === "draft" ? "시안" : a.recipe?.stage === "final" ? "최종" : undefined],
@@ -132,11 +140,16 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
     ["CFG", a.recipe?.cfg?.toString()],
     ["비율", a.recipe?.aspectRatio],
     ["해상도", [dims.w && dims.h ? `${dims.w} × ${dims.h}` : undefined, a.recipe?.imageSize].filter(Boolean).join(" · ")],
+    ["생성 해상도", generated],
     ["파일", a.filename],
     ["명령", a.recipe?.command],
     ...Object.entries(a.recipe?.metadata ?? {}).flatMap(([key, value]): [string, string][] => {
       if (META_HIDDEN.has(key)) return [];
       if (!["string", "number", "boolean"].includes(typeof value) || !String(value).trim()) return [];
+      if (key === "upscaleMode") return [[META_LABELS[key], UPSCALE_MODES[String(value)] ?? String(value)]];
+      // Leftover settings of an upscaler that did not run.
+      if (upscaleMode === "off" && (key === "upscaleModel" || key === "upscaleTargetScale")) return [];
+      if (key === "upscaleTargetScale") return [[META_LABELS[key], `${value}×`]];
       if (META_LABELS[key]) return [[META_LABELS[key], String(value)]];
       const label = key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]/g, " ");
       return [[label.charAt(0).toUpperCase() + label.slice(1), String(value)]];
