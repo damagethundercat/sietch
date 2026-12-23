@@ -30,13 +30,47 @@ pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 fn absolute(p: &Path) -> Result<String> {
-    let path = fs::canonicalize(p)?;
+    Ok(display_path(&fs::canonicalize(p)?))
+}
+pub fn validated_external_url(raw: &str) -> Result<reqwest::Url> {
+    ensure!(
+        !raw.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\')),
+        "Invalid URL characters"
+    );
+    ensure!(
+        raw.split_once("://").is_some_and(|(scheme, rest)| {
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && !rest.is_empty()
+                && !rest.starts_with(['/', '?', '#'])
+        }),
+        "Expected an absolute URL"
+    );
+    let url = reqwest::Url::parse(raw)?;
+    ensure!(
+        url.host_str().is_some_and(|h| !h.is_empty()),
+        "Expected an HTTP(S) URL"
+    );
+    Ok(url)
+}
+
+pub(crate) fn contained_file(root: &Path, path: &Path) -> Result<String> {
+    let root = root.canonicalize()?;
+    let file = path.canonicalize()?;
+    ensure!(
+        file.starts_with(&root) && file != root && file.is_file(),
+        "Expected a file inside the allowed directory"
+    );
+    Ok(display_path(&file))
+}
+
+fn display_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     #[cfg(windows)]
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return Ok(format!(r"\\{}", rest));
+        return format!(r"\\{}", rest);
     }
-    Ok(s.trim_start_matches(r"\\?\").into())
+    s.trim_start_matches(r"\\?\").into()
 }
 fn read(dir: &str) -> Result<SpaceBoard> {
     let mut b: SpaceBoard = serde_json::from_slice(&fs::read(Path::new(dir).join("board.json"))?)?;
@@ -202,6 +236,18 @@ impl Store {
     pub(crate) fn fail_next_write(&self, d: &str) {
         self.session(d).lock().unwrap().fail_write = true;
     }
+    pub fn external_artifact_path(&self, dir: &str, id: &str) -> Result<String> {
+        let artifact = self
+            .board(dir)?
+            .artifacts
+            .into_iter()
+            .find(|a| a.id == id)
+            .context("Unknown artifact")?;
+        let assets = Path::new(dir).join("assets");
+        ensure!(!is_linked_dir(&assets)?, "Unsafe assets directory");
+        contained_file(&assets, Path::new(&artifact.file_path))
+    }
+
     pub fn board(&self, d: &str) -> Result<SpaceBoard> {
         read(&absolute(Path::new(d))?)
     }
@@ -427,6 +473,15 @@ impl Store {
         opt: Import,
     ) -> Result<CanvasArtifact> {
         let (mime, width, height) = media(&data)?;
+        let mime = if mime == "video/mp4"
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+        {
+            "video/quicktime"
+        } else {
+            mime
+        };
         let video = mime.starts_with("video/");
         let kind = opt.media_kind.unwrap_or(if video {
             MediaKind::Video
@@ -444,7 +499,11 @@ impl Store {
             .filter(|c| c.is_alphanumeric() || "-_ ".contains(*c))
             .take(48)
             .collect::<String>();
-        let filename = format!("{}-{}.{}", stem, uid, mime.split('/').last().unwrap());
+        let ext = match mime {
+            "video/quicktime" => "mov",
+            _ => mime.rsplit('/').next().unwrap(),
+        };
+        let filename = format!("{stem}-{uid}.{ext}");
         let thumb = build_thumb(&data, mime, width, height, kind);
         let mut written = None;
         let mut written_thumb = None;
@@ -624,7 +683,12 @@ pub(crate) fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
         && data.windows(4).any(|s| s == b"moov")
     {
         let (w, h) = mp4_dimensions(data).unwrap_or((320, 180));
-        return Ok(("video/mp4", w, h));
+        let mime = if &data[8..12] == b"qt  " {
+            "video/quicktime"
+        } else {
+            "video/mp4"
+        };
+        return Ok((mime, w, h));
     }
     if data.starts_with(b"\x1a\x45\xdf\xa3")
         && data[..data.len().min(4096)]

@@ -1024,6 +1024,7 @@ export default function App() {
       {lightboxArtifact && (
         <LightboxModal
           artifact={lightboxArtifact}
+          spaceDir={board!.spaceDir}
           artifacts={lightboxArtifacts}
           onSelect={setLightboxFor}
           onClose={() => setLightboxFor(null)}

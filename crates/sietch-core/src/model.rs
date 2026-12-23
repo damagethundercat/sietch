@@ -314,6 +314,19 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         stage: Option<ArtifactStage>,
     },
+    ArtifactPendingProgress {
+        run_id: String,
+        pending_id: String,
+        space_dir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_path: Option<String>,
+    },
     ArtifactPendingDone {
         run_id: String,
         pending_id: String,

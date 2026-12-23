@@ -127,6 +127,10 @@ export interface SietchApi {
   logoutProviderOAuth(provider: AgentProvider): Promise<ProviderAuthStatus>;
   /** Regenerate a corrupt cached thumbnail; returns the fresh thumb path or null. */
   repairThumbnail(spaceDir: string, artifactId: string): Promise<string | null>;
+  /** Opens an http(s) URL in the default browser. */
+  openExternalUrl(url: string): Promise<void>;
+  /** Opens a registered artifact in the OS default application. */
+  openArtifactExternal(spaceDir: string, artifactId: string): Promise<void>;
 }
 
 const tauriApi: SietchApi = {
@@ -192,6 +196,8 @@ const tauriApi: SietchApi = {
   loginProviderOAuth: (provider) => invoke("login_provider_oauth", { provider }),
   logoutProviderOAuth: (provider) => invoke("logout_provider_oauth", { provider }),
   repairThumbnail: (spaceDir, artifactId) => invoke("repair_thumbnail", { spaceDir, artifactId }),
+  openExternalUrl: (url) => invoke("open_external_url", { url }),
+  openArtifactExternal: (spaceDir, artifactId) => invoke("open_artifact_external", { spaceDir, artifactId }),
 };
 
 function subscribe<T>(event: string) {
@@ -1021,8 +1027,11 @@ class MockBackend {
           const label = draft ? "룩북 시안" : "룩북 최종본";
           const pendingId = uid("pending");
           emit({ kind: "artifact_pending", runId, spaceDir, parentIds, label, method, stage, pendingId });
-          await sleep(draft ? 600 : 500);
-          if (!live()) return;
+          for (const percent of [20, 60, 90]) {
+            await sleep(200);
+            if (!live()) return;
+            emit({ kind: "artifact_pending_progress", runId, pendingId, spaceDir, percent, stage: "render" });
+          }
           const ph = placeholderSvg(label, "16:9");
           const artifact = await this.addArtifact(b, ph.url, draft ? "draft.png" : "lookbook.png", "image/svg+xml", "image", {
             label, parentIds, width: ph.width, height: ph.height,
@@ -1092,6 +1101,10 @@ class MockBackend {
       return (this.auth[provider] = { provider, loggedIn: false });
     },
     repairThumbnail: async () => null,
+    openExternalUrl: async (url) => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    },
+    openArtifactExternal: async () => {},
     cancelAgent: async (runId) => {
       const log = this.logs.get(runId);
       if (!log || log.status !== "running") return;

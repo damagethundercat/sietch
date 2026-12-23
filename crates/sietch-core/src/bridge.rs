@@ -85,6 +85,7 @@ impl Backend {
             .route("/plugins/{plugin_id}/{action}", post(plugin_action))
             .route("/context", get(context))
             .route("/pending", post(pending))
+            .route("/pending/{pending_id}/progress", post(pending_progress))
             .route("/commit", post(commit))
             .route("/note", post(note))
             .route("/generate", post(generate))
@@ -259,6 +260,51 @@ async fn pending(State(app): State<App>, Json(p): Json<Pending>) -> Reply<Value>
         return Err(bad(anyhow::anyhow!("Inactive runId")));
     }
     Ok(Json(json!({"pendingId":pid})))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingProgress {
+    #[serde(flatten)]
+    target: Target,
+    percent: Option<f64>,
+    stage: Option<String>,
+    message: Option<String>,
+    preview_path: Option<String>,
+}
+
+async fn pending_progress(
+    State(app): State<App>,
+    axum::extract::Path(pid): axum::extract::Path<String>,
+    Json(p): Json<PendingProgress>,
+) -> Reply<Value> {
+    let dir = p.target.dir(&app);
+    let inactive = || bad(anyhow::anyhow!("Unknown or inactive pendingId"));
+    let run = p
+        .target
+        .run_id
+        .or_else(|| app.pending_run(&dir, &pid))
+        .ok_or_else(inactive)?;
+    if p.percent.is_some_and(|n| !n.is_finite()) {
+        return Err(bad(anyhow::anyhow!("Expected finite percent")));
+    }
+    let root = std::path::Path::new(&dir);
+    let preview = p
+        .preview_path
+        .map(|path| store::contained_file(root, &root.join(path)))
+        .transpose()
+        .map_err(bad)?;
+    if !app.emit_pending_progress(
+        &run,
+        &pid,
+        &dir,
+        p.percent.map(|n| n.clamp(0., 100.)),
+        p.stage,
+        p.message,
+        preview,
+    ) {
+        return Err(inactive());
+    }
+    Ok(Json(json!({"ok": true})))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -591,6 +637,7 @@ async fn panel_asset(
         "ttf" => "font/ttf",
         "otf" => "font/otf",
         "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
         "webm" => "video/webm",
         "glb" => "model/gltf-binary",
         "gltf" => "model/gltf+json",

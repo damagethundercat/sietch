@@ -503,6 +503,16 @@ export type AgentEvent =
       method?: string;
       stage?: ArtifactStage;
     }
+  | {
+      kind: "artifact_pending_progress";
+      runId: string;
+      pendingId: string;
+      spaceDir: string;
+      percent?: number;
+      stage?: string;
+      message?: string;
+      previewPath?: string;
+    }
   | { kind: "artifact_pending_done"; runId: string; pendingId: string; artifactId?: string }
   | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact; pendingId?: string }
   | { kind: "finished"; runId: string; threadId?: string; usage?: RunLogUsage }

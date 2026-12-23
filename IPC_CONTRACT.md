@@ -575,6 +575,8 @@ export type AgentEvent =
 56. **`get_provider_auth`** `()` -> `ProviderAuthSnapshot` (probes official CLI auth status for Codex, Antigravity, and Claude in parallel without touching internal credential files)
 57. **`login_provider_oauth`** `({ provider: AgentProvider })` -> `ProviderAuthStatus` (runs official CLI browser OAuth flow: `claude auth login --claudeai`, `codex login`, or `agy login`, waits for completion, and returns refreshed status)
 58. **`logout_provider_oauth`** `({ provider: AgentProvider })` -> `ProviderAuthStatus` (runs official CLI logout: `claude auth logout`, `codex logout`, or `agy logout`, clears cached Claude usage on Claude logout, and returns refreshed status)
+59. **`open_external_url`** `({ url: string })` -> `void` (validates `https://` or `http://` scheme only and opens in the OS default browser)
+60. **`open_artifact_external`** `({ spaceDir: string, artifactId: string })` -> `void` (looks up the registered artifact in `<spaceDir>/board.json`, verifies canonical path under `<spaceDir>/assets/`, and opens it in the OS default application)
 
 ## Tauri Events (`listen`)
 
@@ -605,6 +607,7 @@ Capabilities in `apps/desktop/src-tauri/capabilities/default.json` cover `["main
 Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `GET /context`
 - `POST /pending` (`{ spaceDir?, runId?, label, method?, parentIds?, stage? }`) -> `{ pendingId }` (emits `artifact_pending`)
+- `POST /pending/{pendingId}/progress` (`{ spaceDir?, runId?, percent?, stage?, message?, previewPath? }`) -> `{ ok: true }` (emits `artifact_pending_progress`; `previewPath`, if supplied, must resolve inside `<spaceDir>`)
 - `POST /commit` (`{ spaceDir?, runId?, path, parentIds?, label?, pendingId?, method?, summary?, stage?, prompt?, model?, command?, pluginId?, jobId?, checkpoint?, loras?, seed?, steps?, cfg?, params?, metadata? }`) -> `CanvasArtifact` (emits `artifact_committed` + `artifact_pending_done` if `pendingId` given)
 - `POST /note` (`{ spaceDir?, runId?, text, x?, y? }`) -> `CanvasNote`
   A final commit identical to an ordered parent promotes the first match in place, preserving its recipe except for stage and nonblank method/summary updates. An explicit nonblank label replaces the old label. Derived files inherit missing pluginId, model, checkpoint, loras, seed, steps, cfg, params, metadata, prompt and jobId from parents, prioritizing model-bearing recipes in selection order.

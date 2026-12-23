@@ -3,7 +3,9 @@ import { FolderOpen, Lock, RefreshCw, Square } from "lucide-react";
 import { api, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact, PluginInfo, SpaceBoard, SpaceSkillEntry, WorkspaceFileEntry } from "../types";
 import {
+  canCancel,
   cancelActivity,
+  cancelsRun,
   formatProgressStatus,
   jobName,
   pluginName,
@@ -191,16 +193,17 @@ function JobCard({ job, plugins, elsewhere, onError }: { job: ActivityJob; plugi
   const percent = job.percent == null ? undefined : Math.max(0, Math.min(100, job.percent));
   const name = jobName(job, plugins);
   const status = formatProgressStatus(job);
+  const cancelLabel = cancelsRun(job) ? "취소 (에이전트 실행 중단)" : "생성 취소";
   return (
     <div data-job={job.id} className="rounded-[8px] border-[0.5px] border-line bg-base px-2 py-1.5">
       <div className="flex h-[22px] items-center gap-1.5">
         <SourceBadge source={job.source} />
         <span className="min-w-0 flex-1 truncate text-[12.5px] text-fg" title={name}>{name}</span>
-        {job.pluginId && job.jobId && (
+        {canCancel(job) && (
           <button
             className="icon-btn size-[22px]!"
-            title="생성 취소"
-            aria-label="생성 취소"
+            title={cancelLabel}
+            aria-label={cancelLabel}
             disabled={job.cancelling}
             onClick={() => void cancelActivity(job).catch((e) => onError(errorText(e)))}
           >

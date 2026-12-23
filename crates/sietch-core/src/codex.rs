@@ -779,6 +779,7 @@ Prefer POST /generate with a configured modelId for generation and editing. It u
 Use stage "final" directly for single-pass outputs. Use stage "draft" only for intermediate candidates before a real edit or composite, and never re-commit an unchanged file as "final".
 If /generate returns 409 prompt_guide_required, follow the returned guide and retry with its guideRev.
 Before slow local generation or compositing POST /pending with label, method, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
+For long custom tasks POST /pending/{{pendingId}}/progress (percent, stage, message, previewPath). H.264 MP4 or WebM VP9 (alpha) previews play inline on the canvas.
 POST /commit for scratch results with path, parentIds, stage, method (e.g. API · Nano Banana 3 + Python 합성 or AGY 내장 이미지 생성 + Python 합성), concise Korean summary of the process, and prompt when relevant. POST /note accepts text.
 Always include runId. Never print the token. Adapt this example for each endpoint.
 {shell}
