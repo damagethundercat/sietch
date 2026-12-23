@@ -50,68 +50,119 @@ fn document(root: &Path, path: &str) -> Result<V> {
     ensure!(d["version"] == 1, "Unsupported motion version");
     let duration = d["duration"].as_f64().context("Missing duration")?;
     ensure!(duration > 0.0 && duration <= 3600.0, "Invalid duration");
+    let size = (
+        d["width"].as_u64().unwrap_or(1920),
+        d["height"].as_u64().unwrap_or(1080),
+    );
     let mut ids = std::collections::HashSet::new();
     let mut audio_seen = false;
     for track in d["tracks"].as_array().context("Missing tracks")? {
+        let id = field(track, "id").context("Missing track id")?;
+        ensure!(ids.insert(id), "Duplicate id {id}");
+        let kind = field(track, "type").unwrap_or_default();
         ensure!(
-            ids.insert(field(track, "id").context("Missing id")?),
-            "Duplicate id"
+            kind != "audio" || !audio_seen,
+            "Only one audio track supported"
         );
-        ensure!(
+        audio_seen |= kind == "audio";
+        check(track, kind, duration, size).with_context(|| format!("Track {id}"))?;
+    }
+    Ok(d)
+}
+fn check(track: &V, kind: &str, duration: f64, size: (u64, u64)) -> Result<()> {
+    match kind {
+        "audio" => {}
+        "image" => ensure!(field(track, "artifactId").is_some(), "Missing artifactId"),
+        "text" => ensure!(track["text"].is_string(), "Missing text"),
+        "shape" => ensure!(
             matches!(
-                field(track, "type"),
-                Some("shape" | "text" | "image" | "audio")
+                field(track, "shape"),
+                Some("rect" | "circle" | "pill" | "ring")
             ),
-            "Invalid track"
-        );
-        match field(track, "type") {
-            Some("audio") => {
-                ensure!(!audio_seen, "Only one audio track supported");
-                audio_seen = true;
-            }
-            Some("image") => ensure!(field(track, "artifactId").is_some(), "Missing artifactId"),
-            Some("text") => ensure!(track["text"].is_string(), "Missing text"),
-            Some("shape") => ensure!(
-                matches!(
-                    field(track, "shape"),
-                    Some("rect" | "circle" | "pill" | "ring")
-                ),
-                "Invalid shape"
-            ),
-            _ => bail!("Invalid track"),
+            "Invalid shape"
+        ),
+        "video" => {
+            video::parse(track, size)?;
         }
-        if let Some(keys) = track.get("keyframes") {
-            let mut previous = f64::NEG_INFINITY;
-            for key in keys.as_array().context("Invalid keyframes")? {
-                let time = key["t"].as_f64().context("Missing keyframe time")?;
-                ensure!(time > previous, "Unsorted keyframes");
-                previous = time;
-                ensure!(
-                    matches!(
-                        field(key, "ease"),
-                        None | Some("linear" | "easeIn" | "easeOut" | "easeInOut" | "spring")
-                    ),
-                    "Invalid easing"
-                );
-                for prop in ["x", "y", "scale", "scaleX", "scaleY", "rotation", "opacity"] {
-                    if let Some(value) = key.get(prop) {
-                        let n = value.as_f64().context("Invalid keyframe value")?;
-                        ensure!(
-                            prop != "opacity" || (0.0..=1.0).contains(&n),
-                            "Invalid opacity"
-                        )
-                    }
+        _ => bail!("Invalid type"),
+    }
+    if let Some(keys) = track.get("keyframes").filter(|v| !v.is_null()) {
+        let mut previous = f64::NEG_INFINITY;
+        for key in keys.as_array().context("keyframes must be an array")? {
+            let time = key["t"].as_f64().context("Missing keyframe time")?;
+            ensure!(time > previous, "Unsorted keyframes");
+            previous = time;
+            ensure!(
+                matches!(
+                    field(key, "ease"),
+                    None | Some("linear" | "easeIn" | "easeOut" | "easeInOut" | "spring")
+                ),
+                "Invalid easing"
+            );
+            for prop in ["x", "y", "scale", "scaleX", "scaleY", "rotation", "opacity"] {
+                if let Some(value) = key.get(prop) {
+                    let n = value.as_f64().context("Invalid keyframe value")?;
+                    ensure!(
+                        prop != "opacity" || (0.0..=1.0).contains(&n),
+                        "Invalid opacity"
+                    )
                 }
             }
         }
-        let start = track["start"].as_f64().context("Missing start")?;
-        let end = track["end"].as_f64().context("Missing end")?;
-        ensure!(
-            start >= 0.0 && end > start && end <= duration,
-            "Invalid clip timing"
-        );
     }
-    Ok(d)
+    let start = track["start"].as_f64().context("Missing start")?;
+    let end = video::end(track)?;
+    ensure!(
+        start >= 0.0 && end > start && end <= duration + 1e-6,
+        "Invalid clip timing"
+    );
+    Ok(())
+}
+/// The video tracks FFmpeg places itself. Animated ones need the panel evaluator.
+fn headless_clips(root: &Path, d: &V, size: (u64, u64)) -> Result<Vec<video::Clip>> {
+    let tracks: Vec<_> = d["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["type"] == "video")
+        .collect();
+    ensure!(
+        tracks.len() <= video::MAX_TRACKS,
+        "At most {} video tracks",
+        video::MAX_TRACKS
+    );
+    tracks
+        .into_iter()
+        .map(|t| {
+            ensure!(
+                t["keyframes"].as_array().is_none_or(Vec::is_empty)
+                    && t["borderRadius"].as_f64().unwrap_or(0.) == 0.,
+                "Track {}: headless export places video statically. Use the panel's export_mp4 control for keyframes or borderRadius",
+                field(t, "id").unwrap_or("video")
+            );
+            video::resolve(root, t, size)
+        })
+        .collect()
+}
+/// Decodes a moment of audio, because ffprobe may not be installed next to FFmpeg.
+fn has_audio(bin: &str, file: &Path) -> bool {
+    command(bin)
+        .args([
+            "-nostdin",
+            "-v",
+            "quiet",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            video::FORMATS,
+            "-i",
+        ])
+        .arg(file)
+        .args(["-map", "0:a:0", "-frames:a", "1", "-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 pub fn generate(r: Request, session: Option<Session>, cancel: &AtomicBool) -> Result<V> {
     ensure!(r.generator_id == "export_mp4", "Unknown generator");
@@ -129,6 +180,7 @@ pub fn generate(r: Request, session: Option<Session>, cancel: &AtomicBool) -> Re
         "pipe:1",
     ]);
     let (source, total, fps, sound, timing);
+    let mut clips;
     let mut path = doc_path(p)?;
     if p.get("exportId").is_some_and(|v| !v.is_null()) {
         let s = session.as_ref().context("Unknown exportId")?;
@@ -154,6 +206,7 @@ pub fn generate(r: Request, session: Option<Session>, cancel: &AtomicBool) -> Re
             &format!("frame_%06d.{}", s.ext),
         ]);
         sound = s.sound.clone();
+        clips = s.clips.clone();
         timing = source.clone();
     } else {
         let root = space(&r)?;
@@ -168,6 +221,7 @@ pub fn generate(r: Request, session: Option<Session>, cancel: &AtomicBool) -> Re
         }
         let (w, h, f) = dimensions(&d)?;
         fps = f;
+        clips = headless_clips(&root, &d, (w, h))?;
         total = (d["duration"].as_f64().unwrap() * fps as f64).ceil() as u64;
         let bg = field(&d, "background").unwrap_or("#111113");
         ensure!(
@@ -202,15 +256,24 @@ pub fn generate(r: Request, session: Option<Session>, cancel: &AtomicBool) -> Re
         source = d;
     }
     let duration = total as f64 / fps as f64;
-    if let Some(file) = sound {
-        ensure!(file.canonicalize()? == file, "Redirected audio");
+    let level = if sound.is_some() {
         let start = timing["start"].as_f64().unwrap_or(0.);
-        let end = timing["end"].as_f64().unwrap_or(duration);
+        let end = if timing["end"].is_null() && timing["duration"].is_null() {
+            duration
+        } else {
+            video::end(&timing)?
+        };
         let volume = timing["volume"].as_f64().unwrap_or(1.);
         ensure!(
             start >= 0. && end > start && end <= duration + 0.001 && (0.0..=1.0).contains(&volume),
             "Invalid audio timing or volume"
         );
+        Some((start, end, volume))
+    } else {
+        None
+    };
+    if let Some(file) = &sound {
+        ensure!(file.canonicalize()? == *file, "Redirected audio");
         cmd.args([
             "-protocol_whitelist",
             "file",
@@ -218,8 +281,38 @@ pub fn generate(r: Request, session: Option<Session>, cancel: &AtomicBool) -> Re
             "wav,mp3,aac,mov,ogg,flac,matroska",
             "-i",
         ])
-        .arg(file)
-        .args([
+        .arg(file);
+    }
+    for clip in &mut clips {
+        ensure!(clip.file.canonicalize()? == clip.file, "Redirected video");
+        clip.audible = clip.audible && has_audio(&bin, &clip.file);
+        cmd.args([
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            video::FORMATS,
+            "-i",
+        ])
+        .arg(&clip.file);
+    }
+    if !clips.is_empty() {
+        let draw = session.is_none();
+        let (graph, picture, mix) = video::Plan {
+            clips: &clips,
+            sound: level,
+            fps,
+            draw,
+        }
+        .graph();
+        if !graph.is_empty() {
+            cmd.args(["-filter_complex", &graph]);
+        }
+        cmd.args(["-map", &picture]);
+        if let Some(mix) = mix {
+            cmd.args(["-map", &mix, "-c:a", "aac"]);
+        }
+    } else if let Some((start, end, volume)) = level {
+        cmd.args([
             "-map",
             "0:v:0",
             "-map",

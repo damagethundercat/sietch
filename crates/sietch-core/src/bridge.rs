@@ -475,6 +475,9 @@ async fn tool_guide(
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(guide) = app.plugins.discovery().panel_guides.get(&id) {
+        return Ok(Json(json!({"operationId":id,"guide":guide})));
+    }
     let guide = app
         .plugins
         .prompt_guide(&id, q.get("key").map(String::as_str))

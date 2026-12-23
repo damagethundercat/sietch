@@ -333,12 +333,12 @@ function Appearance({ onToast }: { onToast: Props["onToast"] }) {
                   <span className="block h-[6px] rounded-[3px]" style={{ background: sw.ink, opacity: 0.55 }} />
                 </span>
               </span>
-              <span className="flex items-center justify-between gap-1.5 px-1">
+              <span className="flex items-start justify-between gap-1.5 px-1">
                 <span className="min-w-0">
-                  <span className="block truncate text-[12.5px] font-medium text-fg">{label}</span>
-                  <span className="block truncate text-[11.5px] text-fg-muted">{hint}</span>
+                  <span className="block text-[12.5px] leading-snug font-medium text-fg">{label}</span>
+                  <span className="mt-0.5 block text-[11.5px] leading-snug whitespace-normal text-fg-muted">{hint}</span>
                 </span>
-                {theme === id && <Check size={14} className="shrink-0 text-accent" />}
+                {theme === id && <Check size={14} className="mt-px shrink-0 text-accent" />}
               </span>
             </button>
           );

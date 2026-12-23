@@ -391,6 +391,7 @@ impl Runtime {
     }
 }
 struct Entry {
+    ui_only: bool,
     info: PluginInfo,
     logs: Logs,
     runtime: Option<Arc<Runtime>>,
@@ -487,8 +488,155 @@ pub(crate) struct Discovery {
     pub details: HashMap<String, [Bytes; 2]>,
     pub tools: Bytes,
     pub contracts: HashMap<String, Bytes>,
+    /// Full README text by panel tool ID. Contracts only carry an excerpt.
+    pub panel_guides: HashMap<String, String>,
     options: HashMap<String, HashMap<String, Vec<PluginFieldOption>>>,
     ids: Vec<String>,
+    panel_ids: Vec<String>,
+}
+const GUIDE_CHARS: usize = 2400;
+
+/// Reads the README shipped with an installed plugin, bounded and without following links.
+fn plugin_readme(dir: &str) -> Option<String> {
+    use std::io::Read;
+    let path = Path::new(dir).join("README.md");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.is_symlink() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut buf)
+        .ok()?;
+    // Lossy decoding also covers a character split by the limit.
+    let text = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
+    let text = plain_relative_links(text.trim_start_matches('\u{feff}').trim());
+    (!text.is_empty()).then_some(text)
+}
+/// Relative link targets point into the source repository, which is absent from installs.
+fn plain_relative_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('[') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let link = rest.find("](").and_then(|mid| {
+            let label = &rest[1..mid];
+            let end = mid + 2 + rest[mid + 2..].find(')')?;
+            let target = &rest[mid + 2..end];
+            (!label.contains(['[', ']', '\n']) && !target.contains(['\n', ' '])).then_some((
+                label,
+                target,
+                end + 1,
+            ))
+        });
+        match link {
+            Some((label, target, end)) if !target.contains("://") => {
+                out.push_str(label);
+                rest = &rest[end..];
+            }
+            _ => {
+                out.push('[');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
+}
+/// Cuts at a line end where possible. The flag reports whether text was dropped.
+fn excerpt(text: &str, max: usize) -> (String, bool) {
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        return (text.into(), false);
+    };
+    let cut = &text[..end];
+    let cut = match cut.rfind('\n') {
+        Some(line) if line >= end / 2 => &cut[..line],
+        _ => cut,
+    };
+    (cut.trim_end().into(), true)
+}
+/// Documents the README names as `docs/<pluginId>/<path>`, relative to that directory.
+fn readme_docs(plugin: &str, readme: &str) -> Vec<String> {
+    let prefix = format!("docs/{plugin}/");
+    let mut docs = Vec::new();
+    for (i, _) in readme.match_indices(&prefix) {
+        let path: String = readme[i + prefix.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '*'))
+            .collect();
+        let path = path.trim_end_matches(['.', '/']).to_owned();
+        if !path.is_empty() && !docs.contains(&path) {
+            docs.push(path);
+        }
+    }
+    docs.truncate(8);
+    docs
+}
+#[test]
+fn readme_excerpts_are_utf8_safe_and_portable() {
+    let text = "[SDK](../../docs/SDK.md#x) [web](https://a.b/c) `a[0]` [x] 가나";
+    assert_eq!(
+        plain_relative_links(text),
+        "SDK [web](https://a.b/c) `a[0]` [x] 가나"
+    );
+    assert_eq!(excerpt("가나다", 3), ("가나다".into(), false));
+    assert_eq!(excerpt("가나다", 2), ("가나".into(), true));
+    assert_eq!(excerpt("abcd\nefgh", 7), ("abcd".into(), true));
+    assert_eq!(
+        readme_docs(
+            "p",
+            "`docs/p/main.glsl`, docs/p/controls.json. docs/p/ docs/q/z docs/p/main.glsl"
+        ),
+        ["main.glsl", "controls.json"]
+    );
+}
+fn panel_contract(entry: &Value, readme: Option<&str>) -> Value {
+    let text = |key: &str| entry[key].as_str().unwrap_or_default();
+    let (id, plugin, panel) = (text("id"), text("pluginId"), text("panelId"));
+    let docs = format!("/docs/{plugin}");
+    let base = format!("/panels/{plugin}/{panel}");
+    let mut op = entry.clone();
+    op["endpoints"] = json!({
+        "listDocs": {"method":"GET","url":format!("{docs}?spaceDir=<spaceDir>"),"returns":"string[]"},
+        "readDoc": {"method":"GET","url":format!("{docs}/{{relPath}}?spaceDir=<spaceDir>"),
+            "returns":"{pluginId,path,content,revision,modifiedAt} or null when missing"},
+        "writeDoc": {"method":"PUT","url":format!("{docs}/{{relPath}}"),
+            "body":{"spaceDir":"string","content":"string","expectedRevision":"string (optional)"},
+            "note":"Creates or replaces the document. An open panel receives the change. A stale expectedRevision returns 409; omit it for a new document."},
+        "snapshot": {"method":"POST","url":format!("{base}/snapshot"),"body":{"spaceDir":"string"},
+            "returns":"{path,docPath?,diagnostics?}: PNG path of the current frame. The panel must be open; 504 without a frame."},
+        "diagnostics": {"method":"GET","url":format!("{base}/diagnostics?spaceDir=<spaceDir>"),
+            "returns":"{ok,errors,docPath?,fps?,uniforms?,updatedAt}. 404 until the panel reports."}
+    });
+    op["controls"] = json!({
+        "doc": format!("docs/{plugin}/controls.json"),
+        "note": "SDK v2 declarative controls, for panels that support them. Use controls.json or the inline declarations described in the guide (a `controls` array in the document, or shader `// @uniform` lines). Nothing shows unless declared. Write controls.json through writeDoc.",
+        "types": ["range","toggle","select","color","xy","action"],
+        "fields": {
+            "all":"id (unique, required), type (required), label?, group?",
+            "range":"slider: min?=0, max?=1, step?=0.01, default? (number), unit?",
+            "toggle":"default? (boolean)",
+            "select":"options (required): (string | {value: string, label?})[], default? (a value)",
+            "color":"default? (#rrggbb)",
+            "xy":"min?, max?, step?, default? ([x,y], y increases downward)",
+            "action":"button without a value"
+        },
+        "example": {"controls":[
+            {"id":"gain","label":"Gain","type":"range","min":0,"max":2,"step":0.05,"default":1},
+            {"id":"tint","label":"Tint","type":"color","default":"#5bb0ff"}
+        ]}
+    });
+    if let Some(readme) = readme {
+        let (guide, truncated) = excerpt(readme, GUIDE_CHARS);
+        op["guide"] = json!(guide);
+        if truncated {
+            op["guideTruncated"] = json!(true);
+            op["guideEndpoint"] = json!(format!("/tools/{id}/guide"));
+        }
+    }
+    op
 }
 fn reference_limits(op: &mut Value, g: &PluginGeneratorSpec) {
     if !g.accepted_reference_kinds.is_empty() {
@@ -588,6 +736,41 @@ impl Discovery {
                     op["resourceGroup"] = json!(group);
                 }
                 add(op, &a.params_schema, None);
+            }
+        }
+        // Panels render without their backend, so a failed or stopped one still counts.
+        for e in entries
+            .values()
+            .filter(|e| e.info.enabled && e.info.supported && !e.info.panels.is_empty())
+        {
+            let p = &e.info;
+            let readme = plugin_readme(&p.path);
+            let docs = readme_docs(&p.id, readme.as_deref().unwrap_or_default());
+            for (i, panel) in p.panels.iter().enumerate() {
+                let full_id = format!("panel:{}:{}", p.id, panel.panel_id);
+                let id = if i == 0 {
+                    format!("panel:{}", p.id)
+                } else {
+                    full_id.clone()
+                };
+                let mut op = json!({"id":id,"kind":"panel","pluginId":p.id,"panelId":panel.panel_id,
+                    "title":panel.title,"uiOnly":e.ui_only,"docPatterns":docs});
+                if let Some(summary) = &p.description {
+                    op["summary"] = json!(excerpt(summary, 160).0);
+                }
+                let contract = encoded(&panel_contract(&op, readme.as_deref()));
+                tools.push(op);
+                let mut keys = vec![id.clone(), full_id];
+                if i == 0 {
+                    keys.push(p.id.clone());
+                }
+                for key in keys {
+                    if let Some(text) = &readme {
+                        out.panel_guides.insert(key.clone(), text.clone());
+                    }
+                    out.contracts.insert(key, contract.clone());
+                }
+                out.panel_ids.push(id);
             }
         }
         out.tools = encoded(&Value::Array(tools));
@@ -1045,10 +1228,12 @@ impl PluginManager {
             name: r.id.clone(),
             ..Default::default()
         };
+        let mut ui_only = false;
         let result: Result<()> = async {
             let dir = Path::new(&r.path);
             let m = Manifest::read(dir)?;
             ensure!(m.id == r.id, "Manifest id changed");
+            ui_only = m.backend.kind == "ui-only";
             info.resource_group = m.resource_group.clone();
             info.idle_timeout_secs = m.idle_timeout_secs;
             info.panels = panel_specs(&m.id, &m.panels)?;
@@ -1067,7 +1252,7 @@ impl PluginManager {
                 info.status = PluginStatus::Unsupported;
                 return Ok(());
             }
-            if m.backend.kind == "ui-only" {
+            if ui_only {
                 info.status = PluginStatus::Running;
                 info.healthy = true;
                 info.doctor = vec![PluginDoctorCheck {
@@ -1083,6 +1268,7 @@ impl PluginManager {
                 entries.insert(
                     r.id.clone(),
                     Entry {
+                        ui_only,
                         info: info.clone(),
                         logs: logs.clone(),
                         runtime: Some(runtime.clone()),
@@ -1107,6 +1293,7 @@ impl PluginManager {
         {
             let mut entries = self.entries.lock().unwrap();
             let entry = entries.entry(r.id).or_insert_with(|| Entry {
+                ui_only,
                 info: info.clone(),
                 logs,
                 runtime: None,
@@ -1621,8 +1808,17 @@ impl PluginManager {
     pub fn prompt_summary_for_space(&self, space_dir: &str) -> Option<String> {
         let discovery = self.discovery();
         let ids = &discovery.ids;
+        let panels = &discovery.panel_ids;
+        let panel_summary = (!panels.is_empty()).then(|| {
+            let shown = panels.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
+            let more = match panels.len().saturating_sub(6) {
+                0 => String::new(),
+                n => format!(" (+{n} more)"),
+            };
+            format!("Panels: {shown}{more}. GET /tools/panel:<pluginId> for document, controls, snapshot and diagnostics contracts.")
+        });
         if ids.is_empty() {
-            return None;
+            return panel_summary.map(|s| s + " List: GET /tools.");
         }
         let usage = self.usage.lock().unwrap();
         let mut recent = Vec::new();
@@ -1646,7 +1842,11 @@ impl PluginManager {
         } else {
             String::new()
         };
-        Some(format!("Tools: {}{more}. GET /tools/<id> (options: GET /tools/<id>/options/<field>?q=); list: GET /tools.",shown.join(", ")))
+        let mut summary = format!("Tools: {}{more}. GET /tools/<id> (options: GET /tools/<id>/options/<field>?q=); list: GET /tools.",shown.join(", "));
+        if let Some(panels) = panel_summary {
+            summary = format!("{summary} {panels}");
+        }
+        Some(summary)
     }
     pub async fn stop_all(&self) {
         if let Some(watcher) = self.watcher.lock().unwrap().take() {

@@ -64,7 +64,8 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
   let dirtyFrame = false; // redraw once while the picture stands still
 
   const running = () => !!live && (!!live.path || source.kind !== "none");
-  const still = () => paused || (!live.path && source.kind === "image");
+  // A recording needs frames even when nothing moves.
+  const still = () => !recording && (paused || (!live.path && source.kind === "image"));
 
   function schedule() {
     cancelAnimationFrame(raf);
@@ -109,6 +110,7 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
     visible = nextVisible;
     gpuBusy = nextBusy;
     if (shown) {
+      if (!visible) recording?.cancel("패널이 가려져 녹화를 중단했습니다");
       audio.setVisible(visible);
       syncVideo();
     }
@@ -119,12 +121,15 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
 
   let booted = false; // keeps the hint from flashing while a Space loads
 
+  function ready() {
+    $("commit").disabled = $("record").disabled = !engine?.ready || !context?.urls;
+  }
   function show() {
     const on = running();
     $("view").hidden = !booted || !on;
     $("actions").hidden = !booted || !on;
     $("hint").hidden = !booted || on;
-    $("commit").disabled = !engine?.ready || !context?.urls;
+    ready();
     restartClock();
   }
   function showErrors() {
@@ -237,6 +242,8 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
       reset: () => engine.reset(),
       pause: () => setPaused(!paused),
       capture: commitFrame,
+      record: toggleRecording,
+      capture_video: toggleRecording,
       fullscreen: toggleFullscreen,
       beat: () => audio.hit(),
       mic: () => audio.toggleMic(),
@@ -306,6 +313,7 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
   let suspect = false;
   let wanted = null;
   function onLost() {
+    recording?.cancel("GPU 컨텍스트를 잃어 녹화를 중단했습니다");
     // A crash right after a swap points at the new shader. Do not run it again.
     suspect = !!live?.path && performance.now() - swappedAt < 8000;
   }
@@ -396,6 +404,7 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
     artifact?.recipe?.metadata?.pluginId === PLUGIN_ID ? artifact.recipe.metadata : null;
 
   function useSource(next, id) {
+    recording?.stop(); // the output may change size, which ends a video stream
     const old = source;
     source = { ...next, id };
     engine.setSource(next.kind === "none" ? null : next);
@@ -485,8 +494,110 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
     } catch (e) {
       fail("캔버스에 담기 실패", e);
     } finally {
-      $("commit").disabled = !engine.ready || !context?.urls;
+      ready();
     }
+  }
+
+  // Seconds per clip. A range control with the id recordSeconds changes it.
+  const CLIP_SECONDS = 5;
+  const MAX_CLIP_SECONDS = 30;
+  const MAX_CLIP_BYTES = 60 * 1024 * 1024; // the host accepts 64 MiB
+  // MP4 first: browser WebM recordings have no length or seek index.
+  const CLIP_TYPES = [
+    "video/mp4;codecs=avc1.640033", "video/mp4;codecs=avc1.42E033", "video/mp4;codecs=avc1",
+    "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm",
+  ];
+  let recording = null; // { stop(), cancel() } while a clip is being captured
+
+  function toggleRecording() {
+    if (recording) return recording.stop();
+    return recordClip().catch((e) => fail("영상 녹화 실패", e));
+  }
+  /** Records the canvas in real time and commits the clip. Pressing again ends it early. */
+  async function recordClip() {
+    if ($("record").disabled || !engine.ready || !running()) throw Error("녹화할 화면이 없습니다");
+    if (!visible) throw Error("패널이 보일 때만 녹화할 수 있습니다");
+    const type = window.MediaRecorder && CLIP_TYPES.find((t) => MediaRecorder.isTypeSupported(t));
+    if (!type) throw Error("이 WebView는 영상 녹화를 지원하지 않습니다");
+    const wanted = Number(values.recordSeconds) || CLIP_SECONDS;
+    const seconds = Math.min(MAX_CLIP_SECONDS, Math.max(1, wanted));
+    const { path, revision } = live;
+    const { width, height } = engine.canvas;
+    const { spaceDir } = context;
+    const origin = { id: source.id, kind: source.kind };
+    const time = Math.round(engine.clock * 1000) / 1000;
+    const uniformsAtStart = { ...values };
+
+    const stream = engine.canvas.captureStream(30);
+    const recorder = new MediaRecorder(stream, {
+      mimeType: type,
+      videoBitsPerSecond: Math.floor(Math.min(20e6, (MAX_CLIP_BYTES * 8 * 0.9) / seconds)),
+    });
+    const chunks = [];
+    let cancelled = "";
+    let began = 0;
+    let ended = 0;
+    let timer = 0;
+    const stop = () => {
+      if (recorder.state === "inactive") return;
+      ended = performance.now();
+      recorder.stop();
+    };
+    recording = { stop, cancel: (reason) => { cancelled = reason; stop(); } };
+    if (paused) setPaused(false);
+    else restartClock();
+    document.body.classList.add("recording");
+    $("record").setAttribute("aria-pressed", "true");
+    $("record").title = "녹화 끝내기";
+    $("elapsed").hidden = false;
+    $("elapsed").textContent = "0.0s";
+    try {
+      await new Promise((resolve, reject) => {
+        recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+        recorder.onerror = (e) => reject(e.error || Error("인코더 오류"));
+        recorder.onstop = resolve;
+        recorder.onstart = () => {
+          began = performance.now();
+          timer = setInterval(() => {
+            const elapsed = (performance.now() - began) / 1000;
+            $("elapsed").textContent = `${Math.min(elapsed, seconds).toFixed(1)}s`;
+            if (elapsed >= seconds) stop();
+          }, 50);
+        };
+        recorder.start();
+      });
+    } finally {
+      clearInterval(timer);
+      stream.getTracks().forEach((track) => track.stop());
+      recording = null;
+      document.body.classList.remove("recording");
+      $("record").setAttribute("aria-pressed", "false");
+      $("record").title = "영상 클립 녹화";
+      $("elapsed").hidden = true;
+      dirtyFrame = true;
+    }
+    if (cancelled) throw Error(cancelled);
+    const blob = new Blob(chunks, { type: type.split(";")[0] });
+    if (!began || !blob.size) throw Error("녹화된 프레임이 없습니다");
+    if (blob.size > 64 * 1024 * 1024) throw Error("클립이 64 MiB를 넘습니다. 길이를 줄이세요");
+    if (context.spaceDir !== spaceDir) throw Error("Space가 바뀌어 클립을 버렸습니다");
+    const duration = Math.round(((ended || performance.now()) - began) / 10) / 100;
+    const artifact = await panel.commit(blob, {
+      stage: "final",
+      filename: `shader-lab.${blob.type.split("/")[1]}`,
+      label: `Shader Lab · ${path ? `${path.split("/").pop()} · ` : ""}${duration}s`,
+      method: "shader-lab:record",
+      summary: "Shader Lab WebGL2 clip",
+      docPath: path,
+      docRevision: revision,
+      uniforms: uniformsAtStart,
+      parentIds: origin.id ? [origin.id] : [],
+      metadata: {
+        pluginId: PLUGIN_ID, sourceId: origin.id, sourceKind: origin.kind,
+        time, width, height, duration,
+      },
+    });
+    tell("focusArtifact", artifact.id);
   }
   async function toggleFullscreen() {
     try {
@@ -497,6 +608,7 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
     }
   }
   $("commit").onclick = commitFrame;
+  $("record").onclick = toggleRecording;
   $("fullscreen").onclick = toggleFullscreen;
 
   // -------------------------------------------------------------- pointer
@@ -587,6 +699,7 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
     const artifact = (next.selection || []).find((a) => a.mediaKind === "image" || a.mediaKind === "video");
     const id = artifact?.id ?? null;
     if (boot) {
+      recording?.cancel("Space가 바뀌어 녹화를 중단했습니다");
       clearTimeout(persistTimer);
       persistTimer = 0;
       savedLoaded = booted = false; // until the new Space is read
@@ -604,7 +717,7 @@ void main() { fragColor = vec4(texture(uSource, vUv).rgb, 1.0); }`;
         booted = true;
         show();
       });
-    $("commit").disabled = !engine.ready || !next.urls;
+    ready();
   }
 
   if (!engine) {

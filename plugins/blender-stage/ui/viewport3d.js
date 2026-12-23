@@ -351,7 +351,8 @@ void main(){
     constructor(canvas) {
       const gl = (this.gl = canvas.getContext("webgl2", {
         antialias: true,
-        alpha: false,
+        alpha: true,
+        premultipliedAlpha: true,
       }));
       if (!gl) throw Error("WebGL 2를 사용할 수 없습니다");
       this.canvas = canvas;
@@ -382,7 +383,8 @@ void main(){
         color: [0, 0, 0],
       });
       gl.enable(gl.DEPTH_TEST);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      // The canvas is premultiplied, so alpha must accumulate as coverage.
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       Object.assign(this, {
         parts: [],
         showGrid: true,
@@ -594,7 +596,8 @@ void main(){
         right = [cos(a), sin(a), 0];
       return { back, right, up: cross(back, right) };
     }
-    draw() {
+    /** Glass themes leave the background empty so the tile shows through. */
+    draw(opaque = false) {
       this.dirty = false;
       const { gl, canvas: c, camera: cam, loc: u } = this;
       const ratio = Math.min(devicePixelRatio, 2);
@@ -605,7 +608,9 @@ void main(){
         c.height = h;
       }
       gl.viewport(0, 0, w, h);
-      gl.clearColor(...this.bg, 1);
+      const glass = /glass/.test(document.documentElement.dataset.theme || "");
+      if (glass && !opaque) gl.clearColor(0, 0, 0, 0);
+      else gl.clearColor(...this.bg, 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       const { back, right, up } = this.basis(),
         eye = add(cam.target, mul(back, cam.distance));
@@ -699,13 +704,15 @@ void main(){
       }
     }
     png() {
-      this.draw();
-      return new Promise((resolve, reject) =>
+      this.draw(true); // captures keep a solid background in every theme
+      const blob = new Promise((resolve, reject) =>
         this.canvas.toBlob(
           (b) => (b ? resolve(b) : reject(Error("PNG 캡처 실패"))),
           "image/png",
         ),
       );
+      this.draw(); // toBlob has copied the frame, so the screen never shows it
+      return blob;
     }
   }
   window.Stage = Stage;

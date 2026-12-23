@@ -49,8 +49,8 @@ export function modelUpdate(settings: AppSettings, provider: AgentProvider, slug
 }
 
 // Native popovers live in the top layer, outside the tile's clipping boundaries.
-export function Menu({ title, trigger, children, below = false, chevron = !below, className, onOpen, onClose }: {
-  title: string; trigger: ReactNode; children: ReactNode; below?: boolean; chevron?: boolean; className?: string;
+export function Menu({ title, trigger, children, below = false, chevron = !below, className, popoverClassName = "", onOpen, onClose }: {
+  title: string; trigger: ReactNode; children: ReactNode; below?: boolean; chevron?: boolean; className?: string; popoverClassName?: string;
   onOpen?: () => void; onClose?: () => void;
 }) {
   const id = useId();
@@ -68,7 +68,9 @@ export function Menu({ title, trigger, children, below = false, chevron = !below
         onToggle={(e) => {
           if (e.newState === "open") {
             const el = e.currentTarget;
-            (el.querySelector("input") ?? el.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? el.querySelector("button"))?.focus();
+            const current = el.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+            (el.querySelector("input") ?? current ?? el.querySelector("button"))?.focus();
+            current?.scrollIntoView({ block: "nearest" });
           } else onClose?.();
         }}
         onKeyDown={(e) => {
@@ -83,7 +85,7 @@ export function Menu({ title, trigger, children, below = false, chevron = !below
           items[(next + items.length) % items.length].focus();
         }}
         id={id}
-        className="menu picker-menu scroll-thin rounded-[10px]!"
+        className={`menu picker-menu scroll-thin rounded-[10px]! ${popoverClassName}`}
         onClick={(e) => e.currentTarget.hidePopover()}
         onBeforeToggle={(e) => {
           if (e.newState === "open") onOpen?.();
@@ -161,7 +163,7 @@ interface ControlProps {
 }
 
 /** Models of both providers in one list. Picking one switches the provider with it. */
-function ModelList({ settings, update, provider, locked, onProviderChange }: ControlProps) {
+function ModelList({ settings, update, provider, locked, onProviderChange, className }: ControlProps & { className?: string }) {
   const [query, setQuery] = useState("");
   const groups = (["codex", "antigravity"] as const).map((id) => ({
     id,
@@ -178,32 +180,34 @@ function ModelList({ settings, update, provider, locked, onProviderChange }: Con
           onClick={(e) => e.stopPropagation()} onChange={(e) => setQuery(e.target.value)}
           className="sticky top-0 z-10 w-full rounded-md bg-sheet px-2 py-1.5 text-xs text-fg outline-none focus:outline-none" />
       )}
-      {groups.map(({ id, installed, models }) => {
-        const shown = models.filter((m) => `${m.displayName} ${m.slug}`.toLowerCase().includes(needle));
-        const rows = models.length ? shown : needle ? [] : [{ slug: "", displayName: "기본 모델" }];
-        if (!rows.length) return null;
-        return (
-          <div key={id} role="group" aria-label={providerNames[id]}>
-            <div className="flex items-center gap-1.5 px-2.5 pt-2 pb-1 text-[11.5px] text-fg-muted">
-              <ProviderLogo provider={id} size={12} />{providerNames[id]}
-              {!installed && <span className="ml-auto text-fg-faint">CLI 미감지</span>}
+      <div className={className}>
+        {groups.map(({ id, installed, models }) => {
+          const shown = models.filter((m) => `${m.displayName} ${m.slug}`.toLowerCase().includes(needle));
+          const rows = models.length ? shown : needle ? [] : [{ slug: "", displayName: "기본 모델" }];
+          if (!rows.length) return null;
+          return (
+            <div key={id} role="group" aria-label={providerNames[id]}>
+              <div className="flex items-center gap-1.5 px-2.5 pt-2 pb-1 text-[11.5px] text-fg-muted">
+                <ProviderLogo provider={id} size={12} />{providerNames[id]}
+                {!installed && <span className="ml-auto text-fg-faint">CLI 미감지</span>}
+              </div>
+              {rows.map((m) => {
+                const on = id === provider && (m.slug || undefined) === active;
+                return (
+                  <button key={m.slug} aria-pressed={on} disabled={id !== provider && (locked || !installed)} className="menu-item disabled:opacity-40"
+                    onClick={() => {
+                      if (id !== provider) onProviderChange(id);
+                      if (m.slug) update(modelUpdate(settings, id, m.slug));
+                    }}>
+                    <span>{m.displayName}</span>
+                    {on && <Check className="ml-auto shrink-0 text-accent" size={14} />}
+                  </button>
+                );
+              })}
             </div>
-            {rows.map((m) => {
-              const on = id === provider && (m.slug || undefined) === active;
-              return (
-                <button key={m.slug} aria-pressed={on} disabled={id !== provider && (locked || !installed)} className="menu-item disabled:opacity-40"
-                  onClick={() => {
-                    if (id !== provider) onProviderChange(id);
-                    if (m.slug) update(modelUpdate(settings, id, m.slug));
-                  }}>
-                  <span>{m.displayName}</span>
-                  {on && <Check className="ml-auto shrink-0 text-accent" size={14} />}
-                </button>
-              );
-            })}
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
     </>
   );
 }
@@ -231,11 +235,12 @@ export function AgentControls({ compact, ...props }: ControlProps & { compact: b
       </>
     );
   return (
-    <Menu chevron={false} title={["모델", name, effort].filter(Boolean).join(" · ")}
+    <Menu chevron={false} popoverClassName="picker-split" title={["모델", name, effort].filter(Boolean).join(" · ")}
       trigger={<><ProviderLogo provider={provider} /><span className="ml-0.5">{name}</span>{effort && <span className="shrink-0 text-fg-muted">{effort}</span>}</>}>
       {/* Several settings are adjusted in one visit, so picking one keeps the menu open. */}
-      <div onClick={(e) => e.stopPropagation()}>
-        <ModelList {...props} />
+      <div className="contents" onClick={(e) => e.stopPropagation()}>
+        {/* Only the models scroll. Effort and access stay in view below them. */}
+        <ModelList {...props} className="scroll-thin max-h-[220px] min-h-[64px] overflow-y-auto" />
         {efforts.length > 0 && (
           <Segments title="추론 강도" icon={<Brain size={12} />} value={reasoningEffort} options={efforts} change={setEffort} />
         )}
@@ -249,7 +254,7 @@ function Segments({ title, icon, value, options, change }: {
   title: string; icon: ReactNode; value?: string; options: { value: string; label: string; desc?: string }[]; change: (value: string) => void;
 }) {
   return (
-    <div role="group" aria-label={title}>
+    <div role="group" aria-label={title} className="shrink-0">
       <div className="menu-sep" />
       <div className="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5 text-[11.5px] text-fg-muted">{icon}{title}</div>
       <div className="flex flex-wrap gap-1 px-2 pb-1.5">

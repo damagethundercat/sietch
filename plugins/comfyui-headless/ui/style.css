@@ -6,6 +6,8 @@
   --color-danger: #ff6e69;
   --color-scrim: rgba(0, 0, 0, 0.5);
   --shadow: 0 12px 28px rgb(0 0 0 / 38%);
+  /* Surface of buttons, chips and the settings row. */
+  --control: var(--bg-layer-1);
   font-variant-numeric: tabular-nums;
 }
 :root[data-theme="light"] {
@@ -15,6 +17,23 @@
   --color-danger: #c42b26;
   --color-scrim: rgba(24, 24, 27, 0.28);
   --shadow: 0 12px 28px rgb(24 24 27 / 14%);
+}
+/* The wallpaper shines through the glass sheet, so controls take the input fields'
+   denser tint and bare labels get brighter ink. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) {
+  --control: var(--bg-base);
+}
+/* Two tints keep the panel's own text from showing through an open popup. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(.popup, #detail) {
+  background: linear-gradient(var(--bg-composer), var(--bg-composer)) var(--bg-base);
+}
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) main {
+  text-shadow: 0 1px 2px rgb(0 0 0 / 45%);
+}
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"])
+  :is(.layout, footer)
+  :is(.tag, .quiet, .pairs label, #stage) {
+  color: var(--text-fg-soft);
 }
 * {
   min-width: 0;
@@ -77,7 +96,7 @@ textarea {
   border-radius: 7px;
 }
 button {
-  background: var(--bg-layer-1);
+  background: var(--control);
   padding: 5px 9px;
 }
 input,
@@ -132,6 +151,10 @@ summary::before {
   border-width: 0 1px 1px 0;
   transform: rotate(45deg);
 }
+:is(.drop, .chip):hover:enabled,
+summary:hover {
+  background: linear-gradient(var(--bg-hover), var(--bg-hover)) var(--control);
+}
 .quiet,
 .icon,
 #recipe {
@@ -181,6 +204,28 @@ summary::before {
 }
 #prompt {
   min-height: 128px;
+}
+#negativeField {
+  border: 0.5px solid var(--border-line-2);
+  border-radius: 9px;
+  background: var(--bg-base);
+}
+#negativeField:focus-within {
+  border-color: var(--border-line-3);
+}
+#negativeField .line {
+  justify-content: space-between;
+  padding: 3px 4px 0 11px;
+}
+#negativeField .icon {
+  width: 22px;
+  height: 22px;
+}
+#negative {
+  min-height: 44px;
+  padding-top: 1px;
+  border: 0;
+  background: transparent;
 }
 .clear {
   position: absolute;
@@ -318,7 +363,11 @@ hr {
   font-size: 12px;
   border: 0.5px solid var(--border-line-2);
   border-radius: 7px;
-  background: var(--bg-layer-1);
+  background: var(--control);
+}
+.chip small,
+#summary {
+  color: var(--text-fg-soft);
 }
 .chip span {
   overflow: hidden;
@@ -332,12 +381,12 @@ hr {
 .chip.embedded {
   color: var(--text-fg-muted);
 }
-.chip.embedded {
+:root:is([data-theme="dark"], [data-theme="light"]) .chip.embedded {
   background: transparent;
 }
 .chip[aria-expanded="true"] {
   border-color: var(--border-line-3);
-  background: var(--bg-pressed);
+  background: linear-gradient(var(--bg-pressed), var(--bg-pressed)) var(--control);
 }
 #loraEdit {
   display: grid;
@@ -345,6 +394,7 @@ hr {
   padding: 8px 10px;
   border: 0.5px solid var(--border-line-2);
   border-radius: 9px;
+  background: var(--control);
 }
 #loraEdit input[type="number"] {
   flex: none;
@@ -402,7 +452,10 @@ summary {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 4px 0;
+  padding: 5px 9px;
+  border: 0.5px solid var(--border-line-2);
+  border-radius: 7px;
+  background: var(--control);
   cursor: pointer;
   list-style: none;
 }
@@ -565,6 +618,17 @@ summary::before {
   gap: 2px;
   overflow-x: auto;
   scrollbar-width: none;
+  scroll-padding-inline: 28px;
+  --before: 0px;
+  --after: 0px;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--before), #000 calc(100% - var(--after)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--before), #000 calc(100% - var(--after)), transparent);
+}
+.filters.before {
+  --before: 28px;
+}
+.filters.after {
+  --after: 28px;
 }
 .filters:empty {
   display: none;

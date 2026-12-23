@@ -8,6 +8,8 @@ The default server is `http://127.0.0.1:8188`. Use a trusted HTTP server and tru
 
 `plugin.describe` and `doctor` only probe. Generation and `inspect_nodes` can start a local server unless `autoStart` is false. Managed startup accepts only 127.0.0.1 or localhost. Set `comfyDir` and `pythonPath` to pin a trusted installation. They take precedence over `COMFYUI_DIR` and `COMFYUI_PYTHON`, then bounded directory discovery and Python lookup. Extra arguments use shell-style quoting without running a shell.
 
+ComfyUI sends no live previews by default. Managed startup adds `--preview-method auto` unless `extraArgs` sets a method. For a server started elsewhere without that flag, each prompt requests `auto` through `extra_data.preview_method`, which older ComfyUI versions ignore. A method chosen at server startup always wins, including `none`. `doctor` and `comfyui_url` report which case applies and whether the server is external.
+
 Sietch schedules generation and inspection in `gpu-vram` with a 300-second idle timeout. When idle, unload requests model and memory release through `/free` and stops any server started by this plugin. External servers stay running.
 
 ## Recipes
@@ -19,9 +21,10 @@ Sietch schedules generation and inspection in `gpu-vram` with a 300-second idle 
 For a first run, use `create_starter_recipe` with optional `checkpoint` and `name`. It saves a core txt2img graph under a unique name. `comfyui_url` reports the endpoint and ownership. Pass `ensureRunning: true` to request background startup.
 
 - `import_workflow` accepts a JSON or PNG path, JSON `content`, or `base64Png` and optional `filename` (16 MiB decoded limit). PNG metadata must use uncompressed `tEXt` or `iTXt`. For UI-only exports, run once in ComfyUI and call `import_last_run` to inspect the latest non-Sietch graph among 20 entries. Both API imports suggest bindings and a LoRA hook.
-- `inspect_nodes` accepts `exact` or `names` for detailed schemas. Combo previews show up to 60 options. `validate_recipe` checks graph links, bindings, controls and available models. Set `checkServer: false` for local checks only.
+- `inspect_nodes` accepts `exact` or `names` for detailed schemas. Combo previews show up to 60 options. A `query` matches class names, display names, categories and descriptions, ignoring case. `validate_recipe` checks graph links, bindings, controls and available models. With a live server it also reports missing required inputs and INT or FLOAT values outside the node's `min` and `max`, including bound defaults. Set `checkServer: false` for local checks only.
 - `get_recipe` reads a recipe by name. `update_recipe_defaults` merges a defaults object by name. Overwriting via `save_recipe` retains one snapshot in `recipes.json.bak`. Changes emit `recipes_changed`. `set_active_recipe` takes `spaceDir` and `recipe`. Generation uses an explicit recipe first, then the closest matching Space, then the global default.
 - Optional fields include free-form `family`, `promptStyle` (`tags` by default or `natural`), `sizes` as width/height pairs and SDK v2 `exposedControls` with IDs matching binding keys. `list_recipes` reports capabilities and socket nodes. `list_node_options` accepts a recipe name and falls back to local models and standard samplers. Use `model_preview` with a relative model name and optional kind (`checkpoint` or `unet`), or `list_upscalers` for upscale model names.
+- `promptGuide` tells agents how to write prompts for the recipe. Pass plain text or `{"summary":"…","content":"…"}` with optional `id` and `revision`. Plain text is saved as `content`, with its first non-empty line (up to 120 characters) as `summary`. `summary` is the short hint and `content` holds the full guide. `id` defaults to the recipe name and `revision` to a content hash.
 - Generation accepts `upscaleMode` values `workflow` (default), `off` and `model`. Legacy `upscaleEnabled: false` selects off when mode is omitted. Model mode replaces the output upscale chain with `upscaleModel`. Optional `upscaleTargetScale` (alias `upscaleScale`) is the desired final multiplier in (0.1, 8]. The Lanczos correction divides it by the model factor inferred from 2x, 3x, 4x or 8x in the filename (default 4x). Omit the target for native model output. For custom nodes, set `outputHook` to e.g. `{"node":"9","input":"images","upscaleNode":"8","preUpscale":["7",0]}`. The last two fields are optional.
 
 Example recipe fragment (supply the complete API graph including an output node):
@@ -40,7 +43,7 @@ Example recipe fragment (supply the complete API graph including an output node)
 }
 ```
 
-Other keys include `negativePrompt`, `width`, `height`, `batchCount` (1–8), `image`, `mask` and `video`. Repeated references use suffixes starting at 2. Set `mediaKind` to `video` for video recipes. Use a fresh output directory per job. WebSocket previews appear under `previews/`. History polling works without a socket. The first download is returned in `path` and subsequent downloads in `extraPaths`.
+Other keys include `negativePrompt`, `width`, `height`, `batchCount` (1–8), `image`, `mask` and `video`. Repeated references use suffixes starting at 2. Set `mediaKind` to `video` for video recipes. Use a fresh output directory per job. WebSocket previews appear under `previews/` while a job runs. The host removes that folder after import. History polling works without a socket. The first download is returned in `path` and subsequent downloads in `extraPaths`.
 
 Run `cargo test` for isolated store and loopback HTTP/WS tests. They require no installed server or GPU.
 

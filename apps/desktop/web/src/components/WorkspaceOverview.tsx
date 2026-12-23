@@ -149,7 +149,7 @@ function Card({ dock, workspace, index, slot, children }: {
           />
         ) : (
           <>
-            <span className="min-w-0 truncate font-medium text-fg-soft" title="더블클릭해서 이름 변경" onDoubleClick={() => setRenaming(true)}>
+            <span className="min-w-0 truncate font-medium text-fg-soft" title={`${name}\n더블클릭해서 이름 변경`} onDoubleClick={() => setRenaming(true)}>
               {name}
             </span>
             {index < 9 && <span className="ml-1 shrink-0 text-[11px] text-fg-faint tabular-nums">Alt+{index + 1}</span>}

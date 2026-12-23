@@ -88,6 +88,23 @@ fn context_usage_roundtrips_and_accepts_legacy_logs() {
     assert_eq!(serde_json::to_value(usage).unwrap(), value);
 }
 
+/// Turn totals add up every model call, and each command causes another call.
+/// Without a per-call count, use the mean call once the sum cannot fit the window.
+fn estimate_context_tokens(raw: u64, commands: usize, window: u64) -> u64 {
+    if raw <= window {
+        return raw;
+    }
+    (raw / (commands as u64 + 1)).min(window)
+}
+#[test]
+fn context_estimate_stays_within_window() {
+    assert_eq!(estimate_context_tokens(121, 0, 272_000), 121);
+    assert_eq!(estimate_context_tokens(100_527, 1, 400_000), 100_527);
+    assert_eq!(estimate_context_tokens(862_974, 16, 400_000), 50_763);
+    assert_eq!(estimate_context_tokens(900_000, 1, 400_000), 400_000);
+    assert_eq!(estimate_context_tokens(900_000, 0, 400_000), 400_000);
+}
+
 impl Backend {
     pub(crate) fn usage_delta(&self, thread: &str, resumed: bool, counts: &mut RunLogUsage) {
         let mut map = self.watermarks.lock().unwrap();
@@ -239,12 +256,14 @@ impl Backend {
                     if let Some(counts) = usage.as_mut() {
                         // Estimate the post-turn footprint after subtracting cumulative totals.
                         // Cached input is already included in input_tokens.
-                        counts.context_tokens.get_or_insert(
-                            counts.input_tokens.saturating_add(counts.output_tokens),
-                        );
-                        counts.context_window.get_or_insert_with(|| {
+                        let window = *counts.context_window.get_or_insert_with(|| {
                             codex::estimate_context_window("codex", log.model.as_deref())
                         });
+                        counts.context_tokens.get_or_insert(estimate_context_tokens(
+                            counts.input_tokens.saturating_add(counts.output_tokens),
+                            log.commands.len(),
+                            window,
+                        ));
                     }
                 }
                 log.usage = usage.clone();

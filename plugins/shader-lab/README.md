@@ -9,7 +9,8 @@ The tile is a viewer shared with the agent. It has no presets or editor.
 - Without a document it shows the selected Canvas image or video unchanged, or a short hint when nothing is selected. It never writes a document itself.
 - An agent writes `<spaceDir>/docs/shader-lab/main.glsl` (any `.glsl` or `.frag` outside `backup/` works, one complete shader per file). The tile switches to the document written last and recompiles on every change. After an error the last valid picture stays.
 - While a document runs, clearing the Canvas selection keeps the current source.
-- Hover to reach **캔버스에 담기** (PNG with recipe) and **전체화면**.
+- Hover to reach **캔버스에 담기** (PNG with recipe), **영상 클립 녹화** (video clip) and **전체화면**.
+- The picture starts below the floating titlebar, so nothing at its top edge is covered.
 
 ## Controls
 
@@ -26,9 +27,37 @@ or in `docs/shader-lab/controls.json` as `{ "controls": [...] }`, using the sche
 
 Each `id` is the uniform name. Also declare the uniform in GLSL, unless it only drives an engine pass listed below. Colours arrive as 0..1 RGB in a `vec3`, toggles as `bool`, XY as `vec2` (y increases downward), and select options as their numeric value, or their index when not numeric. The ids `lfoHz` (range) and `lfoWave` (select: `sin`, `tri`, `saw`) drive the LFO.
 
-`action` controls with these ids work directly: `reset`, `pause`, `capture`, `fullscreen`, `beat`, `mic`, `audio` (choose a file, then play or pause) and `audioFile` (choose another file). They are the only way to start audio input.
+`action` controls with these ids work directly: `reset`, `pause`, `capture`, `record` (alias `capture_video`), `fullscreen`, `beat`, `mic`, `audio` (choose a file, then play or pause) and `audioFile` (choose another file). They are the only way to start audio input.
 
 User values are kept per Space and document until the agent changes that control's default.
+
+## Capture
+
+| | `capture` | `record` |
+| --- | --- | --- |
+| Result | One PNG | MP4 (H.264), or WebM where the WebView cannot encode MP4 |
+| Length | Current frame | 5 seconds. A `recordSeconds` range control sets 1 to 30 |
+| Use as | `image` track, reference, still | `video` track |
+
+Both use the full output size and commit to the Canvas with document, uniforms and source in the recipe. A clip also stores `width`, `height` and `duration` in its metadata. Recording runs in real time at up to 30 fps without sound. Press again to finish early. It resumes a paused shader. Changing the source ends the clip and keeps it. Hiding the tile or switching Space discards it.
+
+### From Shader Lab to Motion Timeline
+
+Recording needs the visible tile, so an agent declares the control and the user presses it. The agent bridge cannot start it.
+
+1. Declare the controls in `docs/shader-lab/controls.json`. This file replaces the annotated controls in the tray, so repeat the ones to keep:
+
+```json
+{ "controls": [
+  { "id": "recordSeconds", "type": "range", "min": 1, "max": 30, "step": 1, "default": 5, "unit": "s", "label": "길이" },
+  { "id": "record", "type": "action", "label": "영상 녹화" }
+] }
+```
+
+2. Ask the user to press **영상 녹화**, or the record button in the corner. The clip appears on the Canvas with the method `shader-lab:record`.
+3. Use its artifact id in `docs/motion-timeline/motion.json`, as `{"id":"look","type":"video","artifactId":"<id>","start":0,"duration":5,"fit":"cover"}`. See [Video tracks](../motion-timeline/README.md#video-tracks).
+
+Do not port the shader to Python or build sprite sheets to move a look into the timeline.
 
 ## Shader contract
 

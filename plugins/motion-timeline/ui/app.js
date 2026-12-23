@@ -18,6 +18,7 @@ let context,
   clock = 0,
   last = 0,
   images = new Map(),
+  videos = new Map(), // track id to an entry from openVideo
   audioPlayer,
   audioPath,
   epoch = 0,
@@ -52,7 +53,7 @@ function report(errors = []) {
 function error(e) {
   console.warn(e);
   statusText(e.message);
-  report([e.message]);
+  report(e.errors || [e.message]);
 }
 const run =
   (fn) =>
@@ -60,6 +61,83 @@ const run =
     Promise.resolve()
       .then(() => fn(...args))
       .catch(error);
+const MAX_VIDEOS = 16; // the exporter has the same limit
+const TYPES = ["shape", "text", "image", "video", "audio"];
+const CHANNELS = ["x", "y", "rotation", "scale", "scaleX", "scaleY", "opacity"];
+const SIZES = ["width", "height", "radius", "borderRadius", "fontSize", "strokeWidth"];
+const kind = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
+/** Every message names the track and field, so the agent can repair the file. */
+function validateTrack(a, d, ids) {
+  const check = (test, message) => {
+    if (!test) throw Error(message);
+  };
+  const number = (v, min = -Infinity, max = Infinity) =>
+    Number.isFinite(v) && v >= min && v <= max;
+  check(isRecord(a), "객체가 아닙니다 (" + kind(a) + ")");
+  check(typeof a.id === "string" && a.id, "id 문자열이 필요합니다");
+  check(!ids.has(a.id), "id가 중복됩니다");
+  ids.add(a.id);
+  check(TYPES.includes(a.type), "type은 " + TYPES.join(", ") + " 중 하나여야 합니다");
+  check(number(a.start, 0), "start는 0 이상의 초여야 합니다");
+  check(number(a.end), "end 또는 duration이 필요합니다");
+  check(a.end > a.start && a.end <= d.duration, "start < end ≤ " + d.duration + "초여야 합니다");
+  const text = (v) => typeof v === "string" && !!v;
+  if (a.type === "audio") check(text(a.filePath), "filePath가 필요합니다");
+  if (a.type === "audio" || a.type === "video")
+    check(number(a.volume ?? 1, 0, 1), "volume은 0~1이어야 합니다");
+  if (a.type === "image") check(text(a.artifactId), "artifactId가 필요합니다");
+  if (a.type === "shape")
+    check(
+      ["rect", "circle", "pill", "ring"].includes(a.shape),
+      "shape는 rect, circle, pill, ring 중 하나여야 합니다",
+    );
+  if (a.type === "text") check(typeof a.text === "string", "text 문자열이 필요합니다");
+  if (a.type === "video") {
+    check(text(a.artifactId) || text(a.src), "artifactId 또는 src가 필요합니다");
+    check(number(a.trimStart ?? 0, 0), "trimStart는 0 이상의 초여야 합니다");
+    check(
+      a.trimEnd == null || (number(a.trimEnd) && a.trimEnd > (a.trimStart ?? 0)),
+      "trimEnd는 trimStart보다 커야 합니다",
+    );
+    check(number(a.playbackRate ?? 1, 0.0625, 16), "playbackRate는 0.0625~16이어야 합니다");
+    check(typeof (a.muted ?? false) === "boolean", "muted는 true 또는 false여야 합니다");
+    check(
+      ["contain", "cover", "fill"].includes(a.fit ?? "contain"),
+      "fit은 contain, cover, fill 중 하나여야 합니다",
+    );
+  }
+  for (const field of SIZES)
+    check(a[field] == null || number(a[field], 0), field + "는 0 이상의 숫자여야 합니다");
+  const example = '[{ "t": 0, "x": 0 }] 형식의 배열이어야 합니다';
+  check(
+    a.keyframes != null || a.keys == null,
+    '"keys" 대신 "keyframes"를 쓰세요. ' + example,
+  );
+  check(
+    Array.isArray(a.keyframes ?? []),
+    "keyframes는 " + example + " (" + kind(a.keyframes) + ")",
+  );
+  let prev = -Infinity;
+  [a, ...(a.keyframes ?? [])].forEach((f, i) => {
+    const at = i ? "keyframes[" + (i - 1) + "] " : "";
+    if (i) {
+      check(isRecord(f), at + "객체가 아닙니다 (" + kind(f) + ")");
+      check(number(f.t), at + "t는 초 단위 숫자여야 합니다");
+      check(f.t > prev, at + "t는 앞 키보다 커야 합니다");
+      prev = f.t;
+    }
+    check(
+      !f.ease || Object.hasOwn(eases, f.ease),
+      at + "ease는 " + Object.keys(eases).join(", ") + " 중 하나여야 합니다",
+    );
+    for (const k of CHANNELS)
+      if (f[k] != null)
+        check(
+          k === "opacity" ? number(f[k], 0, 1) : number(f[k]),
+          at + k + (k === "opacity" ? "는 0~1이어야 합니다" : " 숫자를 확인하세요"),
+        );
+  });
+}
 function validate(d) {
   const check = (test, msg) => {
     if (!test) throw Error(msg);
@@ -82,82 +160,28 @@ function validate(d) {
       d.duration <= 3600,
     "크기, FPS, 길이 확인",
   );
-  const ids = new Set();
-  for (const a of d.tracks) {
-    const message = "트랙 확인 · " + a.id;
-    check(
-      typeof a.id === "string" &&
-        a.id &&
-        !ids.has(a.id) &&
-        ["shape", "text", "image", "audio"].includes(a.type) &&
-        Number.isFinite(a.start) &&
-        Number.isFinite(a.end) &&
-        a.start >= 0 &&
-        a.start < a.end &&
-        a.end <= d.duration,
-      message,
-    );
-    ids.add(a.id);
-    if (a.type === "audio")
-      check(
-        typeof a.filePath === "string" &&
-          a.filePath &&
-          Number.isFinite(a.volume ?? 1) &&
-          (a.volume ?? 1) >= 0 &&
-          (a.volume ?? 1) <= 1,
-        message,
-      );
-    if (a.type === "image")
-      check(typeof a.artifactId === "string" && a.artifactId, message);
-    if (a.type === "shape")
-      check(["rect", "circle", "pill", "ring"].includes(a.shape), message);
-    if (a.type === "text") check(typeof a.text === "string", message);
-    for (const field of [
-      "width",
-      "height",
-      "radius",
-      "borderRadius",
-      "fontSize",
-      "strokeWidth",
-    ])
-      if (a[field] != null)
-        check(Number.isFinite(a[field]) && a[field] >= 0, message);
-    let prev = -Infinity;
-    check(Array.isArray(a.keyframes ?? []), message);
-    for (const f of [a, ...(a.keyframes ?? [])]) {
-      if (f !== a) {
-        check(Number.isFinite(f.t) && f.t > prev, message);
-        prev = f.t;
-      }
-      check(!f.ease || Object.hasOwn(eases, f.ease), message);
-      for (const k of [
-        "x",
-        "y",
-        "rotation",
-        "scale",
-        "scaleX",
-        "scaleY",
-        "opacity",
-      ])
-        if (f[k] != null)
-          check(
-            Number.isFinite(f[k]) &&
-              (k !== "opacity" || (f[k] >= 0 && f[k] <= 1)),
-            message,
-          );
+  const ids = new Set(),
+    errors = [];
+  d.tracks.forEach((a, i) => {
+    try {
+      validateTrack(a, d, ids);
+    } catch (e) {
+      const id = typeof a?.id === "string" && a.id ? a.id : "tracks[" + i + "]";
+      errors.push("트랙 " + id + " · " + e.message);
     }
-  }
-  check(
-    d.tracks.filter((a) => a.type === "audio").length <= 1,
-    "오디오 트랙은 한 개까지 지원합니다",
-  );
+  });
+  const count = (type) => d.tracks.filter((a) => a?.type === type).length;
+  if (count("audio") > 1) errors.push("오디오 트랙은 한 개까지 지원합니다");
+  if (count("video") > MAX_VIDEOS)
+    errors.push("비디오 트랙은 " + MAX_VIDEOS + "개까지 지원합니다");
+  if (errors.length) throw Object.assign(Error(errors[0]), { errors });
   return d;
 }
 
 // ---------------------------------------------------------------- params
 
 const ROOT_FIELDS = ["title", "width", "height", "fps", "duration", "background"];
-const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+const isObject = isRecord;
 const paramKey = (id) => (id.startsWith("params.") ? id.slice(7) : id);
 const declared = (d) => (sdk ? sdk.normalize(d.controls) : []);
 
@@ -185,7 +209,7 @@ function resolve(d) {
       Object.entries(value).map(([k, v]) => [k, fill(v, k)]),
     );
   };
-  return { ...d, params, tracks: d.tracks.map((a) => fill(a)) };
+  return { ...d, params, tracks: d.tracks.map((a) => prepareTrack(fill(a), d)) };
 }
 function controlValues() {
   return Object.fromEntries(
@@ -304,14 +328,158 @@ function loadImages() {
       cache.delete(id); // the next document change tries again
       if (cache === images) error(Error("이미지를 열 수 없습니다 · " + id));
     };
-    img.src =
-      context.selection?.find((a) => a.id === id)?.mediaUrl ||
-      context.urls.mediaBaseUrl +
-        "/" +
-        encodeURIComponent(id) +
-        "?space=" +
-        encodeURIComponent(context.spaceDir);
+    img.src = mediaUrl(id);
   }
+}
+const mediaUrl = (id) =>
+  context.selection?.find((a) => a.id === id)?.mediaUrl ||
+  context.urls.mediaBaseUrl +
+    "/" +
+    encodeURIComponent(id) +
+    "?space=" +
+    encodeURIComponent(context.spaceDir);
+
+const videoTracks = (d) => d.tracks.filter((a) => a.type === "video");
+const sourceOf = (a) => (a.artifactId ? "id:" + a.artifactId : "src:" + a.src);
+/** Settles on the first of the named events, rejects on a media error or timeout. */
+function once(video, names, timeout) {
+  return new Promise((resolve, reject) => {
+    const all = [...names, "error"];
+    const end = (e) => {
+      clearTimeout(timer);
+      for (const name of all) video.removeEventListener(name, end);
+      if (e?.type && e.type !== "error") resolve();
+      else reject(Error("영상을 읽을 수 없습니다"));
+    };
+    const timer = setTimeout(end, timeout);
+    for (const name of all) video.addEventListener(name, end);
+  });
+}
+/** One element per track, so tracks sharing an artifact can show different moments. */
+function openVideo(track) {
+  const video = document.createElement("video"),
+    entry = { video, source: sourceOf(track), still: null, target: null, closed: false };
+  Object.assign(video, { playsInline: true, preload: "auto", muted: true });
+  entry.ready = (async () => {
+    let url;
+    if (track.artifactId) url = mediaUrl(track.artifactId);
+    else {
+      const { dataBase64, mimeType } = await panel.action("read_video", { src: track.src });
+      if (entry.closed) return;
+      const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
+      url = entry.url = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+    }
+    const loaded = once(video, ["loadeddata"], 30000);
+    video.src = url;
+    await loaded;
+    // Browser recordings may not state their length until the end was visited.
+    if (!entry.closed && !Number.isFinite(video.duration)) {
+      const found = once(video, ["seeked"], 10000);
+      video.currentTime = 1e7;
+      await found;
+    }
+    entry.loaded = !entry.closed;
+  })();
+  entry.ready.catch(() => {}); // each user of the entry handles its own failure
+  return entry;
+}
+function closeVideo(entry) {
+  entry.closed = true;
+  entry.video.pause();
+  entry.video.removeAttribute("src");
+  entry.video.load();
+  if (entry.url) URL.revokeObjectURL(entry.url);
+}
+function closeVideos(list) {
+  list.forEach(closeVideo);
+  list.clear();
+}
+function loadVideos() {
+  const tracks = new Map(videoTracks(doc).map((a) => [a.id, a]));
+  for (const [id, entry] of videos)
+    if (!tracks.has(id) || sourceOf(tracks.get(id)) !== entry.source) {
+      closeVideo(entry);
+      videos.delete(id);
+    }
+  for (const [id, track] of tracks) {
+    if (videos.has(id)) continue;
+    const entry = openVideo(track);
+    videos.set(id, entry);
+    entry.ready.then(
+      () => {
+        if (entry.closed) return;
+        entry.video.addEventListener("seeked", paint);
+        paint();
+      },
+      () => {
+        if (entry.closed) return;
+        closeVideo(entry);
+        videos.delete(id); // the next document change tries again
+        error(Error("영상을 열 수 없습니다 · " + (track.artifactId || track.src)));
+      },
+    );
+  }
+}
+/** Keeps the current picture for the moment the element spends seeking. */
+function seekVideo(entry, time) {
+  const { video } = entry;
+  if (video.readyState >= 2 && video.videoWidth) {
+    const still = (entry.still ??= document.createElement("canvas"));
+    still.width = video.videoWidth;
+    still.height = video.videoHeight;
+    still.getContext("2d").drawImage(video, 0, 0);
+  }
+  entry.target = time;
+  // Land just inside the frame. Its exact start can round to the one before.
+  video.currentTime = Math.min(time + 0.001, Math.max(0, video.duration - 0.001));
+}
+/** Elements run freely while playing and are nudged when they drift. Otherwise they follow t. */
+function syncVideos() {
+  for (const a of videoTracks(doc)) {
+    const entry = videos.get(a.id);
+    if (!entry?.loaded) continue;
+    const { video } = entry,
+      active = videoActive(a, t, video),
+      // Outside its clip an element waits at the first frame.
+      time = active ? videoTime(a, t) : (a.trimStart ?? 0);
+    if (!playing || !active) {
+      video.muted = true;
+      if (!video.paused) {
+        video.pause();
+        entry.target = null;
+      }
+      if (!video.seeking && entry.target !== time) seekVideo(entry, time);
+      continue;
+    }
+    const rate = a.playbackRate ?? 1;
+    video.playbackRate = rate;
+    video.volume = a.volume ?? 1;
+    video.muted = !!a.muted || !!entry.blocked;
+    if (!video.seeking && Math.abs(video.currentTime - time) > 0.12 * Math.max(1, rate))
+      seekVideo(entry, time);
+    if (video.paused)
+      video.play().catch((e) => {
+        // Without a user gesture only silent playback is allowed.
+        if (e.name === "NotAllowedError") entry.blocked = true;
+      });
+  }
+}
+/** Waits until every visible video shows exactly time `at`. */
+async function cueVideos(d, at, list, timeout) {
+  await Promise.all(
+    videoTracks(d).map(async (a) => {
+      const entry = list.get(a.id);
+      if (!entry) throw Error("영상을 열 수 없습니다 · " + (a.artifactId || a.src));
+      await entry.ready;
+      const { video } = entry;
+      if (!videoActive(a, at, video)) return;
+      const time = videoTime(a, at);
+      if (entry.target === time && !video.seeking && video.readyState >= 2) return;
+      const seeked = once(video, ["seeked"], timeout);
+      seekVideo(entry, time);
+      await seeked;
+    }),
+  );
 }
 function syncAudio() {
   const a = sound(),
@@ -345,6 +513,7 @@ function show(nextRaw, next) {
   reveal();
   layout();
   loadImages();
+  loadVideos();
   loadAudio();
   paint();
   report();
@@ -425,6 +594,7 @@ async function boot(c) {
   path = "motion.json";
   t = 0;
   images = new Map();
+  closeVideos(videos);
   audioPlayer = audioPath = null;
   specs = [];
   tray?.update([]);
@@ -484,8 +654,9 @@ function timecode(n) {
 }
 function paint() {
   if (!doc) return;
-  renderFrame(ctx, doc, t, images);
+  renderFrame(ctx, doc, t, images, videos);
   syncAudio();
+  syncVideos();
   $("#time").textContent = timecode(t);
   $("#head").style.left = (100 * t) / doc.duration + "%";
   $("#ruler").setAttribute("aria-valuenow", t.toFixed(2));
@@ -500,6 +671,7 @@ function pause() {
   setPlaying(false);
   audioPlayer?.pause();
   cancelAnimationFrame(clock);
+  if (doc) syncVideos();
 }
 function tick(now) {
   if (!playing) return;
@@ -517,6 +689,7 @@ function toggle() {
   setPlaying(true);
   last = performance.now();
   syncAudio();
+  syncVideos();
   clock = requestAnimationFrame(tick);
 }
 $("#play").onclick = toggle;
@@ -535,6 +708,7 @@ document.addEventListener("keyup", (e) => {
 const ICONS = {
   text: "M3 4.5V3h10v1.5M8 3v10M6.5 13h3",
   layer: "M8 2.5 2.5 5.5 8 8.5l5.5-3zM2.5 8.2 8 11.2l5.5-3M2.5 10.8 8 13.8l5.5-3",
+  video: "M2.5 3.5h11v9h-11zM5.3 3.5v9M10.7 3.5v9M2.5 8h2.8M10.7 8h2.8",
   audio: "M2.5 7v2M5 5v6M7.7 2.8v10.4M10.4 5v6M13 7v2",
 };
 function node(parent, tag, cls = "", text = "") {
@@ -586,7 +760,7 @@ function layout() {
     el.classList.toggle("selected", a.id === selected);
     el.style.left = (100 * a.start) / doc.duration + "%";
     el.style.width = (100 * (a.end - a.start)) / doc.duration + "%";
-    for (const k of a.keyframes || [])
+    for (const k of keysOf(a))
       if (k.t >= a.start && k.t <= a.end)
         node(el, "i").style.left =
           `clamp(5px, ${(100 * (k.t - a.start)) / (a.end - a.start)}%, calc(100% - 5px))`;
@@ -677,6 +851,13 @@ panel.onSnapshotRequest(
   run(async ({ requestId }) => {
     if (!doc) return;
     await ready(doc, images);
+    // The host waits three seconds. A late frame is better than none.
+    if (!playing)
+      await Promise.race([
+        cueVideos(doc, t, videos, 2000).catch(console.warn),
+        new Promise((done) => setTimeout(done, 2000)),
+      ]);
+    if (!doc) return;
     paint();
     await panel.snapshot(await png(canvas), { requestId, docPath: path, revision });
   }),
@@ -685,15 +866,20 @@ async function capture() {
   pause();
   await settle();
   await ready(doc, images);
+  await cueVideos(doc, t, videos, 10000);
   paint();
   const result = await panel.commit(await png(canvas), {
     stage: "final",
     label: (doc.title || path) + " · " + timecode(t),
     docPath: path,
     docRevision: revision,
-    parentIds: doc.tracks
-      .filter((a) => a.type === "image")
-      .map((a) => a.artifactId),
+    parentIds: [
+      ...new Set(
+        doc.tracks
+          .filter((a) => ["image", "video"].includes(a.type) && a.artifactId)
+          .map((a) => a.artifactId),
+      ),
+    ],
     uniforms: { ...doc.params, time: t },
   });
   panel.focusArtifact(result.id);
@@ -716,7 +902,8 @@ panel.onProgress((event) => {
 async function exportMp4() {
   if (task || !doc) return;
   pause();
-  const job = (task = {});
+  const job = (task = {}),
+    clips = new Map(); // own elements, so the preview stays usable
   const check = () => {
     if (job.stop) throw Error("내보내기 취소됨");
   };
@@ -733,6 +920,8 @@ async function exportMp4() {
     const info = await panel.action("inspect_space", {});
     if (!info.ffmpegAvailable) throw Error("FFmpeg 경로를 확인하세요");
     await ready(d, cache);
+    for (const a of videoTracks(d)) clips.set(a.id, openVideo(a));
+    await Promise.all([...clips.values()].map((entry) => entry.ready));
     check();
     const frame = document.createElement("canvas");
     frame.width = width;
@@ -748,11 +937,19 @@ async function exportMp4() {
       start: a?.start,
       end: a?.end,
       volume: a?.volume,
+      // The frames carry the picture, FFmpeg adds the sound.
+      videos: videoTracks(d)
+        .filter((v) => !v.muted && v.volume !== 0)
+        .map(({ id, artifactId, src, start, end, trimStart, trimEnd, playbackRate, volume }) => ({
+          id, artifactId, src, start, end, trimStart, trimEnd, playbackRate, volume,
+        })),
     });
     job.id = exportId;
     for (let i = 0; i < totalFrames; i++) {
       check();
-      renderFrame(g, d, i / fps, cache);
+      await cueVideos(d, i / fps, clips, 15000);
+      check();
+      renderFrame(g, d, i / fps, cache, clips);
       const dataBase64 = await base64(await png(frame));
       check();
       await panel.action("export_push_frames", {
@@ -776,6 +973,7 @@ async function exportMp4() {
     if (job.stop) statusText();
     else throw e;
   } finally {
+    closeVideos(clips);
     if (job.id)
       await panel.action("export_cancel", { exportId: job.id }).catch(() => {});
     task = null;

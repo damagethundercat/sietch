@@ -18,26 +18,22 @@ body {
 }
 #canvas {
   position: absolute;
-  inset: calc(38px + var(--host-header-inset, 0px)) 14px 14px;
-  width: calc(100% - 28px);
-  height: calc(100% - 52px - var(--host-header-inset, 0px));
+  inset: calc(34px + var(--host-header-inset, 0px)) 10px 10px;
+  width: calc(100% - 20px);
+  height: calc(100% - 44px - var(--host-header-inset, 0px));
   object-fit: contain;
 }
-#hint {
-  margin: 0;
-  padding: 24px;
-  word-break: keep-all;
-}
+#hint { margin: 0; word-break: keep-all; }
 .pill {
   position: absolute;
-  top: calc(9px + var(--host-header-inset, 0px));
+  top: calc(6px + var(--host-header-inset, 0px));
   max-width: 45%;
   padding: 2px 8px;
   overflow: hidden;
-  font-size: 11px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text-fg-muted);
+  color: var(--text-fg-soft);
   border-radius: 6px;
 }
 #title { left: 8px; color: var(--text-fg); }
@@ -46,10 +42,12 @@ body {
 
 #strip {
   position: relative;
-  flex: 0 0 28%;
-  min-height: 112px;
+  /* As tall as its tracks, up to about half the tile. The preview gets the rest. */
+  flex: 0 0 auto;
+  max-height: 48%;
+  min-height: 104px;
   display: grid;
-  grid-template: 34px 1fr / var(--rail) 1fr;
+  grid-template: 36px minmax(0, 1fr) / var(--rail) 1fr;
   border-top: 0.5px solid var(--border-line);
 }
 #bar {
@@ -62,17 +60,17 @@ body {
 #play {
   display: grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   background: none;
   border: 0;
 }
 #play:hover { background: var(--bg-hover); }
-#play svg { width: 13px; height: 13px; fill: currentColor; }
+#play svg { width: 15px; height: 15px; fill: currentColor; }
 #play .stop, .playing #play .go { display: none; }
 .playing #play .stop { display: inline; }
-#time { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+#time { font-size: 13px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 #ruler {
   position: relative;
   margin-right: var(--end);
@@ -84,9 +82,9 @@ body {
   position: absolute;
   bottom: 5px;
   transform: translateX(-50%);
-  font-size: 11px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
-  color: var(--text-fg-muted);
+  color: var(--text-fg-soft);
   pointer-events: none;
 }
 #ruler span:first-child { transform: none; }
@@ -101,7 +99,7 @@ body {
 #rows {
   grid-column: 1 / -1;
   min-height: 0;
-  padding: 5px 0;
+  padding: 5px 0 7px;
   overflow: hidden auto;
   scrollbar-width: none; /* a scrollbar would shift lanes off the ruler */
   border-top: 0.5px solid var(--border-line);
@@ -110,7 +108,7 @@ body {
 .row {
   display: grid;
   grid-template-columns: var(--rail) 1fr;
-  height: 24px;
+  height: 28px;
 }
 .label, .clip {
   display: flex;
@@ -122,8 +120,8 @@ body {
 .label span, .clip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .label svg, .clip svg {
   flex: none;
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   fill: none;
   stroke: var(--text-fg-muted);
   stroke-width: 1.2;
@@ -138,13 +136,13 @@ body {
 .clip {
   position: absolute;
   top: 2px;
-  height: 20px;
-  padding: 0 7px;
+  height: 24px;
+  padding: 0 8px;
   overflow: hidden;
-  font-size: 11px;
+  font-size: 12px;
   background: var(--bg-base);
-  border: 0.5px solid var(--border-line);
-  border-radius: 5px;
+  border: 0.5px solid var(--border-line-3);
+  border-radius: 6px;
 }
 .clip.selected { background: var(--bg-hover); border-color: var(--color-accent); }
 .clip i {
@@ -160,6 +158,10 @@ body {
   position: absolute;
   inset: 0 var(--end) 0 var(--rail);
   pointer-events: none;
+}
+/* Only the tile tint separates text from a bright wallpaper on glass, so add a little more. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(#strip, .pill) {
+  background: rgb(var(--glass-tint) / 0.42);
 }
 #head {
   position: absolute;

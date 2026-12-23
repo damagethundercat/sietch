@@ -317,7 +317,10 @@ fn run_mock(mode: &'static str) -> Result<()> {
             let prompt = serve("POST /prompt", r#"{"prompt_id":"pid"}"#)?;
             let data: V = serde_json::from_str(prompt.split_once("\r\n\r\n").unwrap().1)?;
             assert_eq!(data["client_id"], "job");
-            assert_eq!(data["extra_data"]["sietch"], true);
+            assert_eq!(
+                data["extra_data"],
+                json!({"sietch":true,"preview_method":"auto"})
+            );
             assert_eq!(data["prompt"]["3"]["inputs"]["model"], json!(["4", 0]));
             assert_eq!(data["prompt"]["1"]["inputs"]["image"], "uploaded.png");
             assert_eq!(data["prompt"]["1"]["inputs"]["text"], "sky");
@@ -339,9 +342,12 @@ fn run_mock(mode: &'static str) -> Result<()> {
                 ] {
                     ws.send(Message::text(msg.to_string()))?
                 }
-                ws.send(Message::binary(vec![
-                    0, 0, 0, 1, 0, 0, 0, 1, 255, 216, 255, 217,
-                ]))?;
+                ws.send(Message::binary(if mode == "video" {
+                    let meta = br#"{"image_type":"image/png","prompt_id":"pid"}"#;
+                    [&[0, 0, 0, 4, 0, 0, 0, meta.len() as u8], &meta[..], b"png"].concat()
+                } else {
+                    vec![0, 0, 0, 1, 0, 0, 0, 1, 255, 216, 255, 217]
+                }))?;
                 ws.send(Message::text(
                     r#"{"type":"executing","data":{"node":null,"prompt_id":"pid"}}"#,
                 ))?;
@@ -376,7 +382,8 @@ fn run_mock(mode: &'static str) -> Result<()> {
         let v = res?;
         if mode == "video" {
             assert_eq!(v["mediaKind"], "video");
-            assert_eq!(v["mimeType"], "video/mp4")
+            assert_eq!(v["mimeType"], "video/mp4");
+            assert_eq!(fs::read(dir.join("previews/preview_step002.png"))?, b"png");
         }
         assert_eq!(fs::read_to_string(v["path"].as_str().unwrap())?, "first");
         assert_eq!(
@@ -405,7 +412,7 @@ fn run_mock(mode: &'static str) -> Result<()> {
         let info = catalog::query(&config, "inspect_nodes", &json!({"query":"FOO","limit":0}))?;
         assert_eq!(
             info,
-            json!({"items":[{"name":"A","category":null,"required":["x"],"optional":["y"]}],"total":2,"returned":1,"truncated":true})
+            json!({"items":[{"name":"A","displayName":"FoO","category":null,"required":["x"],"optional":["y"]}],"total":2,"returned":1,"truncated":true})
         );
         assert_eq!(server::unload(1)?["unloaded"], false);
         assert_eq!(server::unload(0)?["unloaded"], true);
@@ -1192,6 +1199,266 @@ fn studio_validation() -> Result<()> {
     )?;
     assert_eq!(offline["serverChecked"], false);
     assert_eq!(offline["ok"], true);
+    Ok(())
+}
+
+fn error_text(v: &V) -> String {
+    v["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(V::as_str)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn validation_required_inputs_and_ranges() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut c = studio_config(tmp.path())?;
+    let info = json!({
+        "Loader":{"input":{"required":{}},"output":["PID"]},
+        "Decode":{"input":{
+            "required":{"pid_model":["PID"],"steps":["INT",{"default":4,"min":1,"max":8}],"sigma":["FLOAT",{"min":0.0,"max":1.0}],"seed":["INT",{"min":0,"max":u64::MAX}],"text":["STRING",{"forceInput":true}]},
+            "optional":{"extra":["IMAGE",{"forceInput":true}],"gain":["FLOAT",{"max":2}]}},"output":["IMAGE"]},
+        "Grow":{"input":{"required":{
+            "images":["COMFY_AUTOGROW_V3",{"template":{"input":{"required":{"image":["IMAGE",{}]}},"prefix":"image","min":1,"max":4}}],
+            "rows":["COMFY_DYNAMICGROUP_V3",{"min":0,"max":4,"template":{}}]}},"output":["IMAGE"]}
+    });
+    let valid = json!({"name":"pid","mediaKind":"image","bindings":{"seed":{"node":"2","input":"seed"},"prompt":{"node":"2","input":"text"},"steps":{"node":"2","input":"steps"}},"workflow":{
+        "1":{"class_type":"Loader","inputs":{}},
+        "2":{"class_type":"Decode","inputs":{"pid_model":["1",0],"steps":8,"sigma":0,"seed":-1,"text":null}},
+        "3":{"class_type":"Grow","inputs":{"images.image0":["2",0]}}
+    }});
+    let mut cases = vec![(valid.clone(), "")];
+    let mut case = |edit: &dyn Fn(&mut V), expected| {
+        let mut raw = valid.clone();
+        edit(&mut raw);
+        cases.push((raw, expected));
+    };
+    let inputs = |raw: &mut V, key: &str, v: V| raw["workflow"]["2"]["inputs"][key] = v;
+    case(
+        &|r| {
+            let node = r["workflow"]["2"]["inputs"].as_object_mut().unwrap();
+            node.remove("pid_model");
+        },
+        "Missing required input 2.pid_model (Decode)",
+    );
+    case(
+        &|r| inputs(r, "pid_model", V::Null),
+        "Missing required input 2.pid_model (Decode)",
+    );
+    case(
+        &|r| r["workflow"]["3"]["inputs"] = json!({}),
+        "Missing required input 3.images (Grow)",
+    );
+    case(
+        &|r| inputs(r, "steps", json!(99)),
+        "2.steps (Decode): 99 is above the maximum 8",
+    );
+    case(
+        &|r| inputs(r, "steps", json!("0")),
+        "2.steps (Decode): \"0\" is below the minimum 1",
+    );
+    case(
+        &|r| inputs(r, "sigma", json!(-0.5)),
+        "2.sigma (Decode): -0.5 is below the minimum 0.0",
+    );
+    case(
+        &|r| inputs(r, "gain", json!(2.5)),
+        "2.gain (Decode): 2.5 is above the maximum 2",
+    );
+    case(
+        &|r| r["defaults"] = json!({"steps":99}),
+        "defaults.steps for 2.steps (Decode): 99 is above the maximum 8",
+    );
+    // Linked numbers and nulls that a saved default fills are fine.
+    case(&|r| inputs(r, "steps", json!(["1", 0])), "");
+    case(
+        &|r| {
+            inputs(r, "steps", V::Null);
+            r["defaults"] = json!({"steps":4});
+        },
+        "",
+    );
+    // A type mismatch on the linked INT is reported as a link problem instead.
+    let mock = mock_studio(&mut c, vec![("GET /object_info ", info); cases.len()])?;
+    for (raw, expected) in &cases {
+        let v = catalog::query(&c, "validate_recipe", &json!({"recipe":raw}))?;
+        assert_eq!(error_text(&v), *expected, "{v}");
+        let linked = raw["workflow"]["2"]["inputs"]["steps"].is_array();
+        assert_eq!(v["ok"], expected.is_empty() && !linked, "{v}");
+    }
+    mock.join().unwrap()?;
+    // Without a server there is no schema to check against.
+    let v = catalog::query(
+        &c,
+        "validate_recipe",
+        &json!({"recipe":cases[1].0,"checkServer":false}),
+    )?;
+    assert_eq!(v["ok"], true);
+    Ok(())
+}
+
+#[test]
+fn inspect_searches_every_label() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut c = studio_config(tmp.path())?;
+    let info = json!({
+        "AnimaPiDDecode":{"display_name":"Anima PiD Decode (4x SR)","category":"Anima/PiD","description":"One-step PixelDecoder","input":{}},
+        "Other":{"description":null,"input":{}}
+    });
+    let queries = [
+        "pixeldecoder",
+        "animapidd",
+        "decode (4X",
+        "anima/pid",
+        " PixelDecoder ",
+    ];
+    let mock = mock_studio(
+        &mut c,
+        queries
+            .iter()
+            .flat_map(|_| {
+                [
+                    ("GET /system_stats ", json!({})),
+                    ("GET /object_info ", info.clone()),
+                ]
+            })
+            .collect(),
+    )?;
+    let _lock = NETWORK.lock().unwrap();
+    for query in queries {
+        let v = catalog::query(&c, "inspect_nodes", &json!({"query":query}))?;
+        assert_eq!(v["total"], 1, "{query}");
+        assert_eq!(v["items"][0]["name"], "AnimaPiDDecode");
+        assert_eq!(v["items"][0]["displayName"], "Anima PiD Decode (4x SR)");
+    }
+    mock.join().unwrap()
+}
+
+#[test]
+fn prompt_guide_accepts_text() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("store");
+    let guide = |v: V| -> Result<V> {
+        let mut raw = sample("scene");
+        raw["promptGuide"] = v;
+        recipes::action(&path, "save_recipe", &raw)?;
+        let saved = recipes::action(&path, "get_recipe", &json!({"name":"scene"}))?;
+        Ok(saved["recipe"]["promptGuide"].clone())
+    };
+    let text = "\n  Tags first.  \nThen the scene.";
+    let saved = guide(json!(text))?;
+    assert_eq!(saved["summary"], "Tags first.");
+    assert_eq!(saved["content"], text);
+    let long = guide(json!("한".repeat(200)))?;
+    let summary = long["summary"].as_str().unwrap();
+    assert_eq!(summary.chars().count(), 120);
+    assert!(summary.ends_with("한…"));
+    assert_eq!(
+        guide(json!({"summary":"a","content":"b"}))?["summary"],
+        json!("a")
+    );
+    assert!(guide(json!(" \n"))?.is_null());
+    assert!(guide(V::Null)?.is_null());
+    let err = guide(json!({"summary":"a"})).unwrap_err().to_string();
+    assert!(
+        err.contains("promptGuide") && err.contains("content"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn preview_frames() {
+    let frame = |kind: u32, word: u32, rest: &[u8]| {
+        [&kind.to_be_bytes()[..], &word.to_be_bytes(), rest].concat()
+    };
+    let parse = |b: &[u8]| client::preview_frame(b, "pid").map(|(ext, i)| (ext, i.to_vec()));
+    assert_eq!(
+        parse(&frame(1, 1, b"jpeg")),
+        Some(("jpg", b"jpeg".to_vec()))
+    );
+    assert_eq!(parse(&frame(1, 2, b"png")), Some(("png", b"png".to_vec())));
+    let tagged = |meta: V| {
+        let meta = meta.to_string();
+        frame(4, meta.len() as u32, &[meta.as_bytes(), b"data"].concat())
+    };
+    for (mime, ext) in [("image/jpeg", "jpg"), ("image/png", "png")] {
+        assert_eq!(
+            parse(&tagged(json!({"image_type":mime,"prompt_id":"pid"}))),
+            Some((ext, b"data".to_vec()))
+        );
+    }
+    for bad in [
+        tagged(json!({"image_type":"image/png","prompt_id":"other"})),
+        tagged(json!({"image_type":"image/webp"})),
+        frame(4, u32::MAX, b"{}data"),
+        frame(4, 2, b"{}"),
+        frame(1, 9, b"data"),
+        frame(1, 1, b""),
+        frame(3, 1, b"text"),
+        vec![0, 0, 0, 4],
+        vec![],
+    ] {
+        assert_eq!(parse(&bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn preview_method_follows_server_flags() -> Result<()> {
+    let stats = |args: V| json!({"system":{"argv":args}});
+    for (args, method, note) in [
+        (json!(["main.py"]), "auto", "Requested per prompt"),
+        (V::Null, "auto", "Requested per prompt"),
+        (
+            json!(["main.py", "--preview-method", "taesd"]),
+            "default",
+            "taesd",
+        ),
+        (json!(["--preview-method=none"]), "default", "Off"),
+    ] {
+        let stats = stats(args);
+        assert_eq!(server::preview_method(&stats), method);
+        assert!(server::preview_note("", &stats).contains(note));
+    }
+    let tmp = tempdir()?;
+    let mut c = studio_config(tmp.path())?;
+    let mock = mock_studio(
+        &mut c,
+        vec![("GET /system_stats ", stats(json!(["main.py"]))); 2],
+    )?;
+    let status = catalog::query(&c, "comfyui_url", &V::Null)?;
+    let doctor = catalog::query(&c, "doctor", &V::Null)?;
+    mock.join().unwrap()?;
+    assert_eq!(status["managed"], false);
+    let note = status["livePreview"].as_str().unwrap();
+    assert!(note.starts_with("External server. Requested per prompt"));
+    let checks = doctor["doctor"].as_array().unwrap();
+    assert!(checks
+        .iter()
+        .any(|v| v["name"] == "Live preview" && v["detail"] == note));
+    Ok(())
+}
+
+#[test]
+fn empty_default_loras_replace_the_saved_stack() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("store");
+    let mut raw = sample("a");
+    raw["loraHook"] = json!({"model":["1",0]});
+    raw["defaults"]["loras"] = json!([{"name":"a.pt","strength":0.5}]);
+    recipes::action(&path, "save_recipe", &raw)?;
+    recipes::action(
+        &path,
+        "update_recipe_defaults",
+        &json!({"name":"a","defaults":{"loras":[]}}),
+    )?;
+    let recipe = &recipes::action(&path, "list_recipes", &V::Null)?["recipes"][0];
+    assert_eq!(recipe["defaults"]["loras"], json!([]));
+    assert_eq!(recipe["defaultLoras"], json!([]));
+    assert_eq!(recipe["defaults"]["height"], 128);
     Ok(())
 }
 
