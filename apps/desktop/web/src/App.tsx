@@ -503,8 +503,8 @@ export default function App() {
   const clearOpenDoc = useCallback((request: OpenDocRequest) => setOpenDoc(cur => (cur?.request === request ? null : cur)), []);
   const openFromRecipe = (artifactId: string) => {
     const artifact = board?.artifacts.find(a => a.id === artifactId);
-    const target = artifact && recipePanel(artifact);
-    if (!board || !target || !panelSpecs.has(target.tileId)) return;
+    const target = artifact && recipePanel(artifact, panelSpecs);
+    if (!board || !target) return;
     setLightboxFor(null);
     setSelection({ artifactIds: [artifactId], noteIds: [] });
     if (popout) {
@@ -596,7 +596,7 @@ export default function App() {
     const plugin = plugins.find(p => p.id === panel?.pluginId);
     if (!board || !panel || !plugin) return <div className="p-4 text-xs text-fg-muted">{panelsReady ? "사용할 수 없는 패널입니다." : "패널 준비 중…"}</div>;
     return <PluginPanelFrame key={JSON.stringify([board.spaceDir, id, panel.entry])}
-      {...{ panel, plugin, board, selection, theme, toast, focusArtifact }}
+      {...{ panel, plugin, plugins, board, selection, theme, toast, focusArtifact }}
       visible={visible}
       openDoc={openDoc?.tileId === id && openDoc.spaceDir === board.spaceDir ? openDoc.request : undefined}
       onDocOpened={clearOpenDoc}
@@ -622,13 +622,11 @@ export default function App() {
   };
   const canvas = board && (
     <InfiniteCanvas
-      plugins={plugins}
       ref={canvasRef}
       board={board}
       setBoard={setBoard}
       selection={selection}
       setSelection={setSelection}
-      settings={settings}
       topInset={popout ? 0 : TILE_HEADER_H}
       shortcutsEnabled={(!!popout || (dock.isTileVisible("canvas") && !dock.overview)) && !modalOpen && !creatingSpace && !renamingDir && !titleEditing}
       onImport={(at) => void importViaPicker(at)}
@@ -1033,7 +1031,7 @@ export default function App() {
             setLightboxFor(null);
             setMaskFor(id);
           }}
-          onOpenPanel={panelSpecs.has(recipePanel(lightboxArtifact)?.tileId ?? "") ? () => openFromRecipe(lightboxArtifact.id) : undefined}
+          onOpenPanel={recipePanel(lightboxArtifact, panelSpecs) ? () => openFromRecipe(lightboxArtifact.id) : undefined}
         />
       )}
       {settingsOpen && <SettingsModal plugins={plugins} settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(false)} onToast={toast} />}

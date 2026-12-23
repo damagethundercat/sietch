@@ -682,6 +682,8 @@ pub struct PluginPanelSpec {
     pub entry: String,
     pub min_width: Option<u32>,
     pub min_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_plugins: Vec<String>,
 }
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

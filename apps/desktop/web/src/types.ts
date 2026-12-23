@@ -127,6 +127,7 @@ export interface PluginPanelSpec {
   entry: string;
   minWidth?: number | null;
   minHeight?: number | null;
+  peerPlugins?: string[];
 }
 export interface PluginInfo {
   panels: PluginPanelSpec[];

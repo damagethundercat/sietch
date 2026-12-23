@@ -23,7 +23,7 @@ pub fn command(exe: &Path) -> Command {
         .stderr(Stdio::piped());
     cmd
 }
-fn terminate(child: &mut Child, #[cfg(windows)] tree: &Option<windows::Job>) {
+pub fn terminate(child: &mut Child, #[cfg(windows)] tree: &Option<windows::Job>) {
     #[cfg(windows)]
     if let Some(job) = tree {
         job.terminate();

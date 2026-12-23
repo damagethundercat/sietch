@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, onGpuBusy, onPanelSnapshotRequest, onPluginDocChanged, onPluginProgress } from "../api";
 import type { CanvasArtifact, PluginDocSnapshot, PluginInfo, PluginPanelSessionInfo, PluginPanelSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import type { QuickGenerateRequest } from "./canvas/QuickPopover";
@@ -18,6 +18,7 @@ interface Props {
   onDocOpened?: (request: OpenDocRequest) => void;
   panel: PluginPanelSpec;
   plugin: PluginInfo;
+  plugins: PluginInfo[];
   board: SpaceBoard;
   selection: SelectionSnapshot;
   theme: string;
@@ -33,6 +34,11 @@ void onGpuBusy(event => { gpuBusyNow = event.busy; }).catch(() => {});
 function text(value: unknown, message: string): string {
   if (typeof value !== "string" || !value.trim()) throw new Error(message);
   return value;
+}
+
+// Configuration can hold credentials and local paths.
+function publicPlugin({ config, path, settingsSchema, ...info }: PluginInfo) {
+  return info;
 }
 
 function storageScope(value: unknown) {
@@ -67,8 +73,11 @@ function themeVariables(theme: string) {
   return vars;
 }
 
-export function PluginPanelFrame({ panel, plugin, board, selection, theme, generate, focusArtifact, toast, visible = true, openDoc, onDocOpened }: Props) {
+export function PluginPanelFrame({ panel, plugin, plugins, board, selection, theme, generate, focusArtifact, toast, visible = true, openDoc, onDocOpened }: Props) {
   const themeSettings = useTheme();
+  const peerMap = useMemo(() => new Map(plugins
+    .filter(p => p.enabled && p.id !== plugin.id && panel.peerPlugins?.includes(p.id))
+    .map(p => [p.id, p])), [plugins, plugin.id, panel.peerPlugins]);
   const frame = useRef<HTMLIFrameElement>(null);
   const [url, setUrl] = useState("");
   const [session, setSession] = useState<PluginPanelSessionInfo | null>(null);
@@ -126,20 +135,19 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
         mimeType: a.mimeType,
         mediaUrl: session ? `${session.mediaBaseUrl}/${encodeURIComponent(id)}?space=${encodeURIComponent(board.spaceDir)}` : undefined,
         recipe: r ? {
-          prompt: r.prompt, seed: r.seed, steps: r.steps, cfg: r.cfg,
+          pluginId: r.pluginId, model: r.model, prompt: r.prompt, seed: r.seed, steps: r.steps, cfg: r.cfg,
           checkpoint: r.checkpoint, loras: r.loras, method: r.method, metadata: r.metadata, params: r.params,
         } : undefined,
       }];
     });
-    // Configuration can hold credentials and local paths. Panels never need it.
-    const { config: _config, path: _path, settingsSchema: _settingsSchema, ...publicPlugin } = plugin;
     frame.current?.contentWindow?.postMessage({
       type: "sietch:context", sdkVersion: 2, spaceDir: board.spaceDir, spaceTitle: board.title,
-      localOnly: !!board.localOnly, theme, cssVars: themeVariables(theme), plugin: publicPlugin, selection: selected,
+      localOnly: !!board.localOnly, theme, cssVars: themeVariables(theme),
+      plugin: publicPlugin(plugin), peers: Array.from(peerMap.values(), publicPlugin), selection: selected,
       urls: session ? { mediaBaseUrl: session.mediaBaseUrl, commitUrl: session.commitUrl, snapshotUrl: session.snapshotUrl } : undefined,
       activeDocPath, gpuBusy,
     }, origin);
-  }, [ready, board, theme, themeSettings, plugin, selection, origin, session, activeDocPath, gpuBusy]);
+  }, [ready, board, theme, themeSettings, plugin, peerMap, selection, origin, session, activeDocPath, gpuBusy]);
 
   // Declared after the context effect so a freshly opened panel receives its context first.
   useEffect(() => {
@@ -178,14 +186,20 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
   useEffect(() => {
     if (!origin) return;
     const off = onPluginProgress(event => {
-      if (event.pluginId === plugin.id && (!event.spaceDir || event.spaceDir === board.spaceDir))
+      if ((event.pluginId === plugin.id || peerMap.has(event.pluginId)) && (!event.spaceDir || event.spaceDir === board.spaceDir))
         frame.current?.contentWindow?.postMessage({ type: "sietch:progress", event }, origin);
     });
     return () => { void off.then(stop => stop()); };
-  }, [origin, plugin.id, board.spaceDir]);
+  }, [origin, plugin.id, peerMap, board.spaceDir]);
 
   useLayoutEffect(() => {
     if (!origin) return;
+    function resolveTargetPlugin(requestedId?: unknown): PluginInfo {
+      if (requestedId == null || requestedId === "" || requestedId === plugin.id) return plugin;
+      const target = typeof requestedId === "string" && peerMap.get(requestedId);
+      if (!target) throw new Error("허용되지 않은 플러그인 요청입니다.");
+      return target;
+    }
     async function receive(event: MessageEvent) {
       const source = frame.current?.contentWindow;
       if (!source || event.source !== source || event.origin !== origin) return;
@@ -218,30 +232,33 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
       try {
         let result: unknown;
         if (msg.type === "sietch:action") {
+          const target = resolveTargetPlugin(msg.pluginId);
           if (typeof msg.action !== "string") throw new Error("잘못된 액션입니다.");
-          result = await api.invokePluginAction(plugin.id, msg.action, msg.params ?? {}, board.spaceDir);
+          result = await api.invokePluginAction(target.id, msg.action, msg.params ?? {}, board.spaceDir);
         } else if (msg.type === "sietch:cancel") {
+          const target = resolveTargetPlugin(msg.pluginId);
           if (typeof msg.jobId !== "string" || !msg.jobId.trim()) throw new Error("작업 ID를 확인하세요.");
           // Marked first: the generation can reject before this call returns.
           markJobCancelling(msg.jobId);
           try {
-            await api.cancelPluginJob(plugin.id, msg.jobId);
+            await api.cancelPluginJob(target.id, msg.jobId);
           } catch (e) {
             markJobCancelling(msg.jobId, false);
             throw e;
           }
           result = { cancelled: true };
         } else if (msg.type === "sietch:generate") {
-          if (typeof msg.prompt !== "string" || !plugin.generators.some(g => g.generatorId === msg.generatorId))
+          const target = resolveTargetPlugin(msg.pluginId);
+          if (typeof msg.prompt !== "string" || !target.generators.some(g => g.generatorId === msg.generatorId))
             throw new Error("생성 요청을 확인하세요.");
           const jobId = crypto.randomUUID();
           source.postMessage({
             type: "sietch:progress",
-            event: { pluginId: plugin.id, jobId, stage: "queued", message: "생성 요청됨" },
+            event: { pluginId: target.id, jobId, stage: "queued", message: "생성 요청됨" },
           }, origin);
           let artifact: CanvasArtifact | void;
           try {
-            artifact = await generate({ jobId, modelId: plugin.id + ":" + msg.generatorId, pluginId: plugin.id,
+            artifact = await generate({ jobId, modelId: target.id + ":" + msg.generatorId, pluginId: target.id,
               prompt: msg.prompt, params: msg.params, referenceIds: msg.referenceIds ?? [] });
           } catch (e) {
             return source.postMessage({ ...response, ok: false, error: errorText(e), toasted: true }, origin);
@@ -269,7 +286,7 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
     }
     window.addEventListener("message", receive);
     return () => window.removeEventListener("message", receive);
-  }, [origin, plugin, panel.panelId, board.spaceDir, generate, focusArtifact, toast]);
+  }, [origin, plugin, peerMap, panel.panelId, board.spaceDir, generate, focusArtifact, toast]);
 
   return <div className="plugin-frame relative h-full bg-sheet">
     {url && <iframe ref={frame} title={panel.title} src={url} referrerPolicy="origin" allow="microphone; fullscreen" allowFullScreen sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox"

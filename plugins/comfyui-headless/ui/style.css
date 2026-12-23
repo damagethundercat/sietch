@@ -32,7 +32,7 @@
 }
 :root:is([data-theme="glass-anime"], [data-theme="liquid-glass"])
   :is(.layout, footer)
-  :is(.tag, .quiet, .pairs label, #stage) {
+  :is(.tag, .count, .quiet, .pairs label, #stage) {
   color: var(--text-fg-soft);
 }
 * {
@@ -231,6 +231,15 @@ summary:hover {
   padding-top: 1px;
   border: 0;
   background: transparent;
+}
+#promptFoot:not(:has(> :not(:empty):not([hidden]))) {
+  display: none;
+}
+#promptFoot .count {
+  margin-left: auto;
+}
+#negativeField .count {
+  margin-right: auto;
 }
 .clear {
   position: absolute;

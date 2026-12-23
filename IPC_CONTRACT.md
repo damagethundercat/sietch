@@ -136,6 +136,7 @@ export interface PluginPanelSpec {
   entry: string;
   minWidth?: number | null;
   minHeight?: number | null;
+  peerPlugins?: string[];
 }
 export interface PluginInfo {
   panels: PluginPanelSpec[];
@@ -659,7 +660,7 @@ Manifest `<pluginDir>/sietch-plugin.json`:
 
 ## Plugin panels (protocol v1 + SDK v2, backward-compatible)
 
-Manifest and `plugin.describe` accept `panels?: { id: string, title: string, entry: string, minWidth?: number, minHeight?: number }[]`. A supplied describe list replaces the manifest list, including an empty list. Local IDs must be unique and match `^[a-zA-Z0-9_-]+$`. Titles must be nonblank. Entries are relative POSIX paths without traversal. The host assigns `plugin:<pluginId>:<panelId>` and defaults tile minima to 340 × 240. An action returning `{refreshDescribe:true}` refreshes discovery and emits `sietch:plugins-changed` before returning.
+Manifest and `plugin.describe` accept `panels?: { id: string, title: string, entry: string, minWidth?: number, minHeight?: number, peerPlugins?: string[] }[]`. A supplied describe list replaces the manifest list, including an empty list. Local IDs must be unique and match `^[a-zA-Z0-9_-]+$`. Titles must be nonblank. Entries are relative POSIX paths without traversal. Optional `peerPlugins` lists peer plugin IDs that this panel is authorized to bridge via `sietch:action`, `sietch:generate`, `sietch:cancel`, and `sietch:progress` without hardcoding plugin IDs in host code. The host assigns `plugin:<pluginId>:<panelId>` and defaults tile minima to 340 × 240. An action returning `{refreshDescribe:true}` refreshes discovery and emits `sietch:plugins-changed` before returning.
 
 The iframe loads `GET /plugin-ui/{nonce}/{pluginId}/{panelId}/{entryFilename}` on loopback. The bare panel route redirects to that URL. Assets are confined to the entry directory. The session UI nonce is independent of agent authentication. Panel CSP allows same-origin fetch, blob workers, and WASM (`connect-src 'self' data: blob:; worker-src 'self' blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'`), and MIME map covers `glb`, `gltf`, `wasm`, `mp3`, `wav`, `m4a`, `ogg`, `glsl`, `frag`, `vert`, `wgsl`. Panels remain available in local-only Spaces.
 
@@ -676,8 +677,8 @@ The iframe loads `GET /plugin-ui/{nonce}/{pluginId}/{panelId}/{entryFilename}` o
 
 Use `postMessage` with the exact peer origin. The host checks both origin and frame source.
 
-- Panel sends `{type:"sietch:ready"}`. Host sends `{type:"sietch:context",sdkVersion:2,spaceDir,spaceTitle,localOnly,theme,cssVars,plugin,selection,urls:{mediaBaseUrl,commitUrl,snapshotUrl},activeDocPath?,gpuBusy}` on readiness and context changes. `plugin` omits private `config`, `path`, and `settingsSchema`. Selection is ordered and contains `{id,label?,mediaKind,mimeType,width,height,maskForId?,mediaUrl,recipe?}`. Optional `selection[].recipe` exposes `{prompt?,seed?,steps?,cfg?,checkpoint?,loras?,method?,metadata?}`.
-- Panel sends `{type:"sietch:action",requestId,action,params?}`, `{type:"sietch:generate",requestId,generatorId,prompt,referenceIds?,params?}` or `{type:"sietch:cancel",requestId,jobId}` (nonblank string). `sietch:generate` returns `{jobId,artifactId?}`.
+- Panel sends `{type:"sietch:ready"}`. Host sends `{type:"sietch:context",sdkVersion:2,spaceDir,spaceTitle,localOnly,theme,cssVars,plugin,peers?,selection,urls:{mediaBaseUrl,commitUrl,snapshotUrl},activeDocPath?,gpuBusy}` on readiness and context changes. `plugin` and each entry in `peers` (enabled plugins declared in `panel.peerPlugins`) omit private `config`, `path`, and `settingsSchema`. Selection is ordered and contains `{id,label?,mediaKind,mimeType,width,height,maskForId?,mediaUrl,recipe?}`. Optional `selection[].recipe` exposes `{pluginId?,model?,prompt?,seed?,steps?,cfg?,checkpoint?,loras?,method?,metadata?,params?}`.
+- Panel sends `{type:"sietch:action",requestId,pluginId?,action,params?}`, `{type:"sietch:generate",requestId,pluginId?,generatorId,prompt,referenceIds?,params?}` or `{type:"sietch:cancel",requestId,pluginId?,jobId}` (nonblank string). When `pluginId` is omitted it targets the panel's own plugin; when supplied, it must match the panel's own plugin or an enabled ID in `panel.peerPlugins`. `sietch:generate` returns `{jobId,artifactId?}`.
 - **SDK v2 Panel → Host requests**:
   - `{type:"sietch:storageGet",requestId,key?,scope?}` -> value or full KV map
   - `{type:"sietch:storageSet",requestId,key,value,scope?}` -> `{ok:true}`
@@ -687,7 +688,7 @@ Use `postMessage` with the exact peer origin. The host checks both origin and fr
   - `{type:"sietch:diagnostics",docPath?,ok,errors,fps?,uniforms?}` (fire-and-forget)
   - `{type:"sietch:keydown",key,code,altKey,shiftKey,ctrlKey,metaKey}` (forwards host tiling/workspace shortcuts from focused iframe)
 - **SDK v2 Host → Panel pushes**:
-  - `{type:"sietch:progress",event}` (filtered by both `pluginId` and `spaceDir`)
+  - `{type:"sietch:progress",event}` (filtered by `spaceDir` and either the panel's own `pluginId` or an enabled ID in `panel.peerPlugins`)
   - `{type:"sietch:docChanged",doc:PluginDocSnapshot}`
   - `{type:"sietch:lifecycle",visible:boolean,gpuBusy:boolean}`
   - `{type:"sietch:snapshotRequest",requestId:string}` (panel captures frame and POSTs to `urls.snapshotUrl` with `requestId`)

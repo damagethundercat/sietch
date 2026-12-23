@@ -4,6 +4,7 @@ use std::env;
 
 pub struct Paths {
     pub h3: Option<PathBuf>,
+    pub server: Option<PathBuf>,
     pub sd: Option<PathBuf>,
     pub root: Option<PathBuf>,
 }
@@ -219,6 +220,15 @@ pub(crate) fn pick_best_models_dir(bases: &[PathBuf]) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+fn on_path<'a>(names: &'a [&'a str]) -> impl Iterator<Item = PathBuf> + 'a {
+    let dirs = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+    dirs.into_iter().flat_map(|dir| {
+        names
+            .iter()
+            .map(move |name| dir.join(format!("{name}{}", env::consts::EXE_SUFFIX)))
+    })
+}
+
 fn binary(
     config: &V,
     key: &str,
@@ -226,16 +236,11 @@ fn binary(
     names: &[&str],
     fallback: Vec<PathBuf>,
 ) -> Option<PathBuf> {
-    let path = env::var_os("PATH").unwrap_or_default();
     field(config, key)
         .map(PathBuf::from)
         .into_iter()
         .chain(env::var_os(var).map(PathBuf::from))
-        .chain(env::split_paths(&path).flat_map(|dir| {
-            names
-                .iter()
-                .map(move |name| dir.join(format!("{name}{}", env::consts::EXE_SUFFIX)))
-        }))
+        .chain(on_path(names))
         .chain(fallback)
         .find(|p| p.is_file())
 }
@@ -327,6 +332,23 @@ impl Paths {
                     .find(|p| p.is_dir())
             })
             .or_else(|| pick_best_models_dir(&bases));
+        let sd = binary(
+            config,
+            "sdCliPath",
+            "SD_CLI_PATH",
+            &["sd-cli", "sd"],
+            discover_sd_fallbacks(&bases),
+        );
+        let server = field(config, "sdServerPath")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(env::var_os("SD_SERVER_PATH").map(PathBuf::from))
+            .chain(
+                sd.as_ref()
+                    .map(|p| p.with_file_name(format!("sd-server{}", env::consts::EXE_SUFFIX))),
+            )
+            .chain(on_path(&["sd-server"]))
+            .find(|p| p.is_file());
         Self {
             root,
             h3: binary(
@@ -336,13 +358,8 @@ impl Paths {
                 &["h3-studio"],
                 discover_h3_fallbacks(&bases),
             ),
-            sd: binary(
-                config,
-                "sdCliPath",
-                "SD_CLI_PATH",
-                &["sd-cli", "sd"],
-                discover_sd_fallbacks(&bases),
-            ),
+            sd,
+            server,
         }
     }
 }
@@ -567,7 +584,7 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
         (diagnostic.join().unwrap(), models)
     });
     let checkpoints = scan(root, CHECKPOINT_DIRS);
-    let sd_ok = paths.sd.is_some() && !checkpoints.is_empty();
+    let sd_ok = (paths.server.is_some() || paths.sd.is_some()) && !checkpoints.is_empty();
     let h3_ok = doctor["ok"] == true;
     let healthy = h3_ok || sd_ok;
     let h3_dll = field(&doctor["dll"], "path")
@@ -599,13 +616,23 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
         parts.join(" · ")
     };
     let checks = json!([
+        check(
+            "sd-server",
+            paths.server.is_some(),
+            paths
+                .server
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "미설치 · sd-cli 사용".into())
+        ),
         check("H3 Studio", h3_ok, h3_detail),
         check(
             "SD.cpp",
             sd_ok,
             paths
-                .sd
+                .server
                 .as_ref()
+                .or(paths.sd.as_ref())
                 .map(|p| format!("{} · 체크포인트 {}개", p.display(), checkpoints.len()))
                 .unwrap_or_else(|| "sd-cli 미설치 (경로 지정 또는 설치 필요)".into())
         ),
@@ -644,6 +671,7 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
                 "modelsRoot" => paths.root.as_ref().map(|p| p.display().to_string()),
                 "h3StudioPath" => paths.h3.as_ref().map(|p| p.display().to_string()),
                 "h3DllPath" => h3_dll.as_ref().map(|p| p.display().to_string()),
+                "sdServerPath" => paths.server.as_ref().map(|p| p.display().to_string()),
                 "sdCliPath" => paths.sd.as_ref().map(|p| p.display().to_string()),
                 _ => None,
             }
@@ -720,8 +748,10 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
         {"id":"doctor","label":"환경 진단","description":"GPU, H3 Studio, Tela, FFmpeg 및 SD.cpp 진단"},
         {"id":"list_models","label":"모델 목록","description":"체크포인트, VAE 및 텍스트 인코더 조회 (optional { query?, kind?, limit? }, kind: h3|sdCpp|all, limit: 30)"},
         {"id":"list_loras","label":"LoRA 목록","description":"하위 폴더별 LoRA 조회 (optional { query?, kind?, limit? }, kind: h3|sdCpp|all, limit: 30)"},
+        {"id":"warm_server","label":"SD 서버 준비","description":"선택한 프로파일 또는 기본 모델로 서버 준비"},
+        {"id":"list_samplers","label":"샘플러 목록","description":"SD.cpp 샘플러와 스케줄러 조회"},
         {"id":"list_profiles","label":"프로파일 목록","description":"저장된 로컬 생성 프로파일 및 기본값 조회"},
-        {"id":"save_profile","label":"프로파일 저장","description":"이름, generatorId(h3-ref2va|sd-cpp), params, setDefault로 재사용 프로파일 저장"},
+        {"id":"save_profile","label":"프로파일 저장","description":"이름, generatorId(h3-ref2va|sd-cpp), params, promptStyle, promptGuide, setDefault로 재사용 프로파일 저장"},
         {"id":"delete_profile","label":"프로파일 삭제","description":"이름으로 저장된 프로파일 삭제"}
         ],"generators":[
         {"modelId":"local-inference:h3-ref2va","generatorId":"h3-ref2va","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"H3 Ref2VA (로컬 영상)","mediaKind":"video","supportsReferences":true,"supportsMask":false,"available":h3_ok,"acceptedReferenceKinds":["image","video"],"paramsSchema":h3,"promptGuide":{"id":"h3-ref2va","revision":"h3-v1","summary":"Plan a continuous shot with timed action, camera movement and synchronized sound.","content":include_str!("h3-guide.txt")}},

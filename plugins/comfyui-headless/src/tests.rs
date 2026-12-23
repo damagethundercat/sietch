@@ -507,7 +507,7 @@ fn lora_catalog_and_studio() -> Result<()> {
     let d = catalog::query(&c, "describe", &V::Null)?;
     assert_eq!(
         d["panels"],
-        json!([{"id":"studio","title":"ComfyUI 스튜디오","entry":"ui/index.html","minWidth":340,"minHeight":240}])
+        json!([{"id":"studio","title":"로컬 스튜디오","entry":"ui/index.html","minWidth":340,"minHeight":240,"peerPlugins":["local-inference"]}])
     );
     let schema = d["generators"][0]["paramsSchema"].as_array().unwrap();
     assert_eq!(
@@ -872,6 +872,72 @@ fn saved_recipe_guides() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn prompt_style_is_explicit_or_inferred() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("store");
+    let call = |a, p: V| recipes::action(&path, a, &p);
+    let styles = |name: &str, style: V, guide: V| -> Result<(V, V)> {
+        let mut raw = sample(name);
+        raw["promptStyle"] = style;
+        raw["promptGuide"] = guide;
+        call("save_recipe", raw)?;
+        let got = call("get_recipe", json!({"name":name}))?;
+        let list = call("list_recipes", V::Null)?;
+        let entry = list["recipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap();
+        for key in ["promptStyle", "explicitPromptStyle"] {
+            assert_eq!(got[key], entry[key], "{name} {key}");
+        }
+        // The recipe itself holds only what was saved.
+        assert_eq!(got["recipe"]["promptStyle"], got["explicitPromptStyle"]);
+        Ok((
+            got["promptStyle"].clone(),
+            got["explicitPromptStyle"].clone(),
+        ))
+    };
+    let moss = json!({"summary":"Describe one scene in natural language","content":"Describe the subject and action first, then the setting, camera angle, light and materials. Quote any visible text."});
+    let pixel = json!({"summary":"Anima tags with 4x PiD decode","content":"Use comma-separated subject, appearance, composition and background tags. Select base size. PiD outputs 4x per axis."});
+    for (name, style, guide, expected, explicit) in [
+        ("MOSS", V::Null, moss.clone(), "natural", V::Null),
+        (
+            "ANIMA-PixelDecoder",
+            V::Null,
+            pixel.clone(),
+            "tags",
+            V::Null,
+        ),
+        ("ANIMA", V::Null, V::Null, "tags", V::Null),
+        (
+            "korean",
+            V::Null,
+            json!("장면을 자연어로 쓰세요"),
+            "natural",
+            V::Null,
+        ),
+        ("MOSS", json!("tags"), moss.clone(), "tags", json!("tags")),
+        (
+            "ANIMA",
+            json!("natural"),
+            pixel,
+            "natural",
+            json!("natural"),
+        ),
+        ("MOSS", json!(" "), moss, "natural", V::Null),
+    ] {
+        assert_eq!(
+            styles(name, style, guide)?,
+            (json!(expected), explicit),
+            "{name}"
+        );
+    }
+    assert!(styles("bad", json!("prose"), V::Null).is_err());
+    Ok(())
+}
 #[test]
 fn sampling_offline() -> Result<()> {
     let config = json!({"serverUrl":"http://127.0.0.1:1","autoStart":true});

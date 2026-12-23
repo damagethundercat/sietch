@@ -2,17 +2,24 @@ import { ModalSurface } from "./ModalSurface";
 import { Brush, Check, ChevronLeft, ChevronRight, Copy, PanelsTopLeft, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { mediaSrc } from "../api";
-import type { CanvasArtifact } from "../types";
+import type { CanvasArtifact, PluginPanelSpec } from "../types";
 import { artifactCaption } from "../lib/artifact";
 
-/** The plugin panel tile recorded in an artifact's recipe, if any. */
-export function recipePanel(artifact: CanvasArtifact): { tileId: string; docPath?: string } | null {
+/** Prefer the recorded panel, then the producer's own panels, then declared peers. */
+export function recipePanel(artifact: CanvasArtifact, panels: ReadonlyMap<string, PluginPanelSpec>): { tileId: string; docPath?: string } | null {
   const { metadata, pluginId: owner } = artifact.recipe ?? {};
   const panelId = metadata?.panelId;
-  if (typeof panelId !== "string") return null;
   const pluginId = typeof metadata?.pluginId === "string" ? metadata.pluginId : owner;
-  const tileId = panelId.startsWith("plugin:") ? panelId : `plugin:${pluginId ?? ""}:${panelId}`;
-  if (!/^plugin:[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$/.test(tileId)) return null;
+  const recorded = typeof panelId === "string"
+    ? panels.get(panelId.startsWith("plugin:") ? panelId : `plugin:${pluginId}:${panelId}`)
+    : undefined;
+  const available = [...panels.values()];
+  const own = available.filter(panel => panel.pluginId === owner);
+  const candidates = own.length ? own : available.filter(panel => owner && panel.peerPlugins?.includes(owner));
+  const preferred = typeof panelId === "string" ? panelId.split(":").pop() : undefined;
+  const target = recorded ?? candidates.find(panel => panel.panelId === preferred) ?? candidates[0];
+  if (!target) return null;
+  const tileId = target.id;
   const docPath = metadata?.docPath;
   return { tileId, docPath: typeof docPath === "string" && docPath ? docPath : undefined };
 }
