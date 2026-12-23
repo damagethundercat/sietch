@@ -63,6 +63,7 @@ let context,
 let recipes = [],
   recipe,
   // Recipe name to select once the next list arrives.
+  pendingRestoreArtifactId,
   wanted,
   synced = false,
   revision = 0;
@@ -174,7 +175,7 @@ function graphValue(r, key) {
 function baseline(r) {
   const defaults = r.defaults || {};
   const can = capabilities(r);
-  const pick = (key) => defaults[key] ?? r.controls?.[key] ?? null;
+  const pick = (key) => defaults[key] ?? r.controls?.[key] ?? graphValue(r, key) ?? null;
   const text = (key) => String(defaults[key] ?? graphValue(r, key) ?? "");
   const seed = Number(defaults.seed ?? -1);
   return {
@@ -194,7 +195,7 @@ function baseline(r) {
       defaults.upscaleMode ??
       (can.hasUpscale && defaults.upscaleEnabled !== false ? "workflow" : "off"),
     upscaleModel: defaults.upscaleModel ?? "",
-    upscaleScale: defaults.upscaleScale ?? null,
+    upscaleScale: defaults.upscaleTargetScale ?? defaults.upscaleScale ?? null,
     loras: cleanLoras(defaults.loras ?? r.defaultLoras),
     exposed: {},
   };
@@ -239,6 +240,7 @@ function resetPickers() {
   stopSearch();
   optionsVersion++;
   filters.folder = filters.baseModel = "";
+  manualFolder = false;
   $("search").value = "";
   openLora = null;
   negativeOpen = false;
@@ -250,6 +252,7 @@ function show(next, changed) {
   }
   recipe = next;
   caps = capabilities(recipe);
+  references();
   if (recipe) overlay(recipe);
   draw();
   drawExposed();
@@ -283,6 +286,7 @@ async function refresh() {
     if (target) {
       wanted = undefined;
       switchTo(target);
+      applyPendingRestore();
       return;
     }
     const next =
@@ -292,6 +296,7 @@ async function refresh() {
     if (!synced && studio.recipe === next.name) activate(next.name);
     synced = true;
     loadNodeOptions();
+    applyPendingRestore();
   } catch (e) {
     if (version === revision) report(e);
   }
@@ -402,6 +407,7 @@ const saveDefaults = () =>
       upscaleMode: rest.upscaleMode,
       upscaleModel: rest.upscaleModel,
       upscaleScale: rest.upscaleScale,
+      upscaleTargetScale: rest.upscaleScale,
     };
     if (caps.hasNegative) defaults.negativePrompt = rest.negative;
     if (caps.hasSize) Object.assign(defaults, { width: rest.width, height: rest.height });
@@ -545,15 +551,17 @@ function placePopup(box, anchor, width) {
   const rect = anchor.getBoundingClientRect();
   const wide = Math.min(width ?? rect.width, innerWidth - 16);
   // The host titlebar covers the top of a docked panel.
-  const top = rect.top - parseFloat(getComputedStyle(main).paddingTop);
+  const inset = parseFloat(getComputedStyle(main).paddingTop);
+  const top = rect.top - inset;
   // Stay clear of the footer, which keeps the generate button in reach.
   const floor = footer.hidden ? innerHeight : footer.getBoundingClientRect().top;
-  const below = floor - rect.bottom;
+  const bottom = Math.max(rect.bottom, inset);
+  const below = floor - bottom;
   const above = top > below && below < 260;
   Object.assign(box.style, {
     left: Math.max(8, Math.min(rect.left, innerWidth - wide - 8)) + "px",
     width: wide + "px",
-    top: above ? "auto" : rect.bottom + 4 + "px",
+    top: above ? "auto" : bottom + 4 + "px",
     bottom: above ? innerHeight - rect.top + 4 + "px" : "auto",
     maxHeight: Math.min(380, Math.max(70, (above ? top : below) - 12)) + "px",
   });
@@ -638,7 +646,8 @@ function draw() {
   $("summary").textContent = [
     caps.hasSteps && form.steps,
     caps.hasCfg && form.cfg != null && "CFG " + form.cfg,
-    { workflow: "워크플로우", model: "업스케일" }[upscale.upscaleMode],
+    (caps.hasUpscale || caps.canModelUpscale) &&
+      { workflow: "워크플로우 업스케일", model: "모델 업스케일", off: "업스케일 끔" }[upscale.upscaleMode],
   ]
     .filter(Boolean)
     .join(" · ");
@@ -653,11 +662,20 @@ function updateActions() {
   $("cancel").hidden = !busy;
   document.querySelector(".track").hidden = !busy;
 }
+function acceptsReferences() {
+  return caps.hasImage || caps.hasMask ||
+    Object.keys(recipe?.bindings || {}).some((key) => /^(image|mask)\d*$/.test(key));
+}
 function references() {
   const selection = context.selection || [];
   $("refs").hidden = !selection.length;
   $("refs").replaceChildren(
     ...selection.map((a, i) => {
+      if (!acceptsReferences()) {
+        const label = el("span", "@" + (i + 1) + " " + (a.label || a.mediaKind), "selection");
+        label.title = "선택한 카드 · 이 레시피에는 이미지 참조가 없습니다";
+        return label;
+      }
       const included = !excluded.has(a.id);
       const chip = button(
         "@" + (i + 1) + " " + (a.label || a.mediaKind),
@@ -673,46 +691,104 @@ function references() {
     }),
   );
   if (!selection[0]?.recipe) return;
-  const restore = button("설정 불러오기", restoreSelection, "첫 번째 카드의 생성 설정 불러오기");
+  const restore = button("설정 불러오기", () => restoreSelection(), "첫 번째 카드의 생성 설정 불러오기");
   restore.id = "restore";
   restore.className = "quiet";
   $("refs").append(restore);
 }
-/** A card's settings only fit the recipe that made it. */
-function restoreSelection() {
-  const source = context.selection?.[0]?.recipe;
+function applyPendingRestore() {
+  const id = pendingRestoreArtifactId;
+  if (!id || !ready || !recipe || !context.selection?.some((a) => a.id === id && a.recipe)) return;
+  pendingRestoreArtifactId = undefined;
+  restoreSelection(id);
+}
+
+function restoreSelection(artifactId) {
+  const selection = context?.selection || [];
+  const card = selection.find((a) => a.id === artifactId) || selection[0];
+  const source = card?.recipe;
   if (!source || !recipe) return;
   const meta = source.metadata || {};
-  const target = recipes.find((r) => r.name === meta.recipe);
+  const params = source.params || {};
+  const name = meta?.recipe || params?.recipe;
+  const target = recipes.find((r) => r.name === name);
+  const pick = (key) => source[key] ?? meta?.[key] ?? params?.[key];
+  const skipped = new Set();
   const changes = {};
-  if (typeof source.prompt === "string") changes.prompt = source.prompt;
-  const seed = Number(source.seed ?? NaN);
-  if (Number.isSafeInteger(seed) && seed >= 0) Object.assign(changes, { seed, randomSeed: false });
+  closeCombo();
+  closePopup();
+  hideTags();
+  if (main.contains(document.activeElement)) document.activeElement.blur();
+  if (target && target !== recipe) switchTo(target);
+  const assign = (key, value, supported, label) => {
+    if (value == null) return;
+    if (supported) changes[key] = value;
+    else skipped.add(label);
+  };
+  assign("prompt", pick("prompt"), caps.hasPrompt, "프롬프트");
+  const seed = pick("seed");
+  if (seed != null && seed !== -1) {
+    assign("seed", Number(seed), caps.hasSeed && Number.isSafeInteger(Number(seed)) && seed >= 0, "시드");
+    if ("seed" in changes) changes.randomSeed = false;
+  }
   if (!target) {
-    set(changes);
-    toast(
-      meta.recipe
-        ? `‘${meta.recipe}’ 레시피가 없어 프롬프트와 시드만 불러왔습니다`
-        : "프롬프트와 시드만 불러왔습니다",
-    );
+    if (Object.keys(changes).length) set(changes);
+    const loaded = ["prompt" in changes && "프롬프트", "seed" in changes && "시드"].filter(Boolean);
+    toast((name ? "‘" + name + "’ 레시피가 없어 " : "레시피 정보가 없어 ") +
+      (loaded.length ? loaded.join("와 ") + "만 불러왔습니다" : "설정을 불러오지 못했습니다"));
     return;
   }
-  if (target !== recipe) switchTo(target);
-  const pick = (key) => source[key] ?? meta[key];
-  for (const key of ["steps", "cfg"]) {
-    const value = Number(pick(key) ?? NaN);
-    if (hasField(key) && Number.isFinite(value)) changes[key] = value;
+  const negative = String(pick("negativePrompt") ?? pick("negative") ?? "");
+  negativeOpen = caps.hasNegative && !!negative.trim();
+  if (caps.hasNegative || negative) assign("negative", negative, caps.hasNegative, "네거티브");
+  const mode = pick("upscaleMode") ?? (pick("upscaleEnabled") === false ? "off" : base.upscaleMode);
+  for (const [key, dimension] of [["width", "genWidth"], ["height", "genHeight"]]) {
+    const value = params[key] ?? meta[dimension] ?? source[key] ?? meta[key] ??
+      (mode === "off" && caps.hasSize ? card[key] : null);
+    if (caps.hasSize && value == null) skipped.add("생성 크기");
+    assign(key, value == null ? null : Number(value), caps.hasSize && Number(value) > 0, "생성 크기");
   }
-  for (const key of ["checkpoint", "sampler", "scheduler"])
-    if (hasField(key) && pick(key)) changes[key] = String(pick(key));
-  if (caps.hasNegative && typeof meta.negativePrompt === "string")
-    changes.negative = meta.negativePrompt;
-  if (Array.isArray(source.loras)) {
-    const embedded = new Set(target.embeddedLoras);
-    changes.loras = cleanLoras(source.loras).filter((l) => !embedded.has(l.name));
+  for (const key of SAMPLING) {
+    const value = pick(key);
+    if (value == null || value === "") continue;
+    const numeric = key === "steps" || key === "cfg";
+    assign(key, numeric ? Number(value) : String(value),
+      hasField(key) && (!numeric || Number.isFinite(Number(value))), key);
+  }
+  const embedded = new Set((target.embeddedLoras || []).map(nameOf));
+  const loras = cleanLoras(pick("loras")).filter((l) => !embedded.has(l.name));
+  if (caps.hasLoraHook || loras.length) assign("loras", loras, caps.hasLoraHook, "LoRA");
+  const model = pick("upscaleModel");
+  const supported = mode === "off" || (mode === "workflow" && caps.hasUpscale) ||
+    (mode === "model" && caps.canModelUpscale && model);
+  changes.upscaleMode = supported ? mode : "off";
+  if (!supported) skipped.add("업스케일");
+  if (changes.upscaleMode === "model") {
+    changes.upscaleModel = model;
+    const scale = pick("upscaleTargetScale") ?? pick("upscaleScale");
+    changes.upscaleScale = null;
+    assign("upscaleScale", scale == null ? null : Number(scale), scale > 0.1 && scale <= 8, "업스케일 배율");
+  }
+  const ids = new Set(exposedSpecs().filter((c) => c.type !== "action").map((c) => c.id));
+  changes.exposed = {};
+  for (const id of ids) if (params?.[id] != null) changes.exposed[id] = params[id];
+  for (let values of [params?.exposedControls, params?.overrides]) {
+    if (!values) continue;
+    try {
+      if (typeof values === "string") values = JSON.parse(values);
+      if (Array.isArray(values)) values = Object.fromEntries(values.map(({ id, value }) => [id, value]));
+      for (const [id, value] of Object.entries(values)) {
+        if (ids.has(id)) changes.exposed[id] = value;
+        else if (!RESERVED.has(id)) skipped.add(id);
+      }
+    } catch {
+      skipped.add("추가 설정");
+    }
   }
   set(changes);
+  drawExposed();
   hydrate();
+  if (skipped.size) toast("‘" + name + "’ 설정을 불러왔습니다. 제외된 항목은 " + [...skipped].join(", ") + "입니다");
 }
 
 // ------------------------------------------------------------------ size, batch, seed
@@ -739,7 +815,9 @@ const SIZES = [
   [1152, 896],
 ];
 $("size").onclick = () => {
-  const sizes = recipe.sizes?.length ? recipe.sizes : SIZES;
+  const sizes = [...(recipe.sizes?.length ? recipe.sizes : SIZES)];
+  if (base.width && base.height && !sizes.some(([w, h]) => w === base.width && h === base.height))
+    sizes.unshift([base.width, base.height]);
   $("sizes").replaceChildren(
     ...sizes.map(([w, h]) => {
       const row = menuItem(w + "×" + h, () => set({ width: w, height: h }), {
@@ -878,7 +956,7 @@ function upscaling() {
   if (mode === "workflow" && !caps.hasUpscale) mode = "off";
   if (mode !== "model") return { upscaleMode: mode };
   const params = { upscaleMode: mode, upscaleModel: model };
-  if (form.upscaleScale) params.upscaleScale = form.upscaleScale;
+  params.upscaleScale = form.upscaleScale;
   return params;
 }
 function drawUpscale() {
@@ -901,6 +979,8 @@ function drawUpscale() {
       [null, "원본 배율"],
       [2, "2×"],
       [1.5, "1.5×"],
+      ...(!form.upscaleScale || [2, 1.5].includes(form.upscaleScale)
+        ? [] : [[form.upscaleScale, form.upscaleScale + "×"]]),
     ],
     form.upscaleScale,
     (value) => set({ upscaleScale: value }),
@@ -943,7 +1023,8 @@ function setIndex(box, index) {
   index = (index + rows.length) % rows.length;
   rows.forEach((row, i) => row.setAttribute("aria-selected", String(i === index)));
   const row = rows[index];
-  if (row.offsetTop < box.scrollTop) box.scrollTop = row.offsetTop - 4;
+  const header = box.querySelector(".modelFilters")?.offsetHeight || 0;
+  if (row.offsetTop < box.scrollTop + header) box.scrollTop = row.offsetTop - header - 4;
   else if (row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight)
     box.scrollTop = row.offsetTop + row.offsetHeight - box.clientHeight + 4;
   return index;
@@ -971,15 +1052,42 @@ function moveCombo(index) {
     $(combo.id).setAttribute("aria-activedescendant", "option" + combo.index);
   else $(combo.id).removeAttribute("aria-activedescendant");
 }
-function openCombo(id, query) {
+// Match whole tokens so short names don't accidentally match unrelated paths.
+function recipeAffinity() {
+  const parts = (name) => name.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const folders = [base.checkpoint, form.checkpoint]
+    .filter((name) => name && /[\\/]/.test(name))
+    .map((name) => name.split(/[\\/]/)[0].toLowerCase());
+  const hints = new Set([...folders.map((folder) => parts(folder)[0]), ...parts(recipe.name)]);
+  return (path) => {
+    const top = path.split(/[\\/]/)[0].toLowerCase();
+    if (folders.includes(top)) return 2;
+    return parts(top).some((token) => hints.has(token)) ? 1 : 0;
+  };
+}
+
+function openCombo(id, query, showAll = combo?.id === id && combo.showAll) {
   closePopup();
   if (combo?.id !== id) closeCombo();
-  combo = { id, names: [], index: -1 };
+  combo = { id, names: [], index: -1, showAll };
   const { list, label, note, kind } = combos[id];
   const current = form[id];
   const all = list();
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const names = (current && !all.includes(current) ? [current, ...all] : all).filter((name) =>
+  let candidates = current && !all.includes(current) ? [current, ...all] : all;
+  let bar;
+  if (id === "checkpoint") {
+    const affinity = recipeAffinity();
+    if (all.some(affinity)) {
+      const ranked = candidates.map((name) => ({ name, score: affinity(name) }));
+      ranked.sort((a, b) => b.score - a.score);
+      candidates = ranked.filter(({ score }) => showAll || score).map(({ name }) => name);
+      bar = el("div", null, "filters modelFilters");
+      segments(bar, [[false, "현재 레시피 폴더"], [true, "전체"]], showAll,
+        (value) => openCombo(id, query, value));
+    }
+  }
+  const names = candidates.filter((name) =>
     words.every((word) => name.toLowerCase().includes(word)),
   );
   combo.names = names;
@@ -999,6 +1107,7 @@ function openCombo(id, query) {
     }),
   );
   if (!names.length) options.append(el("div", "검색 결과 없음", "note"));
+  if (bar) options.prepend(bar);
   options.hidden = false;
   $(id).setAttribute("aria-expanded", "true");
   placePopup(options, $(id));
@@ -1016,10 +1125,13 @@ function bindCombo(id, { free, ...source }) {
     spellcheck: "false",
   }))
     input.setAttribute(key, value);
+  input.onfocus = () => input.select();
+  input.onmouseup = (event) => {
+    if (event.button === 0) event.preventDefault();
+  };
   input.onclick = () => {
-    if (combo?.id === id) return;
-    openCombo(id, "");
     input.select();
+    if (combo?.id !== id) openCombo(id, "");
   };
   input.oninput = () => openCombo(id, input.value.trim());
   input.onblur = () => {
@@ -1222,6 +1334,7 @@ async function hydrate() {
   );
   if (recipe) drawStack();
 }
+let manualFolder = false;
 const filters = { folder: "", baseModel: "" };
 // Matches the fade width in style.css.
 const FADE = 28;
@@ -1248,7 +1361,7 @@ for (const key of Object.keys(filters)) {
 }
 function renderFilters(data) {
   for (const [key, list, label] of [
-    ["folder", data.folders, "모든 폴더"],
+    ["folder", data.folders, "전체"],
     ["baseModel", data.baseModels, "모든 기반 모델"],
   ]) {
     const bar = $(key);
@@ -1258,6 +1371,7 @@ function renderFilters(data) {
     if (!list?.length) continue;
     for (const value of ["", ...list]) {
       const b = button(value || label, () => {
+        if (key === "folder") manualFolder = true;
         filters[key] = value;
         for (const other of bar.querySelectorAll("button"))
           pressed(other, other === b);
@@ -1319,6 +1433,14 @@ function search(delay = 150) {
         limit: 100,
       });
       if (version !== searchVersion) return;
+      if (!manualFolder && !filters.folder && data.folders?.length) {
+        const affinity = recipeAffinity();
+        const best = [...data.folders].sort((a, b) => affinity(b) - affinity(a))[0];
+        if (affinity(best)) {
+          filters.folder = best;
+          return search(0);
+        }
+      }
       renderFilters(data);
       rows = data.items.map(resultRow);
       if (!rows.length) rows.push(el("div", "검색 결과 없음", "note"));
@@ -1336,6 +1458,7 @@ function search(delay = 150) {
 $("search").oninput = () => search();
 $("addLora").onclick = () => {
   if (!openPopup($("loraPop"), $("loraRow"))) return;
+  if (!manualFolder) filters.folder = "";
   $("results").replaceChildren();
   $("search").focus();
   search(0);
@@ -1378,7 +1501,7 @@ async function generate() {
     const result = await request("generate", {
       generatorId: "workflow",
       prompt: form.prompt,
-      referenceIds: (context.selection || [])
+      referenceIds: (acceptsReferences() ? context.selection || [] : [])
         .filter((a) => !excluded.has(a.id))
         .map((a) => a.id),
       params,
@@ -1435,7 +1558,7 @@ window.addEventListener("keydown", (e) => {
   send({ type: "sietch:keydown", key, code, altKey, shiftKey, ctrlKey, metaKey });
 });
 const stageLabels = {
-  sampling: "샘플링",
+  sampling: "샘플링 중…",
   executing: "생성 중…",
 };
 
@@ -1464,8 +1587,7 @@ function onProgress({ percent, stage, message, jobId }) {
     ? Math.round(Math.max(0, Math.min(100, percent))) + "%"
     : "";
   if (amount) $("progress").style.width = amount;
-  // Sampling and node events carry raw stage names or node IDs. Keep the
-  // batch counter only. Preview events add no text.
+  // Older servers may send a raw node ID for executing events.
   const counter = /^\[\d+\/\d+\]/.exec(message || "")?.[0];
   const label = stageLabels[stage]
     ? [counter, stageLabels[stage]].filter(Boolean).join(" ")
@@ -1495,6 +1617,7 @@ function onContext(data) {
     });
   } else if (reload && ready) refresh();
   references();
+  applyPendingRestore();
 }
 window.addEventListener("message", ({ source, origin, data }) => {
   if (source !== window.parent || !data) return;
@@ -1511,7 +1634,10 @@ window.addEventListener("message", ({ source, origin, data }) => {
         }),
       );
   } else if (data.type === "sietch:context") onContext(data);
-  else if (data.type === "sietch:lifecycle") {
+  else if (data.type === "sietch:openDoc" && data.artifactId) {
+    pendingRestoreArtifactId = data.artifactId;
+    applyPendingRestore();
+  } else if (data.type === "sietch:lifecycle") {
     // The host repeats this message on GPU changes. Only a reveal matters.
     const revealed = data.visible && !shown;
     shown = !!data.visible;
@@ -1581,7 +1707,9 @@ function drawDetail(data) {
       .map((text) => el("span", text, "chip")),
   );
   const unique = (words) => [
-    ...new Map(words.map((word) => [normalize(word), word])).values(),
+    ...new Map(words
+      .filter((word) => typeof word === "string" && tokens(word).length)
+      .map((word) => [normalize(word), word])).values(),
   ];
   const trained = unique([
     ...(data.trainedWords || []),

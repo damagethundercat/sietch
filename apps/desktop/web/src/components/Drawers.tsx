@@ -4,6 +4,8 @@ import { api, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact, PluginInfo, SpaceBoard, SpaceSkillEntry, WorkspaceFileEntry } from "../types";
 import {
   cancelActivity,
+  formatProgressStatus,
+  jobName,
   pluginName,
   recentGenerations,
   useActivity,
@@ -187,8 +189,8 @@ function SourceBadge({ source }: { source: ActivitySource }) {
 
 function JobCard({ job, plugins, elsewhere, onError }: { job: ActivityJob; plugins: PluginInfo[]; elsewhere: boolean; onError: (msg: string) => void }) {
   const percent = job.percent == null ? undefined : Math.max(0, Math.min(100, job.percent));
-  const name = job.modelLabel ?? pluginName(job.pluginId, plugins) ?? "생성 작업";
-  const status = job.cancelling ? "취소 중…" : job.message || job.stage || "생성 중…";
+  const name = jobName(job, plugins);
+  const status = formatProgressStatus(job);
   return (
     <div data-job={job.id} className="rounded-[8px] border-[0.5px] border-line bg-base px-2 py-1.5">
       <div className="flex h-[22px] items-center gap-1.5">

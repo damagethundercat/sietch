@@ -306,10 +306,26 @@ pub fn apply_bindings(
     refs: &V,
     seed: i64,
 ) -> Result<(V, Vec<LoraSpec>)> {
+    let (graph, loras, _) = prepare_run(r, prompt, params, refs, seed)?;
+    Ok((graph, loras))
+}
+
+pub(super) fn prepare_run(
+    r: &Recipe,
+    prompt: &str,
+    params: &V,
+    refs: &V,
+    seed: i64,
+) -> Result<(V, Vec<LoraSpec>, V)> {
     let mut graph = r.workflow.clone();
     validate_graph(&graph)?;
     let mut values = V::Object(r.defaults.clone());
     if let Some(obj) = params.as_object() {
+        // Both aliases describe one setting. An explicit null selects native scale.
+        if obj.contains_key("upscaleTargetScale") || obj.contains_key("upscaleScale") {
+            values["upscaleTargetScale"] = V::Null;
+            values["upscaleScale"] = V::Null;
+        }
         values
             .as_object_mut()
             .unwrap()
@@ -360,7 +376,52 @@ pub fn apply_bindings(
     if !loras.is_empty() {
         splice(&mut graph, r.lora_hook.clone(), &loras)?
     }
-    Ok((graph, loras))
+    let settings = run_settings(r, &graph, &values);
+    Ok((graph, loras, settings))
+}
+
+fn run_settings(r: &Recipe, graph: &V, values: &V) -> V {
+    let mode = match field(values, "upscaleMode") {
+        Some("model") => "model",
+        Some("off") => "off",
+        None if values["upscaleEnabled"] == false => "off",
+        _ if upscale::capabilities(r).0 => "workflow",
+        _ => "off",
+    };
+    let mut out = json!({"recipe":r.name,"upscaleMode":mode});
+    if let Some(binding) = r.bindings.get("negativePrompt") {
+        if let Some(text) = graph[&binding.node]["inputs"][&binding.input]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out["negativePrompt"] = json!(text);
+        }
+    }
+    let inputs = sockets(r);
+    for (key, name) in [("width", "genWidth"), ("height", "genHeight")] {
+        if let Some(n) = inputs
+            .get(key)
+            .and_then(|&(node, input)| graph[node]["inputs"][input].as_u64())
+            .or_else(|| values[key].as_u64())
+            .filter(|n| *n > 0)
+        {
+            out[name] = json!(n);
+        }
+    }
+    if mode == "model" {
+        if let Some(model) = field(values, "upscaleModel").filter(|s| !s.trim().is_empty()) {
+            out["upscaleModel"] = json!(model);
+        }
+        // The upscale pass has already validated the selected scale.
+        if let Some(scale) = values["upscaleTargetScale"]
+            .as_f64()
+            .or_else(|| values["upscaleScale"].as_f64())
+        {
+            out["upscaleTargetScale"] = json!(scale);
+        }
+    }
+    out
 }
 fn normalized(path: &Path) -> String {
     // Resolve symlinks on the existing portion even before the job folder exists.

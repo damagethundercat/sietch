@@ -33,6 +33,64 @@ export function fitView(bounds: Rect | null, { w, h }: Size, top: number): View 
 }
 
 const toScreen = (r: Rect, v: View): Rect => ({ x: v.x + r.x * v.z, y: v.y + r.y * v.z, w: r.w * v.z, h: r.h * v.z });
+/** Card size for media of the given pixel size. Mirrors `card_size` in store.rs, so a pending card never jumps. */
+export function cardSize(width: number, height: number): Size {
+  const ratio = width / height;
+  let w = clamp(330 * Math.sqrt(ratio), 220, 540);
+  const h = w / ratio;
+  if (h > 480) w = clamp(480 * ratio, 160, 540);
+  else if (h < 140) w = clamp(140 * ratio, 220, 540);
+  return { w, h: w / ratio };
+}
+
+const SLOT_GAP = 24;
+
+/** The wanted place if it is free, else the nearest free one to its right or below. */
+export function freeSlot(want: Rect, taken: Rect[]): Rect {
+  if (!taken.some((r) => intersects(want, r))) return want;
+  const { w, h } = want;
+  const distance = (r: Rect) => Math.hypot(r.x - want.x, r.y - want.y);
+  const open: Rect[] = [want];
+  const seen = new Set<string>();
+  while (open.length) {
+    const at = open.reduce((best, r, i) => (distance(r) < distance(open[best]) ? i : best), 0);
+    const [slot] = open.splice(at, 1);
+    // One pixel less than the gap, so a slot next to a card does not count as touching it.
+    const m = SLOT_GAP - 1;
+    const hit = taken.find((r) => intersects({ x: slot.x - m, y: slot.y - m, w: w + m * 2, h: h + m * 2 }, r));
+    if (!hit) return slot;
+    const right = { ...slot, x: Math.max(slot.x + 1, Math.ceil(hit.x + hit.w + SLOT_GAP)) };
+    const below = { ...slot, y: Math.max(slot.y + 1, Math.ceil(hit.y + hit.h + SLOT_GAP)) };
+    for (const next of [right, below]) {
+      const key = `${next.x},${next.y}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      open.push(next);
+    }
+  }
+  return want;
+}
+
+/** The view moved just enough to show a card, or null if it is in view already. Zooms out only for a card that cannot fit. */
+export function revealView(view: View, { w, h }: Size, top: number, card: Rect): View | null {
+  const now = toScreen(card, view);
+  if (now.x >= 0 && now.y >= top && now.x + now.w <= w && now.y + now.h <= h - BOTTOM) return null;
+  const roomW = w - SIDE * 2;
+  const roomH = h - top - SIDE - BOTTOM;
+  if (roomW <= 0 || roomH <= 0) return null;
+  const z = Math.max(Math.min(view.z, ZOOM_MIN), Math.min(view.z, roomW / card.w, roomH / card.h));
+  // Zoom around the viewport center, then slide the card inside.
+  const k = z / view.z;
+  const x = w / 2 - (w / 2 - view.x) * k;
+  const y = h / 2 - (h / 2 - view.y) * k;
+  const slide = (pos: number, start: number, room: number, size: number) => clamp(pos, start, Math.max(start, start + room - size)) - pos;
+  return {
+    x: x + slide(x + card.x * z, SIDE, roomW, card.w * z),
+    y: y + slide(y + card.y * z, top + SIDE, roomH, card.h * z),
+    z,
+  };
+}
+
 /** Length shared by two spans given as start and size. */
 const overlap = (a: number, aw: number, b: number, bw: number) => Math.min(a + aw, b + bw) - Math.max(a, b);
 

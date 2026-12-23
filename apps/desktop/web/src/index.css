@@ -515,6 +515,8 @@
 }
 .overview[data-open="false"] { opacity: 0; }
 @starting-style { .overview { opacity: 0; } }
+/* Clears the dock's 8px gutter and a 34px tile header. */
+.toasts { top: 52px; }
 .drop-preview {
   transition: left 140ms, top 140ms, width 140ms, height 140ms;
   transition-timing-function: cubic-bezier(.22,1,.36,1);
@@ -1098,6 +1100,11 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
 /* The tile is tinted already: a second full-strength tint would read as a dark strip. */
 :root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(.floating-header, .canvas-header)::before {
   background: linear-gradient(to bottom, rgb(var(--glass-tint) / 0.24) 0%, rgb(var(--glass-tint) / 0.14) 60%, transparent 100%);
+}
+/* Panels scroll under this header, and the blur does not reach into their frames. The scrim alone has to
+   hide that text, so it stays dense behind the title and close button and fades out below them. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) [data-tile]:has(.plugin-frame) .floating-header::before {
+  background: linear-gradient(to bottom, rgb(var(--glass-tint) / 0.9) 0%, rgb(var(--glass-tint) / 0.82) 58%, rgb(var(--glass-tint) / 0.4) 78%, transparent 100%);
 }
 /* Canvas: a slightly deeper frosted sheet so artwork reads true while the wallpaper breathes. */
 :root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) [data-tile] .dot-grid {

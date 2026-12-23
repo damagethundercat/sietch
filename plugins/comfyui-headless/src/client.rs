@@ -104,7 +104,37 @@ pub(super) fn format_comfy_error(payload: &V) -> String {
     line
 }
 
+type Phase = (&'static str, &'static str);
+const SAMPLING: Phase = ("sampling", "샘플링 중…");
+
+pub(super) fn node_phase(class: &str) -> Phase {
+    let class = class.to_ascii_lowercase();
+    let has = |part| class.contains(part);
+    if has("textencode") {
+        ("encoding", "프롬프트 처리 중…")
+    } else if has("loader") {
+        ("loading", "모델 불러오는 중…")
+    } else if has("upscale")
+        || has("imagescale")
+        || has("resshift")
+        || (has("pid") && has("decode"))
+    {
+        ("upscaling", "업스케일 중…")
+    } else if has("vaedecode") {
+        ("decoding", "디코딩 중…")
+    } else if has("saveimage") {
+        ("saving", "저장 중…")
+    } else if has("sampler") {
+        SAMPLING
+    } else if has("unet") || has("checkpoint") || has("clip") || has("vae") {
+        ("loading", "모델 불러오는 중…")
+    } else {
+        ("executing", "생성 중…")
+    }
+}
+
 struct BatchProgress {
+    phase: Phase,
     index: u64,
     count: u64,
     preview_step: usize,
@@ -160,7 +190,13 @@ pub(super) fn preview_frame<'a>(b: &'a [u8], prompt_id: &str) -> Option<(&'stati
     (!image.is_empty()).then_some((ext, image))
 }
 
-fn event(r: &Request, id: &str, msg: Message, batch: &mut BatchProgress) -> Result<bool> {
+fn event(
+    r: &Request,
+    id: &str,
+    msg: Message,
+    graph: &V,
+    batch: &mut BatchProgress,
+) -> Result<bool> {
     match msg {
         Message::Text(s) => {
             let v: V = serde_json::from_str(&s)?;
@@ -174,9 +210,9 @@ fn event(r: &Request, id: &str, msg: Message, batch: &mut BatchProgress) -> Resu
                         if max > 0. {
                             batch.report(
                                 r,
-                                "sampling",
+                                batch.phase.0,
                                 Some((n * 100. / max).clamp(0., 100.)),
-                                "",
+                                batch.phase.1,
                                 None,
                             )
                         }
@@ -184,7 +220,10 @@ fn event(r: &Request, id: &str, msg: Message, batch: &mut BatchProgress) -> Resu
                 }
                 Some("executing") => {
                     if let Some(node) = field(d, "node") {
-                        batch.report(r, "executing", None, node, None)
+                        let phase =
+                            node_phase(field(&graph[node], "class_type").unwrap_or_default());
+                        batch.phase = phase;
+                        batch.report(r, phase.0, None, phase.1, None)
                     } else if d.get("node") == Some(&V::Null) && d["prompt_id"] == id {
                         return Ok(true);
                     }
@@ -223,6 +262,7 @@ fn check_cancel(base: &str, id: &str, cancel: &AtomicBool) -> Result<()> {
 fn wait(
     r: &Request,
     id: &str,
+    graph: &V,
     mut ws: Option<WebSocket<TcpStream>>,
     batch: &mut BatchProgress,
     cancel: &AtomicBool,
@@ -238,7 +278,7 @@ fn wait(
                     next = Instant::now()
                 }
                 Ok(m) => {
-                    if event(r, id, m, batch)? {
+                    if event(r, id, m, graph, batch)? {
                         ws = None;
                         next = Instant::now()
                     }
@@ -373,23 +413,27 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
     }
     let mut paths = Vec::new();
     let mut provenance = V::Null;
+    let mut metadata = V::Null;
     let mut first_id = String::new();
     let mut batch = BatchProgress {
         index: 0,
         count: batch_count,
+        phase: SAMPLING,
         preview_step: 0,
     };
     for idx in 0..batch_count {
         ensure!(!cancel.load(Ordering::SeqCst), "Cancelled");
         batch.index = idx;
         let iter_seed = seed.saturating_add(idx as i64) % SEED_RANGE;
-        let (graph, injected) =
-            recipes::apply_bindings(recipe, &r.prompt, &params, &refs, iter_seed)?;
+        batch.phase = SAMPLING;
+        let (graph, injected, settings) =
+            recipes::prepare_run(recipe, &r.prompt, &params, &refs, iter_seed)?;
         if idx == 0 {
+            metadata = settings;
             provenance = extract_provenance(&graph, &injected);
         }
         if batch_count > 1 {
-            batch.report(&r, "executing", Some(0.), "", None);
+            batch.report(&r, "executing", Some(0.), "생성 중…", None);
         }
         let ws = socket(base, &r.job_id);
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
@@ -406,14 +450,18 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         if idx == 0 {
             first_id = id.to_owned();
         }
-        let outputs = wait(&r, id, ws, &mut batch, cancel)?;
+        let outputs = wait(&r, id, &graph, ws, &mut batch, cancel)?;
         download(&r, id, outputs, cancel, &mut paths)?;
         if batch_count > 1 {
-            batch.report(&r, "executing", Some(100.), "", None);
+            batch.report(&r, "executing", Some(100.), "생성 중…", None);
         }
     }
     let mime = mime_guess::from_path(&paths[0]).first_or_octet_stream();
-    let mut result = json!({"jobId":r.job_id,"path":paths[0],"mediaKind":recipe.media_kind,"mimeType":mime.essence_str(),"label":name,"summary":format!("{name} · {} outputs",paths.len()),"method":"Local · ComfyUI","seed":seed,"metadata":{"recipe":name,"promptId":first_id,"outputCount":paths.len()}});
+    metadata["panelId"] = json!("studio");
+    metadata["pluginId"] = json!("comfyui-headless");
+    metadata["promptId"] = json!(first_id);
+    metadata["outputCount"] = json!(paths.len());
+    let mut result = json!({"jobId":r.job_id,"path":paths[0],"mediaKind":recipe.media_kind,"mimeType":mime.essence_str(),"label":name,"summary":format!("{name} · {} outputs",paths.len()),"method":"Local · ComfyUI","seed":seed,"metadata":metadata});
     result["model"] = json!(format!("comfyui-headless:workflow ({name})"));
     for (key, value) in provenance.as_object().unwrap() {
         if matches!(key.as_str(), "scheduler" | "sampler") {

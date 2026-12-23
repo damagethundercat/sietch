@@ -12,6 +12,8 @@ export interface ActivityJob {
   source: ActivitySource;
   /** Display name when known. Plugin jobs fall back to their plugin's name. */
   modelLabel?: string;
+  /** Recipe a plugin job runs, shown after the engine's name. */
+  recipe?: string;
   prompt?: string;
   pluginId?: string;
   jobId?: string;
@@ -82,13 +84,17 @@ bus?.addEventListener("message", ({ data }: MessageEvent<{ start?: ActivityJob; 
 });
 if (typeof window !== "undefined") window.addEventListener("pagehide", () => own.forEach((id) => bus?.postMessage({ end: id })));
 
-export function trackGenerationStart(req: { spaceDir: string; modelId: string; prompt: string; pluginId?: string; jobId?: string }): string {
+export function trackGenerationStart(req: {
+  spaceDir: string; modelId: string; prompt: string; pluginId?: string; jobId?: string; params?: Record<string, unknown>;
+}): string {
   const pluginId = req.pluginId ?? (req.modelId.includes(":") ? req.modelId.split(":")[0] : undefined);
+  const recipe = req.params?.recipe;
   const job: ActivityJob = {
     id: req.jobId ?? crypto.randomUUID(),
     spaceDir: req.spaceDir,
     source: pluginId ? "local" : "cloud",
     modelLabel: pluginId ? undefined : cloudLabel(req.modelId),
+    recipe: typeof recipe === "string" && recipe.trim() ? recipe.trim() : undefined,
     prompt: req.prompt,
     pluginId,
     jobId: req.jobId,
@@ -108,6 +114,18 @@ export function trackGenerationEnd(id: string) {
 }
 
 export const isCancelling = (id: string) => !!state.jobs.find((j) => j.id === id)?.cancelling;
+
+/** Marks a job as being cancelled, or takes the mark back when the request to cancel failed. */
+export function markJobCancelling(jobId: string, cancelling = true) {
+  const job = state.jobs.find((j) => j.jobId === jobId || j.id === jobId);
+  if (job && !!job.cancelling !== cancelling) patch(job.id, { cancelling });
+}
+
+/** True for the errors a cancelled job rejects with, not for a cancel request that failed. */
+export function isCancelError(err: unknown) {
+  const text = errorText(err).trim();
+  return /^(?:.*:\s*)?(?:(?:job|run) )?cancell?ed\.?$/i.test(text) || /취소(?:했습니다|되었습니다|됐습니다|됨)?\.?$/.test(text);
+}
 
 export async function cancelActivity({ id, pluginId, jobId, owner }: ActivityJob) {
   if (!pluginId || !jobId || isCancelling(id)) return;
@@ -141,10 +159,7 @@ void onPluginProgress((e) => {
     source: "local",
     pluginId: e.pluginId,
     jobId: e.jobId,
-    stage: e.stage ?? job.stage,
-    // Bare numbers (a seed, a counter) say nothing on their own.
-    message: e.message && !/^[\d.\s]+$/.test(e.message) ? e.message : job.message,
-    percent: e.percent ?? job.percent,
+    ...mergeProgress(job, e),
   });
   if (e.stage === "error" || e.stage === "cancelled") {
     if (job.owner === "none") end(job.id);
@@ -197,6 +212,10 @@ export const useActivity = () => useSyncExternalStore(subscribe, () => state);
 /** Rerenders only when the first job starts or the last one ends. */
 export const useActivityRunning = () => useSyncExternalStore(subscribe, () => state.jobs.length > 0);
 
+/** Job ids being cancelled, joined with spaces so the value only changes when the set does. */
+export const useCancellingJobs = () =>
+  useSyncExternalStore(subscribe, () => state.jobs.flatMap((j) => (j.cancelling && j.jobId ? [j.jobId] : [])).join(" "));
+
 /** Current time, refreshed every half minute for relative labels. */
 let now = Date.now();
 export function useNow() {
@@ -213,6 +232,58 @@ export function useNow() {
   return value;
 }
 
+// ------------------------------------------------------------------ progress wording
+
+export interface ProgressState {
+  stage?: string;
+  message?: string;
+  percent?: number;
+}
+
+/** Applies a progress event. A message describes its own stage only, so it never outlives it. */
+export function mergeProgress(prev: ProgressState | undefined, e: ProgressState): ProgressState {
+  const { stage, message, percent } = prev ?? {};
+  // Reports the seed that was used, not a phase of the work.
+  if (e.stage === "seed") return { stage, message, percent };
+  // Preview frames also arrive while upscaling, so they only name the phase when none that draws is known.
+  if (e.stage === "preview" && /^(sampling|upscaling|decoding)$/.test(stage ?? "")) return { stage, message, percent: e.percent ?? percent };
+  const next = e.stage || stage;
+  // Bare numbers (a node id, a counter) say nothing on their own.
+  const said = e.message && !/^[\d.\s]+$/.test(e.message) ? e.message : undefined;
+  return { stage: next, message: said ?? (next === stage ? message : undefined), percent: e.percent ?? percent };
+}
+
+const STAGE_LABELS: Record<string, string> = {
+  preparing: "엔진 준비 중…",
+  prepare: "준비 중…",
+  starting: "엔진 준비 중…",
+  queued: "대기 중…",
+  loading: "모델 불러오는 중…",
+  encoding: "프롬프트 처리 중…",
+  sampling: "샘플링 중…",
+  preview: "샘플링 중…",
+  upscaling: "업스케일 중…",
+  decoding: "디코딩 중…",
+  saving: "저장 중…",
+  executing: "생성 중…",
+  render: "렌더링 중…",
+  encode: "영상 인코딩 중…",
+  done: "마무리 중…",
+};
+const HANGUL = /[가-힣]/;
+
+/** What a running job is doing, in Korean. Raw stage ids, node ids and engine output never show. */
+export function formatProgressStatus({ stage, message, cancelling }: ProgressState & { cancelling?: boolean }): string {
+  if (cancelling) return "취소 중…";
+  if (message && HANGUL.test(message)) return message.replace(/^[a-z_-]+\s*·\s*/, "");
+  // Video exporters report "encoding" too, and name their encoder.
+  const key = stage === "encoding" && /ffmpeg|mp4/i.test(message ?? "") ? "encode" : stage ?? "";
+  const label = (Object.hasOwn(STAGE_LABELS, key) && STAGE_LABELS[key]) || (HANGUL.test(key) ? key : "생성 중…");
+  // Batches prefix their messages with "[2/4]".
+  const batch = message?.match(/^\[\d+\/\d+\]/)?.[0];
+  return batch ? `${batch} ${label}` : label;
+}
+
 // ------------------------------------------------------------------ naming
 
 const isCloudName = (name?: string) => !!name && /^API\b|nano banana|gpt[ -]image|gemini|^AGY\b/i.test(name);
@@ -223,6 +294,13 @@ function cleanMethod(method?: string) {
   return name && !/^[\w-]+:[\w-]+$/.test(name) ? name : undefined;
 }
 export const pluginName = (id: string | undefined, plugins: PluginInfo[]) => plugins.find((p) => p.id === id)?.name ?? id;
+
+/** `ComfyUI · ANIMA`. With a recipe to show, the engine goes without a generic suffix. */
+export function jobName(job: ActivityJob, plugins: PluginInfo[]) {
+  const name = job.modelLabel ?? pluginName(job.pluginId, plugins);
+  if (!job.recipe || !name) return name ?? job.recipe ?? "생성 작업";
+  return `${name.replace(/\s+(?:헤드리스|스튜디오|엔진)$/, "")} · ${job.recipe}`;
+}
 
 export interface Generation {
   id: string;

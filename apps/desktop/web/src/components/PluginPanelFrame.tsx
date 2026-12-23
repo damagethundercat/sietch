@@ -2,9 +2,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, errorText, onGpuBusy, onPanelSnapshotRequest, onPluginDocChanged, onPluginProgress } from "../api";
 import type { CanvasArtifact, PluginDocSnapshot, PluginInfo, PluginPanelSessionInfo, PluginPanelSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import type { QuickGenerateRequest } from "./canvas/QuickPopover";
+import { markJobCancelling } from "../lib/activity";
 import { useTheme } from "../lib/theme";
 
-/** A request to reopen a source document. Each request object is delivered once. */
+/** A request to reopen a source document, or the settings a card was made with. Each request object is delivered once. */
 export interface OpenDocRequest {
   path?: string;
   artifactId?: string;
@@ -126,7 +127,7 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
         mediaUrl: session ? `${session.mediaBaseUrl}/${encodeURIComponent(id)}?space=${encodeURIComponent(board.spaceDir)}` : undefined,
         recipe: r ? {
           prompt: r.prompt, seed: r.seed, steps: r.steps, cfg: r.cfg,
-          checkpoint: r.checkpoint, loras: r.loras, method: r.method, metadata: r.metadata,
+          checkpoint: r.checkpoint, loras: r.loras, method: r.method, metadata: r.metadata, params: r.params,
         } : undefined,
       }];
     });
@@ -143,10 +144,9 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
   // Declared after the context effect so a freshly opened panel receives its context first.
   useEffect(() => {
     if (!ready || !openDoc) return;
-    if (openDoc.path) {
+    if (openDoc.path || openDoc.artifactId)
       frame.current?.contentWindow?.postMessage({ type: "sietch:openDoc", path: openDoc.path, artifactId: openDoc.artifactId }, origin);
-      setDocPath(openDoc.path);
-    }
+    if (openDoc.path) setDocPath(openDoc.path);
     onDocOpened?.(openDoc);
   }, [ready, openDoc, origin]);
 
@@ -222,7 +222,14 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
           result = await api.invokePluginAction(plugin.id, msg.action, msg.params ?? {}, board.spaceDir);
         } else if (msg.type === "sietch:cancel") {
           if (typeof msg.jobId !== "string" || !msg.jobId.trim()) throw new Error("작업 ID를 확인하세요.");
-          await api.cancelPluginJob(plugin.id, msg.jobId);
+          // Marked first: the generation can reject before this call returns.
+          markJobCancelling(msg.jobId);
+          try {
+            await api.cancelPluginJob(plugin.id, msg.jobId);
+          } catch (e) {
+            markJobCancelling(msg.jobId, false);
+            throw e;
+          }
           result = { cancelled: true };
         } else if (msg.type === "sietch:generate") {
           if (typeof msg.prompt !== "string" || !plugin.generators.some(g => g.generatorId === msg.generatorId))
