@@ -519,8 +519,8 @@
   transition: left 140ms, top 140ms, width 140ms, height 140ms;
   transition-timing-function: cubic-bezier(.22,1,.36,1);
 }
-/* Floating canvas titlebar: blur and tint fade out together, a little below the drag area. */
-.canvas-header::before {
+/* Floating titlebar of canvas and plugin tiles: blur and tint fade out together, a little below the drag area. */
+:is(.floating-header, .canvas-header)::before {
   content: "";
   position: absolute;
   inset: 0 0 -14px;
@@ -1053,6 +1053,17 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   background: var(--glass-surface);
   -webkit-backdrop-filter: var(--glass-filter);
   backdrop-filter: var(--glass-filter);
+}
+/* Plugin frames paint nothing of their own, so the tile's glass continues behind the header. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) [data-tile] .plugin-frame { background: transparent; }
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) .app-main > .plugin-frame {
+  background: var(--glass-surface);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+}
+/* The tile is tinted already: a second full-strength tint would read as a dark strip. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(.floating-header, .canvas-header)::before {
+  background: linear-gradient(to bottom, rgb(var(--glass-tint) / 0.24) 0%, rgb(var(--glass-tint) / 0.14) 60%, transparent 100%);
 }
 /* Canvas: a slightly deeper frosted sheet so artwork reads true while the wallpaper breathes. */
 :root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) [data-tile] .dot-grid {

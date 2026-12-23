@@ -18,9 +18,9 @@ body {
 }
 #canvas {
   position: absolute;
-  inset: 38px 14px 14px;
+  inset: calc(38px + var(--host-header-inset, 0px)) 14px 14px;
   width: calc(100% - 28px);
-  height: calc(100% - 52px);
+  height: calc(100% - 52px - var(--host-header-inset, 0px));
   object-fit: contain;
 }
 #hint {
@@ -30,7 +30,7 @@ body {
 }
 .pill {
   position: absolute;
-  top: 9px;
+  top: calc(9px + var(--host-header-inset, 0px));
   max-width: 45%;
   padding: 2px 8px;
   overflow: hidden;
@@ -42,7 +42,7 @@ body {
 }
 #title { left: 8px; color: var(--text-fg); }
 #status { right: 8px; border: 0.5px solid var(--border-line); }
-#controls .sietch-controls-tray { max-height: calc(100% - 48px); }
+#controls .sietch-controls-tray { max-height: calc(100% - 48px - var(--host-header-inset, 0px)); }
 
 #strip {
   position: relative;

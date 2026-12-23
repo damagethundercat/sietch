@@ -16,6 +16,8 @@
   --bg-pressed: rgba(255, 255, 255, 0.12);
   --color-accent: #5bb0ff;
   --bg-panel-glass: var(--bg-sheet);
+  /* Height of the titlebar floating over a docked tile. The host sends 0px to pop-outs. */
+  --host-header-inset: 0px;
   --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
   background: var(--bg-sheet);
@@ -59,6 +61,11 @@
   --border-line-2: rgba(255, 255, 255, 0.18);
   --color-accent: #7cc3ff;
 }
+/* The host tile already paints the frosted sheet. A second tint would leave a seam under its header. */
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]),
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(body, .sietch-viewer-root) {
+  background: transparent;
+}
 [hidden] { display: none !important; }
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: var(--border-line-2); border-radius: 6px; }
@@ -69,7 +76,7 @@ input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
 input::-webkit-inner-spin-button, input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 :focus:not(:focus-visible) { outline: none; }
 * { box-sizing: border-box; }
-body { margin: 0; padding: 12px; }
+body { margin: 0; padding: calc(12px + var(--host-header-inset)) 12px 12px; }
 button, input, textarea {
   font: inherit;
   color: inherit;
@@ -141,7 +148,7 @@ input[type="range"]::-moz-range-thumb {
   bottom: 10px;
   right: 10px;
   max-width: calc(100% - 20px);
-  max-height: calc(100% - 20px);
+  max-height: calc(100% - 20px - var(--host-header-inset));
   background: var(--bg-panel-glass);
   background: color-mix(in srgb, var(--bg-panel-glass) 84%, transparent);
   -webkit-backdrop-filter: blur(14px);

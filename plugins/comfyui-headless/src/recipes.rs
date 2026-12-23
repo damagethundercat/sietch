@@ -85,6 +85,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 pub struct Store {
     pub recipes: BTreeMap<String, Recipe>,
     pub default: Option<String>,
+    #[serde(default)]
+    pub space_active: BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,7 +98,26 @@ pub struct Guide {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OutputHook {
+    node: String,
+    input: String,
+    upscale_node: Option<String>,
+    pre_upscale: Option<(String, u32)>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Recipe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sizes: Option<Vec<[u32; 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exposed_controls: Option<Vec<V>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_hook: Option<OutputHook>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_guide: Option<Guide>,
     pub name: String,
@@ -177,6 +198,19 @@ fn sockets(r: &Recipe) -> BTreeMap<&'static str, (&str, &str)> {
             }
         }
     }
+    for (id, node) in nodes {
+        for (key, k) in [
+            ("sampler", "sampler_name"),
+            ("scheduler", "scheduler"),
+            ("steps", "steps"),
+            ("cfg", "cfg"),
+        ] {
+            let v = &node["inputs"][k];
+            if v.is_number() || v.is_string() {
+                out.entry(key).or_insert((id, k));
+            }
+        }
+    }
     for key in [
         "width",
         "height",
@@ -200,34 +234,23 @@ fn source(link: &V) -> Option<&str> {
     }
     a[0].as_str()
 }
-fn upscales(graph: &V) -> Vec<(String, String, V)> {
-    graph
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(id, n)| {
-            if !matches!(
-                field(n, "class_type"),
-                Some("SaveImage" | "PreviewImage" | "VHS_VideoCombine")
-            ) {
-                return None;
-            }
-            let from = source(&n["inputs"]["images"])?;
-            let up = &graph[from];
-            let kind = field(up, "class_type")?.to_ascii_lowercase();
-            if !kind.contains("upscale") && !kind.contains("imagescale") {
-                return None;
-            }
-            let link = ["image", "images"]
-                .iter()
-                .map(|k| &up["inputs"][k])
-                .find(|l| source(l).is_some())?;
-            Some((id.clone(), from.to_owned(), link.clone()))
-        })
-        .collect()
+mod onboarding;
+mod upscale;
+mod validation;
+pub use onboarding::{import, last_run, starter};
+pub use validation::validate;
+
+pub fn socket_nodes(r: &Recipe) -> V {
+    let mut out = json!({});
+    for (key, (id, input)) in sockets(r) {
+        if matches!(key, "checkpoint" | "sampler" | "scheduler") {
+            out[key] = json!({"classType":r.workflow[id]["class_type"],"input":input});
+        }
+    }
+    out
 }
 fn controls(r: &Recipe) -> V {
-    let mut c = json!({"hasUpscale":!upscales(&r.workflow).is_empty()});
+    let mut c = json!({"hasUpscale":upscale::capabilities(r).0});
     for (key, (node, input)) in sockets(r) {
         let value = &r.workflow[node]["inputs"][input];
         c[key] = r
@@ -302,26 +325,59 @@ pub fn apply_bindings(
             graph[node]["inputs"][input] = params[key].clone();
         }
     }
-    if params["upscaleEnabled"] == false {
-        for (id, from, link) in upscales(&graph) {
-            graph[id]["inputs"]["images"] = link;
-            let nodes = graph.as_object_mut().unwrap();
-            if !nodes.values().any(|n| {
-                n["inputs"]
-                    .as_object()
-                    .unwrap()
-                    .values()
-                    .any(|v| source(v) == Some(&from))
-            }) {
-                nodes.remove(&from);
-            }
-        }
-    }
+    upscale::apply(r, &mut graph, &values)?;
     let loras = effective_loras(r, params)?;
     if !loras.is_empty() {
         splice(&mut graph, r.lora_hook.clone(), &loras)?
     }
     Ok((graph, loras))
+}
+fn normalized(path: &Path) -> String {
+    // Resolve symlinks on the existing portion even before the job folder exists.
+    let mut tail = Vec::new();
+    let mut root = path;
+    let mut resolved = loop {
+        if let Ok(real) = root.canonicalize() {
+            break real;
+        }
+        let Some(parent) = root.parent() else {
+            break root.to_owned();
+        };
+        if let Some(name) = root.file_name() {
+            tail.push(name)
+        } else {
+            break root.to_owned();
+        }
+        root = parent;
+    };
+    resolved.extend(tail.into_iter().rev());
+    let value = resolved.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let value = value
+        .trim_start_matches(r"\\?\")
+        .replace('/', r"\")
+        .to_lowercase();
+    value
+}
+impl Store {
+    pub fn resolve<'a>(&'a self, params: &'a V, output: &Path) -> Result<&'a Recipe> {
+        let dir = normalized(output);
+        let name = field(params, "recipe")
+            .or_else(|| {
+                self.space_active
+                    .iter()
+                    .filter(|(root, name)| {
+                        !root.is_empty()
+                            && Path::new(&dir).starts_with(root)
+                            && self.recipes.contains_key(*name)
+                    })
+                    .max_by_key(|(root, _)| root.len())
+                    .map(|(_, name)| name.as_str())
+            })
+            .or(self.default.as_deref())
+            .context("Save a recipe first")?;
+        self.recipes.get(name).context("Unknown recipe")
+    }
 }
 pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
     let _guard = STORE_LOCK.lock().unwrap();
@@ -332,9 +388,38 @@ pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
                 json!({"default":store.default,"recipes":store.recipes.values().map(list_entry).collect::<Vec<_>>()}),
             )
         }
-        "save_recipe" => {
+        "get_recipe" => {
+            let recipe = store
+                .recipes
+                .get(field(p, "name").context("Missing name")?)
+                .context("Unknown recipe")?;
+            return Ok(json!({"recipe":recipe}));
+        }
+        "set_active_recipe" => {
+            let name = field(p, "recipe").context("Missing recipe")?;
+            ensure!(store.recipes.contains_key(name), "Unknown recipe");
+            let root = Path::new(field(p, "spaceDir").context("Missing spaceDir")?);
+            ensure!(root.is_absolute(), "Expected absolute spaceDir");
+            store.space_active.insert(normalized(root), name.into());
+            write_atomic(path, &serde_json::to_vec_pretty(&store)?)?;
+            return Ok(json!({"ok":true}));
+        }
+        "update_recipe_defaults" => {
+            let name = field(p, "name").context("Missing name")?;
+            let recipe = store.recipes.get_mut(name).context("Unknown recipe")?;
+            let defaults = json_param(&p["defaults"])?;
+            recipe.defaults.extend(
+                defaults
+                    .as_object()
+                    .context("Expected defaults object")?
+                    .clone(),
+            );
+            apply_bindings(recipe, "", &V::Null, &V::Null, 0)?;
+            name.to_owned()
+        }
+        "save_recipe" | "create_starter_recipe" => {
             let raw = p.get("recipe").unwrap_or(p);
-            let r: Recipe = if let Some(s) = raw.as_str() {
+            let mut r: Recipe = if let Some(s) = raw.as_str() {
                 serde_json::from_str(s)?
             } else {
                 serde_json::from_value(raw.clone())?
@@ -343,7 +428,24 @@ pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
                 !r.name.trim().is_empty() && matches!(r.media_kind.as_str(), "image" | "video"),
                 "Invalid recipe name or mediaKind"
             );
+            ensure!(
+                matches!(r.prompt_style.as_deref(), None | Some("tags" | "natural")),
+                "Invalid promptStyle"
+            );
             apply_bindings(&r, "", &V::Null, &V::Null, 0)?;
+            if action == "create_starter_recipe" {
+                let base = r.name.clone();
+                for i in 2.. {
+                    if !store.recipes.contains_key(&r.name) {
+                        break;
+                    }
+                    r.name = format!("{base} {i}");
+                }
+            } else if store.recipes.contains_key(&r.name) {
+                let mut backup = path.as_os_str().to_owned();
+                backup.push(".bak");
+                write_atomic(Path::new(&backup), &fs::read(path)?)?;
+            }
             let name = r.name.clone();
             if store.default.is_none() || p["setDefault"] == true {
                 store.default = Some(name.clone())
@@ -354,6 +456,7 @@ pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
         "delete_recipe" => {
             let name = field(p, "name").context("Missing name")?;
             ensure!(store.recipes.remove(name).is_some(), "Unknown recipe");
+            store.space_active.retain(|_, v| v != name);
             if store.default.as_deref() == Some(name) {
                 store.default = store.recipes.keys().next().cloned()
             }
@@ -362,6 +465,11 @@ pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
         _ => bail!("Unknown action"),
     };
     write_atomic(path, &serde_json::to_vec_pretty(&store)?)?;
+    drop(_guard);
+    progress("", "recipes_changed", None, &name, None);
+    if matches!(action, "create_starter_recipe" | "update_recipe_defaults") {
+        return Ok(json!({"ok":true,"recipe":store.recipes[&name],"refreshDescribe":true}));
+    }
     Ok(
         json!({"refreshDescribe":true,"name":name,"default":store.default,"count":store.recipes.len()}),
     )
@@ -523,6 +631,18 @@ fn list_entry(recipe: &Recipe) -> V {
     }
     let mut entry = json!(recipe);
     entry["controls"] = controls(recipe);
+    entry["hasPromptGuide"] = json!(recipe.prompt_guide.is_some());
+    entry["promptStyle"] = json!(recipe.prompt_style.as_deref().unwrap_or("tags"));
+    for key in ["family", "sizes", "exposedControls"] {
+        if entry.get(key).is_none() {
+            entry[key] = V::Null;
+        }
+    }
+    entry["socketNodes"] = socket_nodes(recipe);
+    let found = sockets(recipe);
+    let has = |key: &str| recipe.bindings.contains_key(key) || found.contains_key(key);
+    let (up, can) = upscale::capabilities(recipe);
+    entry["capabilities"] = json!({"hasPrompt":has("prompt"),"hasNegative":has("negativePrompt"),"hasSize":has("width")&&has("height"),"hasBatch":has("batchCount"),"hasSeed":has("seed"),"hasCheckpoint":has("checkpoint"),"hasSteps":has("steps"),"hasCfg":has("cfg"),"hasSampler":has("sampler"),"hasScheduler":has("scheduler"),"hasUpscale":up,"canModelUpscale":can,"hasLoraHook":recipe.lora_hook.is_some()|| (recipe.workflow.is_object() && detect(&recipe.workflow).is_ok())});
     entry["embeddedLoras"] = json!(names);
     entry["defaultLoras"] = recipe.defaults.get("loras").cloned().unwrap_or(json!([]));
     entry

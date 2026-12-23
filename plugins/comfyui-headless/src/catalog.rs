@@ -1,28 +1,66 @@
 use super::*;
 
-fn import(p: &V) -> Result<V> {
-    let graph: V = serde_json::from_slice(&fs::read(field(p, "path").context("Missing path")?)?)?;
-    if let Some(nodes) = graph["nodes"].as_array() {
-        let active:Vec<_>=nodes.iter().filter(|n|n["mode"].as_i64().unwrap_or(0)==0).map(|n|json!({"id":n["id"],"type":n["type"],"widgets_values":n["widgets_values"],"inputs":n["inputs"]})).collect();
-        return Ok(json!({"format":"ui","nodes":active,"links":graph["links"]}));
+fn schema(name: &str, n: &V) -> V {
+    let mut inputs = json!({"required":{},"optional":{}});
+    for group in ["required", "optional"] {
+        for (key, spec) in n["input"][group].as_object().into_iter().flatten() {
+            let mut item = json!({"type":spec[0]});
+            if let Some(list) = spec[0].as_array().or_else(|| spec[1]["options"].as_array()) {
+                item["type"] = json!("COMBO");
+                item["options"] = json!(&list[..list.len().min(60)]);
+                if list.len() > 60 {
+                    item["optionsTotal"] = json!(list.len());
+                }
+            }
+            for attr in ["default", "min", "max", "step", "tooltip"] {
+                if let Some(v) = spec[1].get(attr) {
+                    item[attr] = v.clone();
+                }
+            }
+            inputs[group][key] = item;
+        }
     }
-    let graph = graph.get("prompt").unwrap_or(&graph);
-    recipes::validate_graph(graph)?;
-    Ok(json!({"format":"api","workflow":graph}))
+    let outputs: Vec<_> = n["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, t)| json!({"index":i,"type":t,"name":n["output_name"].get(i).unwrap_or(t)}))
+        .collect();
+    json!({"name":name,"displayName":field(n,"display_name").unwrap_or(name),"category":n["category"],"inputs":inputs,"outputs":outputs})
 }
-
 fn inspect(c: &V, p: &V) -> Result<V> {
-    server::ready(c, &AtomicBool::new(false), None)?;
-    let data: V = serde_json::from_reader(
-        server::request("GET", server::base(c), "object_info", 30000)
-            .call()?
-            .into_reader(),
-    )?;
+    let exact = field(p, "exact");
+    let names = json_param(&p["names"])?;
+    let detailed = exact.is_some() || names.is_array();
+    let data = if detailed {
+        client::object_info(c).context("ComfyUI server offline")?
+    } else {
+        server::ready(c, &AtomicBool::new(false), None)?;
+        serde_json::from_reader(
+            server::request("GET", server::base(c), "object_info", 30000)
+                .call()?
+                .into_reader(),
+        )?
+    };
     let q = field(p, "query").unwrap_or("").to_lowercase();
     let limit = p["limit"].as_i64().unwrap_or(20).clamp(1, 100) as usize;
     let mut items = vec![];
     let mut total = 0;
     for (name, n) in data.as_object().context("Invalid object_info")? {
+        if detailed {
+            if exact == Some(name.as_str())
+                || names
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == name))
+            {
+                total += 1;
+                if items.len() < limit {
+                    items.push(schema(name, n));
+                }
+            }
+            continue;
+        }
         if ![
             name,
             field(n, "category").unwrap_or(""),
@@ -56,7 +94,15 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         "warm_server" => return Ok(server::warm(c)),
         "start_server" | "stop_server" | "free_vram" => return server::lifecycle(c, action),
         "search_tags" => return tags::search(c, p),
-        "import_workflow" => return import(p),
+        "import_workflow" => return recipes::import(c, p),
+        "import_last_run" => return recipes::last_run(c),
+        "create_starter_recipe" => return recipes::starter(c, p),
+        "validate_recipe" => return recipes::validate(c, p),
+        "list_node_options" | "list_upscalers" => {
+            return discovery::node_options(c, p, action == "list_upscalers")
+        }
+        "model_preview" => return discovery::model_preview(c, p),
+        "comfyui_url" => return Ok(server::status(c, p)),
         "inspect_nodes" => return inspect(c, p),
         "describe" | "doctor" => {}
         _ => return recipes::action(&path, action, p),
@@ -143,7 +189,18 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         .map(|l| json!({"value":l["name"],"label":l["label"],"hint":l["folder"]}))
         .collect::<Vec<_>>();
     let filters = json!([{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","min":1,"max":200,"label":"개수"}]);
+    let name_field = json!({"key":"name","kind":"text","label":"Name","required":true});
     let actions = json!([
+    {"id":"get_recipe","label":"Get recipe","description":"Read the full saved recipe","paramsSchema":[name_field]},
+    {"id":"set_active_recipe","label":"Select Space recipe","description":"Persist the recipe used for this Space","paramsSchema":[{"key":"spaceDir","kind":"path","label":"Space directory","required":true},{"key":"recipe","kind":"text","label":"Recipe name","required":true}]},
+    {"id":"update_recipe_defaults","label":"Update defaults","description":"Merge a JSON object into saved defaults","paramsSchema":[name_field,{"key":"defaults","kind":"text","label":"Defaults JSON","required":true}]},
+    {"id":"validate_recipe","label":"Validate recipe","description":"Check links, bindings, node schemas and installed models","paramsSchema":[{"key":"recipe","kind":"text","label":"Recipe JSON","required":true},{"key":"checkServer","kind":"boolean","label":"Check server","defaultValue":true}]},
+    {"id":"list_node_options","label":"Node options","description":"List models, samplers and schedulers for the bound nodes","paramsSchema":[{"key":"recipe","kind":"text","label":"Recipe name"}]},
+    {"id":"list_upscalers","label":"Upscale models","description":"List live or locally installed upscale models","paramsSchema":[]},
+    {"id":"model_preview","label":"Model thumbnail","description":"Read a local model preview","paramsSchema":[name_field,{"key":"kind","kind":"select","label":"Model kind","options":[{"label":"Checkpoint","value":"checkpoint"},{"label":"UNet","value":"unet"}]}]},
+    {"id":"import_last_run","label":"Import last run","description":"Read the latest non-Sietch workflow from ComfyUI history","paramsSchema":[]},
+    {"id":"create_starter_recipe","label":"Create starter recipe","description":"Save a core txt2img graph without overwriting existing recipes","paramsSchema":[{"key":"checkpoint","kind":"text","label":"Checkpoint"},{"key":"name","kind":"text","label":"Recipe name"}]},
+    {"id":"comfyui_url","label":"ComfyUI URL","description":"Get server URL and status, optionally start in background","paramsSchema":[{"key":"ensureRunning","kind":"boolean","label":"Start if offline"}]},
     {"id":"warm_server","label":"?? ??","description":"Start local ComfyUI in the background"},
     {"id":"start_server","resourceGroup":"gpu-vram","label":"서버 시작","description":"Start local ComfyUI"},
     {"id":"stop_server","label":"서버 중지","description":"Stop managed server or unload external models"},
@@ -159,8 +216,8 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     {"id":"list_recipes","label":"레시피 목록","description":"Read saved recipes and default"},
     {"id":"save_recipe","label":"레시피 저장","description":"Save API workflow with name, mediaKind, bindings and optional defaults","paramsSchema":[{"key":"recipe","kind":"text","label":"Recipe JSON","required":true},{"key":"setDefault","kind":"boolean","label":"기본값"}]},
     {"id":"delete_recipe","label":"레시피 삭제","description":"Remove a recipe by name","paramsSchema":[{"key":"name","kind":"text","label":"이름","required":true}]},
-    {"id":"inspect_nodes","label":"노드 검색","resourceGroup":"gpu-vram","description":"Search node names, categories and display names","paramsSchema":[{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","min":1,"max":100,"defaultValue":20}]},
-    {"id":"import_workflow","label":"워크플로 가져오기","description":"Read API graph or summarize active UI nodes","paramsSchema":[{"key":"path","kind":"path","required":true,"label":"JSON"}]}
+    {"id":"inspect_nodes","label":"노드 검색","resourceGroup":"gpu-vram","description":"Search by query or request schemas by exact class name or names array","paramsSchema":[{"key":"exact","kind":"text","label":"Class name"},{"key":"names","kind":"text","label":"Class names JSON array"},{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","min":1,"max":100,"defaultValue":20}]},
+    {"id":"import_workflow","label":"워크플로 가져오기","description":"Read API graph or summarize active UI nodes","paramsSchema":[{"key":"path","kind":"path","label":"JSON or PNG"},{"key":"content","kind":"text","label":"JSON content"},{"key":"base64Png","kind":"text","label":"Base64 PNG"},{"key":"filename","kind":"text","label":"Source filename"}]}
     ]);
     let schema = json!([
     {"key":"recipe","kind":"select","required":true,"label":"레시피","options":options,"defaultValue":store.default},

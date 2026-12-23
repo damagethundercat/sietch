@@ -22,7 +22,7 @@ body {
 }
 #actions {
   position: absolute;
-  top: 10px;
+  top: calc(10px + var(--host-header-inset, 0px));
   right: 10px;
   z-index: 6;
   display: flex;
@@ -61,5 +61,5 @@ body:hover #actions, #actions:focus-within { opacity: 1; }
   border-radius: 6px;
 }
 /* Leave the corner actions reachable above a tall tray. */
-#controls .sietch-controls-tray { max-height: calc(100% - 58px); }
+#controls .sietch-controls-tray { max-height: calc(100% - 58px - var(--host-header-inset, 0px)); }
 @media (prefers-reduced-motion: reduce) { #actions { transition: none; } }

@@ -1031,7 +1031,7 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, ena
             const active = drag.current?.moving && drag.current.id === id;
             const hidden = (!tile.inActive && !dock.overview) || (!!tile.zoom && tile.zoom !== id);
             const title = tileTitle({ id, panelId });
-            const floating = id === "canvas";
+            const floating = id === "canvas" || (panelId ?? id).startsWith("plugin:");
             return (
               <section
                 key={id}
@@ -1046,7 +1046,7 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, ena
               >
                 <header
                   tabIndex={-1}
-                  className={`grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[minmax(56px,1fr)_auto_minmax(56px,1fr)] items-center px-2.5 select-none active:cursor-grabbing ${floating ? "canvas-header absolute inset-x-0 top-0 z-20" : ""}`}
+                  className={`grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[minmax(56px,1fr)_auto_minmax(56px,1fr)] items-center px-2.5 select-none active:cursor-grabbing ${floating ? "floating-header absolute inset-x-0 top-0 z-20" : ""}`}
                   onPointerDown={(e) => {
                     if (!tree || e.button !== 0 || !e.isPrimary || (e.target as Element).closest("button, [popover]")) return;
                     e.currentTarget.setPointerCapture(e.pointerId);

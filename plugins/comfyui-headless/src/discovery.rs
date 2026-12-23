@@ -359,3 +359,183 @@ pub fn local(c: &V, action: &str, p: &V) -> Result<V> {
         json!({"diffusionModels":list("models/diffusion_models",&extensions),"checkpoints":list("models/checkpoints",&extensions)}),
     )
 }
+
+pub fn model_names(dir: Option<&Path>, folders: &[&str]) -> Vec<String> {
+    let Some(dir) = dir else { return vec![] };
+    folders
+        .iter()
+        .flat_map(|folder| {
+            files(&dir.join("models").join(folder), |p| {
+                matches!(
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "gguf" | "ckpt" | "safetensors" | "pt" | "pth" | "bin" | "sft" | "onnx"
+                )
+            })
+        })
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub const CHECKPOINTS: &[&str] = &["checkpoints"];
+pub const UNETS: &[&str] = &["diffusion_models", "unet"];
+fn safe_name(name: &str) -> bool {
+    !name.contains(':')
+        && !name
+            .split(['\\', '/'])
+            .any(|s| matches!(s, ".." | "." | ""))
+}
+
+fn model_info(dir: Option<&Path>, folders: &[&str], name: &str) -> (V, Option<PathBuf>) {
+    use io::Read;
+    let normalized = name.replace('\\', "/");
+    let rel = Path::new(&normalized);
+    let label = rel.file_stem().unwrap_or_default().to_string_lossy();
+    let upper = rel
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_uppercase();
+    let mut item = json!({"name":name,"label":label,"folder":rel.parent().unwrap_or(Path::new("")),"hasPreview":false});
+    if let Some(precision) = ["GGUF", "FP8", "FP16", "BF16", "INT8"]
+        .iter()
+        .find(|p| upper.contains(**p))
+    {
+        item["precision"] = json!(precision);
+    }
+    if !safe_name(name) {
+        return (item, None);
+    }
+    for dir in dir
+        .into_iter()
+        .flat_map(|d| folders.iter().map(move |f| d.join("models").join(f)))
+    {
+        let Ok(root) = dir.canonicalize() else {
+            continue;
+        };
+        let file = root.join(rel);
+        if !file.is_file() || !file.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
+            continue;
+        }
+        let meta = sibling(&root, &file, &["metadata.json", "civitai.info"])
+            .and_then(|p| fs::File::open(p).ok())
+            .and_then(|f| {
+                serde_json::from_reader::<_, V>(io::BufReader::new(f.take(1024 * 1024))).ok()
+            })
+            .unwrap_or_default();
+        if let Some(base) = field(&meta, "base_model")
+            .or_else(|| field(&meta, "baseModel"))
+            .or_else(|| field(&meta["civitai"], "baseModel"))
+        {
+            item["baseModel"] = json!(base);
+        }
+        let preview = sibling(&root, &file, IMAGES).or_else(|| {
+            let url = field(&meta, "preview_url")?;
+            let path = if url.starts_with("file:") {
+                let parsed = url::Url::parse(url).ok()?;
+                if parsed.host_str().is_some() {
+                    return None;
+                }
+                parsed.to_file_path().ok()?
+            } else {
+                if url.contains("://") || url.starts_with(r"\\") || url.starts_with("//") {
+                    return None;
+                }
+                file.parent()?.join(url)
+            };
+            let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                return None;
+            }
+            let path = path.canonicalize().ok()?;
+            (path.is_file()
+                && path.starts_with(&root)
+                && path.extension()?.to_str()?.eq_ignore_ascii_case(&ext))
+            .then_some(path)
+        });
+        item["hasPreview"] = json!(preview.is_some());
+        return (item, preview);
+    }
+    (item, None)
+}
+
+pub fn model_preview(c: &V, p: &V) -> Result<V> {
+    use base64::Engine;
+    use io::Read;
+    let name = field(p, "name").context("Missing model name")?;
+    ensure!(safe_name(name), "Invalid model path");
+    let folders: &[&str] = match field(p, "kind") {
+        Some("checkpoint") => CHECKPOINTS,
+        Some("unet") => UNETS,
+        None => &["checkpoints", "diffusion_models", "unet"],
+        _ => bail!("Invalid model kind"),
+    };
+    if let Some(path) = model_info(dir(c).as_deref(), folders, name).1 {
+        let mut data = vec![];
+        const MAX: u64 = 4 * 1024 * 1024;
+        fs::File::open(&path)?
+            .take(MAX + 1)
+            .read_to_end(&mut data)?;
+        if !data.is_empty() && data.len() <= MAX as usize {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+            return Ok(json!({"dataUrl":format!("data:{mime};base64,{b64}")}));
+        }
+    }
+    Ok(json!({"dataUrl":null}))
+}
+
+pub fn node_options(c: &V, p: &V, only_upscalers: bool) -> Result<V> {
+    let info = client::object_info(c).unwrap_or_default();
+    let dir = dir(c);
+    let up = client::options(&info, "UpscaleModelLoader", "model_name");
+    let mut result = json!({"source":if up.is_some(){"live"}else{"fallback"},"upscalers":up.unwrap_or_else(||model_names(dir.as_deref(),&["upscale_models"]))});
+    if only_upscalers {
+        return Ok(result);
+    }
+    let store = recipes::load(&recipes::store_path(c))?;
+    let name = field(p, "recipe").or(store.default.as_deref());
+    let sockets = match name {
+        Some(n) => recipes::socket_nodes(store.recipes.get(n).context("Unknown recipe")?),
+        None => json!({}),
+    };
+    let get = |key: &str, class: &str, input: &str| {
+        let socket = &sockets[key];
+        client::options(
+            &info,
+            field(socket, "classType").unwrap_or(class),
+            field(socket, "input").unwrap_or(input),
+        )
+    };
+    let models = get("checkpoint", "CheckpointLoaderSimple", "ckpt_name");
+    let samplers = get("sampler", "KSampler", "sampler_name");
+    let schedulers = get("scheduler", "KSampler", "scheduler");
+    if models.is_some() || samplers.is_some() || schedulers.is_some() {
+        result["source"] = json!("live");
+    }
+    let folders: &[&str] = match field(&sockets["checkpoint"], "input") {
+        Some("ckpt_name") => CHECKPOINTS,
+        Some("unet_name" | "diffusion_model") => UNETS,
+        _ => &["checkpoints", "diffusion_models", "unet"],
+    };
+    let models = models.unwrap_or_else(|| model_names(dir.as_deref(), folders));
+    result["models"] = V::Array(
+        models
+            .iter()
+            .map(|n| model_info(dir.as_deref(), folders, n).0)
+            .collect(),
+    );
+    let mut fallback = client::fallback();
+    result["samplers"] = samplers
+        .map(|v| json!(v))
+        .unwrap_or_else(|| fallback["samplers"].take());
+    result["schedulers"] = schedulers
+        .map(|v| json!(v))
+        .unwrap_or_else(|| fallback["schedulers"].take());
+    Ok(result)
+}

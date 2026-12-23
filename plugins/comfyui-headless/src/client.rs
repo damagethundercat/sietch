@@ -300,10 +300,8 @@ fn download(
 pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
     ensure!(r.generator_id == "workflow", "Unknown generator");
     let store = recipes::load(&recipes::store_path(&r.config))?;
-    let name = field(&r.params, "recipe")
-        .or(store.default.as_deref())
-        .context("Save a recipe first")?;
-    let recipe = store.recipes.get(name).context("Unknown recipe")?;
+    let recipe = store.resolve(&r.params, &r.output_dir)?;
+    let name = &recipe.name;
     let batch_count = r
         .params
         .get("batchCount")
@@ -368,10 +366,10 @@ pub fn generate(r: Request, cancel: &AtomicBool) -> Result<V> {
         }
         let ws = socket(base, &r.job_id);
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-        let submitted = response(
-            request("POST", base, "prompt", 30000)
-                .send_json(json!({"prompt":graph,"client_id":r.job_id})),
-        )?;
+        let submitted =
+            response(request("POST", base, "prompt", 30000).send_json(
+                json!({"prompt":graph,"client_id":r.job_id,"extra_data":{"sietch":true}}),
+            ))?;
         let id = field(&submitted, "prompt_id").context("Missing prompt_id")?;
         ensure!(
             id.chars()
@@ -456,8 +454,8 @@ pub(super) fn extract_provenance(graph: &V, injected_loras: &[LoraSpec]) -> V {
     out
 }
 
-fn options(info: &V, node: &str, key: &str) -> Option<Vec<String>> {
-    let spec = &info[node]["input"]["required"][key];
+pub fn options(info: &V, node: &str, key: &str) -> Option<Vec<String>> {
+    let spec = input_spec(&info[node], key);
     let list = if spec[0] == "COMBO" {
         &spec[1]["options"]
     } else {
@@ -470,18 +468,23 @@ fn options(info: &V, node: &str, key: &str) -> Option<Vec<String>> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect::<Vec<_>>();
-    (!values.is_empty()).then_some(values)
+    Some(values)
 }
 
+pub fn input_spec<'a>(node: &'a V, key: &str) -> &'a V {
+    node["input"]["required"]
+        .get(key)
+        .unwrap_or(&node["input"]["optional"][key])
+}
+pub fn fallback() -> V {
+    json!({
+        "samplers":["euler","euler_ancestral","heun","heunpp2","dpm_2","dpm_2_ancestral","lms","dpm_fast","dpm_adaptive","dpmpp_2s_ancestral","dpmpp_sde","dpmpp_sde_gpu","dpmpp_2m","dpmpp_2m_sde","dpmpp_2m_sde_gpu","dpmpp_3m_sde","dpmpp_3m_sde_gpu","ddpm","lcm","res_multistep","res_multistep_ancestral","gradient_estimation","er_sde","ddim","uni_pc","uni_pc_bh2"],
+        "schedulers":["normal","karras","exponential","sgm_uniform","simple","ddim_uniform","beta","linear_quadratic","kl_optimal"],"source":"fallback"
+    })
+}
 pub fn sampling_options(base: &str) -> V {
     use std::time::{Duration, Instant};
     static CACHE: Mutex<Option<(String, Instant, V)>> = Mutex::new(None);
-    let fallback = || {
-        json!({
-            "samplers":["euler","euler_ancestral","heun","heunpp2","dpm_2","dpm_2_ancestral","lms","dpm_fast","dpm_adaptive","dpmpp_2s_ancestral","dpmpp_sde","dpmpp_sde_gpu","dpmpp_2m","dpmpp_2m_sde","dpmpp_2m_sde_gpu","dpmpp_3m_sde","dpmpp_3m_sde_gpu","ddpm","lcm","res_multistep","res_multistep_ancestral","gradient_estimation","er_sde","ddim","uni_pc","uni_pc_bh2"],
-            "schedulers":["normal","karras","exponential","sgm_uniform","simple","ddim_uniform","beta","linear_quadratic","kl_optimal"],"source":"fallback"
-        })
-    };
     if !server::reachable(base) {
         return fallback();
     }
@@ -511,4 +514,16 @@ pub fn sampling_options(base: &str) -> V {
     let result = json!({"samplers":samplers,"schedulers":schedulers,"source":"live"});
     *CACHE.lock().unwrap() = Some((base.to_owned(), Instant::now(), result.clone()));
     result
+}
+
+pub fn object_info(c: &V) -> Option<V> {
+    use io::Read;
+    let response = request("GET", server::base(c), "object_info", 5000)
+        .call()
+        .ok()?;
+    let data: V = serde_json::from_reader(io::BufReader::new(
+        response.into_reader().take(64 * 1024 * 1024),
+    ))
+    .ok()?;
+    data.is_object().then_some(data)
 }

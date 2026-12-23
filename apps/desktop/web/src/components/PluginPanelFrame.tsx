@@ -39,6 +39,9 @@ function storageScope(value: unknown) {
   throw new Error("저장소 범위를 확인하세요.");
 }
 
+/** A docked tile floats its titlebar over the frame. A pop-out window has its own bar above it. */
+const HEADER_INSET = new URLSearchParams(window.location.search).has("popout") ? "0px" : "34px";
+
 function themeVariables(theme: string) {
   const style = getComputedStyle(document.documentElement);
   const vars: Record<string, string> = {};
@@ -57,6 +60,7 @@ function themeVariables(theme: string) {
     "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
   vars["--bg-panel-glass"] = style.getPropertyValue("--bg-panel-glass").trim() ||
     vars["--color-sheet"] || vars["--color-band"];
+  vars["--host-header-inset"] = HEADER_INSET;
   // Both glass themes use dark surfaces and light ink in index.css.
   vars["--is-light"] = theme === "light" ? "1" : "0";
   return vars;
@@ -260,10 +264,10 @@ export function PluginPanelFrame({ panel, plugin, board, selection, theme, gener
     return () => window.removeEventListener("message", receive);
   }, [origin, plugin, panel.panelId, board.spaceDir, generate, focusArtifact, toast]);
 
-  return <div className="relative h-full bg-sheet">
+  return <div className="plugin-frame relative h-full bg-sheet">
     {url && <iframe ref={frame} title={panel.title} src={url} referrerPolicy="origin" allow="microphone; fullscreen" allowFullScreen sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox"
-      className="block size-full border-0 outline-none focus:outline-none" />}
-    {!ready && <div role="status" className="absolute inset-0 grid place-items-center bg-sheet text-xs text-fg-muted">
+      className={`block size-full border-0 bg-transparent outline-none focus:outline-none ${ready ? "" : "opacity-0"}`} />}
+    {!ready && <div role="status" className="absolute inset-0 grid place-items-center text-xs text-fg-muted">
       {error || "패널 준비 중…"}
     </div>}
   </div>;
