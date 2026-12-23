@@ -122,6 +122,20 @@ pub struct SpaceSummary {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default)]
+    pub claude_path: String,
+    #[serde(default)]
+    pub claude_model: String,
+    #[serde(default = "default_effort")]
+    pub claude_reasoning_effort: String,
+    #[serde(default)]
+    pub claude_access_mode: AgentAccessMode,
+    #[serde(default)]
+    pub claude_models: Vec<CodexModelOption>,
+    #[serde(default)]
+    pub claude_available: bool,
+    #[serde(default)]
+    pub claude_version: Option<String>,
+    #[serde(default)]
     pub agy_path: String,
     #[serde(default)]
     pub agy_model: String,
@@ -154,6 +168,14 @@ pub struct AppSettings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_access_mode: Option<AgentAccessMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agy_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -340,6 +362,7 @@ pub enum AgentProvider {
     #[default]
     Codex,
     Antigravity,
+    Claude,
 }
 
 #[derive(Default)]
@@ -475,9 +498,33 @@ pub struct ProviderUsage {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProviderAuthStatus {
+    pub provider: AgentProvider,
+    pub logged_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthSnapshot {
+    pub codex: ProviderAuthStatus,
+    pub antigravity: ProviderAuthStatus,
+    pub claude: ProviderAuthStatus,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageSnapshot {
     pub codex: ProviderUsage,
     pub antigravity: ProviderUsage,
+    pub claude: ProviderUsage,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

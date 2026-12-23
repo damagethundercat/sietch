@@ -1,0 +1,620 @@
+use crate::{bridge::Backend, AgentEvent::*, *};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Value};
+use std::{collections::HashMap, process::Stdio};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::oneshot,
+};
+
+async fn blocks(input: String, images: Vec<String>) -> Result<(Vec<Value>, Vec<String>)> {
+    let mut attached = Vec::new();
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut blocks = vec![json!({"type":"text","text":input})];
+    for path in images.into_iter().take(4) {
+        let file = tokio::fs::File::open(&path).await?;
+        if file.metadata().await?.len() > LIMIT {
+            continue;
+        }
+        let mut bytes = vec![];
+        file.take(LIMIT + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > LIMIT {
+            continue;
+        }
+        let Ok(format) = image::guess_format(&bytes) else {
+            continue;
+        };
+        let mime = format.to_mime_type();
+        if matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) {
+            attached.extend(codex::attachment_key(&path));
+            blocks.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":STANDARD.encode(bytes)}}));
+        }
+    }
+    Ok((blocks, attached))
+}
+
+fn args(
+    mode: AgentAccessMode,
+    model: &str,
+    effort: &str,
+    thread: Option<&str>,
+) -> Result<Vec<String>> {
+    let permission = match mode {
+        AgentAccessMode::Default => "dontAsk",
+        AgentAccessMode::Plan => "plan",
+        AgentAccessMode::AcceptEdits => "acceptEdits",
+        AgentAccessMode::Auto => "auto",
+        AgentAccessMode::FullAccess => "bypassPermissions",
+    };
+    let mut args: Vec<_> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-mode",
+        permission,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if mode == AgentAccessMode::FullAccess {
+        args.push("--allow-dangerously-skip-permissions".into())
+    }
+    if !model.is_empty() {
+        ensure!(!model.starts_with('-'), "Invalid Claude model");
+        args.extend(["--model".into(), model.into()]);
+    }
+    if !effort.is_empty() {
+        ensure!(
+            !effort.starts_with('-') && settings::valid_effort(effort),
+            "Invalid Claude effort"
+        );
+        args.extend(["--effort".into(), effort.into()]);
+    }
+    if let Some(id) = thread {
+        ensure!(
+            !id.trim().is_empty() && !id.trim().starts_with('-'),
+            "Invalid Claude session ID"
+        );
+        args.extend(["--resume".into(), id.trim().into()]);
+    }
+    Ok(args)
+}
+
+fn usage(u: &Value) -> RunLogUsage {
+    let count = |key: &str| u[key].as_u64().unwrap_or_default();
+    let cached_input_tokens = count("cache_read_input_tokens");
+    let input_tokens = count("input_tokens")
+        .saturating_add(count("cache_creation_input_tokens"))
+        .saturating_add(cached_input_tokens);
+    let output_tokens = count("output_tokens");
+    RunLogUsage {
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        total_tokens: input_tokens.saturating_add(output_tokens),
+        reasoning_output_tokens: u["output_tokens_details"]["thinking_tokens"].as_u64(),
+        ..Default::default()
+    }
+}
+
+fn result_usage(v: &Value, latest: Option<u64>) -> Option<RunLogUsage> {
+    let mut counts = usage(v.get("usage")?);
+    if let Some(models) = v["modelUsage"].as_object() {
+        counts.context_window = models
+            .values()
+            .filter_map(|m| m["contextWindow"].as_u64())
+            .max();
+        if counts.reasoning_output_tokens.is_none() {
+            counts.reasoning_output_tokens = models
+                .values()
+                .filter_map(|m| m["thinkingTokens"].as_u64())
+                .reduce(u64::saturating_add);
+        }
+    }
+    counts.context_tokens = latest
+        .or_else(|| (v["num_turns"].as_u64().unwrap_or(1) <= 1).then_some(counts.total_tokens));
+    Some(counts)
+}
+
+fn rate_limits(v: &Value) -> Option<ProviderUsage> {
+    let info = &v["rate_limit_info"];
+    let mut windows = Vec::new();
+    for (id, label, minutes) in [
+        ("five_hour", "5시간 한도", 300),
+        ("seven_day", "주간 한도", 10080),
+    ] {
+        let w = if info["unifiedWindows"].is_object() {
+            &info["unifiedWindows"][id]
+        } else if info["rateLimitType"] == id {
+            info
+        } else {
+            continue;
+        };
+        let Some(fraction) = w["utilization"].as_f64() else {
+            continue;
+        };
+        let used_pct = fraction.clamp(0., 1.) * 100.;
+        windows.push(UsageWindow {
+            id: id.into(),
+            label: label.into(),
+            used_pct,
+            remaining_pct: (100. - used_pct).clamp(0., 100.),
+            window_minutes: Some(minutes),
+            resets_at: w["resetsAt"]
+                .as_i64()
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                .map(|t| t.to_rfc3339()),
+        });
+    }
+    (!windows.is_empty()).then(|| ProviderUsage {
+        provider: AgentProvider::Claude,
+        status: "available".into(),
+        windows,
+        updated_at: Some(chrono::Utc::now().to_rfc3339()),
+        ..Default::default()
+    })
+}
+
+fn bounded(text: &str) -> String {
+    let mut out = String::new();
+    for part in text.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        if word.contains("base64,")
+            || word
+                .split(|c: char| !c.is_ascii_alphanumeric() && !"+/=_-".contains(c))
+                .any(|s| s.len() >= 128)
+        {
+            out.push_str("[redacted]");
+            out.push_str(&part[word.len()..]);
+        } else {
+            out.extend(part.chars().take(4096));
+        }
+        if out.len() >= 16384 {
+            break;
+        }
+    }
+    out.chars().take(4096).collect()
+}
+
+fn output(content: &Value) -> Option<String> {
+    let text = if let Some(s) = content.as_str() {
+        bounded(s)
+    } else {
+        content
+            .as_array()?
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .map(bounded)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .chars()
+            .take(4096)
+            .collect()
+    };
+    (!text.is_empty()).then_some(text)
+}
+fn title(block: &Value) -> String {
+    let name = block["name"].as_str().unwrap_or("Tool");
+    let input = &block["input"];
+    match name {
+        "Bash" | "PowerShell" => bounded(
+            input["command"]
+                .as_str()
+                .or_else(|| input["description"].as_str())
+                .unwrap_or(name),
+        ),
+        "Read" | "Write" | "Edit" => {
+            bounded(format!("{name} {}", input["file_path"].as_str().unwrap_or("")).trim_end())
+        }
+        _ => bounded(name),
+    }
+}
+
+#[derive(Default)]
+struct Stream {
+    thread: Option<String>,
+    model: Option<String>,
+    titles: HashMap<String, String>,
+    streamed_text: bool,
+    ever_streamed_text: bool,
+    latest: Option<u64>,
+    limits: Option<ProviderUsage>,
+    usage: Option<RunLogUsage>,
+    finished: bool,
+}
+
+impl Stream {
+    fn line(
+        &mut self,
+        line: &str,
+        token: &str,
+        run: &str,
+        mut emit: impl FnMut(AgentEvent),
+    ) -> Result<()> {
+        let Ok(v) = serde_json::from_str::<Value>(&line.replace(token, "[redacted]")) else {
+            return Ok(());
+        };
+        let run_id = run.to_owned();
+        let kind = v["type"].as_str().unwrap_or("");
+        let init = kind == "system" && v["subtype"] == "init";
+        if init || kind == "result" {
+            if let Some(id) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
+                if self.thread.as_deref() != Some(id) {
+                    self.thread = Some(id.into());
+                    emit(Thread {
+                        run_id: run_id.clone(),
+                        thread_id: id.into(),
+                    });
+                }
+            }
+        }
+        match kind {
+            "system" if init => self.model = v["model"].as_str().map(String::from),
+            "stream_event" => {
+                let e = &v["event"];
+                let d = &e["delta"];
+                match e["type"].as_str() {
+                    Some("message_start") => self.streamed_text = false,
+                    Some("content_block_delta") if d["type"] == "thinking_delta" => {
+                        if let Some(s) = d["thinking"].as_str() {
+                            emit(Thinking {
+                                run_id,
+                                text: s.into(),
+                            })
+                        }
+                    }
+                    Some("content_block_delta") if d["type"] == "text_delta" => {
+                        if let Some(s) = d["text"].as_str().filter(|s| !s.is_empty()) {
+                            if !self.streamed_text {
+                                self.streamed_text = true;
+                                self.ever_streamed_text = true;
+                            }
+                            emit(MessageDelta {
+                                run_id,
+                                text: s.into(),
+                            })
+                        }
+                    }
+                    Some("message_delta") if e["usage"].is_object() => {
+                        self.latest = Some(usage(&e["usage"]).total_tokens)
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" | "user" => {
+                let m = &v["message"];
+                if kind == "assistant" && m["usage"].is_object() {
+                    self.latest = Some(usage(&m["usage"]).total_tokens)
+                }
+                for block in m["content"].as_array().into_iter().flatten() {
+                    let run_id = run.to_owned();
+                    match (kind, block["type"].as_str()) {
+                        ("assistant", Some("tool_use")) => {
+                            let Some(id) = block["id"].as_str() else {
+                                continue;
+                            };
+                            let command = title(block);
+                            self.titles.insert(id.into(), command.clone());
+                            emit(CommandStart {
+                                run_id,
+                                id: id.into(),
+                                command,
+                            })
+                        }
+                        ("user", Some("tool_result")) => {
+                            let Some(id) = block["tool_use_id"].as_str() else {
+                                continue;
+                            };
+                            let command = self.titles.remove(id).unwrap_or_else(|| "Tool".into());
+                            emit(CommandEnd {
+                                run_id,
+                                id: id.into(),
+                                command,
+                                exit_code: Some(if block["is_error"] == true { 1 } else { 0 }),
+                                output: output(&block["content"]),
+                            })
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "rate_limit_event" => self.limits = rate_limits(&v),
+            "result" => {
+                let text = v["result"].as_str().filter(|s| !s.trim().is_empty());
+                if v["is_error"] == true
+                    || v["subtype"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("error"))
+                {
+                    let error = text
+                        .or_else(|| {
+                            v["errors"]
+                                .as_array()?
+                                .iter()
+                                .find_map(|e| e.as_str().or_else(|| e["message"].as_str()))
+                        })
+                        .unwrap_or("Claude 실행 실패");
+                    anyhow::bail!("{}", bounded(error))
+                }
+                self.finished = true;
+                self.usage = result_usage(&v, self.latest);
+                if !self.ever_streamed_text {
+                    if let Some(s) = text {
+                        emit(MessageDone {
+                            run_id,
+                            text: s.into(),
+                        })
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn execute(
+    app: &Backend,
+    run: &str,
+    b: SpaceBoard,
+    user_prompt: String,
+    selection: crate::SelectionSnapshot,
+    thread: Option<String>,
+    options: AgentRunOptions,
+    rx: oneshot::Receiver<()>,
+) -> Result<(Option<String>, Option<RunLogUsage>)> {
+    let cfg = app.settings.config()?;
+    let mode = options.access_mode.unwrap_or(cfg.claude_access_mode);
+    let model = options
+        .model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(&cfg.claude_model)
+        .trim();
+    let effort = options
+        .reasoning_effort
+        .as_deref()
+        .unwrap_or(&cfg.claude_reasoning_effort)
+        .trim();
+
+    let model = if model.is_empty() { "opus" } else { model };
+    let argv = args(mode, model, effort, thread.as_deref())?;
+    let previous = thread
+        .as_ref()
+        .and_then(|id| app.attached.lock().unwrap().get(id).cloned())
+        .unwrap_or_default();
+    let (revision, summary) = app.tool_context(&b.space_dir, thread.as_deref());
+    let (input, images) = codex::context(
+        &b,
+        &selection,
+        &user_prompt,
+        &app.settings,
+        thread.is_some(),
+        &previous,
+        summary.as_deref(),
+    );
+    let (content, keys) = blocks(codex::mode_prompt(mode, input), images).await?;
+    let mut payload =
+        serde_json::to_vec(&json!({"type":"user","message":{"role":"user","content":content}}))?;
+    payload.push(b'\n');
+    drop(content);
+    {
+        let mut runs = app.runs.lock().unwrap();
+        let active = runs.get_mut(run).context("Run cancelled")?;
+        active.pending_images = keys;
+    }
+    let mut child = settings::claude_command(&cfg.claude_path)
+        .args(argv)
+        .current_dir(&b.space_dir)
+        .env("SIETCH_API_URL", &app.url)
+        .env("SIETCH_API_TOKEN", &app.token)
+        .env("SIETCH_SPACE_DIR", &b.space_dir)
+        .env("SIETCH_SCRATCH_DIR", &b.scratch_dir)
+        .env("SIETCH_RUN_ID", run)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Claude CLI를 실행할 수 없습니다")?;
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = async move {
+        stdin.write_all(&payload).await?;
+        stdin.flush().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let stderr = child.stderr.take().unwrap();
+    let reader = async {
+        let mut stream = Stream::default();
+        while let Some(line) = lines.next_line().await? {
+            stream.line(&line, &app.token, run, |event| app.emit_event(event))?;
+            if let Some(model) = stream.model.take() {
+                if let Some(active) = app.runs.lock().unwrap().get_mut(run) {
+                    if active
+                        .log
+                        .model
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                    {
+                        active.log.model = Some(model)
+                    }
+                }
+            }
+            if let Some(limits) = stream.limits.take() {
+                // A cache write failure must not interrupt a running agent.
+                if let Err(e) = app.settings.save_claude_usage(&limits) {
+                    eprintln!("Cannot save Claude usage: {e}");
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(stream)
+    };
+    let collect = async {
+        let (_, stream, err, status) = tokio::try_join!(
+            writer,
+            reader,
+            async { Ok(settings::capture(stderr).await?) },
+            async { Ok(child.wait().await?) }
+        )?;
+        ensure!(
+            status.success() && stream.finished,
+            "{}",
+            settings::diagnostic(&err.replace(&app.token, "[redacted]"))
+                .unwrap_or_else(|| format!("Claude 결과를 받지 못했습니다 ({status})"))
+        );
+        let id = stream.thread.or(thread);
+        if let Some(id) = &id {
+            app.announced.lock().unwrap().insert(id.clone(), revision);
+        }
+        Ok((id, stream.usage))
+    };
+    let result = tokio::select! {
+        _=rx=>Err(anyhow::anyhow!("Run cancelled")),
+        result=collect=>result,
+    };
+    if result.is_err() {
+        codex::stop(&mut child).await;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn permissions_and_arguments() {
+        use AgentAccessMode::*;
+        for (mode, wire) in [
+            (Default, "dontAsk"),
+            (Plan, "plan"),
+            (AcceptEdits, "acceptEdits"),
+            (Auto, "auto"),
+            (FullAccess, "bypassPermissions"),
+        ] {
+            let a = args(mode, "opus", "medium", Some("sid")).unwrap();
+            for pair in [
+                ["--permission-mode", wire],
+                ["--model", "opus"],
+                ["--effort", "medium"],
+                ["--resume", "sid"],
+                ["--input-format", "stream-json"],
+                ["--output-format", "stream-json"],
+            ] {
+                assert!(a.windows(2).any(|p| p == pair));
+            }
+            assert_eq!(
+                a.iter()
+                    .any(|s| s == "--allow-dangerously-skip-permissions"),
+                mode == FullAccess
+            );
+        }
+        for (model, effort, id) in [
+            ("-p", "", None),
+            ("", "bad value", None),
+            ("", "--help", None),
+            ("", "", Some(" ")),
+            ("", "", Some(" -x")),
+        ] {
+            assert!(args(Auto, model, effort, id).is_err());
+        }
+    }
+    #[test]
+    fn stream_and_totals() {
+        let mut s = Stream::default();
+        let mut events = vec![];
+        for v in [
+            json!({"type":"system","subtype":"init","session_id":"sid","model":"actual"}),
+            json!({"type":"stream_event","event":{"type":"message_start"}}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"think"}}}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"secret"}}}),
+            json!({"type":"assistant","message":{"usage":{"input_tokens":10},"content":[{"type":"tool_use","name":"Bash","input":{"command":"pwd"},"id":"t"}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","is_error":true,"content":[{"type":"text","text":"secret"},{"type":"image","data":"omit"}]}]}}),
+            json!({"type":"stream_event","event":{"type":"message_delta","usage":{"input_tokens":5,"cache_creation_input_tokens":4,"cache_read_input_tokens":3,"output_tokens":2}}}),
+            json!({"type":"result","session_id":"sid","result":"duplicate","num_turns":2,"usage":{"input_tokens":20,"cache_creation_input_tokens":10,"cache_read_input_tokens":5,"output_tokens":6},"modelUsage":{"one":{"contextWindow":200000,"thinkingTokens":1},"two":{"contextWindow":1000000,"thinkingTokens":2}}}),
+        ] {
+            s.line(&v.to_string(), "secret", "r", |e| events.push(e))
+                .unwrap();
+        }
+        assert_eq!(s.model.as_deref(), Some("actual"));
+        assert!(
+            matches!(events.as_slice(),[Thread{thread_id,..},Thinking{text:t,..},MessageDelta{text,..},CommandStart{id,..},CommandEnd{command,exit_code:Some(1),output:Some(out),..}] if thread_id=="sid"&&t=="think"&&text=="[redacted]"&&id=="t"&&command=="pwd"&&out=="[redacted]")
+        );
+        assert_eq!(
+            s.usage.unwrap(),
+            RunLogUsage {
+                input_tokens: 35,
+                cached_input_tokens: 5,
+                output_tokens: 6,
+                total_tokens: 41,
+                reasoning_output_tokens: Some(3),
+                context_tokens: Some(14),
+                context_window: Some(1000000)
+            }
+        );
+        assert_eq!(bounded(&"a".repeat(300)), "[redacted]");
+        assert_eq!(bounded(&"가 ".repeat(5000)).chars().count(), 4096);
+    }
+    #[test]
+    fn result_without_deltas_and_errors() {
+        let mut s = Stream::default();
+        let mut events = vec![];
+        s.line(r#"{"type":"result","result":"ok","usage":{"input_tokens":3,"output_tokens":2,"output_tokens_details":{"thinking_tokens":1}}}"#,"secret","r",|e|events.push(e)).unwrap();
+        assert!(matches!(events.as_slice(),[MessageDone{text,..}] if text=="ok"));
+        let counts = s.usage.take().unwrap();
+        assert_eq!(counts.context_tokens, Some(5));
+        assert_eq!(counts.reasoning_output_tokens, Some(1));
+        for line in [
+            r#"{"type":"result","subtype":"error_max_turns","errors":["secret"]}"#,
+            r#"{"type":"result","is_error":true,"result":"secret"}"#,
+        ] {
+            assert_eq!(
+                s.line(line, "secret", "r", |_| panic!())
+                    .unwrap_err()
+                    .to_string(),
+                "[redacted]"
+            );
+        }
+    }
+    #[test]
+    fn windows() {
+        let mut s = Stream::default();
+        s.line(r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.25,"resetsAt":1800000000},"seven_day":{"utilization":0.9}}}}"#,"secret","r",|_|panic!()).unwrap();
+        let u = s.limits.unwrap();
+        assert_eq!(u.windows.len(), 2);
+        assert_eq!(u.windows[0].remaining_pct, 75.);
+        assert_eq!(u.windows[0].window_minutes, Some(300));
+        assert!(u.windows[0].resets_at.is_some());
+        assert_eq!(u.windows[1].window_minutes, Some(10080));
+        let single = rate_limits(
+            &json!({"rate_limit_info":{"rateLimitType":"seven_day","utilization":0.5}}),
+        )
+        .unwrap();
+        assert_eq!(single.windows[0].used_pct, 50.);
+    }
+    #[tokio::test]
+    async fn image_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.png");
+        image::RgbaImage::new(2, 2).save(&path).unwrap();
+        let (v, keys) = blocks("text".into(), vec![path.to_string_lossy().into_owned(); 5])
+            .await
+            .unwrap();
+        assert_eq!(keys.len(), 4);
+        assert_eq!(v.len(), 5);
+        assert_eq!(v[1]["source"]["media_type"], "image/png");
+        assert_eq!(v[1]["source"]["type"], "base64");
+    }
+}

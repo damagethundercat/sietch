@@ -3631,3 +3631,170 @@ async fn marketplace_archive_lifecycle() {
     assert!(manifest.is_file() && manager.info("demo").is_none());
     server.abort();
 }
+
+#[test]
+fn provider_auth_parsers() {
+    use settings::parse_auth;
+    use AgentProvider::*;
+    let c = parse_auth(
+        Claude,
+        true,
+        r#"{"loggedIn":true,"authMethod":"claude.ai","email":"a@example.org","subscriptionType":"max","loginExpiresAt":"tomorrow"}"#,
+        "",
+    );
+    assert_eq!(
+        json!(c),
+        json!({"provider":"claude","loggedIn":true,"method":"claude.ai","account":"a@example.org","plan":"max","expiresAt":"tomorrow"})
+    );
+    let c = parse_auth(Claude, false, r#"{"loggedIn":false}"#, "");
+    assert!(!c.logged_in && c.detail.is_some());
+    let codex = parse_auth(Codex, true, "", "Logged in using ChatGPT");
+    assert_eq!(codex.method.as_deref(), Some("chatgpt"));
+    let agy = parse_auth(
+        Antigravity,
+        true,
+        "Signed in as a@example.org (Google OAuth).",
+        "",
+    );
+    assert_eq!(agy.method.as_deref(), Some("google"));
+    assert_eq!(agy.account.as_deref(), Some("a@example.org"));
+    for p in [Codex, Antigravity] {
+        assert!(!parse_auth(p, false, "", "").logged_in);
+    }
+    assert_eq!(
+        settings::diagnostic("https://example.org/login?code=private\nfailed").as_deref(),
+        Some("failed")
+    );
+}
+
+#[test]
+fn claude_settings_and_persisted_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let s = Settings::new(temp.path().to_owned());
+    let cfg = s.config().unwrap();
+    assert_eq!(cfg.claude_access_mode, AgentAccessMode::Auto);
+    assert_eq!(cfg.claude_reasoning_effort, "medium");
+    assert!(s
+        .update(SettingsUpdate {
+            claude_reasoning_effort: Some("bad value".into()),
+            ..Default::default()
+        })
+        .is_err());
+    s.update(
+        serde_json::from_value(
+            json!({"claudeModel":" sonnet ","claudeReasoningEffort":"","claudeAccessMode":"plan"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg = s.config().unwrap();
+    assert_eq!(cfg.claude_model, "sonnet");
+    assert_eq!(cfg.claude_access_mode, AgentAccessMode::Plan);
+    assert_eq!(cfg.claude_reasoning_effort, "");
+    assert_eq!(s.claude_usage().status, "unavailable");
+    let usage = ProviderUsage {
+        provider: AgentProvider::Claude,
+        status: "available".into(),
+        windows: vec![UsageWindow {
+            id: "five_hour".into(),
+            used_pct: 20.,
+            remaining_pct: 80.,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    s.save_claude_usage(&usage).unwrap();
+    let snapshot = json!(UsageSnapshot {
+        claude: s.claude_usage(),
+        ..Default::default()
+    });
+    assert_eq!(snapshot["claude"], json!(usage));
+    assert_eq!(snapshot["claude"]["windows"][0]["remainingPct"], 80.);
+    assert!(snapshot.get("codex").is_some() && snapshot.get("antigravity").is_some());
+    std::fs::write(temp.path().join("claude_usage.json"), "bad").unwrap();
+    assert_eq!(s.claude_usage().status, "unavailable");
+}
+
+#[tokio::test]
+async fn oauth_commands_reprobe_and_clear_usage_with_fake_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = Settings::new(temp.path().into());
+    #[cfg(windows)]
+    let (name, script) = (
+        "mock.cmd",
+        r#"@echo off
+if "%*"=="login status" (
+ echo Logged in using ChatGPT
+ exit /b 0
+)
+if "%*"=="login --status" (
+ echo Signed in as a@example.org
+ exit /b 0
+)
+if "%*"=="auth login --claudeai" (
+ echo true>"%~dp0state"
+ exit /b 0
+)
+if "%*"=="auth logout" (
+ echo false>"%~dp0state"
+ exit /b 0
+)
+if "%*"=="auth status --json" goto status
+exit /b 1
+:status
+set /p logged=<"%~dp0state"
+echo {"loggedIn":%logged%}
+"#,
+    );
+    #[cfg(unix)]
+    let (name, script) = (
+        "mock",
+        r#"#!/bin/sh
+state="$(dirname "$0")/state"
+case "$*" in
+  "login status") echo "Logged in using ChatGPT";;
+  "login --status") echo "Signed in as a@example.org";;
+  "auth login --claudeai") echo true > "$state";;
+  "auth logout") echo false > "$state";;
+  "auth status --json") printf '{"loggedIn":%s}\n' "$(cat "$state")";;
+  *) exit 1;;
+esac
+"#,
+    );
+    let path = temp.path().join(name);
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = path.to_string_lossy().into_owned();
+    settings
+        .update(SettingsUpdate {
+            claude_path: Some(path.clone()),
+            agy_path: Some(path.clone()),
+            codex_path: Some(path),
+            ..Default::default()
+        })
+        .unwrap();
+    let provider = AgentProvider::Claude;
+    assert!(
+        settings
+            .login_provider_oauth(provider)
+            .await
+            .unwrap()
+            .logged_in
+    );
+    let auth = settings.provider_auth().await;
+    assert!(auth.codex.logged_in && auth.antigravity.logged_in && auth.claude.logged_in);
+    let cache = temp.path().join("claude_usage.json");
+    std::fs::write(&cache, "{}").unwrap();
+    assert!(
+        !settings
+            .logout_provider_oauth(provider)
+            .await
+            .unwrap()
+            .logged_in
+    );
+    assert!(!cache.exists());
+}

@@ -226,7 +226,7 @@ function sanitizeLoaded(raw: unknown): State | null {
     const s = entry as Record<string, unknown>;
     if (!isAgentId(s.id) || seen.has(s.id)) continue;
     seen.add(s.id);
-    const provider: AgentProvider = s.provider === "antigravity" ? "antigravity" : "codex";
+    const provider: AgentProvider = s.provider === "antigravity" || s.provider === "claude" ? s.provider : "codex";
     const title = typeof s.title === "string" && s.title ? s.title : agentTitle(s.id);
     const threadId = typeof s.threadId === "string" && s.threadId ? s.threadId : undefined;
     const turns = Array.isArray(s.turns) ? s.turns.map(sanitizeTurn).filter((x): x is Turn => x !== null) : [];

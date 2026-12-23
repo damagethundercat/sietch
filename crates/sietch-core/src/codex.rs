@@ -19,7 +19,13 @@ use tokio::{
 pub(crate) fn estimate_context_window(provider: &str, model: Option<&str>) -> u64 {
     let model = model.unwrap_or_default().to_ascii_lowercase();
     let provider = provider.to_ascii_lowercase();
-    if model.contains("claude") || provider == "claude" {
+    if provider == "claude" {
+        if model.is_empty() || model.contains("opus") {
+            1_000_000
+        } else {
+            200_000
+        }
+    } else if model.contains("claude") {
         200_000
     } else if model.contains("gemini") || matches!(provider.as_str(), "gemini" | "antigravity") {
         1_000_000
@@ -34,6 +40,9 @@ pub(crate) fn estimate_context_window(provider: &str, model: Option<&str>) -> u6
 
 #[test]
 fn estimates_provider_and_model_windows() {
+    assert_eq!(estimate_context_window("claude", Some("opus")), 1_000_000);
+    assert_eq!(estimate_context_window("claude", None), 1_000_000);
+    assert_eq!(estimate_context_window("claude", Some("sonnet")), 200_000);
     assert_eq!(estimate_context_window("codex", None), 272_000);
     assert_eq!(estimate_context_window("codex", Some("GPT-6.3")), 400_000);
     assert_eq!(estimate_context_window("openai", Some("gpt-5")), 272_000);
@@ -951,6 +960,9 @@ impl Backend {
                         }
                     }
                     result
+                }
+                AgentProvider::Claude => {
+                    claude::execute(&app, &run_id, b, prompt, s, thread_id, options, rx).await
                 }
                 AgentProvider::Antigravity => {
                     agy::execute(&app, &run_id, b, prompt, s, thread_id, options, rx).await

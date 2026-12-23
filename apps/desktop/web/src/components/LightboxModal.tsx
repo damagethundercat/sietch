@@ -124,7 +124,7 @@ export function LightboxModal({ artifact: a, artifacts = [], onSelect, onClose, 
   );
 
   const provider = a.recipe?.provider?.toLowerCase();
-  const agent = provider === "antigravity" || provider === "agy" ? " · AGY" : provider === "codex" ? " · Codex" : "";
+  const agent = provider === "antigravity" || provider === "agy" ? " · AGY" : provider === "codex" ? " · Codex" : provider === "claude" ? " · Claude" : "";
   const { genWidth, genHeight, upscaleMode } = a.recipe?.metadata ?? {};
   const generated = Number(genWidth) > 0 && Number(genHeight) > 0 && (genWidth !== dims.w || genHeight !== dims.h)
     ? `${genWidth} × ${genHeight}` : undefined;

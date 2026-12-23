@@ -1,5 +1,6 @@
 mod agy;
 pub mod bridge;
+mod claude;
 pub mod codex;
 pub mod generate;
 pub mod marketplace;

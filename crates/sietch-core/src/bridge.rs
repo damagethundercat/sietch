@@ -295,6 +295,7 @@ async fn commit(State(app): State<App>, Json(mut c): Json<Commit>) -> Reply<Canv
     let provider = c.target.run_id.as_ref().and_then(|id| {
         app.runs.lock().unwrap().get(id).map(|r| {
             match r.log.provider {
+                AgentProvider::Claude => "claude",
                 AgentProvider::Codex => "codex",
                 AgentProvider::Antigravity => "antigravity",
             }

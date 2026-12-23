@@ -1,12 +1,13 @@
-import { accessOptions, agentOptions, modelUpdate, Picker } from "./AgentControls";
+import { accessOptions, agentOptions, modelUpdate, Picker, providerKey } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Info, Keyboard,
-  Puzzle, KeyRound, RefreshCw, RotateCcw, SlidersHorizontal, Terminal, X,
+  Puzzle, KeyRound, RefreshCw, RotateCcw, SlidersHorizontal, X,
 } from "lucide-react";
 import { api, errorText, isTauri, mediaSrc, pickFolder, pickMediaFiles } from "../api";
 import { PluginsSettings } from "./PluginsSettings";
-import type { PluginInfo, AgentProvider, AppSettings, AppTheme, ProviderUsage, SettingsUpdate } from "../types";
+import { ProviderLogo } from "./ProviderLogo";
+import type { PluginInfo, AgentProvider, AppSettings, AppTheme, ProviderAuthSnapshot, ProviderAuthStatus, ProviderUsage, SettingsUpdate } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
 import { pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
 import { setQuotaPosition, useQuotaPosition } from "../lib/prefs";
@@ -59,6 +60,10 @@ const button = "btn h-8 shrink-0 rounded-[8px] text-[12px]";
 const primary = (enabled: boolean) => enabled ? button + " btn-primary" : button;
 const keycap = "rounded-[5px] border-[0.5px] border-line-2 bg-layer-1 px-1.5 py-0.5 font-mono text-[11.5px] text-fg-soft";
 
+type AuthJob = { provider: AgentProvider; kind: "login" | "logout"; done: Promise<void> };
+/** A browser login can outlive this modal, so reopening Settings must still see it. */
+let authJob: AuthJob | null = null;
+
 export function SettingsModal({ plugins, settings, onChange, onClose, onToast }: Props) {
   const [category, setCategory] = useState<Category>("일반");
   const [rootDraft, setRootDraft] = useState<string>();
@@ -72,9 +77,17 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
   const [agyDraft, setAgyDraft] = useState<string>();
   const [provider, setProvider] = useState<AgentProvider>("codex");
   const agyPath = agyDraft ?? settings?.agyPath ?? "";
+  const [claudeDraft, setClaudeDraft] = useState<string>();
+  const claudePath = claudeDraft ?? settings?.claudePath ?? "";
+  // Null until the first probe answers: "not logged in" is never assumed.
+  const [auth, setAuth] = useState<ProviderAuthSnapshot | null>(null);
+  const [authFailed, setAuthFailed] = useState(false);
+  const [job, setJob] = useState<AuthJob | null>(authJob);
+  const authProbe = useRef(0);
   const providers = [
     { id: "codex", name: "Codex", title: "Codex CLI", available: settings?.codexAvailable, version: settings?.codexVersion },
-    { id: "antigravity", name: "AGY", title: "Antigravity CLI (agy acp)", available: settings?.agyAvailable, version: settings?.agyVersion },
+    { id: "antigravity", name: "AGY", title: "Antigravity CLI", available: settings?.agyAvailable, version: settings?.agyVersion },
+    { id: "claude", name: "Claude", title: "Claude Code", available: settings?.claudeAvailable, version: settings?.claudeVersion?.replace(" (Claude Code)", "") },
   ] as const;
 
   useEffect(() => {
@@ -83,10 +96,59 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
       (s) => { if (active) onChange(s); },
       (err) => { if (active) onToast(`설정을 불러오지 못했습니다: ${errorText(err)}`, "error"); },
     ).finally(() => { if (active) setBusy(null); });
+    void loadAuth();
     return () => { active = false; };
     // Refresh only on open or explicit retry, independent of parent renders.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshId]);
+
+  useEffect(() => {
+    if (!job) return;
+    let active = true;
+    void job.done.then(() => {
+      if (!active) return;
+      setJob(null);
+      void loadAuth();
+    });
+    return () => { active = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job]);
+
+  /** Only the newest probe may land, so a slow one never overwrites a later login or logout. */
+  async function loadAuth() {
+    const probe = ++authProbe.current;
+    try {
+      const next = await api.getProviderAuth();
+      if (probe !== authProbe.current) return;
+      setAuth(next);
+      setAuthFailed(false);
+    } catch {
+      if (probe === authProbe.current) setAuthFailed(true);
+    }
+  }
+
+  function changeAuth(target: AgentProvider, kind: AuthJob["kind"]) {
+    if (authJob) return;
+    const name = providers.find((p) => p.id === target)!.title;
+    const run = async () => {
+      try {
+        const status = await (kind === "login" ? api.loginProviderOAuth(target) : api.logoutProviderOAuth(target));
+        authProbe.current++;
+        setAuth((prev) => prev && { ...prev, [target]: status });
+        if (status.loggedIn === (kind === "login")) onToast(`${name} ${kind === "login" ? "로그인했습니다" : "로그아웃했습니다"}`);
+        else onToast(status.detail || `${name} ${kind === "login" ? "로그인이 완료되지 않았습니다" : "로그아웃하지 못했습니다"}`, "error");
+      } catch (err) {
+        onToast(`${name} · ${errorText(err)}`, "error");
+      } finally {
+        authJob = null;
+      }
+      // Drain a usage request sent before the account changed, then read the new numbers.
+      void refreshUsage(Infinity).then(() => refreshUsage(0));
+      api.getSettings().then(onChange, () => {});
+    };
+    authJob = { provider: target, kind, done: run() };
+    setJob(authJob);
+  }
 
   function refresh() {
     setBusy("refresh");
@@ -208,18 +270,26 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
                     <span className={label}>기본값을 설정할 CLI</span>
                     {retry}
                   </div>
-                  <div className="grid gap-2 p-3 sm:grid-cols-2">
+                  <div className="grid gap-2 p-3 @[480px]:grid-cols-3">
                     {providers.map(({ id, title, available, version }) => (
                       <button key={id} aria-pressed={provider === id} onClick={() => setProvider(id)}
-                        className="rounded-[9px] border border-line px-3 py-3 text-left hover:bg-tint/5 aria-pressed:border-accent aria-pressed:bg-base">
-                        <span className={label + " flex items-center gap-2"}><Terminal size={15} />{title}</span>
+                        className="min-w-0 rounded-[9px] border border-line px-3 py-3 text-left hover:bg-tint/5 aria-pressed:border-accent aria-pressed:bg-base">
+                        <span className={label + " flex items-center gap-2"}><ProviderLogo provider={id} size={15} /><span className="truncate">{title}</span></span>
                         <span role="status" className={muted + " mt-1.5 flex items-center gap-1.5"}>
                           <Dot active={available} />
-                          {available ? ["감지됨", version].filter(Boolean).join(" · ") : "미감지 · 설치 또는 경로 확인"}
+                          <span className="truncate" title={version ?? undefined}>{available ? version || "감지됨" : "CLI 미감지"}</span>
                         </span>
+                        {available && (
+                          <span className={muted + " flex items-center gap-1.5"}>
+                            <Dot active={auth?.[id].loggedIn} />{authLabel(auth?.[id], authFailed)}
+                          </span>
+                        )}
                       </button>
                     ))}
                   </div>
+                  <AccountRow available={!!settings[`${providerKey(provider)}Available`]} status={auth?.[provider]} failed={authFailed}
+                    running={job?.provider === provider ? job.kind : undefined} disabled={job !== null}
+                    onAction={(kind) => changeAuth(provider, kind)} />
                 </Card>
                 <UsageCard />
                 <QuotaPlacement />
@@ -228,12 +298,17 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
                   <PathRow title="Codex 실행 파일 경로" description="비워두면 PATH에서 자동 감지합니다."
                     value={path} disabled={locked} dirty={path.trim() !== settings.codexPath} onChange={setPathDraft}
                     onSave={async () => {
-                      if (await save({ codexPath: path.trim() }, "실행 파일 경로를 저장했습니다")) setPathDraft(undefined);
+                      if (await save({ codexPath: path.trim() }, "실행 파일 경로를 저장했습니다")) { setPathDraft(undefined); void loadAuth(); }
                     }} />
                   <PathRow title="Antigravity (agy) 실행 파일 경로" description="비워두면 PATH와 Windows 기본 설치 위치에서 찾습니다."
                     value={agyPath} disabled={locked} dirty={agyPath.trim() !== settings.agyPath} onChange={setAgyDraft}
                     onSave={async () => {
-                      if (await save({ agyPath: agyPath.trim() }, "실행 파일 경로를 저장했습니다")) setAgyDraft(undefined);
+                      if (await save({ agyPath: agyPath.trim() }, "실행 파일 경로를 저장했습니다")) { setAgyDraft(undefined); void loadAuth(); }
+                    }} />
+                  <PathRow title="Claude Code (claude) 실행 파일 경로" description="비워두면 PATH와 ~/.local/bin에서 자동 감지합니다."
+                    value={claudePath} disabled={locked} dirty={claudePath.trim() !== settings.claudePath} onChange={setClaudeDraft}
+                    onSave={async () => {
+                      if (await save({ claudePath: claudePath.trim() }, "실행 파일 경로를 저장했습니다")) { setClaudeDraft(undefined); void loadAuth(); }
                     }} />
                 </Card>
               </>
@@ -409,12 +484,46 @@ function QuotaPlacement() {
   );
 }
 
+function authLabel(status: ProviderAuthStatus | undefined, failed: boolean) {
+  if (!status) return failed ? "계정 확인 실패" : "계정 확인 중…";
+  if (!status.loggedIn) return "로그인 필요";
+  return status.method === "api-key" ? "API 키 연결됨" : "OAuth 연결됨";
+}
+
+function AccountRow({ available, status, failed, running, disabled, onAction }: {
+  available: boolean; status?: ProviderAuthStatus; failed: boolean; running?: AuthJob["kind"]; disabled: boolean;
+  onAction: (kind: AuthJob["kind"]) => void;
+}) {
+  const loggedIn = !!status?.loggedIn;
+  const text = !available ? "CLI 미감지"
+    : status && !loggedIn ? "미연결 · 브라우저에서 OAuth 로그인"
+    : [authLabel(status, failed), status?.account].filter(Boolean).join(" · ");
+  const kind = running ?? (loggedIn ? "logout" : "login");
+  return (
+    <div className={row}>
+      <span role="status" className="flex min-w-0 items-center gap-2 text-[12.5px] text-fg-soft">
+        <Dot active={available && loggedIn} />
+        <span className="truncate" title={status?.detail || text}>{text}</span>
+        {available && loggedIn && status?.plan && (
+          <span className="shrink-0 rounded-full border-[0.5px] border-line-2 px-1.5 text-[11px] text-fg-muted capitalize">{status.plan}</span>
+        )}
+      </span>
+      {available && (status || failed) && (
+        <button className={primary(kind === "login")} disabled={disabled} aria-busy={!!running} onClick={() => onAction(kind)}>
+          {running && <RefreshCw size={13} className="animate-spin" />}
+          {kind === "logout" ? running ? "로그아웃 중…" : "로그아웃" : running ? "브라우저에서 로그인 중…" : "OAuth 로그인"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function UsageCard() {
   const { snapshot, loading, error } = useUsage();
   useEffect(() => {
     void refreshUsage(30_000);
   }, []);
-  const items: [string, ProviderUsage | undefined][] = [["Codex · GPT", snapshot?.codex], ["Antigravity · AGY", snapshot?.antigravity]];
+  const items: [string, ProviderUsage | undefined][] = [["Codex · GPT", snapshot?.codex], ["Antigravity · AGY", snapshot?.antigravity], ["Claude", snapshot?.claude]];
   return (
     <section>
       <div className="mb-2 flex items-center justify-between px-1">
@@ -503,7 +612,7 @@ function PathRow({ title, description, value, dirty, disabled, onChange, onSave,
 function Defaults({ provider, settings, disabled, save }: {
   provider: AgentProvider; settings: AppSettings; disabled: boolean; save: (update: SettingsUpdate) => void;
 }) {
-  const key = provider === "antigravity" ? "agy" : "codex";
+  const key = providerKey(provider);
   const models = settings[`${key}Models`];
   const { model: slug, reasoningEffort: effort, accessMode } = agentOptions(settings, provider);
   const model = models.find((option) => option.slug === slug);

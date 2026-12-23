@@ -1,5 +1,5 @@
 import { MarkdownView } from "./MarkdownView";
-import { AgentControls, agentOptions, Menu } from "./AgentControls";
+import { AgentControls, agentOptions, Menu, providerKey } from "./AgentControls";
 import { ArrowUp, ChevronRight, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
@@ -7,7 +7,7 @@ import { commandLabel } from "../lib/commandLabel";
 import { contextUsage } from "../lib/usage";
 import { Ring } from "./Ring";
 import type { AgentSession, AssistantItem, Turn, TurnRef } from "../agentSession";
-import type { AppSettings, CanvasArtifact, CanvasNote, SelectionSnapshot, SpaceBoard } from "../types";
+import type { AgentProvider, AppSettings, CanvasArtifact, CanvasNote, SelectionSnapshot, SpaceBoard } from "../types";
 
 export interface AgentPanelHandle {
   focus(insert?: string): void;
@@ -28,6 +28,12 @@ interface Props {
   onSelect: (selection: SelectionSnapshot) => void;
   update: (u: import("../types").SettingsUpdate) => void;
 }
+
+const missingCli: Record<AgentProvider, string> = {
+  codex: "Codex를 찾지 못했습니다",
+  antigravity: "Antigravity (agy)를 찾지 못했습니다",
+  claude: "Claude Code (claude)를 찾지 못했습니다",
+};
 
 /** Below this composer width the toolbar collapses into one button. */
 const COMPACT_W = 430;
@@ -163,7 +169,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     void session.sendFor(id, text, selection, refs, settings ? agentOptions(settings, provider) : { provider });
   };
 
-  const available = provider === "codex" ? settings?.codexAvailable : settings?.agyAvailable;
+  const available = settings?.[`${providerKey(provider)}Available`];
 
   const context = contextUsage(usage, provider, settings ? agentOptions(settings, provider).model : undefined);
   const composerRef = useRef<HTMLDivElement>(null);
@@ -182,7 +188,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     <div className="agent-panel flex h-full min-w-0 flex-col bg-sheet">
       {!available && (
         <div className="flex items-center gap-2 border-b border-line px-3 py-1 text-[12px] text-fg-muted">
-          <TriangleAlert size={14} /> {provider === "codex" ? "Codex를 찾지 못했습니다" : "Antigravity (agy)를 찾지 못했습니다"}
+          <TriangleAlert size={14} /> {missingCli[provider]}
           <button className="btn btn-ghost ml-auto" onClick={onOpenSettings}>
             설정 열기
           </button>
