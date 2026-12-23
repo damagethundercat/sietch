@@ -18,6 +18,71 @@ fn fixture() -> (tempfile::TempDir, Store, SpaceBoard, Arc<Mutex<Vec<u64>>>) {
     (temp, store, board, changes)
 }
 #[test]
+fn claude_initialize_catalog() {
+    let levels = ["low", "medium", "high", "xhigh", "max"];
+    let message = json!({"type":"control_response","response":{
+        "subtype":"success","request_id":"1","response":{"models":[
+            {"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","supportedEffortLevels":levels},
+            {"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":levels},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-6","displayName":"Sonnet 5.6","supportedEffortLevels":levels},
+            {"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable 5.2","supportedEffortLevels":levels},
+            {"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku 5.5","supportedEffortLevels":levels},
+            {"value":"claude-opus-5-5","overflow":true},
+            {"value":"claude-opus-4-6","overflow":true},
+            {"value":"opus"},{"value":"  "}
+        ]}
+    }});
+    let models = settings::parse_claude_models(&format!("noise\n{{}}\n{message}\n"));
+    assert_eq!(
+        models
+            .iter()
+            .map(|m| (m.slug.as_str(), m.display_name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("opus", "Claude Opus 5.6"),
+            ("sonnet", "Claude Sonnet 5.6"),
+            ("fable", "Claude Fable 5.2"),
+            ("haiku", "Claude Haiku 5.5")
+        ]
+    );
+    for model in models {
+        assert_eq!(model.reasoning_efforts, levels);
+        assert_eq!(model.default_reasoning_effort, "medium");
+    }
+}
+
+#[test]
+fn claude_initialize_fallbacks() {
+    for invalid in [
+        "",
+        "not JSON",
+        "{}",
+        r#"{"type":"control_response","response":{"subtype":"error","response":{"models":[{"value":"opus"}]}}}"#,
+    ] {
+        assert!(settings::parse_claude_models(invalid).is_empty());
+    }
+    let message = json!({"type":"control_response","response":{"subtype":"success","response":{"models":[
+        {"value":"a","displayName":" Claude A ","supportedEffortLevels":["max","high","high","bad!",""]},
+        {"value":"b","displayName":"cLaUdE B","supportedEffortLevels":["max"]},
+        {"value":"c","displayName":" ","resolvedModel":"C","supportedEffortLevels":[]},
+        {"value":"d","supportsEffort":false},
+        {"value":"e"}
+    ]}}});
+    let m = settings::parse_claude_models(&message.to_string());
+    assert_eq!(m[0].display_name, "Claude A");
+    assert_eq!(m[0].reasoning_efforts, ["max", "high"]);
+    assert_eq!(m[0].default_reasoning_effort, "high");
+    assert_eq!(m[1].display_name, "cLaUdE B");
+    assert_eq!(m[1].default_reasoning_effort, "max");
+    assert_eq!(m[2].display_name, "Claude C");
+    assert_eq!(m[2].reasoning_efforts, ["low", "medium", "high"]);
+    assert_eq!(m[3].display_name, "Claude d");
+    assert!(m[3].reasoning_efforts.is_empty());
+    assert_eq!(m[3].default_reasoning_effort, "");
+    assert_eq!(m[4].reasoning_efforts, ["low", "medium", "high"]);
+}
+
+#[test]
 fn board_lifecycle() {
     let (tmp, store, b, changes) = fixture();
     let d = &b.space_dir;

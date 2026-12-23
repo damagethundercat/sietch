@@ -68,7 +68,8 @@ struct Secrets {
 pub struct Settings {
     dir: PathBuf,
     lock: Mutex<()>,
-    agy_cache: tokio::sync::Mutex<Option<AgyCache>>,
+    agy_cache: tokio::sync::Mutex<Option<CliCache>>,
+    claude_cache: tokio::sync::Mutex<Option<CliCache>>,
 }
 impl Settings {
     pub fn dir(&self) -> &std::path::Path {
@@ -84,6 +85,7 @@ impl Settings {
             dir,
             lock: Mutex::new(()),
             agy_cache: Default::default(),
+            claude_cache: Default::default(),
         }
     }
     fn load<T: serde::de::DeserializeOwned + Default>(&self, name: &str) -> Result<T> {
@@ -205,10 +207,10 @@ impl Settings {
         let c = self.config()?;
         let g = self.key(true)?;
         let o = self.key(false)?;
-        let (version, (agy_version, agy_models), claude_version) = tokio::join!(
+        let (version, (agy_version, agy_models), (claude_version, claude_models)) = tokio::join!(
             probe(command(&c.codex_path)),
             self.discover_agy(&c.agy_path),
-            probe(claude_command(&c.claude_path))
+            self.discover_claude(&c.claude_path)
         );
         Ok(AppSettings {
             claude_path: c.claude_path,
@@ -217,7 +219,7 @@ impl Settings {
             claude_access_mode: c.claude_access_mode,
             claude_available: claude_version.is_some(),
             claude_version,
-            claude_models: claude_models(),
+            claude_models,
             agy_path: c.agy_path,
             agy_model: c.agy_model,
             agy_reasoning_effort: c.agy_reasoning_effort,
@@ -417,11 +419,17 @@ pub(crate) fn model_options(home: Option<&Path>) -> Vec<CodexModelOption> {
     models
 }
 
-struct AgyCache {
+struct CliCache {
     path: PathBuf,
     version: String,
     models: Vec<CodexModelOption>,
     at: std::time::Instant,
+}
+
+impl CliCache {
+    fn valid_for(&self, path: &Path) -> bool {
+        self.path == path && self.at.elapsed() < Duration::from_secs(300) && path.is_file()
+    }
 }
 
 pub(crate) fn resolve_agy(custom: &str) -> PathBuf {
@@ -471,9 +479,7 @@ impl Settings {
     async fn discover_agy(&self, custom: &str) -> (Option<String>, Vec<CodexModelOption>) {
         let path = resolve_agy(custom);
         let mut cache = self.agy_cache.lock().await;
-        if let Some(c) = cache.as_ref().filter(|c| {
-            c.path == path && c.at.elapsed() < Duration::from_secs(300) && path.is_file()
-        }) {
+        if let Some(c) = cache.as_ref().filter(|c| c.valid_for(&path)) {
             return (Some(c.version.clone()), c.models.clone());
         }
         *cache = None;
@@ -500,7 +506,7 @@ impl Settings {
                 });
             }
         }
-        *cache = Some(AgyCache {
+        *cache = Some(CliCache {
             path,
             version: version.clone(),
             models: models.clone(),
@@ -759,6 +765,133 @@ pub(crate) fn codex_usage(root: &Path) -> Option<ProviderUsage> {
         })
         .max_by_key(|(time, _)| *time)
         .map(|(_, usage)| usage)
+}
+
+impl Settings {
+    async fn discover_claude(&self, custom: &str) -> (Option<String>, Vec<CodexModelOption>) {
+        let path = resolve_claude(custom);
+        let mut cache = self.claude_cache.lock().await;
+        if let Some(c) = cache.as_ref().filter(|c| c.valid_for(&path)) {
+            return (Some(c.version.clone()), c.models.clone());
+        }
+        *cache = None;
+        let Some(version) = probe(claude_command(custom)).await else {
+            return (None, claude_models());
+        };
+        let mut models = probe_claude_models(custom).await.unwrap_or_default();
+        if models.is_empty() {
+            models = claude_models();
+        }
+        *cache = Some(CliCache {
+            path,
+            version: version.clone(),
+            models: models.clone(),
+            at: std::time::Instant::now(),
+        });
+        (Some(version), models)
+    }
+}
+
+async fn probe_claude_models(custom: &str) -> Option<Vec<CodexModelOption>> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut child = claude_command(custom)
+        .args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let result = tokio::time::timeout(Duration::from_secs(6), async {
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(b"{\"type\":\"control_request\",\"request_id\":\"1\",\"request\":{\"subtype\":\"initialize\"}}\n").await.ok()?;
+        stdin.flush().await.ok()?;
+        drop(stdin);
+
+        let mut lines = BufReader::new(child.stdout.take()?).lines();
+        while let Some(line) = lines.next_line().await.ok()? {
+            if claude_control_response(&line).is_some() {
+                return Some(parse_claude_models(&line));
+            }
+        }
+        None
+    }).await;
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        codex::stop(&mut child).await;
+    }
+    result.ok().flatten()
+}
+
+fn claude_control_response(line: &str) -> Option<Value> {
+    let message: Value = serde_json::from_str(line).ok()?;
+    (message["type"] == "control_response").then_some(message)
+}
+
+pub(crate) fn parse_claude_models(text: &str) -> Vec<CodexModelOption> {
+    let Some(message) = text
+        .lines()
+        .filter_map(claude_control_response)
+        .find(|m| m["response"]["subtype"] == "success")
+    else {
+        return vec![];
+    };
+    let Some(entries) = message["response"]["response"]["models"].as_array() else {
+        return vec![];
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    for entry in entries {
+        let field = |key: &str| entry[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let Some(slug) = field("value") else { continue };
+        if slug == "default" || entry["overflow"] == true || !seen.insert(slug) {
+            continue;
+        }
+        let name = field("displayName")
+            .or_else(|| field("resolvedModel"))
+            .unwrap_or(slug);
+        let display_name = if name.to_ascii_lowercase().starts_with("claude ") {
+            name.to_owned()
+        } else {
+            format!("Claude {name}")
+        };
+        let mut efforts = Vec::new();
+        if let Some(levels) = entry["supportedEffortLevels"].as_array() {
+            for level in levels
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|e| valid_effort(e))
+            {
+                if !efforts.contains(&level) {
+                    efforts.push(level);
+                }
+            }
+        }
+        if efforts.is_empty() && entry["supportsEffort"] != false {
+            efforts.extend(["low", "medium", "high"]);
+        }
+        let default = ["medium", "high"]
+            .into_iter()
+            .find(|e| efforts.contains(e))
+            .or_else(|| efforts.first().copied())
+            .unwrap_or_default();
+        models.push(CodexModelOption {
+            slug: slug.to_owned(),
+            display_name,
+            default_reasoning_effort: default.to_owned(),
+            reasoning_efforts: efforts.into_iter().map(String::from).collect(),
+        });
+    }
+    models
 }
 
 fn claude_models() -> Vec<CodexModelOption> {
