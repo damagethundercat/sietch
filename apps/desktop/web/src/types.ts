@@ -4,7 +4,7 @@ export type MediaKind = "image" | "video" | "mask";
 
 export type ArtifactStage = "draft" | "final";
 
-export type AgentProvider = "codex" | "antigravity";
+export type AgentProvider = "codex" | "antigravity" | "claude";
 
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
@@ -248,9 +248,26 @@ export interface ProviderUsage {
   note?: string;
 }
 
+export interface ProviderAuthStatus {
+  provider: AgentProvider;
+  loggedIn: boolean;
+  method?: string;
+  account?: string;
+  plan?: string;
+  expiresAt?: string;
+  detail?: string;
+}
+
+export interface ProviderAuthSnapshot {
+  codex: ProviderAuthStatus;
+  antigravity: ProviderAuthStatus;
+  claude: ProviderAuthStatus;
+}
+
 export interface UsageSnapshot {
   codex: ProviderUsage;
   antigravity: ProviderUsage;
+  claude: ProviderUsage;
 }
 
 export interface RunLogEntry {
@@ -345,6 +362,13 @@ export interface AppSettings {
   agyModels: CodexModelOption[];
   agyAvailable: boolean;
   agyVersion: string | null;
+  claudePath: string;
+  claudeModel: string;
+  claudeReasoningEffort: string;
+  claudeAccessMode: AgentAccessMode;
+  claudeModels: CodexModelOption[];
+  claudeAvailable: boolean;
+  claudeVersion: string | null;
 }
 
 export interface SettingsUpdate {
@@ -357,6 +381,10 @@ export interface SettingsUpdate {
   agyModel?: string;
   agyReasoningEffort?: string;
   agyAccessMode?: AgentAccessMode;
+  claudePath?: string;
+  claudeModel?: string;
+  claudeReasoningEffort?: string;
+  claudeAccessMode?: AgentAccessMode;
   geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { AgentProvider, AppSettings, ProviderUsage } from "../types";
 import type { QuotaPosition } from "../lib/prefs";
+import { providerKey } from "./AgentControls";
 import { fiveHourWindow, pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 import { Ring } from "./Ring";
@@ -26,8 +27,8 @@ export function QuotaRings({ settings, position, running }: { settings: AppSetti
     before.current = running;
   }, [running]);
 
-  const providers = (["codex", "antigravity"] as AgentProvider[]).filter(
-    (p) => (p === "codex" ? settings?.codexAvailable : settings?.agyAvailable) || snapshot?.[p].status === "available",
+  const providers = (["codex", "antigravity", "claude"] as AgentProvider[]).filter(
+    (p) => settings?.[`${providerKey(p)}Available`] || snapshot?.[p].status === "available",
   );
   if (!providers.length) return null;
   const rail = position === "rail";

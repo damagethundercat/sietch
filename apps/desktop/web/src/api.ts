@@ -10,6 +10,7 @@ import type {
   PluginDocSnapshot,
   PluginPanelSessionInfo,
   AgentOptions,
+  AgentProvider,
   PanelWindowArgs,
   WorkspaceFileEntry,
   SelectionChangedEvent,
@@ -27,6 +28,9 @@ import type {
   MarketplaceProgressEvent,
   MediaKind,
   MoveSpec,
+  ProviderAuthSnapshot,
+  ProviderAuthStatus,
+  ProviderUsage,
   SelectionSnapshot,
   SettingsUpdate,
   SpaceBoard,
@@ -117,6 +121,10 @@ export interface SietchApi {
   openSpaceSkillsFolder(spaceDir: string): Promise<string>;
   cancelAgent(runId: string): Promise<void>;
   getProviderUsage(): Promise<UsageSnapshot>;
+  getProviderAuth(): Promise<ProviderAuthSnapshot>;
+  /** Runs the official CLI's browser login. Resolves when that flow ends, which can take minutes. */
+  loginProviderOAuth(provider: AgentProvider): Promise<ProviderAuthStatus>;
+  logoutProviderOAuth(provider: AgentProvider): Promise<ProviderAuthStatus>;
   /** Regenerate a corrupt cached thumbnail; returns the fresh thumb path or null. */
   repairThumbnail(spaceDir: string, artifactId: string): Promise<string | null>;
 }
@@ -180,6 +188,9 @@ const tauriApi: SietchApi = {
   openSpaceSkillsFolder: (spaceDir) => invoke("open_space_skills_folder", { spaceDir }),
   cancelAgent: (runId) => invoke("cancel_agent", { runId }),
   getProviderUsage: () => invoke("get_provider_usage"),
+  getProviderAuth: () => invoke("get_provider_auth"),
+  loginProviderOAuth: (provider) => invoke("login_provider_oauth", { provider }),
+  logoutProviderOAuth: (provider) => invoke("logout_provider_oauth", { provider }),
   repairThumbnail: (spaceDir, artifactId) => invoke("repair_thumbnail", { spaceDir, artifactId }),
 };
 
@@ -427,7 +438,24 @@ class MockBackend {
     openaiApiKeyHint: null,
     codexAvailable: true,
     codexVersion: null,
+    claudePath: "",
+    claudeModel: "opus",
+    claudeReasoningEffort: "medium",
+    claudeAccessMode: "auto",
+    claudeModels: [
+      { slug: "opus", displayName: "Claude Opus", defaultReasoningEffort: "medium", reasoningEfforts: ["low", "medium", "high", "xhigh", "max"] },
+      { slug: "sonnet", displayName: "Claude Sonnet", defaultReasoningEffort: "medium", reasoningEfforts: ["low", "medium", "high", "xhigh", "max"] },
+      { slug: "haiku", displayName: "Claude Haiku", defaultReasoningEffort: "medium", reasoningEfforts: ["low", "medium", "high"] },
+    ],
+    claudeAvailable: true,
+    claudeVersion: "2.1.355 (Claude Code)",
   };
+  private readonly accounts: ProviderAuthSnapshot = {
+    codex: { provider: "codex", loggedIn: true, method: "chatgpt", account: "you@example.com", plan: "plus" },
+    antigravity: { provider: "antigravity", loggedIn: true, method: "google", account: "you@example.com" },
+    claude: { provider: "claude", loggedIn: true, method: "claude.ai", account: "you@example.com", plan: "pro" },
+  };
+  private auth: ProviderAuthSnapshot = { ...this.accounts };
   private logs = new Map<string, RunLogEntry>();
   private cancelled = new Set<string>();
 
@@ -665,6 +693,10 @@ class MockBackend {
       s.agyModel = u.agyModel ?? s.agyModel;
       s.agyReasoningEffort = u.agyReasoningEffort ?? s.agyReasoningEffort;
       s.agyAccessMode = u.agyAccessMode ?? s.agyAccessMode;
+      s.claudePath = u.claudePath ?? s.claudePath;
+      s.claudeModel = u.claudeModel ?? s.claudeModel;
+      s.claudeReasoningEffort = u.claudeReasoningEffort ?? s.claudeReasoningEffort;
+      s.claudeAccessMode = u.claudeAccessMode ?? s.claudeAccessMode;
       s.codexReasoningEffort = u.codexReasoningEffort ?? s.codexReasoningEffort;
       s.codexAccessMode = u.codexAccessMode ?? s.codexAccessMode;
       if (u.spacesRoot !== undefined) s.spacesRoot = u.spacesRoot;
@@ -987,22 +1019,40 @@ class MockBackend {
     getProviderUsage: async () => {
       const at = (h: number) => new Date(Date.now() + h * 3600_000).toISOString();
       const now = new Date().toISOString();
+      const ifLoggedIn = (usage: ProviderUsage): ProviderUsage => this.auth[usage.provider].loggedIn
+        ? usage : { provider: usage.provider, status: "unavailable", windows: [], note: "로그인이 필요합니다" };
       return {
-        codex: {
+        codex: ifLoggedIn({
           provider: "codex", status: "available", plan: "plus", updatedAt: now,
           windows: [
             { id: "primary", label: "5시간 한도", windowMinutes: 300, usedPct: 38, remainingPct: 62, resetsAt: at(2.4) },
             { id: "secondary", label: "주간 한도", windowMinutes: 10080, usedPct: 71, remainingPct: 29, resetsAt: at(70) },
           ],
-        },
-        antigravity: {
+        }),
+        antigravity: ifLoggedIn({
           provider: "antigravity", status: "available", updatedAt: now,
           windows: [
             { id: "gemini-5h", label: "Gemini · 5h", windowMinutes: 300, usedPct: 12, remainingPct: 88, resetsAt: at(4.1) },
             { id: "gemini-weekly", label: "Gemini · 주간", windowMinutes: 10080, usedPct: 94, remainingPct: 6, resetsAt: at(30) },
           ],
-        },
+        }),
+        claude: ifLoggedIn({
+          provider: "claude", status: "available", plan: "pro", updatedAt: now,
+          windows: [
+            { id: "five_hour", label: "5시간 한도", windowMinutes: 300, usedPct: 24, remainingPct: 76, resetsAt: at(3.2) },
+            { id: "seven_day", label: "주간 한도", windowMinutes: 10080, usedPct: 45, remainingPct: 55, resetsAt: at(96) },
+          ],
+        }),
       } satisfies UsageSnapshot;
+    },
+    getProviderAuth: async () => ({ ...this.auth }),
+    loginProviderOAuth: async (provider) => {
+      await new Promise((r) => setTimeout(r, 1800));
+      return (this.auth[provider] = this.accounts[provider]);
+    },
+    logoutProviderOAuth: async (provider) => {
+      await new Promise((r) => setTimeout(r, 250));
+      return (this.auth[provider] = { provider, loggedIn: false });
     },
     repairThumbnail: async () => null,
     cancelAgent: async (runId) => {

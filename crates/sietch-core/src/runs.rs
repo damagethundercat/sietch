@@ -266,6 +266,13 @@ impl Backend {
                         ));
                     }
                 }
+                if log.provider == AgentProvider::Claude {
+                    if let Some(counts) = usage.as_mut() {
+                        counts.context_window.get_or_insert_with(|| {
+                            codex::estimate_context_window("claude", log.model.as_deref())
+                        });
+                    }
+                }
                 log.usage = usage.clone();
                 // Only the terminal event that wins removal from runs can publish keys.
                 if let Some(id) = thread_id.as_ref() {

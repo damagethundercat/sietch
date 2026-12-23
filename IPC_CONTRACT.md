@@ -10,7 +10,7 @@ export type MediaKind = "image" | "video" | "mask";
 
 export type ArtifactStage = "draft" | "final";
 
-export type AgentProvider = "codex" | "antigravity"; // Defaults to Codex when omitted
+export type AgentProvider = "codex" | "antigravity" | "claude"; // Defaults to Codex when omitted
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
 export interface CodexModelOption {
@@ -257,9 +257,26 @@ export interface ProviderUsage {
   note?: string;
 }
 
+export interface ProviderAuthStatus {
+  provider: AgentProvider;
+  loggedIn: boolean;
+  method?: string;           // e.g. "claude.ai" | "chatgpt" | "google" | "api-key"
+  account?: string;          // email or account label when reported by CLI
+  plan?: string;             // e.g. "pro" | "max" | "team"
+  expiresAt?: string;        // ISO-8601 when reported
+  detail?: string;           // short status or hint
+}
+
+export interface ProviderAuthSnapshot {
+  codex: ProviderAuthStatus;
+  antigravity: ProviderAuthStatus;
+  claude: ProviderAuthStatus;
+}
+
 export interface UsageSnapshot {
   codex: ProviderUsage;
   antigravity: ProviderUsage;
+  claude: ProviderUsage;
 }
 
 export interface RunLogEntry {
@@ -343,6 +360,13 @@ export interface AppSettings {
   agyModels: CodexModelOption[]; // Grouped by base slug, empty efforts hide the picker
   agyAvailable: boolean;     // CLI probe only, does not indicate login
   agyVersion: string | null;
+  claudePath: string;        // Empty resolves PATH, then ~/.local/bin/claude(.exe)
+  claudeModel: string;       // Default "" (uses first model alias, e.g. "opus")
+  claudeReasoningEffort: string; // Default "medium"
+  claudeAccessMode: AgentAccessMode; // Default "auto"
+  claudeModels: CodexModelOption[];  // Curated official Claude CLI aliases (opus/sonnet/haiku)
+  claudeAvailable: boolean;  // CLI probe only, does not indicate login
+  claudeVersion: string | null;
   codexPath: string;         // Default "" (auto-detect `codex` on PATH)
   codexModel: string;        // Default "" (use Codex config default or first discovered model)
   codexReasoningEffort: string; // Default "medium" (or "" for Codex default)
@@ -362,6 +386,10 @@ export interface SettingsUpdate {
   agyModel?: string;
   agyReasoningEffort?: string;
   agyAccessMode?: AgentAccessMode;
+  claudePath?: string;
+  claudeModel?: string;
+  claudeReasoningEffort?: string;
+  claudeAccessMode?: AgentAccessMode;
   codexPath?: string;
   codexModel?: string;
   codexReasoningEffort?: string;
@@ -504,7 +532,7 @@ export type AgentEvent =
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
     - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
 19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode })` -> `{ runId: string }`
-    - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Auto approves one-time requests, Full Access additionally bypasses CLI permission checks.
+    - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
 21. **`open_panel_window`** `({ panelId: string, instanceId?: string, title: string, spaceDir: string, width?: number, height?: number, x?: number, y?: number })` -> `{ windowLabel: string }`
 22. **`close_panel_window`** `({ panelId: string, instanceId?: string })` -> `void`
@@ -514,7 +542,7 @@ export type AgentEvent =
 26. **`get_run_log`** `({ spaceDir: string, runId: string })` -> `RunLogEntry`
 27. **`get_sessions`** `({ spaceDir: string })` -> `unknown | null` (persisted `<spaceDir>/sessions.json` chat sessions)
 28. **`save_sessions`** `({ spaceDir: string, data: unknown })` -> `void` (atomic write to `<spaceDir>/sessions.json`)
-29. **`get_provider_usage`** `()` -> `UsageSnapshot` (reads Codex rollout rate limits and official `agy usage --json`)
+29. **`get_provider_usage`** `()` -> `UsageSnapshot` (reads Codex rollout rate limits, official `agy usage --json`, and persisted Claude `rate_limit_event` snapshot)
 30. **`repair_thumbnail`** `({ spaceDir: string, artifactId: string })` -> `string | null` (removes corrupt cached thumb and regenerates from `assets/` original)
 31. **`list_plugins`** `()` -> `PluginInfo[]`
 32. **`install_plugin`** `({ path: string })` -> `PluginInfo` (validates `sietch-plugin.json`, registers path in `~/.sietch/plugins.json`, starts & describes plugin)
@@ -543,6 +571,9 @@ export type AgentEvent =
 53. **`list_marketplace_plugins`** `({ registryUrl?: string, refresh?: boolean })` -> `MarketplaceCatalog` (fetches remote catalog JSON with bundled fallback, annotated with installed/update status)
 54. **`install_marketplace_plugin`** `({ itemId: string, registryUrl?: string })` -> `PluginInfo` (downloads/extracts/builds into managed `~/.sietch/plugins/<id>/` and registers via `PluginManager`; emits `sietch:marketplace-progress`)
 55. **`uninstall_marketplace_plugin`** `({ pluginId: string })` -> `void` (unregisters plugin and removes managed directory under `~/.sietch/plugins/<id>/`; leaves developer-linked external folders untouched)
+56. **`get_provider_auth`** `()` -> `ProviderAuthSnapshot` (probes official CLI auth status for Codex, Antigravity, and Claude in parallel without touching internal credential files)
+57. **`login_provider_oauth`** `({ provider: AgentProvider })` -> `ProviderAuthStatus` (runs official CLI browser OAuth flow: `claude auth login --claudeai`, `codex login`, or `agy login`, waits for completion, and returns refreshed status)
+58. **`logout_provider_oauth`** `({ provider: AgentProvider })` -> `ProviderAuthStatus` (runs official CLI logout: `claude auth logout`, `codex logout`, or `agy logout`, clears cached Claude usage on Claude logout, and returns refreshed status)
 
 ## Tauri Events (`listen`)
 

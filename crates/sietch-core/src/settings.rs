@@ -29,6 +29,10 @@ pub struct Config {
     pub codex_model: String,
     pub codex_reasoning_effort: String,
     pub codex_access_mode: AgentAccessMode,
+    pub claude_path: String,
+    pub claude_model: String,
+    pub claude_reasoning_effort: String,
+    pub claude_access_mode: AgentAccessMode,
     pub agy_path: String,
     pub agy_model: String,
     pub agy_reasoning_effort: String,
@@ -43,6 +47,10 @@ impl Default for Config {
             codex_model: String::new(),
             codex_reasoning_effort: default_effort(),
             codex_access_mode: AgentAccessMode::default(),
+            claude_path: String::new(),
+            claude_model: String::new(),
+            claude_reasoning_effort: default_effort(),
+            claude_access_mode: AgentAccessMode::Auto,
             agy_path: String::new(),
             agy_model: String::new(),
             agy_reasoning_effort: default_effort(),
@@ -136,6 +144,23 @@ impl Settings {
         if let Some(mode) = u.codex_access_mode {
             c.codex_access_mode = mode;
         }
+        if let Some(path) = u.claude_path {
+            c.claude_path = path.trim().into();
+        }
+        if let Some(model) = u.claude_model {
+            c.claude_model = model.trim().into();
+        }
+        if let Some(effort) = u.claude_reasoning_effort {
+            let effort = effort.trim();
+            anyhow::ensure!(
+                effort.is_empty() || valid_effort(effort),
+                "Invalid Claude reasoning effort"
+            );
+            c.claude_reasoning_effort = effort.into();
+        }
+        if let Some(mode) = u.claude_access_mode {
+            c.claude_access_mode = mode;
+        }
         if let Some(path) = u.agy_path {
             c.agy_path = path.trim().into();
         }
@@ -180,9 +205,19 @@ impl Settings {
         let c = self.config()?;
         let g = self.key(true)?;
         let o = self.key(false)?;
-        let (version, (agy_version, agy_models)) =
-            tokio::join!(probe(&c.codex_path), self.discover_agy(&c.agy_path));
+        let (version, (agy_version, agy_models), claude_version) = tokio::join!(
+            probe(command(&c.codex_path)),
+            self.discover_agy(&c.agy_path),
+            probe(claude_command(&c.claude_path))
+        );
         Ok(AppSettings {
+            claude_path: c.claude_path,
+            claude_model: c.claude_model,
+            claude_reasoning_effort: c.claude_reasoning_effort,
+            claude_access_mode: c.claude_access_mode,
+            claude_available: claude_version.is_some(),
+            claude_version,
+            claude_models: claude_models(),
             agy_path: c.agy_path,
             agy_model: c.agy_model,
             agy_reasoning_effort: c.agy_reasoning_effort,
@@ -218,12 +253,23 @@ fn hint(s: String) -> String {
     )
 }
 fn resolve(path: &str) -> PathBuf {
+    resolve_binary(path, "codex")
+}
+pub(crate) fn resolve_claude(custom: &str) -> PathBuf {
+    resolve_binary(custom.trim(), "claude")
+}
+fn resolve_binary(path: &str, name: &str) -> PathBuf {
     if !path.is_empty() {
         return path.into();
     }
     let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .collect();
+    if name == "claude" {
+        if let Some(home) = env::home_dir() {
+            dirs.push(home.join(".local/bin"));
+        }
+    }
     #[cfg(windows)]
     if let Some(p) = env::var_os("APPDATA") {
         dirs.push(PathBuf::from(p).join("npm"))
@@ -234,7 +280,13 @@ fn resolve(path: &str) -> PathBuf {
         PathBuf::from("/usr/local/bin"),
     ]);
     for dir in dirs {
-        let names: &[&str] = if cfg!(windows) {
+        let names: &[&str] = if name == "claude" {
+            if cfg!(windows) {
+                &["claude.exe", "claude.cmd"]
+            } else {
+                &["claude"]
+            }
+        } else if cfg!(windows) {
             &["codex.exe", "codex.cmd", "codex.ps1"]
         } else {
             &["codex"]
@@ -246,10 +298,12 @@ fn resolve(path: &str) -> PathBuf {
             }
         }
     }
-    "codex".into()
+    name.into()
 }
 pub fn command(path: &str) -> Command {
-    let p = resolve(path);
+    cli_command(resolve(path))
+}
+fn cli_command(p: PathBuf) -> Command {
     #[cfg(windows)]
     {
         let mut c = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ps1")) {
@@ -269,10 +323,10 @@ pub fn command(path: &str) -> Command {
         c
     }
 }
-async fn probe(path: &str) -> Option<String> {
+async fn probe(mut cmd: Command) -> Option<String> {
     let out = tokio::time::timeout(
         Duration::from_secs(3),
-        command(path).kill_on_drop(true).arg("--version").output(),
+        cmd.kill_on_drop(true).arg("--version").output(),
     )
     .await
     .ok()?
@@ -548,7 +602,11 @@ impl Settings {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| unavailable(AgentProvider::Codex, codex_note));
-            UsageSnapshot { codex, antigravity }
+            UsageSnapshot {
+                codex,
+                antigravity,
+                claude: self.claude_usage(),
+            }
         })
     }
 }
@@ -701,4 +759,282 @@ pub(crate) fn codex_usage(root: &Path) -> Option<ProviderUsage> {
         })
         .max_by_key(|(time, _)| *time)
         .map(|(_, usage)| usage)
+}
+
+fn claude_models() -> Vec<CodexModelOption> {
+    ["Opus", "Sonnet", "Haiku"]
+        .into_iter()
+        .map(|name| CodexModelOption {
+            slug: name.to_ascii_lowercase(),
+            display_name: format!("Claude {name}"),
+            default_reasoning_effort: default_effort(),
+            reasoning_efforts: ["low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .take(if name == "Haiku" { 3 } else { 5 })
+                .map(String::from)
+                .collect(),
+        })
+        .collect()
+}
+
+pub(crate) fn claude_command(custom: &str) -> Command {
+    let mut cmd = cli_command(resolve_claude(custom));
+    for key in [
+        "OPENAI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+pub(crate) fn diagnostic(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if [
+                "http:",
+                "https:",
+                "token",
+                "secret",
+                "password",
+                "bearer",
+                "code=",
+                "sk-",
+                "api key",
+                "api_key",
+                "authorization:",
+            ]
+            .iter()
+            .any(|key| lower.contains(key))
+            {
+                return None;
+            }
+            Some(
+                line.split_whitespace()
+                    .map(|word| if word.len() > 64 { "[redacted]" } else { word })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(300)
+                    .collect(),
+            )
+        })
+}
+
+pub(crate) fn parse_auth(
+    provider: AgentProvider,
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> ProviderAuthStatus {
+    let mut status = ProviderAuthStatus {
+        provider,
+        logged_in: success,
+        ..Default::default()
+    };
+    match provider {
+        AgentProvider::Claude => {
+            let data = serde_json::from_str::<Value>(stdout).unwrap_or_default();
+            let field = |k: &str| data[k].as_str().map(String::from).and_then(clean);
+            status.logged_in = data["loggedIn"].as_bool().unwrap_or(false);
+            status.method = field("authMethod");
+            status.account = field("email");
+            status.plan = field("planTier").or_else(|| field("subscriptionType"));
+            status.expires_at = field("loginExpiresAt");
+            if !status.logged_in {
+                status.detail = Some("OAuth 로그인이 필요합니다".into());
+            }
+        }
+        AgentProvider::Codex | AgentProvider::Antigravity => {
+            let lines = stdout.lines().chain(stderr.lines());
+            let line = lines
+                .clone()
+                .find(|l| l.contains("Logged in") || l.contains("Signed in"))
+                .or_else(|| lines.into_iter().find(|l| !l.trim().is_empty()))
+                .unwrap_or("")
+                .trim();
+            status.detail = diagnostic(line);
+            if success {
+                let lower = line.to_ascii_lowercase();
+                if provider == AgentProvider::Codex {
+                    if lower.contains("chatgpt") {
+                        status.method = Some("chatgpt".into())
+                    } else if lower.contains("api key") {
+                        status.method = Some("api-key".into())
+                    }
+                } else if let Some(rest) = line.strip_prefix("Signed in as ") {
+                    status.account = rest
+                        .split_whitespace()
+                        .next()
+                        .map(|s| s.trim_end_matches('.').to_owned());
+                    if lower.contains("google") {
+                        status.method = Some("google".into());
+                    }
+                }
+            } else if status.detail.is_none() {
+                status.detail = Some("OAuth 로그인이 필요합니다".into())
+            }
+        }
+    }
+    status
+}
+
+#[derive(Clone, Copy)]
+enum AuthAction {
+    Status,
+    Login,
+    Logout,
+}
+
+pub(crate) async fn capture(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    (&mut pipe).take(65536).read_to_end(&mut buf).await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+impl Config {
+    async fn auth_command(
+        &self,
+        provider: AgentProvider,
+        action: AuthAction,
+    ) -> Result<(bool, String, String)> {
+        use std::process::Stdio;
+        use AgentProvider::*;
+        use AuthAction::*;
+        let (mut cmd, name) = match provider {
+            Claude => (claude_command(&self.claude_path), "Claude"),
+            Codex => (command(&self.codex_path), "Codex"),
+            Antigravity => (cli_command(resolve_agy(&self.agy_path)), "Antigravity"),
+        };
+        let args: &[&str] = match (provider, action) {
+            (Claude, Status) => &["auth", "status", "--json"],
+            (Codex, Status) => &["login", "status"],
+            (Antigravity, Status) => &["login", "--status"],
+            (Claude, Login) => &["auth", "login", "--claudeai"],
+            (_, Login) => &["login"],
+            (Claude, Logout) => &["auth", "logout"],
+            (_, Logout) => &["logout"],
+        };
+        let mut child = cmd
+            .args(args)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    anyhow::anyhow!("{name} CLI를 찾지 못했습니다")
+                } else {
+                    anyhow::anyhow!("{name} CLI 실행 실패: {e}")
+                }
+            })?;
+        let out = capture(child.stdout.take().unwrap());
+        let err = capture(child.stderr.take().unwrap());
+        let (seconds, message) = match action {
+            Login => (
+                180,
+                "로그인 시간이 초과되었습니다. 브라우저에서 인증을 완료한 뒤 다시 시도하세요.",
+            ),
+            Logout => (10, "로그아웃 시간이 초과되었습니다."),
+            Status => (4, "인증 상태 확인 시간이 초과되었습니다."),
+        };
+        match tokio::time::timeout(Duration::from_secs(seconds), async {
+            tokio::try_join!(child.wait(), out, err)
+        })
+        .await
+        {
+            Ok(Ok((exit, out, err))) => Ok((exit.success(), out, err)),
+            result => {
+                codex::stop(&mut child).await;
+                match result {
+                    Ok(Err(e)) => Err(e.into()),
+                    _ => anyhow::bail!(message),
+                }
+            }
+        }
+    }
+    async fn auth_status(&self, provider: AgentProvider) -> ProviderAuthStatus {
+        match self.auth_command(provider, AuthAction::Status).await {
+            Ok((success, out, err)) => parse_auth(provider, success, &out, &err),
+            Err(e) => ProviderAuthStatus {
+                provider,
+                detail: Some(e.to_string()),
+                ..Default::default()
+            },
+        }
+    }
+}
+const CLAUDE_USAGE: &str = "claude_usage.json";
+impl Settings {
+    pub(crate) fn save_claude_usage(&self, usage: &ProviderUsage) -> Result<()> {
+        self.save(CLAUDE_USAGE, usage)
+    }
+    pub(crate) fn claude_usage(&self) -> ProviderUsage {
+        self.load::<ProviderUsage>(CLAUDE_USAGE).ok().filter(|u|u.provider==AgentProvider::Claude && !u.windows.is_empty()).unwrap_or_else(||unavailable(AgentProvider::Claude,"최근 Claude 실행에서 한도 정보를 찾지 못했습니다. Claude로 한 번 작업한 뒤 다시 확인하세요."))
+    }
+    pub async fn provider_auth(&self) -> ProviderAuthSnapshot {
+        let cfg = self.config().unwrap_or_default();
+        let (codex, antigravity, claude) = tokio::join!(
+            cfg.auth_status(AgentProvider::Codex),
+            cfg.auth_status(AgentProvider::Antigravity),
+            cfg.auth_status(AgentProvider::Claude)
+        );
+        ProviderAuthSnapshot {
+            codex,
+            antigravity,
+            claude,
+        }
+    }
+    pub async fn login_provider_oauth(
+        &self,
+        provider: AgentProvider,
+    ) -> Result<ProviderAuthStatus> {
+        self.change_auth(provider, AuthAction::Login).await
+    }
+    pub async fn logout_provider_oauth(
+        &self,
+        provider: AgentProvider,
+    ) -> Result<ProviderAuthStatus> {
+        self.change_auth(provider, AuthAction::Logout).await
+    }
+    async fn change_auth(
+        &self,
+        provider: AgentProvider,
+        action: AuthAction,
+    ) -> Result<ProviderAuthStatus> {
+        let cfg = self.config()?;
+        let (success, out, err) = cfg.auth_command(provider, action).await?;
+        if !success {
+            let label = if matches!(action, AuthAction::Login) {
+                "로그인"
+            } else {
+                "로그아웃"
+            };
+            let detail = diagnostic(&err)
+                .or_else(|| diagnostic(&out))
+                .unwrap_or_else(|| "CLI 인증 설정을 확인하세요.".into());
+            anyhow::bail!("{label} 실패: {detail}")
+        }
+        if provider == AgentProvider::Claude && matches!(action, AuthAction::Logout) {
+            if let Err(e) = fs::remove_file(self.dir.join(CLAUDE_USAGE)) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(cfg.auth_status(provider).await)
+    }
 }

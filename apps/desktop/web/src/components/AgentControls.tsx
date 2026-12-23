@@ -3,6 +3,11 @@ import { useId, useRef, useState, type ReactNode } from "react";
 import type { AgentAccessMode, AgentOptions, AgentProvider, AppSettings, SettingsUpdate } from "../types";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 
+/** Prefix of a provider's fields in `AppSettings` and `SettingsUpdate`. */
+export function providerKey(provider: AgentProvider): "codex" | "agy" | "claude" {
+  return provider === "antigravity" ? "agy" : provider;
+}
+
 const effortLabels: Record<string, string> = {
   minimal: "최소",
   none: "없음",
@@ -21,8 +26,17 @@ export const access = [
   { value: "full-access", label: "전체 권한", desc: "작업 공간 밖 파일·명령까지 전체 허용" },
 ] satisfies { value: AgentAccessMode; label: string; desc: string }[];
 
+const claudeAccess: Record<AgentAccessMode, string> = {
+  default: "읽기·기본 응답 중심 (비대화형 거부)",
+  plan: "수정 없이 분석과 계획만 제안",
+  "accept-edits": "작업 공간 내 파일 편집 자동 승인",
+  auto: "Claude 자동 모드로 작업 승인",
+  "full-access": "모든 권한 검사 우회 (전체 허용)",
+};
+
 export function accessOptions(provider: AgentProvider) {
   if (provider === "codex") return access;
+  if (provider === "claude") return access.map((option) => ({ ...option, desc: claudeAccess[option.value] }));
   return access.map((option) => {
     if (option.value === "auto") return { ...option, desc: "모든 도구 권한 요청을 한 번씩 자동 승인" };
     if (option.value === "accept-edits") return { ...option, desc: "읽기·검색·편집 요청만 자동 승인" };
@@ -31,7 +45,7 @@ export function accessOptions(provider: AgentProvider) {
 }
 
 export function agentOptions(s: AppSettings, provider: AgentProvider = "codex"): AgentOptions {
-  const key = provider === "antigravity" ? "agy" : "codex";
+  const key = providerKey(provider);
   const models = s[`${key}Models`];
   const saved = s[`${key}Model`];
   const current = models.find((m) => m.slug === saved) ?? models[0];
@@ -42,7 +56,7 @@ export function agentOptions(s: AppSettings, provider: AgentProvider = "codex"):
 }
 
 export function modelUpdate(settings: AppSettings, provider: AgentProvider, slug: string): SettingsUpdate {
-  const key = provider === "antigravity" ? "agy" : "codex";
+  const key = providerKey(provider);
   const patch = { [`${key}Model`]: slug };
   const { reasoningEffort } = agentOptions({ ...settings, ...patch }, provider);
   return { ...patch, [`${key}ReasoningEffort`]: reasoningEffort };
@@ -162,13 +176,13 @@ interface ControlProps {
   onProviderChange: (p: AgentProvider) => void;
 }
 
-/** Models of both providers in one list. Picking one switches the provider with it. */
+/** Models of every provider in one list. Picking one switches the provider with it. */
 function ModelList({ settings, update, provider, locked, onProviderChange, className }: ControlProps & { className?: string }) {
   const [query, setQuery] = useState("");
-  const groups = (["codex", "antigravity"] as const).map((id) => ({
+  const groups = (["codex", "antigravity", "claude"] as const).map((id) => ({
     id,
-    installed: id === "codex" ? settings.codexAvailable : settings.agyAvailable,
-    models: settings[id === "codex" ? "codexModels" : "agyModels"],
+    installed: settings[`${providerKey(id)}Available`],
+    models: settings[`${providerKey(id)}Models`],
   }));
   const search = groups.reduce((n, g) => n + g.models.length, 0) > 10;
   const needle = query.trim().toLowerCase();
@@ -215,7 +229,7 @@ function ModelList({ settings, update, provider, locked, onProviderChange, class
 /** Composer toolbar: one combined button when narrow, separate dropdowns when there is room. */
 export function AgentControls({ compact, ...props }: ControlProps & { compact: boolean }) {
   const { settings, update, provider } = props;
-  const key = provider === "antigravity" ? "agy" : "codex";
+  const key = providerKey(provider);
   const { model, reasoningEffort, accessMode } = agentOptions(settings, provider);
   const current = settings[`${key}Models`].find((m) => m.slug === model);
   const name = current?.displayName ?? model ?? "기본 모델";

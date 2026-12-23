@@ -109,6 +109,30 @@ fn report_panel_diagnostics(
     Ok(())
 }
 #[tauri::command]
+async fn get_provider_auth(app: State<'_, Arc<Backend>>) -> Result<ProviderAuthSnapshot, String> {
+    Ok(app.settings.provider_auth().await)
+}
+#[tauri::command]
+async fn login_provider_oauth(
+    app: State<'_, Arc<Backend>>,
+    provider: AgentProvider,
+) -> Result<ProviderAuthStatus, String> {
+    app.settings
+        .login_provider_oauth(provider)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn logout_provider_oauth(
+    app: State<'_, Arc<Backend>>,
+    provider: AgentProvider,
+) -> Result<ProviderAuthStatus, String> {
+    app.settings
+        .logout_provider_oauth(provider)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn get_provider_usage(app: State<'_, Arc<Backend>>) -> Result<UsageSnapshot, String> {
     let backend = app.inner().clone();
     tauri::async_runtime::spawn_blocking(move || backend.settings.usage())
@@ -1090,6 +1114,9 @@ pub fn run() {
             get_plugin_logs,
             run_plugin_action,
             cancel_plugin_job,
+            get_provider_auth,
+            login_provider_oauth,
+            logout_provider_oauth,
             get_provider_usage,
             repair_thumbnail,
             get_settings,

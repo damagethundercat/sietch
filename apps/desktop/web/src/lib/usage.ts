@@ -21,7 +21,7 @@ function set(patch: Partial<UsageState>) {
 }
 
 function windowsOf(snapshot: UsageSnapshot | null): UsageWindow[] {
-  return snapshot ? [...snapshot.codex.windows, ...snapshot.antigravity.windows] : [];
+  return snapshot ? [...snapshot.codex.windows, ...snapshot.antigravity.windows, ...snapshot.claude.windows] : [];
 }
 
 /** A cached window whose reset time passed after the fetch shows stale numbers. */
@@ -147,9 +147,11 @@ export function compactTokens(n: number): string {
   return String(Math.round(n));
 }
 
-/** Used only when a run did not report its window. Mirrors `estimate_context_window` in sietch-core. */
+/** Used only when a run did not report its window. */
 function fallbackWindow(provider: AgentProvider, model = ""): number {
   const name = model.toLowerCase();
+  // The Claude CLI takes bare aliases such as "opus"; Antigravity uses full "claude-*" slugs.
+  if (provider === "claude") return !name || name.includes("opus") ? 1_000_000 : 200_000;
   if (name.includes("claude")) return 200_000;
   if (name.includes("gemini") || provider === "antigravity") return 1_000_000;
   return name.includes("gpt-6") ? 400_000 : 272_000;
