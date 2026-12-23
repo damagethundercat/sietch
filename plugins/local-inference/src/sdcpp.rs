@@ -30,12 +30,8 @@ fn resolve(root: Option<&Path>, value: &str) -> PathBuf {
     }
     root.map_or_else(|| path.clone(), |root| root.join(&path))
 }
-pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan> {
-    let exe=paths.sd.clone().context("sd-cli 실행 파일이 없습니다. Install stable-diffusion.cpp and set sdCliPath or SD_CLI_PATH.")?;
-    let root = paths.root.as_deref();
-    let p = &r.params;
-    let checkpoint =
-        field(p, "checkpoint").context("체크포인트를 선택하세요. Select a checkpoint.")?;
+pub fn model_args(root: Option<&Path>, p: &V) -> Result<Vec<String>> {
+    let checkpoint = field(p, "checkpoint").context("Select a checkpoint")?;
     let model = resolve(root, checkpoint);
     let diffusion = model
         .extension()
@@ -80,13 +76,53 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
             arg(&mut args, flag, resolve(root, value).display());
         }
     }
+    for (key, flag) in [
+        ("offloadToCpu", "--offload-to-cpu"),
+        ("vaeTiling", "--vae-tiling"),
+    ] {
+        if p[key] == true {
+            args.push(flag.into());
+        }
+    }
+    if let Some(attn) = field(p, "attnType").filter(|s| *s != "auto") {
+        arg(&mut args, "--attn-type", attn);
+    }
+    Ok(args)
+}
+pub fn lora_path(dir: &Path, l: &Lora) -> Result<PathBuf> {
+    let path = Path::new(&l.name);
+    let relative = path
+        .strip_prefix(dir)
+        .or_else(|_| path.strip_prefix("loras"))
+        .unwrap_or(path);
+    ensure!(
+        !relative.as_os_str().is_empty()
+            && !relative.components().any(|c| !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )),
+        "LoRA must be under loras/"
+    );
+    Ok(relative.to_owned())
+}
+pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan> {
+    let exe = paths
+        .server
+        .as_ref()
+        .or(paths.sd.as_ref())
+        .cloned()
+        .context("SD.cpp 실행 파일이 없습니다. Set sdServerPath or sdCliPath.")?;
+    let root = paths.root.as_deref();
+    let p = &r.params;
+    let checkpoint =
+        field(p, "checkpoint").context("체크포인트를 선택하세요. Select a checkpoint.")?;
+    let mut args = model_args(root, p)?;
     for (key, flag, omit) in [
         ("sampler", "--sampling-method", ""),
         ("scheduler", "--scheduler", ""),
         ("sigmas", "--sigmas", ""),
         ("cacheMode", "--cache-mode", "none"),
         ("cacheOption", "--cache-option", ""),
-        ("attnType", "--attn-type", "auto"),
     ] {
         if let Some(value) = field(p, key).filter(|v| *v != omit) {
             arg(&mut args, flag, value);
@@ -101,31 +137,12 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
             arg(&mut args, flag, value);
         }
     }
-    for (key, flag) in [
-        ("offloadToCpu", "--offload-to-cpu"),
-        ("vaeTiling", "--vae-tiling"),
-    ] {
-        if p[key] == true {
-            args.push(flag.into());
-        }
-    }
     let mut prompt = r.prompt.clone();
-    if !loras.is_empty() {
+    if paths.server.is_none() && !loras.is_empty() {
         let dir = root.context("Set modelsRoot for LoRAs")?.join("loras");
         arg(&mut args, "--lora-model-dir", dir.display());
         for l in loras {
-            let path = Path::new(&l.name);
-            let relative = path
-                .strip_prefix(&dir)
-                .or_else(|_| path.strip_prefix("loras"))
-                .unwrap_or(path);
-            ensure!(
-                !relative.is_absolute()
-                    && !relative
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir),
-                "LoRA must be under loras/"
-            );
+            let relative = lora_path(&dir, l)?;
             let mut stem = relative.to_path_buf();
             if stem.extension().is_some_and(|ext| {
                 ["safetensors", "gguf", "ckpt", "pt"]
@@ -214,9 +231,16 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
         preview: Some(preview),
         dry: false,
         recipe: json!({
- "mediaKind":"image","mimeType":"image/png","label":"SD.cpp (로컬 이미지)",
- "summary":format!("SD.cpp · {w}×{h} · {steps} steps"),"method":"Local · SD.cpp",
- "checkpoint":checkpoint,"seed":seed,"steps":steps,"cfg":cfg}),
+            "mediaKind":"image","mimeType":"image/png","label":"SD.cpp (로컬 이미지)",
+            "summary":format!("SD.cpp · {w}×{h} · {steps} steps"),"method":"Local · SD.cpp",
+            "metadata":{
+                "panelId":"studio","pluginId":"local-inference","profile":p["profile"],
+                "negativePrompt":p["negativePrompt"],"genWidth":w,"genHeight":h,
+                "sampler":p["sampler"],"scheduler":p["scheduler"],
+                "backend":if paths.server.is_some(){"sd-server"}else{"sd-cli"}
+            },
+            "checkpoint":checkpoint,"seed":seed,"steps":steps,"cfg":cfg
+        }),
     })
 }
 

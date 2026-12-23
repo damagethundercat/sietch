@@ -1,4 +1,4 @@
-import { Brush, Maximize2, Play, Trash2, Wand2 } from "lucide-react";
+import { Brush, Maximize2, Play, Trash2 } from "lucide-react";
 import { memo, type MouseEvent, type PointerEvent } from "react";
 import { artifactCaption, useArtifactSrc } from "../../lib/artifact";
 import type { CanvasArtifact } from "../../types";
@@ -20,7 +20,6 @@ interface Props {
   onPointerDown: (e: PointerEvent<HTMLDivElement>, id: string) => void;
   onContextMenu: (e: MouseEvent<HTMLDivElement>, id: string) => void;
   onHover: (id: string | null) => void;
-  onGenerateFromRef?: (id: string) => void;
   onOpenMask: (id: string) => void;
   onOpenLightbox: (id: string) => void;
   onDelete: (id: string) => void;
@@ -40,7 +39,6 @@ export const ArtifactCard = memo(function ArtifactCard({
   onPointerDown,
   onContextMenu,
   onHover,
-  onGenerateFromRef,
   onOpenMask,
   onOpenLightbox,
   onDelete,
@@ -125,11 +123,6 @@ export const ArtifactCard = memo(function ArtifactCard({
           onPointerDown={stop}
           onDoubleClick={stop}
         >
-          {a.mediaKind === "image" && onGenerateFromRef && (
-            <button title="레퍼런스로 생성" className="icon-btn h-[24px]! w-[24px]!" onClick={() => onGenerateFromRef(a.id)}>
-              <Wand2 size={15} />
-            </button>
-          )}
           {a.mediaKind === "image" && (
             <button title="브러시 마스크" className="icon-btn h-[24px]! w-[24px]!" onClick={() => onOpenMask(a.id)}>
               <Brush size={15} />

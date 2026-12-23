@@ -36,6 +36,13 @@ function request(type, body) {
   });
 }
 const action = (action, params) => request("action", { action, params });
+const COMFY = "comfyui-headless";
+// Optional second engine. Its sd-cpp profiles join the recipe list while it is enabled.
+const PEER = "local-inference";
+const peerAction = (pluginId, action, params) =>
+  request("action", { pluginId, action, params });
+const peerPlugin = () =>
+  context?.peers?.find((p) => p?.id === PEER && p.enabled !== false);
 const main = document.querySelector("main");
 const layout = document.querySelector(".layout");
 const footer = document.querySelector("footer");
@@ -59,11 +66,12 @@ let context,
   busy = false,
   cancelled = false,
   activeJob,
+  activeJobPluginId,
   lastSeed = null;
 let recipes = [],
   recipe,
-  // Recipe name to select once the next list arrives.
   pendingRestoreArtifactId,
+  // Recipe key to select once the next list arrives.
   wanted,
   synced = false,
   revision = 0;
@@ -203,7 +211,7 @@ function baseline(r) {
 function overlay(r) {
   base = baseline(r);
   form = clone(base);
-  let draft = studio.drafts[r.name];
+  let draft = studio.drafts[r.key];
   // Drafts used to be a [prompt, negative] pair.
   if (Array.isArray(draft)) draft = { prompt: draft[0], negative: draft[1] };
   if (!draft) return;
@@ -214,7 +222,7 @@ function overlay(r) {
 }
 function remember() {
   if (!recipe) return;
-  studio.drafts[recipe.name] = {
+  studio.drafts[recipe.key] = {
     ...clone(form),
     edited: KEYS.filter((key) => !same(form[key], base[key])),
   };
@@ -226,8 +234,76 @@ function set(changes) {
   draw();
 }
 
+// ------------------------------------------------------------------ engines
+//
+// Every entry of `recipes` has the shape of a ComfyUI recipe plus `engine`, `pluginId`
+// and `key`. Names can repeat across engines, so entries are only compared by key.
+const isSd = (r = recipe) => r?.engine === "sdcpp";
+const slash = (path) => path.replaceAll("\\", "/");
+const comfyEntry = (r) => ({ ...r, engine: "comfyui", pluginId: COMFY, key: r.name });
+// What the backend falls back to when a profile leaves these out.
+const SD_DEFAULTS = { width: 1024, height: 1024, steps: 20, cfg: 4.5 };
+/** Profiles may write LoRA names relative to the models folder. */
+const sdLoras = (list) =>
+  cleanLoras(list).map((l) => ({ ...l, name: slash(l.name).replace(/^loras\//, "") }));
+function sdEntry(profile) {
+  const params = profile.params || {};
+  const known = Object.entries(params).filter(([, value]) => value != null);
+  return {
+    engine: "sdcpp",
+    pluginId: PEER,
+    key: "sdcpp:" + profile.name,
+    name: profile.name,
+    description: profile.description,
+    promptStyle: profile.promptStyle || profile.effectivePromptStyle || "natural",
+    // Kept as received, so saving writes back everything Studio does not show.
+    profile,
+    defaults: { ...SD_DEFAULTS, ...Object.fromEntries(known), loras: sdLoras(params.loras) },
+    capabilities: {
+      hasPrompt: true,
+      hasNegative: true,
+      hasSize: true,
+      hasSeed: true,
+      hasCheckpoint: true,
+      hasSteps: true,
+      hasCfg: true,
+      hasSampler: true,
+      hasScheduler: true,
+      hasLoraHook: true,
+      hasUpscale: false,
+      canModelUpscale: false,
+      // Any image turns a run into img2img, so the profile has to ask for one.
+      hasImage: !!params.referenceMode,
+    },
+  };
+}
+/** The settings of the current profile as sd-cpp parameters. */
+function sdParams() {
+  const params = {
+    seed: form.randomSeed ? -1 : form.seed,
+    batchCount: form.batch,
+    // Always explicit, or cleared LoRAs would come back from the profile.
+    // The backend ignores `enabled`, so disabled ones are left out.
+    loras: form.loras
+      .filter((l) => l.enabled)
+      .map(({ name, strength }) => ({ name, strength })),
+  };
+  for (const key of ["width", "height", ...SAMPLING])
+    if (form[key] != null && form[key] !== "") params[key] = form[key];
+  if (form.negative || base.negative) params.negativePrompt = form.negative;
+  return params;
+}
+/** Loads the engine behind the current recipe before the first run needs it. */
+function warm() {
+  if (!isSd()) return action("warm_server").catch(() => {});
+  if (!shown || document.hidden || busy || context.gpuBusy || !peerPlugin()) return;
+  peerAction(PEER, "warm_server", { profile: recipe.name }).catch(() => {});
+}
+
 // ------------------------------------------------------------------ recipes
-function activate(name) {
+function activate({ engine, name }) {
+  // Only ComfyUI resolves a recipe per Space.
+  if (engine !== "comfyui") return;
   action("set_active_recipe", { spaceDir: context.spaceDir, recipe: name }).catch((e) =>
     console.warn("Active recipe was not saved:", e.message),
   );
@@ -248,7 +324,7 @@ function resetPickers() {
 function show(next, changed) {
   if (changed) {
     resetPickers();
-    nodeOptions = emptyOptions();
+    nodeOptions = emptyOptions(next);
   }
   recipe = next;
   caps = capabilities(recipe);
@@ -261,39 +337,63 @@ function show(next, changed) {
 function switchTo(next) {
   if (!next) return;
   remember();
-  studio.recipe = next.name;
+  studio.recipe = next.key;
   touchStudio();
-  show(next, recipe !== next);
-  activate(next.name);
+  const previous = recipe;
+  show(next, previous !== next);
+  activate(next);
+  // ComfyUI keeps running across its recipes. Each profile can need another model.
+  if (isSd() ? previous?.key !== next.key : isSd(previous)) warm();
   loadNodeOptions();
 }
 async function refresh() {
   const version = ++revision;
   try {
-    const data = await action("list_recipes");
+    const [comfy, sd] = await Promise.allSettled([
+      action("list_recipes"),
+      peerPlugin() ? peerAction(PEER, "list_profiles", {}) : null,
+    ]);
     if (version !== revision) return;
-    recipes = data.recipes || [];
-    const find = (name) => recipes.find((item) => item.name === name);
+    // One engine failing keeps its last known entries and never hides the other.
+    const known = (engine) => recipes.filter((r) => r.engine === engine);
+    const profiles = sd.reason
+      ? known("sdcpp")
+      : (sd.value?.profiles || [])
+          .filter((p) => p?.name && p.generatorId === "sd-cpp")
+          .map(sdEntry);
+    if (comfy.reason && !profiles.length) throw comfy.reason;
+    const data = comfy.value || {};
+    recipes = [
+      ...(comfy.reason ? known("comfyui") : (data.recipes || []).map(comfyEntry)),
+      ...profiles,
+    ];
+    const failure = comfy.reason || sd.reason;
+    const find = (key) => recipes.find((item) => item.key === key);
     $("empty").hidden = recipes.length > 0;
     layout.hidden = footer.hidden = !recipes.length;
     if (!recipes.length) {
       show(undefined, true);
       drawEmpty();
+      if (!synced) warm();
+      synced = true;
       return;
     }
-    if (!busy) setStage();
+    if (!busy) setStage(failure?.message, !!failure);
     const target = find(wanted);
     if (target) {
       wanted = undefined;
+      synced = true;
       switchTo(target);
       applyPendingRestore();
       return;
     }
+    // The saved choice comes first: its engine may have become available only now.
     const next =
-      find(recipe?.name) || find(studio.recipe) || find(data.default) || recipes[0];
-    const changed = next.name !== recipe?.name;
+      find(studio.recipe) || find(recipe?.key) || find(data.default) || recipes[0];
+    const changed = next.key !== recipe?.key;
     show(next, changed);
-    if (!synced && studio.recipe === next.name) activate(next.name);
+    if (!synced && studio.recipe === next.key) activate(next);
+    if (!synced || (changed && isSd())) warm();
     synced = true;
     loadNodeOptions();
     applyPendingRestore();
@@ -330,7 +430,7 @@ async function saveImported(data) {
   // Saving replaces a recipe of the same name without asking.
   const name = (data.suggestedName || "").trim() || "가져온 레시피";
   let unique = name;
-  for (let n = 2; recipes.some((r) => r.name === unique); n++) unique = name + " " + n;
+  for (let n = 2; recipes.some((r) => r.key === unique); n++) unique = name + " " + n;
   const video = Object.values(data.workflow).some((node) =>
     /VideoCombine|SaveVideo|SaveWEBM|SaveAnimated/i.test(node?.class_type || ""),
   );
@@ -397,6 +497,18 @@ const openComfy = () =>
   });
 const saveDefaults = () =>
   run("기본값 저장 중…", async () => {
+    if (isSd()) {
+      const { name, description, promptStyle, promptGuide, params } = recipe.profile;
+      await peerAction(PEER, "save_profile", {
+        name,
+        generatorId: "sd-cpp",
+        description,
+        promptStyle,
+        promptGuide,
+        params: { ...params, ...sdParams() },
+      });
+      return defaultsSaved();
+    }
     const { prompt, batch, seed, randomSeed, loras, ...rest } = form;
     const defaults = {
       prompt,
@@ -414,16 +526,19 @@ const saveDefaults = () =>
     for (const key of SAMPLING)
       if (hasField(key) && rest[key] != null) defaults[key] = rest[key];
     await action("update_recipe_defaults", { name: recipe.name, defaults });
-    toast("현재 설정을 기본값으로 저장했습니다");
-    await refresh();
-    // The saved values are the new baseline, so the draft no longer pins them.
-    remember();
+    await defaultsSaved();
   });
+async function defaultsSaved() {
+  toast("현재 설정을 기본값으로 저장했습니다");
+  await refresh();
+  // The saved values are the new baseline, so the draft no longer pins them.
+  remember();
+}
 const deleteRecipe = (name) =>
   run("레시피 삭제 중…", async () => {
     await action("delete_recipe", { name });
     delete studio.drafts[name];
-    if (recipe?.name === name) recipe = undefined;
+    if (recipe?.key === name) recipe = undefined;
     touchStudio();
     toast(`‘${name}’ 레시피를 삭제했습니다`);
     await refresh();
@@ -466,11 +581,14 @@ function openMenu(anchor) {
       remove.replaceWith(row);
       no.focus();
     });
+    const mixed = new Set(recipes.map((r) => r.engine)).size > 1;
+    const family = (r) =>
+      r.name.toLowerCase().includes((r.family || "").toLowerCase()) ? "" : r.family;
     rows.unshift(
       ...recipes.map((r) =>
         menuItem(r.name, () => r !== recipe && switchTo(r), {
           current: r === recipe,
-          note: r.name.toLowerCase().includes((r.family || "").toLowerCase()) ? "" : r.family,
+          note: mixed ? (isSd(r) ? "SD.cpp" : "ComfyUI") : family(r),
           title: r.description || r.name,
         }),
       ),
@@ -479,7 +597,7 @@ function openMenu(anchor) {
     rows.push(
       menuItem("현재 설정을 기본값으로 저장", saveDefaults),
       menuItem("ComfyUI 웹 열기 ↗", openComfy),
-      remove,
+      ...(isSd() ? [] : [remove]),
     );
   } else rows.push(menuItem("ComfyUI 웹 열기 ↗", openComfy));
   $("menu").replaceChildren(...rows);
@@ -624,6 +742,7 @@ function draw() {
   $("negativeField").hidden = !negative;
   $("addNegative").hidden = !caps.hasNegative || negative;
   $("promptClear").disabled = !form.prompt;
+  drawPromptStyle();
   const clearLabel = form.negative ? "네거티브 프롬프트 지우기" : "네거티브 프롬프트 닫기";
   $("negativeClear").title = clearLabel;
   $("negativeClear").setAttribute("aria-label", clearLabel);
@@ -655,6 +774,18 @@ function draw() {
     $("upscale").hidden &&
     !["steps", "cfg", "sampler", "scheduler"].some(hasField) &&
     !exposedSpecs().length;
+}
+const isTagPrompt = () => (recipe?.promptStyle ?? "tags") === "tags";
+function drawPromptStyle() {
+  const tagged = isTagPrompt();
+  if (!tagged) hideTags();
+  $("prompt").placeholder = tagged
+    ? "태그 입력 (예: 1girl, solo, …)"
+    : "장면이나 이미지를 자연어로 설명하세요";
+  for (const [id, text] of [["prompt", form.prompt], ["negative", form.negative]]) {
+    const total = tagged ? tokens(text).length : 0;
+    $(id + "Count").textContent = total ? total + " 태그" : "";
+  }
 }
 function updateActions() {
   $("generate").disabled = busy || !recipe;
@@ -710,8 +841,11 @@ function restoreSelection(artifactId) {
   if (!source || !recipe) return;
   const meta = source.metadata || {};
   const params = source.params || {};
-  const name = meta?.recipe || params?.recipe;
-  const target = recipes.find((r) => r.name === name);
+  const fromSd =
+    source.pluginId === PEER || meta.pluginId === PEER || /(^|:)sd-cpp$/.test(source.model || "");
+  const name = fromSd ? params.profile || meta.profile : meta.recipe || params.recipe;
+  const target =
+    name && recipes.find((r) => r.key === (fromSd ? "sdcpp:" + name : name));
   const pick = (key) => source[key] ?? meta?.[key] ?? params?.[key];
   const skipped = new Set();
   const changes = {};
@@ -756,7 +890,7 @@ function restoreSelection(artifactId) {
       hasField(key) && (!numeric || Number.isFinite(Number(value))), key);
   }
   const embedded = new Set((target.embeddedLoras || []).map(nameOf));
-  const loras = cleanLoras(pick("loras")).filter((l) => !embedded.has(l.name));
+  const loras = (fromSd ? sdLoras : cleanLoras)(pick("loras")).filter((l) => !embedded.has(l.name));
   if (caps.hasLoraHook || loras.length) assign("loras", loras, caps.hasLoraHook, "LoRA");
   const model = pick("upscaleModel");
   const supported = mode === "off" || (mode === "workflow" && caps.hasUpscale) ||
@@ -866,9 +1000,35 @@ function setLast(seed) {
 
 // ------------------------------------------------------------------ options of the bound nodes
 // Used until the plugin answers.
-const emptyOptions = () => ({
-  source: "",
-  models: [],
+const SD_SAMPLING = {
+  samplers: [
+    "euler",
+    "euler_a",
+    "er_sde",
+    "dpm++2m",
+    "dpm++2m_sde",
+    "lcm",
+    "res_multistep",
+    "res_2s",
+    "heun",
+    "tcd",
+    "ddim_trailing",
+  ],
+  schedulers: [
+    "discrete",
+    "karras",
+    "sgm_uniform",
+    "simple",
+    "smoothstep",
+    "beta",
+    "flux",
+    "flux2",
+    "lcm",
+    "bong_tangent",
+    "ays",
+  ],
+};
+const COMFY_SAMPLING = {
   samplers: [
     "euler",
     "euler_ancestral",
@@ -881,7 +1041,12 @@ const emptyOptions = () => ({
     "uni_pc",
   ],
   schedulers: ["normal", "karras", "exponential", "sgm_uniform", "simple", "beta"],
+};
+const emptyOptions = (r = recipe) => ({
+  source: "",
+  models: [],
   upscalers: [],
+  ...(isSd(r) ? SD_SAMPLING : COMFY_SAMPLING),
 });
 let nodeOptions = emptyOptions(),
   optionsVersion = 0;
@@ -897,9 +1062,39 @@ function describeModel(entry) {
     name,
   };
 }
+/** Values are absolute paths and labels are relative to the models folder. */
+function sdModel({ value, label }) {
+  const path = slash(label || value);
+  const { label: title, folder } = describeModel(path);
+  return { name: value, label: title, folder, path };
+}
+const samePath = (a, b) => slash(a).toLowerCase() === slash(b).toLowerCase();
 async function loadNodeOptions() {
   if (!recipe) return;
   const version = ++optionsVersion;
+  if (isSd()) {
+    const [models, sampling] = await Promise.all([
+      // Without a kind the plugin also scans its video models.
+      peerAction(PEER, "list_models", { kind: "sdCpp", limit: 500 }).catch(() => null),
+      peerAction(PEER, "list_samplers", {}).catch(() => null),
+    ]);
+    if (version !== optionsVersion) return;
+    const names = (list, fallback) => {
+      const found = (Array.isArray(list) ? list : []).map((v) => v?.value ?? nameOf(v));
+      return found.some(Boolean) ? found.filter(Boolean) : fallback;
+    };
+    nodeOptions = {
+      source: "sdcpp",
+      models: models
+        ? (models.sdCpp?.checkpoints?.items || []).filter((m) => m?.value).map(sdModel)
+        : nodeOptions.models,
+      samplers: names(sampling?.samplers, nodeOptions.samplers),
+      schedulers: names(sampling?.schedulers, nodeOptions.schedulers),
+      upscalers: [],
+    };
+    draw();
+    return;
+  }
   const data = await action("list_node_options", { recipe: recipe.name }).catch(() => null);
   if (version !== optionsVersion || !data) return;
   // A live list is never replaced by a fallback for the same recipe.
@@ -915,11 +1110,26 @@ async function loadNodeOptions() {
   draw();
 }
 const modelKind = () => (recipe.controls?.checkpointKind === "unet" ? "unet" : "checkpoint");
-const findModel = (name) =>
-  nodeOptions.models.find((m) => m.name === name) || describeModel(name);
+function findModel(name) {
+  const found =
+    nodeOptions.models.find((m) => m.name === name) ||
+    // Profiles may spell the same file with other slashes or relative to the models folder.
+    (isSd() &&
+      nodeOptions.models.find((m) => samePath(m.name, name) || samePath(m.path, name)));
+  if (found) return found;
+  const model = describeModel(name);
+  // The rest of an absolute path says nothing useful.
+  if (isSd()) model.folder = model.folder.split(" / ").pop();
+  return model;
+}
 function drawModel() {
   $("modelRow").hidden = !caps.hasCheckpoint;
-  if (!caps.hasCheckpoint || !form.checkpoint) return;
+  if (!caps.hasCheckpoint) return;
+  if (!form.checkpoint) {
+    $("checkpoint").title = $("modelFolder").textContent = "";
+    $("modelThumb").hidden = true;
+    return;
+  }
   const model = findModel(form.checkpoint);
   $("checkpoint").title = model.name;
   const twins = nodeOptions.models.filter((m) => m.label === model.label);
@@ -1052,10 +1262,16 @@ function moveCombo(index) {
     $(combo.id).setAttribute("aria-activedescendant", "option" + combo.index);
   else $(combo.id).removeAttribute("aria-activedescendant");
 }
+/** The path below its category folder, which is all ComfyUI names contain. */
+const modelPath = (name) =>
+  isSd()
+    ? slash(findModel(name).path || name).replace(/^(.*\/)?(checkpoints|diffusion_models|unet)\//i, "")
+    : name;
 // Match whole tokens so short names don't accidentally match unrelated paths.
 function recipeAffinity() {
   const parts = (name) => name.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   const folders = [base.checkpoint, form.checkpoint]
+    .map((name) => name && modelPath(name))
     .filter((name) => name && /[\\/]/.test(name))
     .map((name) => name.split(/[\\/]/)[0].toLowerCase());
   const hints = new Set([...folders.map((folder) => parts(folder)[0]), ...parts(recipe.name)]);
@@ -1071,15 +1287,15 @@ function openCombo(id, query, showAll = combo?.id === id && combo.showAll) {
   if (combo?.id !== id) closeCombo();
   combo = { id, names: [], index: -1, showAll };
   const { list, label, note, kind } = combos[id];
-  const current = form[id];
+  const current = id === "checkpoint" && form[id] ? findModel(form[id]).name : form[id];
   const all = list();
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   let candidates = current && !all.includes(current) ? [current, ...all] : all;
   let bar;
   if (id === "checkpoint") {
     const affinity = recipeAffinity();
-    if (all.some(affinity)) {
-      const ranked = candidates.map((name) => ({ name, score: affinity(name) }));
+    if (all.some((name) => affinity(modelPath(name)))) {
+      const ranked = candidates.map((name) => ({ name, score: affinity(modelPath(name)) }));
       ranked.sort((a, b) => b.score - a.score);
       candidates = ranked.filter(({ score }) => showAll || score).map(({ name }) => name);
       bar = el("div", null, "filters modelFilters");
@@ -1215,7 +1431,8 @@ function thumbnail(entry, kind = "lora") {
 // ------------------------------------------------------------------ LoRA
 const loraMeta = new Map();
 let openLora = null;
-const loraInfo = (name) => ({ ...loraMeta.get(name), name });
+// The catalog with previews, triggers and Civitai details covers ComfyUI only.
+const loraInfo = (name) => ({ ...(isSd() ? null : loraMeta.get(name)), name });
 function drawStack() {
   const embedded = recipe.embeddedLoras || [];
   $("loraRow").hidden = !caps.hasLoraHook && !embedded.length;
@@ -1250,7 +1467,7 @@ function drawLoraEditor() {
   box.hidden = !lora;
   const meta = lora && loraInfo(lora.name);
   // Rebuilding would interrupt a slider drag, so only do it when something else changed.
-  const key = lora && JSON.stringify([recipe.name, lora.name, lora.enabled, meta]);
+  const key = lora && JSON.stringify([recipe.key, lora.name, lora.enabled, meta]);
   if (editing === key && box.childElementCount) return;
   editing = key;
   box.replaceChildren();
@@ -1273,7 +1490,7 @@ function drawLoraEditor() {
     "LoRA 제거",
   );
   remove.className = "icon";
-  top.append(...[thumbnail(meta)].filter(Boolean), name, infoButton(meta), toggle, remove);
+  top.append(...[thumbnail(meta), name, infoButton(meta), toggle, remove].filter(Boolean));
   const slider = el("input"),
     number = el("input");
   slider.type = "range";
@@ -1316,6 +1533,7 @@ function drawLoraEditor() {
   box.append(top, bottom);
 }
 function infoButton(entry) {
+  if (isSd()) return null;
   const b = button("", () => openDetail(entry), entry.name + " 정보");
   b.className = "icon";
   b.innerHTML =
@@ -1324,6 +1542,7 @@ function infoButton(entry) {
 }
 /** Triggers and previews live in the plugin's catalog, not in the draft. */
 async function hydrate() {
+  if (isSd()) return;
   const missing = (recipe ? form.loras : []).filter((l) => !loraMeta.has(l.name));
   if (!missing.length) return;
   await Promise.all(
@@ -1401,7 +1620,7 @@ function stopSearch() {
 function resultRow(entry) {
   const row = el("div", null, "result");
   const add = item("", () => {
-    loraMeta.set(entry.name, entry);
+    if (!isSd()) loraMeta.set(entry.name, entry);
     if (!form.loras.some((l) => l.name === entry.name))
       set({ loras: [...form.loras, { name: entry.name, strength: 1, enabled: true }] });
     closePopup(true);
@@ -1415,8 +1634,28 @@ function resultRow(entry) {
   if (note) name.append(el("small", note));
   const image = thumbnail(entry);
   if (image) add.prepend(image);
-  row.append(add, infoButton(entry));
+  row.append(...[add, infoButton(entry)].filter(Boolean));
   return row;
+}
+/** The profile engine returns bare paths, so folders are derived here. */
+async function sdLoraPage({ query, folder, limit }) {
+  const data = await peerAction(PEER, "list_loras", { kind: "sdCpp", query, limit: 500 });
+  const page = data.sdCpp || {};
+  const all = (page.items || [])
+    .filter((l) => l?.value)
+    .map((l) => {
+      const name = slash(l.label || l.value).replace(/^loras\//, "");
+      return { name, folder: name.includes("/") ? name.split("/")[0] : "" };
+    });
+  const items = all.filter((l) => !folder || l.folder === folder);
+  const rest = folder ? 0 : (page.total || all.length) - all.length;
+  return {
+    items: items.slice(0, limit),
+    folders: [...new Set(all.map((l) => l.folder).filter(Boolean))].sort(),
+    total: items.length + rest,
+    returned: Math.min(items.length, limit),
+    truncated: items.length + rest > limit,
+  };
 }
 function search(delay = 150) {
   stopSearch();
@@ -1427,11 +1666,8 @@ function search(delay = 150) {
   searchTimer = setTimeout(async () => {
     let rows;
     try {
-      const data = await action("list_loras", {
-        query: $("search").value.trim(),
-        ...filters,
-        limit: 100,
-      });
+      const params = { query: $("search").value.trim(), ...filters, limit: 100 };
+      const data = await (isSd() ? sdLoraPage(params) : action("list_loras", params));
       if (version !== searchVersion) return;
       if (!manualFolder && !filters.folder && data.folders?.length) {
         const affinity = recipeAffinity();
@@ -1490,8 +1726,10 @@ async function generate() {
   closeCombo();
   closePopup();
   hideTags();
+  const { engine, pluginId } = recipe;
   try {
-    const params = generationParams();
+    const params = isSd() ? { profile: recipe.name, ...sdParams() } : generationParams();
+    activeJobPluginId = pluginId;
     busy = true;
     cancelled = false;
     updateActions();
@@ -1499,7 +1737,8 @@ async function generate() {
     $("progress").style.width = "0%";
     setStage("생성 준비 중…");
     const result = await request("generate", {
-      generatorId: "workflow",
+      pluginId,
+      generatorId: engine === "sdcpp" ? "sd-cpp" : "workflow",
       prompt: form.prompt,
       referenceIds: (acceptsReferences() ? context.selection || [] : [])
         .filter((a) => !excluded.has(a.id))
@@ -1513,10 +1752,10 @@ async function generate() {
     else report(e);
   } finally {
     busy = false;
-    activeJob = null;
+    activeJob = activeJobPluginId = null;
     updateActions();
-    // The run may have started the engine, even if it failed.
-    loadNodeOptions();
+    // The run may have started ComfyUI, even if it failed.
+    if (!isSd()) loadNodeOptions();
   }
 }
 $("generate").onclick = generate;
@@ -1526,7 +1765,7 @@ $("cancel").onclick = async () => {
   $("cancel").disabled = cancelled = true;
   setStage("취소 중…");
   try {
-    await request("cancel", { jobId });
+    await request("cancel", { pluginId: activeJobPluginId, jobId });
   } catch (e) {
     if (activeJob === jobId) {
       cancelled = false;
@@ -1572,7 +1811,7 @@ function applyTheme({ theme, cssVars }) {
   for (const key of themeKeys) root.style.setProperty(key, cssVars[key]);
 }
 document.addEventListener("visibilitychange", () => {
-  if (context && !document.hidden) action("warm_server").catch(() => {});
+  if (synced && !document.hidden) warm();
 });
 function onProgress({ percent, stage, message, jobId }) {
   if (!busy || !jobId || (activeJob && jobId !== activeJob)) return;
@@ -1596,9 +1835,9 @@ function onProgress({ percent, stage, message, jobId }) {
     setStage([label, amount].filter(Boolean).join(" "));
 }
 function onContext(data) {
-  if (!context) action("warm_server").catch(() => {});
   const changed = !context || context.spaceDir !== data.spaceDir;
-  const reload = changed || !same(context.plugin, data.plugin);
+  const reload =
+    changed || !same(context.plugin, data.plugin) || !same(context.peers, data.peers);
   context = data;
   applyTheme(data);
   if (changed) {
@@ -1645,7 +1884,7 @@ window.addEventListener("message", ({ source, origin, data }) => {
   } else if (data.type === "sietch:progress") {
     // Recipes saved by the agent arrive without a job.
     if (data.event?.stage === "recipes_changed") ready && refresh();
-    else if (data.event?.pluginId === "comfyui-headless") onProgress(data.event);
+    else if ([COMFY, PEER].includes(data.event?.pluginId)) onProgress(data.event);
   }
 });
 
@@ -1834,7 +2073,7 @@ function selectTag(i) {
 }
 function autocomplete(input) {
   hideTags();
-  if (recipe?.promptStyle === "natural") return;
+  if (!isTagPrompt()) return;
   const v = tagVersion,
     text = input.value,
     pos = input.selectionStart;

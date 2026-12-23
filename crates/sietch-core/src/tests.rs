@@ -1641,8 +1641,7 @@ fn plugin_stdio_child() {
                     description["generators"] = serde_json::from_slice(&data).unwrap();
                 }
                 if Path::new("updated").exists() {
-                    description["panels"] =
-                        json!([{"id":"second","title":"Updated","entry":"ui/app.html"}]);
+                    description["panels"] = json!([{"id":"second","title":"Updated","entry":"ui/app.html","peerPlugins":["engine2","a-b","engine2"]}]);
                     description["actions"][0]["label"] = json!("Updated");
                 }
                 description
@@ -2789,11 +2788,22 @@ async fn panel_assets_and_live_description() {
         assert!(app.plugins.install(dir).await.is_err());
     }
     manifest["panels"] = json!([{"id":"view","title":"View","entry":"ui/app.html","minWidth":401}]);
+    for invalid in ["", "../x", "a b", "a:b"] {
+        manifest["panels"][0]["peerPlugins"] = json!([invalid]);
+        fs::write(&path, manifest.to_string()).unwrap();
+        let error = app.plugins.install(dir).await.unwrap_err();
+        assert!(error.to_string().contains("Invalid peer plugin ID"));
+    }
+    manifest["panels"][0]["peerPlugins"] = json!(["b_2", "a-b", "b_2"]);
     fs::write(&path, manifest.to_string()).unwrap();
     let ui = dir.join("ui");
     fs::create_dir(&ui).unwrap();
     fs::write(ui.join("app.html"), "hello").unwrap();
     let info = app.plugins.install(dir).await.unwrap();
+    assert_eq!(json!(info.panels[0])["peerPlugins"], json!(["b_2", "a-b"]));
+    let mut empty = info.panels[0].clone();
+    empty.peer_plugins.clear();
+    assert!(json!(empty).get("peerPlugins").is_none());
     assert_eq!(info.panels[0].min_width, Some(401));
     assert_eq!(info.panels[0].id, format!("plugin:{MOCK}:view"));
     let url = app.panel_url(MOCK, "view").unwrap();
@@ -2835,7 +2845,12 @@ async fn panel_assets_and_live_description() {
         .run_action(MOCK, "echo", json!({"op":"refresh"}), None)
         .await
         .unwrap();
-    assert_eq!(app.plugins.info(MOCK).unwrap().panels[0].panel_id, "second");
+    let updated = app.plugins.info(MOCK).unwrap();
+    assert_eq!(updated.panels[0].panel_id, "second");
+    assert_eq!(
+        json!(updated.panels[0])["peerPlugins"],
+        json!(["engine2", "a-b"])
+    );
     assert_eq!(
         events.lock().unwrap().last().unwrap()[0].actions[0].label,
         "Updated"

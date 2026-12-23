@@ -90,6 +90,14 @@ struct Panel {
     entry: String,
     min_width: Option<u32>,
     min_height: Option<u32>,
+    #[serde(default)]
+    peer_plugins: Vec<String>,
+}
+fn valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 pub(crate) fn safe_asset(path: &str) -> bool {
     !path.contains(['\\', ':', '\0'])
@@ -103,18 +111,27 @@ fn panel_specs(plugin: &str, panels: &[Panel]) -> Result<Vec<PluginPanelSpec>> {
         .iter()
         .map(|p| {
             ensure!(
-                !p.id.is_empty()
-                    && p.id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                    && ids.insert(&p.id),
+                valid_plugin_id(&p.id) && ids.insert(&p.id),
                 "Invalid or duplicate panel ID"
             );
             ensure!(
                 !p.title.trim().is_empty() && safe_asset(&p.entry),
                 "Invalid panel title or entry"
             );
+            let mut seen = std::collections::HashSet::new();
+            let mut peer_plugins = Vec::new();
+            for peer in &p.peer_plugins {
+                ensure!(
+                    valid_plugin_id(peer),
+                    "Invalid peer plugin ID {peer:?} in panel {}",
+                    p.id
+                );
+                if seen.insert(peer) {
+                    peer_plugins.push(peer.clone());
+                }
+            }
             Ok(PluginPanelSpec {
+                peer_plugins,
                 id: format!("plugin:{plugin}:{}", p.id),
                 plugin_id: plugin.into(),
                 panel_id: p.id.clone(),
@@ -131,13 +148,7 @@ impl Manifest {
         let m: Self = serde_json::from_slice(&fs::read(dir.join("sietch-plugin.json"))?)?;
         panel_specs(&m.id, &m.panels)?;
         ensure!(m.protocol_version == 1, "Unsupported plugin protocol");
-        ensure!(
-            !m.id.is_empty()
-                && m.id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-            "Invalid plugin id"
-        );
+        ensure!(valid_plugin_id(&m.id), "Invalid plugin id");
         ensure!(
             !m.name.trim().is_empty() && !m.version.trim().is_empty(),
             "Missing plugin name or version"

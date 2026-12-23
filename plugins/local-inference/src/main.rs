@@ -3,6 +3,7 @@ mod h3;
 mod profiles;
 mod runner;
 mod sdcpp;
+mod sdserver;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
@@ -82,12 +83,17 @@ struct Plan {
 fn arg(args: &mut Vec<String>, flag: &str, value: impl ToString) {
     args.extend([flag.to_owned(), value.to_string()])
 }
-fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
+fn generate(mut r: Request, cancel: &AtomicBool, epoch: usize) -> Result<V> {
     let paths = catalog::Paths::new(&r.config);
     let profile_path = profiles::store_path(&r.config);
     let (merged, used_profile) =
         profiles::resolve_params(&profile_path, &r.generator_id, &r.params)?;
     r.params = merged;
+    if let Some(name) = used_profile {
+        if let Some(obj) = r.params.as_object_mut() {
+            obj.insert("profile".into(), json!(name));
+        }
+    }
     let loras: Vec<Lora> =
         serde_json::from_value(r.params.get("loras").cloned().unwrap_or(json!([])))?;
     let mut plan = match r.generator_id.as_str() {
@@ -95,11 +101,6 @@ fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
         "sd-cpp" => sdcpp::build(&r, &paths, &loras)?,
         _ => bail!("Unknown generatorId"),
     };
-    if let Some(name) = used_profile {
-        if let Some(obj) = r.params.as_object_mut() {
-            obj.insert("profile".into(), json!(name));
-        }
-    }
     fs::create_dir_all(&r.output_dir)?;
     ensure!(
         plan.dry || !plan.output.exists(),
@@ -113,14 +114,18 @@ fn generate(mut r: Request, cancel: &AtomicBool) -> Result<V> {
     } else {
         1
     };
-    if batch > 1 {
+    if batch > 1 || (r.generator_id == "sd-cpp" && paths.server.is_some()) {
         ensure!(
             sdcpp::batch_files(&r.output_dir)?.is_empty(),
             "Use a fresh batch outputDir"
         );
     }
-    plan.recipe["params"] = r.params;
+    plan.recipe["params"] = r.params.clone();
     plan.recipe["loras"] = json!(loras);
+    if r.generator_id == "sd-cpp" && paths.server.is_some() {
+        return sdserver::generate(&r, &paths, &loras, plan.recipe, cancel, epoch);
+    }
+    let _gpu = sdserver::MANAGER.one_shot(cancel, epoch)?;
     let render_h3 = !plan.dry && r.generator_id == "h3-ref2va";
     if render_h3 {
         if let Err(err) = h3::probe_plan(&mut plan) {
@@ -227,8 +232,8 @@ fn parse(line: &str) -> std::result::Result<V, V> {
     Ok(v)
 }
 fn unload(active_jobs: usize) -> V {
-    eprintln!("plugin.unload: one-shot backends release VRAM on exit ({active_jobs} active jobs)");
-    json!({"unloaded":active_jobs == 0,"activeJobs":active_jobs})
+    let stopped = sdserver::MANAGER.unload();
+    json!({"unloaded":stopped || active_jobs == 0,"activeJobs":active_jobs})
 }
 
 fn main() {
@@ -250,6 +255,7 @@ fn main() {
                 send(response(id, res, code))
             }
         };
+        let epoch = sdserver::MANAGER.epoch();
         match v["method"].as_str().unwrap() {
             "plugin.unload" => {
                 let active_jobs = jobs.lock().unwrap().len();
@@ -289,7 +295,7 @@ fn main() {
                     map.insert(id.clone(), cancel.clone());
                 }
                 handles.push(thread::spawn(move || {
-                    let result = generate(r, &cancel);
+                    let result = generate(r, &cancel, epoch);
                     jobs.lock().unwrap().remove(&id);
                     if cancel.load(Ordering::SeqCst) {
                         reply(Err(anyhow::anyhow!("Cancelled")), -32800)
@@ -310,6 +316,8 @@ fn main() {
                 handles.push(thread::spawn(move || {
                     let path = profiles::store_path(&config);
                     let res = match action.as_str() {
+                        "warm_server" => sdserver::warm(&config, &action_params, epoch),
+                        "list_samplers" => Ok(sdserver::samplers()),
                         "list_profiles" => profiles::list(&path),
                         "save_profile" => profiles::save(&path, &action_params),
                         "delete_profile" => profiles::delete(&path, &action_params),
@@ -321,6 +329,7 @@ fn main() {
             _ => reply(Err(anyhow::anyhow!("Method not found")), -32601),
         }
     }
+    sdserver::MANAGER.unload();
     for handle in handles {
         let _ = handle.join();
     }

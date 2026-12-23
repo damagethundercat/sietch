@@ -8,6 +8,7 @@ fn request(p: V) -> Request {
 fn paths() -> catalog::Paths {
     catalog::Paths {
         h3: Some("h3-studio".into()),
+        server: None,
         sd: Some("sd-cli".into()),
         root: Some("models".into()),
     }
@@ -155,6 +156,7 @@ fn progress_lines() {
 }
 #[test]
 fn unload_reports_active_jobs() {
+    let _guard = SERVER_TEST.lock().unwrap();
     for count in [0, 2] {
         assert_eq!(
             unload(count),
@@ -808,5 +810,215 @@ fn sorted_batch_outputs_only() {
         sdcpp::batch_files(&dir).unwrap(),
         [dir.join("sd_output_001.png"), dir.join("sd_output_002.png")]
     );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+static SERVER_TEST: Mutex<()> = Mutex::new(());
+
+#[test]
+fn prompt_style_roundtrip() {
+    let dir = job_dir("prompt-style");
+    let path = dir.join("profiles.json");
+    let mut params =
+        json!({"name":"style","generatorId":"sd-cpp","promptGuide":{"example":"Danbooru, 1girl"}});
+    profiles::save(&path, &params).unwrap();
+    let listed = profiles::list(&path).unwrap();
+    assert_eq!(listed["profiles"][0]["effectivePromptStyle"], "tags");
+    assert_eq!(listed["profiles"][0]["promptGuide"], params["promptGuide"]);
+    params["promptStyle"] = json!("natural");
+    profiles::save(&path, &params).unwrap();
+    assert_eq!(
+        profiles::list(&path).unwrap()["profiles"][0]["effectivePromptStyle"],
+        "natural"
+    );
+    params["promptStyle"] = json!("invalid");
+    assert!(profiles::save(&path, &params).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sd_server_request_and_fingerprint() {
+    let mut r = request(
+        json!({"checkpoint":"a.gguf","seed":42,"steps":4,"cfg":1,"sampler":"euler","batchCount":2}),
+    );
+    let paths = paths();
+    let loras: Vec<Lora> =
+        serde_json::from_value(json!([{"name":"loras/sub/style.safetensors","strength":0.75}]))
+            .unwrap();
+    let plan = sdcpp::build(&r, &paths, &loras).unwrap();
+    assert_eq!(plan.recipe["metadata"]["backend"], "sd-cli");
+    let body = sdserver::body(&r, &paths, &loras, &plan.recipe).unwrap();
+    assert_eq!(body["prompt"], "test");
+    assert_eq!(body["seed"], 42);
+    assert_eq!(body["batch_count"], 2);
+    assert_eq!(
+        body["sample_params"],
+        json!({"sample_method":"euler","sample_steps":4,"guidance":{"txt_cfg":1.0}})
+    );
+    assert_eq!(
+        body["lora"],
+        json!([{"path":"sub/style.safetensors","multiplier":0.75,"is_high_noise":false}])
+    );
+    let args = sdserver::load_args(&paths, &r.params).unwrap();
+    r.params["seed"] = json!(123);
+    r.params["scheduler"] = json!("karras");
+    r.params["flowShift"] = json!(2);
+    r.params["guidance"] = json!(3.5);
+    assert_eq!(args, sdserver::load_args(&paths, &r.params).unwrap());
+    let body = sdserver::body(&r, &paths, &loras, &plan.recipe).unwrap();
+    assert_eq!(body["sample_params"]["guidance"]["distilled_guidance"], 3.5);
+    assert_eq!(body["sample_params"]["flow_shift"], 2);
+    assert_eq!(body["sample_params"]["scheduler"], "karras");
+    r.params["vae"] = json!("different");
+    assert_ne!(args, sdserver::load_args(&paths, &r.params).unwrap());
+}
+
+#[test]
+fn sd_server_progress() {
+    assert_eq!(
+        sdserver::stage(&json!({"stage":"sampling","completed":1,"total":4})),
+        ("sampling", Some(25.), "샘플링 중…")
+    );
+    assert_eq!(
+        sdserver::stage(&json!({"stage":"sampling","completed":1,"total":0})).1,
+        None
+    );
+    assert_eq!(
+        sdserver::stage(&json!({"stage":"conditioning"})).0,
+        "conditioning"
+    );
+    assert_eq!(sdserver::stage(&json!({"stage":"decoding"})).1, Some(95.));
+}
+
+#[test]
+fn sd_server_http_roundtrip_cancel_unload() {
+    use std::{
+        io::{BufReader, Read},
+        net::TcpListener,
+    };
+    let _guard = SERVER_TEST.lock().unwrap();
+    let dir = job_dir("sd-server");
+    fs::create_dir(dir.join("previews")).unwrap();
+    let mut r = request(json!({}));
+    r.output_dir = dir.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/sdcpp/v1");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let mock = thread::spawn(move || {
+        for (method, path, response) in [
+            (
+                "GET",
+                "capabilities",
+                json!({"samplers":["test"],"schedulers":["sample"]}),
+            ),
+            ("POST", "img_gen", json!({"id":"job_1"})),
+            (
+                "GET",
+                "jobs/job_1",
+                json!({"status":"generating","progress":{"stage":"sampling","completed":2,"total":4},"preview":{"step":2,"b64_json":"iVBORw0KGgo="}}),
+            ),
+            (
+                "GET",
+                "jobs/job_1",
+                json!({"status":"completed","result":{"images":[{"b64_json":"iVBORw0KGgo="},{"b64_json":"iVBORw0KGgo="}]}}),
+            ),
+            ("POST", "img_gen", json!({"id":"job_2"})),
+            ("GET", "jobs/job_2", json!({"status":"queued"})),
+            ("POST", "jobs/job_2/cancel", json!({"status":"cancelled"})),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            assert!(
+                first.starts_with(&format!("{method} /sdcpp/v1/{path} ")),
+                "{first}"
+            );
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut data = vec![0; length];
+            reader.read_exact(&mut data).unwrap();
+            if path == "jobs/job_2" {
+                flag.store(true, Ordering::SeqCst);
+            }
+            let code = if path == "img_gen" {
+                "202 Accepted"
+            } else {
+                "200 OK"
+            };
+            write!(socket,"HTTP/1.1 {code}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",response.to_string().len()).unwrap();
+        }
+    });
+    sdserver::install_test_server(port, url.clone());
+    assert_eq!(sdserver::samplers()["samplers"], json!(["test"]));
+    let epoch = sdserver::MANAGER.epoch();
+    let run = || sdserver::run_job(&url, json!({"batch_count":2}), &r, &cancel, epoch);
+    let files = run().unwrap();
+    assert_eq!(
+        files,
+        [dir.join("sd_output_001.png"), dir.join("sd_output_002.png")]
+    );
+    assert!(dir.join("previews/preview_step002.png").is_file());
+    assert_eq!(run().unwrap_err().to_string(), "Cancelled");
+    mock.join().unwrap();
+    assert_eq!(unload(1)["unloaded"], true);
+    assert!(sdserver::MANAGER.epoch() > epoch);
+    assert!(sdserver::test_server_stopped());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sd_server_encodes_references_and_rejects_parent_lora() {
+    let dir = job_dir("sd-references");
+    let path = dir.join("input.png");
+    fs::write(&path, b"image").unwrap();
+    let mut r = request(json!({"checkpoint":"model"}));
+    r.references = serde_json::from_value(
+        json!([{"path":path,"mediaKind":"image"},{"path":path,"mediaKind":"mask"}]),
+    )
+    .unwrap();
+    let paths = paths();
+    let plan = sdcpp::build(&r, &paths, &[]).unwrap();
+    let data = sdserver::body(&r, &paths, &[], &plan.recipe).unwrap();
+    assert_eq!(data["init_image"], "aW1hZ2U=");
+    assert_eq!(data["mask_image"], data["init_image"]);
+    r.references.pop();
+    r.params["referenceMode"] = json!("ref");
+    let data = sdserver::body(&r, &paths, &[], &plan.recipe).unwrap();
+    assert_eq!(data["ref_images"], json!(["aW1hZ2U="]));
+    let bad: Lora = serde_json::from_value(json!({"name":"loras/../outside.gguf"})).unwrap();
+    assert!(sdserver::body(&r, &paths, &[bad], &plan.recipe).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sd_server_sibling_and_empty_warm() {
+    let dir = job_dir("sd-sibling");
+    let path = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let cli = path("sd-cli");
+    let server = path("sd-server");
+    let custom = path("custom");
+    for file in [&cli, &server, &custom] {
+        fs::write(file, b"test").unwrap();
+    }
+    let mut config =
+        json!({"modelsRoot":dir,"sdCliPath":cli,"profilesPath":dir.join("empty.json")});
+    if std::env::var_os("SD_SERVER_PATH").is_none() {
+        assert_eq!(catalog::Paths::new(&config).server, Some(server));
+    }
+    config["sdServerPath"] = json!(custom);
+    assert_eq!(catalog::Paths::new(&config).server, Some(custom));
+    assert_eq!(sdserver::warm(&config, &V::Null, 0).unwrap()["warm"], false);
     fs::remove_dir_all(dir).unwrap();
 }

@@ -40,6 +40,11 @@
       "label": "Tela h3.dll 경로 (선택)"
     },
     {
+      "key": "sdServerPath",
+      "kind": "path",
+      "label": "SD.cpp 상주 서버 (sd-server, 선택)"
+    },
+    {
       "key": "sdCliPath",
       "kind": "path",
       "label": "stable-diffusion.cpp 실행 파일 (sd-cli)"

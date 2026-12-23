@@ -1,4 +1,4 @@
-import { Loader2, Brush, FileUp, LayoutGrid, Maximize, Maximize2, MessageSquare, Network, StickyNote, Trash2, Wand2 } from "lucide-react";
+import { Loader2, Brush, FileUp, LayoutGrid, Maximize, Maximize2, MessageSquare, Network, StickyNote, Trash2 } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -17,7 +17,7 @@ import { api, errorText, onAgentEvent, onPluginProgress, mediaSrc } from "../api
 import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, mergeProgress, trackGenerationEnd, trackGenerationStart, useCancellingJobs } from "../lib/activity";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import { cardSize, fitView, freeSlot, resizeView, revealView, type Size, type View, type ViewMode } from "../lib/viewport";
-import type { PluginInfo, PluginProgressEvent, AppSettings, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
+import type { PluginProgressEvent, CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import { ArtifactCard, type ResizeCorner } from "./canvas/ArtifactCard";
 import { NoteCard } from "./canvas/NoteCard";
 import { QuickPopover, type QuickGenerateRequest } from "./canvas/QuickPopover";
@@ -36,8 +36,6 @@ interface Props {
   setBoard: (fn: (b: SpaceBoard) => SpaceBoard) => void;
   selection: SelectionSnapshot;
   setSelection: (s: SelectionSnapshot) => void;
-  plugins: PluginInfo[];
-  settings: AppSettings | null;
   /** Height covered by the floating tile header. Overlays and fitting stay below it. */
   topInset?: number;
   shortcutsEnabled: boolean;
@@ -80,7 +78,6 @@ function artifactRect(d: Extract<Drag, { kind: "resize-artifact" }>, e: PointerE
   return { id: d.id, x: west ? d.x0 + d.w0 - w : d.x0, y: north ? d.y0 + d.h0 - h : d.y0, w, h };
 }
 
-const GENERATION_WIDTH = 280;
 const REVEAL_MS = 260;
 
 /** Expected size of a generated card: the requested pixels, else the requested ratio, else a square. */
@@ -128,8 +125,6 @@ export function InfiniteCanvas({
   setBoard,
   selection,
   setSelection,
-  plugins,
-  settings,
   topInset = 0,
   shortcutsEnabled,
   onImport,
@@ -166,7 +161,6 @@ export function InfiniteCanvas({
   const [pointer, setPointer] = useState({ x: 0, y: 0 });
   const [popover, setPopover] = useState<{
     left: number; top: number; wx: number; wy: number;
-    references: CanvasArtifact[]; generateOnly?: boolean;
   } | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   useEffect(() => {
@@ -174,7 +168,6 @@ export function InfiniteCanvas({
   }, [menu]);
   const pendingPosRef = useRef(new Map<string, { x: number; y: number }>());
   const [jobs, setJobs] = useState<Pending[]>([]);
-  const generators = useMemo(() => plugins.filter(p => p.enabled && (p.status === "running" || p.status === "idle")).flatMap(p => p.generators.filter(g => g.available !== false)), [plugins]);
   const pending = useMemo(() => jobs.filter((p) => p.spaceDir === board.spaceDir), [jobs, board.spaceDir]);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceRef = useRef({ held: false, used: false });
@@ -764,34 +757,12 @@ export function InfiniteCanvas({
   };
 
   const artifactsById = useMemo(() => new Map(board.artifacts.map((a) => [a.id, a])), [board.artifacts]);
-  const selectedArtifacts = useMemo(() => selection.artifactIds.map((id) => artifactsById.get(id))
-    .filter((a): a is CanvasArtifact => !!a), [selection.artifactIds, artifactsById]);
-
-  const generateFromRef = useCallback((id?: string) => {
-    const artifact = id ? artifactsById.get(id) : undefined;
-    const references = artifact && !selection.artifactIds.includes(artifact.id) ? [artifact] : selectedArtifacts;
-    const bounds = boundsOf(references);
-    const el = containerRef.current;
-    if (!bounds || !el) return;
-    const v = viewRef.current;
-    const right = bounds.x + bounds.w;
-    const wy = bounds.y + bounds.h / 2;
-    const left = v.x + right * v.z + 14;
-    const alternate = v.x + bounds.x * v.z - 374;
-    setMenu(null);
-    setPopover({
-      generateOnly: true, references, wx: right + 48 + GENERATION_WIDTH / 2, wy,
-      left: left + 368 > el.clientWidth && alternate >= 8 ? alternate : left,
-      top: v.y + wy * v.z - 80,
-    });
-  }, [artifactsById, selectedArtifacts, selection.artifactIds]);
-
   const onCanvasDoubleClick = (e: RMouseEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest("[data-item],[data-overlay]")) return;
     const w = screenToWorld(e.clientX, e.clientY);
-    const pos = localPoint(e.clientX, e.clientY, 360, 220);
+    const pos = localPoint(e.clientX, e.clientY, 216, 120);
     setMenu(null);
-    setPopover({ ...pos, wx: w.x, wy: w.y, references: selectedArtifacts });
+    setPopover({ ...pos, wx: w.x, wy: w.y });
   };
 
   const onCanvasContextMenu = (e: RMouseEvent<HTMLDivElement>) => {
@@ -1064,7 +1035,6 @@ export function InfiniteCanvas({
               onPointerDown={onArtifactPointerDown}
               onContextMenu={onArtifactContextMenu}
               onHover={setHoverId}
-              onGenerateFromRef={generateFromRef}
               onOpenMask={onOpenMask}
               onOpenLightbox={onOpenLightbox}
               onDelete={onDeleteArtifact}
@@ -1138,7 +1108,7 @@ export function InfiniteCanvas({
             <div className="text-[13px] leading-[21px] text-fg-muted">
               이미지·영상을 끌어다 놓거나 <span className="text-fg-soft">Ctrl+V</span>로 붙여넣으세요
               <br />
-              빈 곳을 <span className="text-fg-soft">더블클릭</span>하면 생성·메모·가져오기를 바로 할 수 있어요
+              빈 곳을 <span className="text-fg-soft">더블클릭</span>하면 메모를 추가하거나 파일을 가져올 수 있어요
             </div>
           </div>
         </div>
@@ -1172,21 +1142,10 @@ export function InfiniteCanvas({
         <div data-overlay>
           <QuickPopover
             localOnly={board.localOnly}
-            spaceDir={board.spaceDir}
             left={popover.left}
             top={popover.top}
             topInset={topInset}
-            generators={generators}
-            settings={settings}
-            key={JSON.stringify([popover.generateOnly, popover.references.map((a) => a.id)])}
-            references={popover.references}
-            generateOnly={popover.generateOnly}
             onClose={() => setPopover(null)}
-            onGenerate={(req) => {
-              const { wx, wy } = popover;
-              setPopover(null);
-              void generate(req, wx, wy).catch(() => {});
-            }}
             onAskAgent={() => {
               setPopover(null);
               onFocusAgent();
@@ -1239,7 +1198,6 @@ export function InfiniteCanvas({
                   onFocusAgent();
                 }}
               />
-              <MenuItem icon={<Wand2 size={15} />} label="레퍼런스로 이어서 생성" onClick={() => generateFromRef(menu.id)} />
               {artifactsById.get(menu.id)?.mediaKind === "image" && (
                 <MenuItem icon={<Brush size={15} />} label="브러시 마스크 그리기" onClick={() => (setMenu(null), onOpenMask(menu.id))} />
               )}
@@ -1291,9 +1249,6 @@ export function InfiniteCanvas({
               <span className="bar-long">선택 </span><span className="font-medium text-fg tabular-nums">{selCount}</span>개
             </span>
             <BarButton icon={<MessageSquare size={14} />} label="에이전트에 첨부됨" short="첨부됨" title="에이전트 입력창으로 이동" onClick={onFocusAgent} />
-            {selectedArtifacts.length > 0 && (
-              <BarButton icon={<Wand2 size={14} />} label="레퍼런스로 생성" short="생성" onClick={() => generateFromRef()} />
-            )}
             {selCount >= 2 && <BarButton icon={<LayoutGrid size={14} />} label="그리드 정렬" short="정렬" onClick={arrangeGrid} />}
             {singleImage && <BarButton icon={<Brush size={14} />} label="마스크" onClick={() => onOpenMask(singleImage.id)} />}
             <BarButton icon={<Trash2 size={14} />} label="삭제" className="hover:text-danger!" onClick={deleteSelected} />

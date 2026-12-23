@@ -8,6 +8,10 @@ pub struct Profile {
     pub generator_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_guide: Option<V>,
     #[serde(default)]
     pub params: V,
 }
@@ -132,7 +136,14 @@ pub fn save(path: &Path, params: &V) -> Result<V> {
 
     let _guard = STORE_LOCK.lock().unwrap();
     let mut store = read_store(path)?;
+    let prompt_style = match params.get("promptStyle") {
+        None | Some(V::Null) => None,
+        Some(V::String(s)) if matches!(s.as_str(), "tags" | "natural") => Some(s.clone()),
+        _ => bail!("Invalid promptStyle"),
+    };
     let profile = Profile {
+        prompt_style,
+        prompt_guide: params.get("promptGuide").filter(|v| !v.is_null()).cloned(),
         name: name.to_owned(),
         generator_id: generator_id.to_owned(),
         description,
@@ -168,11 +179,38 @@ pub fn delete(path: &Path, params: &V) -> Result<V> {
     }))
 }
 
+pub fn effective_prompt_style(profile: &Profile) -> &'static str {
+    match profile.prompt_style.as_deref() {
+        Some("tags") => "tags",
+        Some("natural") => "natural",
+        _ => {
+            let text = format!(
+                "{} {}",
+                profile.description.as_deref().unwrap_or_default(),
+                json!(profile.prompt_guide)
+            )
+            .to_lowercase();
+            if ["danbooru", "1girl", "태그", "comma-separated tags"]
+                .iter()
+                .any(|k| text.contains(k))
+            {
+                "tags"
+            } else {
+                "natural"
+            }
+        }
+    }
+}
+
 pub fn list(path: &Path) -> Result<V> {
     let store = load(path)?;
     Ok(json!({
         "defaults": store.defaults,
-        "profiles": store.profiles.values().collect::<Vec<_>>(),
+        "profiles": store.profiles.values().map(|p|{
+            let mut item=json!(p);
+            item["effectivePromptStyle"]=json!(effective_prompt_style(p));
+            item
+        }).collect::<Vec<_>>(),
         "profilesPath": path,
     }))
 }

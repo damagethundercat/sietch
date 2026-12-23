@@ -136,7 +136,7 @@ pub struct Recipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prompt_style: Option<String>,
+    pub prompt_style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sizes: Option<Vec<[u32; 2]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +164,43 @@ pub struct Recipe {
 struct Binding {
     node: String,
     input: String,
+}
+
+/// How prompts for this recipe are written: its own setting, else what its guide asks for.
+/// Recipes without either predate the field and were all tag based.
+pub fn effective_prompt_style(recipe: &Recipe) -> &'static str {
+    match recipe.prompt_style.as_deref() {
+        Some("tags") => return "tags",
+        Some("natural") => return "natural",
+        _ => {}
+    }
+    let Some(guide) = &recipe.prompt_guide else {
+        return "tags";
+    };
+    let text = format!("{}\n{}", guide.summary, guide.content).to_lowercase();
+    // A prose guide may still mention tags, so these cues win.
+    let natural = [
+        "natural language",
+        "자연어",
+        "prose",
+        "describe one scene",
+        "describe the subject",
+        "sentence",
+        "문장",
+    ];
+    if natural.iter().any(|cue| text.contains(cue)) {
+        "natural"
+    } else {
+        "tags"
+    }
+}
+/// Reports the style in use, and the saved one only when the recipe sets it.
+fn put_prompt_style(out: &mut V, recipe: &Recipe) {
+    let style = effective_prompt_style(recipe);
+    out["promptStyle"] = json!(style);
+    if recipe.prompt_style.as_deref() == Some(style) {
+        out["explicitPromptStyle"] = json!(style);
+    }
 }
 
 pub fn validate_graph(graph: &V) -> Result<()> {
@@ -484,7 +521,10 @@ pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
                 .recipes
                 .get(field(p, "name").context("Missing name")?)
                 .context("Unknown recipe")?;
-            return Ok(json!({"recipe":recipe}));
+            // Beside the recipe, so saving it back never pins an inferred style.
+            let mut out = json!({"recipe":recipe});
+            put_prompt_style(&mut out, recipe);
+            return Ok(out);
         }
         "set_active_recipe" => {
             let name = field(p, "recipe").context("Missing recipe")?;
@@ -519,6 +559,7 @@ pub fn action(path: &Path, action: &str, p: &V) -> Result<V> {
                 !r.name.trim().is_empty() && matches!(r.media_kind.as_str(), "image" | "video"),
                 "Invalid recipe name or mediaKind"
             );
+            r.prompt_style = r.prompt_style.filter(|s| !s.trim().is_empty());
             ensure!(
                 matches!(r.prompt_style.as_deref(), None | Some("tags" | "natural")),
                 "Invalid promptStyle"
@@ -723,7 +764,7 @@ fn list_entry(recipe: &Recipe) -> V {
     let mut entry = json!(recipe);
     entry["controls"] = controls(recipe);
     entry["hasPromptGuide"] = json!(recipe.prompt_guide.is_some());
-    entry["promptStyle"] = json!(recipe.prompt_style.as_deref().unwrap_or("tags"));
+    put_prompt_style(&mut entry, recipe);
     for key in ["family", "sizes", "exposedControls"] {
         if entry.get(key).is_none() {
             entry[key] = V::Null;

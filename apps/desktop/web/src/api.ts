@@ -400,6 +400,23 @@ const MOCK_MARKETPLACE: MockMarketplaceItem[] = [
   }),
 ];
 
+const MOCK_ENGINE = "local-inference";
+function mockInstalledPlugin(item: MockMarketplaceItem, config: PluginInfo["config"] = {}): PluginInfo {
+  const { id, name, version, description, platforms, settingsSchema } = item;
+  const engine = id === MOCK_ENGINE;
+  return {
+    id, name, version, description, platforms, config, settingsSchema: structuredClone(settingsSchema),
+    path: "C:\\Users\\preview\\.sietch\\plugins\\" + id, panels: [], enabled: true, supported: true, healthy: true,
+    status: item.runtime === "ui-only" ? "idle" : "running", doctor: [], capabilities: engine ? ["generator"] : [],
+    generators: engine ? [{
+      modelId: id + ":sd-cpp", pluginId: id, generatorId: "sd-cpp", label: "SD.cpp",
+      mediaKind: "image", supportsReferences: true, paramsSchema: [],
+    }] : [],
+    actions: engine ? ["list_profiles", "save_profile", "list_models", "list_loras", "list_samplers", "warm_server"]
+      .map(id => ({ id, label: id, description: "SD.cpp 미리보기" })) : [],
+  };
+}
+
 class MockBackend {
   media = new Map<string, string>();
   private selections = new Map<string, SelectionSnapshot>();
@@ -548,8 +565,12 @@ class MockBackend {
     return structuredClone(art);
   }
 
-  private plugins = new Map<string, PluginInfo>();
-  private managedPlugins = new Set<string>();
+  private plugins = new Map<string, PluginInfo>([
+    [MOCK_ENGINE, mockInstalledPlugin(MOCK_MARKETPLACE.find(item => item.id === MOCK_ENGINE)!)],
+  ]);
+  private managedPlugins = new Set([MOCK_ENGINE]);
+  private profiles = new Map<string, Record<string, unknown>>();
+  private defaults: Record<string, string> = {};
   private pluginJobs = new Map<string, string>();
   private plugin(id: string) {
     const plugin = this.plugins.get(id);
@@ -659,13 +680,7 @@ class MockBackend {
         await new Promise(resolve => setTimeout(resolve, 350));
       }
       this.managedPlugins.add(itemId);
-      const plugin = this.savePlugin({
-        id: itemId, name: item.name, version: item.version, description: item.description,
-        path: "C:\\Users\\preview\\.sietch\\plugins\\" + itemId, panels: [], enabled: true, supported: true, healthy: true,
-        status: item.runtime === "ui-only" ? "idle" : "running", platforms: item.platforms, capabilities: [],
-        settingsSchema: structuredClone(item.settingsSchema), config: this.plugins.get(itemId)?.config ?? {},
-        generators: [], actions: [], doctor: [],
-      });
+      const plugin = this.savePlugin(mockInstalledPlugin(item, this.plugins.get(itemId)?.config));
       this.emit("sietch:marketplace-progress", { itemId, stage: "done", percent: 100, message: item.name } satisfies MarketplaceProgressEvent);
       return plugin;
     },
@@ -679,7 +694,29 @@ class MockBackend {
     reloadPlugin: async id => this.savePlugin(this.plugin(id)),
     updatePluginConfig: async (id, config) => this.savePlugin({ ...this.plugin(id), config }),
     getPluginLogs: async id => [this.plugin(id).name + " · " + (this.plugin(id).enabled ? "실행 중" : "비활성")],
-    runPluginAction: async (id, action) => {
+    runPluginAction: async (id, action, params = {}) => {
+      if (id === MOCK_ENGINE && this.plugin(id).enabled) {
+        const page = (values: string[]) => ({
+          items: values.map(value => ({ label: value, value })), total: values.length, returned: values.length, truncated: false,
+        });
+        switch (action) {
+          case "list_profiles":
+            return structuredClone({ profiles: [...this.profiles.values()], defaults: this.defaults });
+          case "save_profile": {
+            const name = typeof params.name === "string" ? params.name.trim() : "";
+            if (!name) throw new Error("프로파일 이름을 입력하세요.");
+            const saved = { ...params, name, generatorId: "sd-cpp" };
+            this.profiles.set(name, structuredClone(saved));
+            if (params.setDefault) this.defaults["sd-cpp"] = name;
+            return structuredClone({ saved, defaults: this.defaults, refreshDescribe: true });
+          }
+          case "list_models":
+            return { sdCpp: { checkpoints: page(["preview.safetensors"]), vaes: page([]), textEncoders: page([]) } };
+          case "list_loras": return { sdCpp: page(["preview-lora.safetensors"]) };
+          case "list_samplers": return { samplers: ["euler", "euler_a"], schedulers: ["discrete", "karras"] };
+          case "warm_server": return { ready: true, mock: true };
+        }
+      }
       if (action !== "status") throw new Error("지원하지 않는 작업입니다.");
       return { status: this.plugin(id).status };
     },
