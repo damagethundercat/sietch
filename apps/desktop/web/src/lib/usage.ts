@@ -136,6 +136,19 @@ export function resetIn(iso?: string, now = Date.now()): string | null {
   return `${Math.round(hours / 24)}일 후`;
 }
 
+/** `4h 34m 뒤 초기화`, `2d 10h 뒤 초기화`. Null without a reset time. */
+export function resetCountdown(iso?: string, now = Date.now()): string | null {
+  if (!iso) return null;
+  const ms = new Date(iso).getTime() - now;
+  if (!Number.isFinite(ms)) return null;
+  if (ms <= 0) return "갱신 대기";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 1) return "곧 초기화";
+  const [d, h, m] = [Math.floor(mins / 1440), Math.floor(mins / 60) % 24, mins % 60];
+  const parts = d ? [`${d}d`, h && `${h}h`] : [h && `${h}h`, m && `${m}m`];
+  return `${parts.filter(Boolean).join(" ")} 뒤 초기화`;
+}
+
 export const pct = (v: number) => `${Math.round(Math.max(0, Math.min(100, v)))}%`;
 
 /** `83.5K`, `1.2M`, `695`. */

@@ -673,6 +673,54 @@ pub(crate) fn parse_agy_usage(text: &str) -> Option<ProviderUsage> {
         ..Default::default()
     })
 }
+async fn codex_rpc(path: &str, account: &ProviderAccount, id: u64) -> Option<Value> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let mut cmd = command(path);
+    account.apply(&mut cmd).ok()?;
+    let mut child = cmd
+        .arg("app-server")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Keep stdin open until stop can terminate the entire CLI wrapper tree.
+    let response = tokio::time::timeout(Duration::from_secs(6), async {
+        let stdin = child.stdin.as_mut()?;
+        let requests = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"sietch","version":"0.1.0"}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"account/read","params":{}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{}}"#, "\n",
+        );
+        stdin.write_all(requests.as_bytes()).await.ok()?;
+        stdin.flush().await.ok()?;
+        let mut lines = BufReader::new(child.stdout.as_mut()?.take(1024 * 1024)).lines();
+        while let Some(line) = lines.next_line().await.ok()? {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+            if message["id"] == id {
+                return Some(message);
+            }
+        }
+        None
+    }).await;
+    codex::stop(&mut child).await;
+    response.ok().flatten()
+}
+
+pub(crate) fn codex_live_usage(response: &Value) -> Option<ProviderUsage> {
+    let result = &response["result"];
+    let now = chrono::Utc::now().to_rfc3339();
+    [
+        &result["rateLimits"],
+        &result["rateLimitsByLimitId"]["codex"],
+    ]
+    .into_iter()
+    .find_map(|limits| codex_limits(limits, Some(&now)))
+}
+
 fn rate_event(line: &[u8]) -> Option<ProviderUsage> {
     if !line.windows(11).any(|w| w == b"rate_limits") {
         return None;
@@ -681,13 +729,22 @@ fn rate_event(line: &[u8]) -> Option<ProviderUsage> {
     if v["type"] != "event_msg" || v["payload"]["type"] != "token_count" {
         return None;
     }
-    let limits = &v["payload"]["rate_limits"];
+    codex_limits(&v["payload"]["rate_limits"], v["timestamp"].as_str())
+}
+fn codex_limits(limits: &Value, timestamp: Option<&str>) -> Option<ProviderUsage> {
     let windows: Vec<_> = ["primary", "secondary"]
         .into_iter()
         .filter_map(|id| {
             let w = &limits[id];
-            let used_pct = w["used_percent"].as_f64()?;
-            let label = match w["window_minutes"].as_u64() {
+            let used_pct = w
+                .get("usedPercent")
+                .unwrap_or(&w["used_percent"])
+                .as_f64()?;
+            let window_minutes = w
+                .get("windowDurationMins")
+                .unwrap_or(&w["window_minutes"])
+                .as_u64();
+            let label = match window_minutes {
                 Some(10080) => "주간 한도".into(),
                 Some(m) if m % 60 == 0 => format!("{}시간 한도", m / 60),
                 Some(m) => format!("{m}분 한도"),
@@ -696,11 +753,13 @@ fn rate_event(line: &[u8]) -> Option<ProviderUsage> {
             };
             Some(UsageWindow {
                 id: id.into(),
-                window_minutes: w["window_minutes"].as_u64(),
+                window_minutes,
                 label,
                 used_pct,
                 remaining_pct: (100. - used_pct).clamp(0., 100.),
-                resets_at: w["resets_at"]
+                resets_at: w
+                    .get("resetsAt")
+                    .unwrap_or(&w["resets_at"])
                     .as_i64()
                     .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
                     .map(|d| d.to_rfc3339()),
@@ -710,8 +769,12 @@ fn rate_event(line: &[u8]) -> Option<ProviderUsage> {
     (!windows.is_empty()).then(|| ProviderUsage {
         provider: AgentProvider::Codex,
         status: "available".into(),
-        plan: limits["plan_type"].as_str().map(String::from),
-        updated_at: v["timestamp"].as_str().map(String::from),
+        plan: limits
+            .get("planType")
+            .unwrap_or(&limits["plan_type"])
+            .as_str()
+            .map(String::from),
+        updated_at: timestamp.map(String::from),
         windows,
         note: None,
     })
@@ -996,6 +1059,33 @@ pub(crate) fn diagnostic(text: &str) -> Option<String> {
         })
 }
 
+pub(crate) fn codex_live_auth(response: &Value) -> Option<ProviderAuthStatus> {
+    let result = &response["result"];
+    let account = result.get("account")?;
+    let mut status = ProviderAuthStatus {
+        provider: AgentProvider::Codex,
+        ..Default::default()
+    };
+    if account.is_object() {
+        status.logged_in = true;
+        status.account = account["email"].as_str().map(String::from).and_then(clean);
+        status.plan = account["planType"]
+            .as_str()
+            .map(String::from)
+            .and_then(clean);
+        status.method = match account["type"].as_str() {
+            Some("apiKey") => Some("api-key".into()),
+            Some("chatgpt" | "chatgptAuthTokens") => Some("chatgpt".into()),
+            _ => None,
+        };
+    } else if account.is_null() && result["requiresOpenaiAuth"] == true {
+        status.detail = Some("OAuth 로그인이 필요합니다".into());
+    } else {
+        return None;
+    }
+    Some(status)
+}
+
 pub(crate) fn parse_auth(
     provider: AgentProvider,
     success: bool,
@@ -1149,6 +1239,17 @@ impl Config {
     }
     async fn auth_status(&self, account: &ProviderAccount) -> ProviderAuthStatus {
         let provider = account.provider;
+        if provider == AgentProvider::Codex {
+            let path = self.codex_path.clone();
+            let target = account.clone();
+            // Let cleanup finish even if the caller cancels the status request.
+            let probe = tokio::spawn(async move { codex_rpc(&path, &target, 2).await });
+            if let Ok(Some(response)) = probe.await {
+                if let Some(status) = codex_live_auth(&response) {
+                    return status;
+                }
+            }
+        }
         match self.auth_command(account, AuthAction::Status).await {
             Ok((success, out, err)) => parse_auth(provider, success, &out, &err),
             Err(e) => ProviderAuthStatus {
