@@ -1,4 +1,4 @@
-import { access, accessOptions, agentOptions, effortLabels, hasFastMode, Picker, profileSettings, providerKey } from "./AgentControls";
+import { access, accessOptions, agentOptions, effortLabels, hasFastMode, Menu, Picker, profileSettings, providerKey } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Keyboard,
@@ -9,7 +9,7 @@ import { PluginsSettings } from "./PluginsSettings";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 import type { PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
-import { pct, refreshUsage, resetClock, resetCountdown, useUsage } from "../lib/usage";
+import { compactTokens, defaultContextWindow, pct, refreshUsage, resetClock, resetCountdown, useUsage } from "../lib/usage";
 import { setQuotaPosition, setToggle, useQuotaPosition, useToggle, type TogglePref } from "../lib/prefs";
 import { ModalSurface } from "./ModalSurface";
 
@@ -359,6 +359,12 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
                       onRemove={() => void mutate(() => api.deleteAgentProfile(profile.id), "프로필을 삭제했습니다")} />
                   ))}
                 </Card>
+                <Card title="하네스 · 컨텍스트">
+                  <HarnessPrompt value={settings.customHarnessPrompt ?? ""} disabled={locked}
+                    onSave={(customHarnessPrompt) => save({ customHarnessPrompt }, "공통 하네스 지침을 저장했습니다")} />
+                  <ContextLimits settings={settings} disabled={locked}
+                    onSave={(contextWindowOverrides) => save({ contextWindowOverrides }, "컨텍스트 한도를 저장했습니다")} />
+                </Card>
               </>
             )}
             {category === "단축키" && shortcuts.map(([title, actions, note]) => (
@@ -649,6 +655,121 @@ function AccountForm({ disabled, commit, cancel }: { disabled: boolean; commit: 
   );
 }
 
+/** Instructions every agent gets on top of the built-in ones. */
+function HarnessPrompt({ value, disabled, onSave }: { value: string; disabled: boolean; onSave: (value: string) => Promise<boolean> }) {
+  const [draft, setDraft] = useState<string>();
+  const text = draft ?? value;
+  const dirty = text.trim() !== value;
+  return (
+    <form className="px-4 py-3.5" onSubmit={async (event) => {
+      event.preventDefault();
+      if (dirty && !disabled && await onSave(text.trim())) setDraft(undefined);
+    }}>
+      <div className={label}>공통 하네스 지침</div>
+      <p className={muted}>기본 브리지·안전 코어 외에 모든 에이전트에 공통으로 추가할 작업 지침</p>
+      <textarea rows={4} aria-label="공통 하네스 지침" placeholder="예: 결과 이미지는 항상 16:9로 만들고, 완료 후 한 줄로 요약하세요" maxLength={8000} value={text}
+        className={field + " scroll-thin mt-2.5 block h-auto! w-full resize-y py-2 leading-[19px]"} onChange={(event) => setDraft(event.target.value)} />
+      <div className="mt-2 flex justify-end gap-2">
+        {dirty && <button type="button" className={`${button} btn-ghost`} onClick={() => setDraft(undefined)}>되돌리기</button>}
+        <button className={primary(dirty)} disabled={!dirty || disabled}>저장</button>
+      </div>
+    </form>
+  );
+}
+
+/** Tokens the backend accepts as a context limit, in K. */
+const LIMIT_K = { min: 10, max: 10_000 };
+/** `400` → 400,000 tokens. Null when it is not a usable limit. */
+function parseLimit(text: string): number | null {
+  const k = Number(text.trim());
+  return text.trim() && k >= LIMIT_K.min && k <= LIMIT_K.max ? Math.round(k * 1000) : null;
+}
+const limitDigits = (text: string) => text.replace(/[^\d.]/g, "").slice(0, 7);
+const KEY_MODELS = ["gemini-4-neon"];
+
+/** When a model counts as full. Models without a limit of their own follow what each run reports. */
+function ContextLimits({ settings, disabled, onSave }: {
+  settings: AppSettings; disabled: boolean; onSave: (overrides: Record<string, number>) => Promise<boolean>;
+}) {
+  const overrides = settings.contextWindowOverrides ?? {};
+  const [added, setAdded] = useState<string[]>([]);
+  const models = new Map((["codex", "claude", "antigravity"] as const).flatMap((provider) =>
+    settings[`${providerKey(provider)}Models`].map((m) => [m.slug, { name: m.displayName, provider }] as const)));
+  const shown = [...new Set([...KEY_MODELS, ...Object.keys(overrides), ...added])];
+  const rest = [...models].filter(([slug]) => slug && !shown.includes(slug));
+  const remove = async (slug: string) => {
+    const { [slug]: old, ...others } = overrides;
+    if (old === undefined || await onSave(others)) setAdded((prev) => prev.filter((s) => s !== slug));
+  };
+  return (
+    <div className="px-4 py-3.5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className={label}>모델별 컨텍스트 한도</div>
+          <p className={muted}>컨텍스트 링의 기준이 되는 실사용 한도입니다. 프로필에 지정한 한도가 우선합니다.</p>
+        </div>
+        {rest.length > 0 && (
+          <Menu title="모델 추가" chevron={false} trigger={<><Plus size={13} />모델 추가</>}
+            className={`flex h-6 shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[12px] text-fg-soft hover:bg-hover hover:text-fg ${quiet}`}>
+            {rest.map(([slug, { name, provider }]) => (
+              <button key={slug} type="button" className="menu-item" onClick={() => setAdded((prev) => [...prev, slug])}>
+                <ProviderLogo provider={provider} size={13} /><span>{name}</span>
+              </button>
+            ))}
+          </Menu>
+        )}
+      </div>
+      <ul className="mt-2 divide-y-[0.5px] divide-line">
+        {shown.map((slug) => (
+          <LimitRow key={slug} slug={slug} name={models.get(slug)?.name ?? slug} value={overrides[slug]} disabled={disabled}
+            onSave={(tokens) => onSave({ ...overrides, [slug]: tokens })}
+            onRemove={overrides[slug] !== undefined || !KEY_MODELS.includes(slug) ? () => void remove(slug) : undefined} />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function LimitRow({ slug, name, value, disabled, onSave, onRemove }: {
+  slug: string; name: string; value?: number; disabled: boolean; onSave: (tokens: number) => Promise<boolean>; onRemove?: () => void;
+}) {
+  const [draft, setDraft] = useState<string>();
+  const fallback = defaultContextWindow(slug);
+  const current = value ?? fallback;
+  const text = draft ?? (value ? String(value / 1000) : "");
+  const next = parseLimit(text);
+  const dirty = draft !== undefined && next !== null && next !== value;
+  const commit = async (tokens: number) => {
+    if (!disabled && await onSave(tokens)) setDraft(undefined);
+  };
+  return (
+    <li data-limit={slug} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5">
+      <div className="min-w-0 flex-[1_1_130px]">
+        <div className="truncate text-[13px] text-fg" title={slug}>{name}</div>
+        <div className="text-[11.5px] leading-[17px] text-fg-muted tabular-nums">
+          {value ? `${value.toLocaleString("ko-KR")} · 사용자 설정` : fallback ? `${fallback.toLocaleString("ko-KR")} · 기본값` : "모델 보고값 사용"}
+        </div>
+      </div>
+      <form className="flex items-center gap-1" onSubmit={(event) => {
+        event.preventDefault();
+        if (dirty) void commit(next);
+      }}>
+        {[200, 400, 1000].map((k) => (
+          <button key={k} type="button" aria-pressed={current === k * 1000} disabled={disabled} className={`segment tabular-nums aria-pressed:border-line-3! ${quiet}`}
+            onClick={() => void commit(k * 1000)}>{k}K</button>
+        ))}
+        <input className={field + " ml-1 h-7! w-[64px] text-right tabular-nums"} inputMode="decimal" aria-label={`${name} 컨텍스트 한도 (K 토큰)`}
+          title={`${LIMIT_K.min}–${LIMIT_K.max.toLocaleString("ko-KR")}K`} aria-invalid={!!text && next === null}
+          placeholder={fallback ? String(fallback / 1000) : "직접"} value={text} onChange={(event) => setDraft(limitDigits(event.target.value))} />
+        <span className="text-[12px] text-fg-muted">K</span>
+        {dirty && <button className={`btn btn-primary ml-1 h-7 rounded-[7px] px-2 text-[12px] ${quiet}`} disabled={disabled}>저장</button>}
+        <button type="button" className={`icon-btn h-7! w-7! ${onRemove ? "" : "invisible"} ${quiet}`} disabled={disabled || !onRemove}
+          title="기본값으로 되돌리기" aria-label={`${name} 한도 해제`} onClick={() => { setDraft(undefined); onRemove?.(); }}><X size={13} /></button>
+      </form>
+    </li>
+  );
+}
+
 function ProfileItem({ profile, settings, disabled, onDefault, onEdit, onRemove }: {
   profile: AgentProfile; settings: AppSettings; disabled: boolean; onDefault: () => void; onEdit: () => void; onRemove: () => void;
 }) {
@@ -658,6 +779,7 @@ function ProfileItem({ profile, settings, disabled, onDefault, onEdit, onRemove 
     model, effortLabels[profile.reasoningEffort] ?? profile.reasoningEffort, access.find((a) => a.value === profile.accessMode)?.label,
     settings.accounts.find((a) => a.id === profile.accountId)?.label ?? "자동",
     hasFastMode(profile.provider) && profile.fastMode && "Fast",
+    !!profile.contextWindow && `컨텍스트 ${compactTokens(profile.contextWindow)}`,
   ].filter(Boolean).join(" · ");
   return (
     <div className="flex items-center gap-3 px-4 py-3">
@@ -692,14 +814,17 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
   const { model, reasoningEffort, fastMode } = agentOptions(profileSettings(settings, draft), provider);
   const efforts = models.find((m) => m.slug === model)?.reasoningEfforts ?? [];
   const accounts = settings.accounts.filter((a) => a.provider === provider);
-  const ready = !!draft.name.trim() && !disabled;
+  const [limit, setLimit] = useState(profile?.contextWindow ? String(profile.contextWindow / 1000) : "");
+  const contextWindow = parseLimit(limit);
+  const badLimit = !!limit && contextWindow === null;
+  const ready = !!draft.name.trim() && !badLimit && !disabled;
   const cell = "flex min-w-0 items-center justify-between gap-3 text-[12.5px] text-fg-soft [&>.agent-picker]:min-w-0 [&>.agent-picker]:border-[0.5px] [&>.agent-picker]:border-line-2 [&>.agent-picker]:outline-none!";
   return (
     <form className="space-y-3 px-4 py-3.5" onSubmit={(event) => {
       event.preventDefault();
       if (ready) commit({
         ...draft, name: draft.name.trim(), role: draft.role?.trim() || undefined, reasoningEffort: reasoningEffort || "medium", fastMode,
-        systemPrompt: draft.systemPrompt?.trim() || undefined,
+        systemPrompt: draft.systemPrompt?.trim() || undefined, contextWindow: contextWindow ?? undefined,
       });
     }}>
       <div className="flex gap-2">
@@ -724,6 +849,11 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
           <Picker title="계정" value={draft.accountId ?? ""} change={(value) => set({ accountId: value || undefined })}
             options={[{ value: "", label: "자동 (Failover)" }, ...accounts.map((a) => ({ value: a.id, label: a.label }))]} />
         </div>
+        <label className={cell}>컨텍스트 한도 (K 토큰)
+          <input className={field + " h-[26px]! w-[104px] text-right tabular-nums"} inputMode="decimal" placeholder="모델 기본값" value={limit}
+            aria-invalid={badLimit} title={badLimit ? `${LIMIT_K.min}–${LIMIT_K.max.toLocaleString("ko-KR")} 사이로 입력하세요` : "비워 두면 모델 기본값을 사용합니다"}
+            onChange={(event) => setLimit(limitDigits(event.target.value))} />
+        </label>
         {hasFastMode(provider) && (
           <button type="button" role="switch" aria-checked={!!fastMode} className={`${cell} h-[26px] rounded-[6px] text-left ${quiet}`} onClick={() => set({ fastMode: !fastMode })}>
             <span className="flex items-center gap-1.5"><Zap size={13} className="shrink-0 text-fg-muted" />빠른 모드 (Fast)</span>

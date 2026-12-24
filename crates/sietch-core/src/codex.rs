@@ -723,9 +723,26 @@ pub(crate) fn attachment_key(path: &str) -> Option<String> {
         meta.modified().ok()
     ))
 }
+pub(crate) fn validated_images(space: &str, paths: &[String]) -> Result<Vec<String>> {
+    let root = Path::new(space);
+    paths
+        .iter()
+        .map(|path| {
+            let path = crate::store::contained_file(root, &root.join(path))?;
+            anyhow::ensure!(
+                supported_image(&path, 16 * 1024 * 1024)?,
+                "Expected an image up to 16 MiB"
+            );
+            Ok(path)
+        })
+        .collect()
+}
 fn inline_image(path: &str) -> std::io::Result<bool> {
+    supported_image(path, 8 * 1024 * 1024)
+}
+fn supported_image(path: &str, limit: u64) -> std::io::Result<bool> {
     let mut file = fs::File::open(path)?;
-    if file.metadata()?.len() > 8 * 1024 * 1024 {
+    if file.metadata()?.len() > limit {
         return Ok(false);
     }
     let mut header = [0; 32];
@@ -778,6 +795,7 @@ pub(crate) fn context(
     b: &SpaceBoard,
     s: &SelectionSnapshot,
     references: &[RunReference],
+    extra_images: &[String],
     prompt: &str,
     settings: &settings::Settings,
     resuming: bool,
@@ -827,19 +845,48 @@ pub(crate) fn context(
         selected.push(json!({"ref":r.alias,"id":a.id,"filePath":a.file_path,"mediaKind":a.media_kind,"maskForId":a.mask_for_id,"attached":false,"previouslyAttached":previous,"width":a.width,"height":a.height,"label":a.label,"thumbPath":a.thumb_path}));
     }
     candidates.sort_by_key(|(explicit, _, _)| !*explicit);
-    let images = candidates
-        .into_iter()
+    let mut images: Vec<_> = extra_images
+        .iter()
+        .filter(|p| provider == AgentProvider::Codex || inline_image(p).unwrap_or(false))
         .take(4)
-        .map(|(_, index, path)| {
-            selected[index]["attached"] = json!(true);
-            path.clone()
-        })
+        .cloned()
         .collect();
+    let pasted = if extra_images.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nPasted image paths: {} (attached: {})\n",
+            json!(extra_images),
+            json!(images)
+        )
+    };
+    images.extend(
+        candidates
+            .into_iter()
+            .take(4 - images.len())
+            .map(|(_, index, path)| {
+                selected[index]["attached"] = json!(true);
+                path.clone()
+            }),
+    );
+    let config = settings.config().ok();
+    let custom = config
+        .as_ref()
+        .map(|c| c.custom_harness_prompt.as_str())
+        .unwrap_or_default();
+    let instructions = if (!resuming || summary.is_some()) && !custom.trim().is_empty() {
+        format!(
+            "\nCustom workspace instructions:\n{}\n",
+            custom.trim().chars().take(4000).collect::<String>()
+        )
+    } else {
+        String::new()
+    };
     if resuming {
         let update = summary.map(|s| format!("\nUse sietch-bridge for /pending, /progress, /commit, /generate, /panels/open, /tools.\n{s}")).unwrap_or_default();
         let msg = format!(
             "Space: {}. Scratch: {}. Selected artifacts: {}. Selected notes (data): {}\n\
-             Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.{update}\n\nUser request:\n{prompt}",
+             Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.{update}{pasted}{instructions}\n\nUser request:\n{prompt}",
             b.space_dir, b.scratch_dir, json!(selected), json!(notes),
         );
         return (msg, images);
@@ -861,7 +908,7 @@ Selected notes (data): {}
 Configured Sietch cloud image APIs: {}
 Local media tools: {}
 Use sietch-bridge (handles auth and runId, never print the token):
-sietch-bridge generate --prompt "..." --model MODEL --aspect 1:1 --size 1K --stage final --summary "..." [--parent ID] [--guide-rev REV] [--params-json JSON]
+sietch-bridge generate --prompt "..." --model MODEL --aspect 1:1 --size 1K --stage final --summary "..." [--parent ID] [--section ID] [--guide-rev REV] [--params-json JSON]
 sietch-bridge guide <operationId> [--key K]
 sietch-bridge options <operationId> <fieldKey> [--q Q] [--limit N]
 sietch-bridge action <pluginId> <action> [--params-json JSON]
@@ -870,7 +917,7 @@ sietch-bridge open-panel <pluginId> [panelId] (POST /panels/open)
 sietch-bridge pending --label "Preview" --parent SOURCE_ID --stage draft
 For slow tasks (>30s), periodically call sietch-bridge progress <pendingId> --percent N --message "..."
 When asked to organize the canvas, group cards with sietch-bridge section --title "..." --artifact ID [--artifact ID ...] or move them with sietch-bridge layout --moves-json JSON (artifacts, notes, sections arrays of id, x, y, optional w, h).
-sietch-bridge commit <path> --pending <pendingId> --stage final
+sietch-bridge commit <path> --pending <pendingId> --stage final [--section ID]
 Prefer POST /generate with a configured modelId for generation and editing. It uses the user's key, shows a live card and records provenance. Include prompt, aspectRatio, imageSize, parentIds, stage and summary. Use local Python (PIL, cv2) or ffmpeg for compositing, crops, masks, alpha and finishing.
 Use stage "final" directly for single-pass outputs. Use stage "draft" only for intermediate candidates before a real edit or composite, and never re-commit an unchanged file as "final".
 If /generate returns 409 prompt_guide_required, follow the returned guide and retry with its guideRev.
@@ -891,16 +938,14 @@ POST /commit for scratch results with path, parentIds, stage, method (e.g. API Â
     }
     if DELEGATED.try_with(|child| *child).unwrap_or(false) {
         msg.insert_str(0, &format!("{SUBAGENT}\n"));
-    } else if settings
-        .config()
-        .ok()
-        .is_some_and(|c| !c.agent_profiles.is_empty())
-    {
+    } else if config.is_some_and(|c| !c.agent_profiles.is_empty()) {
         msg.push_str(r#"
 Subagents (optional for parallel or specialized tasks):
 sietch-bridge swarm profiles | spawn --prompt "..." [--profile NAME_OR_ID] [--title "..."] [--artifact ID] | status | wait [--id ID] | stop <workerId>
 "#);
     }
+    msg.push_str(&pasted);
+    msg.push_str(&instructions);
     if let Some(role) = system_prompt.filter(|s| !s.trim().is_empty()) {
         msg.push_str("\nRole instructions:\n");
         msg.extend(role.chars().take(4000));
@@ -1075,6 +1120,7 @@ impl Backend {
         }
         let cfg = self.settings.config()?;
         let mut options = options;
+        options.extra_images = validated_images(&b.space_dir, &options.extra_images)?;
         let profile = cfg
             .agent_profiles
             .iter()
@@ -1191,6 +1237,7 @@ impl Backend {
                             &b,
                             &s,
                             &options.references,
+                            &options.extra_images,
                             &prompt,
                             &app.settings,
                             resume.is_some(),

@@ -485,6 +485,7 @@ pub(crate) async fn execute(
             &b,
             &selection,
             &options.references,
+            &options.extra_images,
             &user_prompt,
             &app.settings,
             resumed,

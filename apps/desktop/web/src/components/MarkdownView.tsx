@@ -1,17 +1,20 @@
-import { useState, type ReactNode } from "react";
+import katex from "katex";
+import "katex/dist/katex.min.css";
+import { memo, useState, type ReactNode } from "react";
 import { api, errorText } from "../api";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
 import type { CanvasArtifact, SpaceBoard } from "../types";
 
 interface Context {
-  board: SpaceBoard | null;
-  onFocusArtifact: (id: string) => void;
+  board?: SpaceBoard | null;
+  onFocusArtifact?: (id: string) => void;
+  compact?: boolean;
 }
 
-export function AssetChip({ a, onFocusArtifact, spaceDir }: Pick<Context, "onFocusArtifact"> & { a: CanvasArtifact; spaceDir?: string }) {
+export function AssetChip({ a, onFocusArtifact, spaceDir }: { a: CanvasArtifact; onFocusArtifact?: (id: string) => void; spaceDir?: string }) {
   const Media = a.mediaKind === "video" ? "video" : "img";
   const { src, onError } = useArtifactSrc(a, false, spaceDir);
-  return <button className="asset-chip" onClick={() => onFocusArtifact(a.id)} title="캔버스에서 보기">
+  return <button className="asset-chip" onClick={() => onFocusArtifact?.(a.id)} title="캔버스에서 보기">
     <Media className="size-4 shrink-0 rounded object-cover" src={src} onError={onError} />
     <span className="truncate">{artifactCaption(a)}</span>
   </button>;
@@ -51,6 +54,57 @@ function Code({ lang, value }: { lang: string; value: string }) {
     <pre className="scroll-thin overflow-auto p-3 text-xs">{value}</pre>
   </div>;
 }
+
+/** LaTeX. Whatever KaTeX cannot read stays on screen as it was written. */
+const MathView = memo(function MathView({ expr, display = false }: { expr: string; display?: boolean }) {
+  let html: string;
+  try {
+    html = katex.renderToString(expr.trim(), { displayMode: display, throwOnError: false, strict: false, output: "html", errorColor: "currentColor", maxSize: 40 });
+  } catch {
+    return <code>{expr}</code>;
+  }
+  return <span role="math" aria-label={expr.trim()} className={display ? "md-math block" : "md-math"} dangerouslySetInnerHTML={{ __html: html }} />;
+});
+
+/**
+ * A display formula that starts line `i`, and the line after it. Null without a closing mark, as while a reply
+ * still streams, or when text follows on the same line.
+ */
+function mathBlock(lines: string[], i: number): { expr: string; next: number } | null {
+  const first = lines[i].trim();
+  const close = first.startsWith("$$") ? "$$" : first.startsWith("\\[") ? "\\]" : null;
+  if (!close) return null;
+  const body: string[] = [];
+  for (let j = i; j < lines.length; j++) {
+    const line = j === i ? first.slice(2) : lines[j].trim();
+    if (line.startsWith("```")) return null;
+    const end = line.indexOf(close);
+    if (end < 0) {
+      body.push(line);
+      continue;
+    }
+    if (line.slice(end + 2).trim()) return null;
+    const expr = [...body, line.slice(0, end)].join("\n");
+    return expr.trim() ? { expr, next: j + 1 } : null;
+  }
+  return null;
+}
+
+/**
+ * Code, then math, links, bold and italic. Code comes first, so nothing inside it is read as math.
+ * `$…$` hugs its content and no letter or digit follows it, which keeps `$10`, `$5 ~ $20` and `$HOME/$USER` as text.
+ */
+const INLINE = new RegExp([
+  /`([^`\n]+)`/,
+  /(\\\$)/,
+  /\$\$((?:\\[^]|[^$\\])+)\$\$/,
+  /\\\[([^]+?)\\\]/,
+  /\\\(([^]+?)\\\)/,
+  /\$(?![\s$])((?:\\.|[^$\\\n])*?(?:\\.|[^$\\\s]))\$(?![\w$])/,
+  /\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/,
+  /\*\*([^*\n]+)\*\*/,
+  /\*([^*\n]+)\*/,
+].map((r) => r.source).join("|"), "g");
 
 const block = /^(#{1,3} |[-*] |\d+\. |> ?|---$|```)/;
 const tableRule = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
@@ -104,15 +158,19 @@ function alignOf(spec: string): Align {
   return l && r ? "center" : r ? "right" : l ? "left" : undefined;
 }
 
-export function MarkdownView({ text, ...ctx }: Context & { text: string }) {
+export function MarkdownView({ text, compact, ...ctx }: Context & { text: string }) {
   function inline(line: string, depth = 0): ReactNode[] {
     if (depth > 3) return [line];
     const nodes: ReactNode[] = [];
     let end = 0;
-    for (const m of line.matchAll(/`([^`\n]+)`|\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g)) {
-      const [token, code, label, href, bold, italic] = m;
+    for (const m of line.matchAll(INLINE)) {
+      const [token, code, dollar, display, bracket, paren, math, label, href, bold, italic] = m;
       const k = m.index!;
+      const formula = display ?? bracket;
       nodes.push(line.slice(end, k), code ? <code key={k}>{code}</code>
+        : dollar ? "$"
+        : formula ? <MathView key={k} expr={formula} display />
+        : paren || math ? <MathView key={k} expr={paren ?? math} />
         : href ? <Link key={k} {...ctx} label={label} href={href} />
         : bold ? <strong key={k}>{inline(bold, depth + 1)}</strong> : <em key={k}>{inline(italic, depth + 1)}</em>);
       end = k + token.length;
@@ -128,6 +186,12 @@ export function MarkdownView({ text, ...ctx }: Context & { text: string }) {
     const line = lines[i++].trim();
     if (!line) continue;
     const heading = line.match(/^(#{1,3}) (.*)/);
+    const math = mathBlock(lines, key);
+    if (math) {
+      i = math.next;
+      blocks.push(<MathView key={key} expr={math.expr} display />);
+      continue;
+    }
     if (isTableStart(lines, key)) {
       const head = splitRow(line);
       const aligns = splitRow(lines[i++].trim()).map(alignOf);
@@ -158,10 +222,10 @@ export function MarkdownView({ text, ...ctx }: Context & { text: string }) {
         <li key={j}>{inline(l.trim().replace(marker, ""))}</li>)}</List>);
     } else {
       const Tag = line.startsWith(">") ? "blockquote" : "p";
-      while (i < lines.length && lines[i].trim() && !isTableStart(lines, i) && (Tag === "blockquote"
+      while (i < lines.length && lines[i].trim() && !isTableStart(lines, i) && !mathBlock(lines, i) && (Tag === "blockquote"
         ? lines[i].trim().startsWith(">") : !block.test(lines[i].trim()))) i++;
       blocks.push(<Tag key={key}>{inline(lines.slice(key, i).join("\n").replace(/^ *> ?/gm, ""))}</Tag>);
     }
   }
-  return <div className="answer select-text">{blocks}</div>;
+  return <div className={`answer select-text ${compact ? "is-compact" : ""}`}>{blocks}</div>;
 }

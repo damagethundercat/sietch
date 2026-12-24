@@ -101,8 +101,6 @@ export const ArtifactCard = memo(function ArtifactCard({
         } ${
           selected
             ? "border-accent shadow-[0_0_0_0.5px_var(--color-accent),0_8px_24px_rgba(0,0,0,0.35)]"
-            : a.recipe?.stage === "draft"
-              ? "border-dashed border-tint/[0.18]"
             : hovered
               ? "border-tint/[0.18] shadow-[0_8px_24px_rgba(0,0,0,0.35)]"
               : "border-line shadow-[0_4px_16px_rgba(0,0,0,0.28)]"
@@ -146,7 +144,6 @@ export const ArtifactCard = memo(function ArtifactCard({
 
         {/* Kind badges */}
         <div className="pointer-events-none absolute right-2 bottom-1 z-10 flex gap-1">
-          {a.recipe?.stage === "draft" && <span className="stage-pill">시안</span>}
           {isVideo && !unplayable && (
             <span className="flex h-[20px] items-center gap-1 rounded-[4px] bg-black/60 px-1.5 text-[12px] text-white">
               <Play size={10} fill="currentColor" /> 영상

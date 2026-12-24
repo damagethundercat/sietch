@@ -1378,7 +1378,6 @@ export function InfiniteCanvas({
           >
             {preview && <img draggable={false} alt="생성 미리보기" src={preview} className="size-full object-contain" />}
             <div className={`absolute inset-x-0 top-0 flex items-center gap-1.5 px-2.5 py-2 text-xs ${preview ? "bg-gradient-to-b from-black/65 to-transparent text-white" : "text-fg"}`}>
-              {p.stage === "draft" && <span className="stage-pill shrink-0">시안</span>}
               {p.method && <span className="stage-pill truncate">{p.method}</span>}
               <span className="ml-auto shrink-0 tabular-nums">{percent !== undefined && `${Math.round(percent)}%`}</span>
               {p.pluginId && p.jobId && (

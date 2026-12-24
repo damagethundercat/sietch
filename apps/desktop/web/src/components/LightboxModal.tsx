@@ -42,6 +42,65 @@ const UPSCALE_MODES: Record<string, string> = { off: "끔", workflow: "워크플
 /** Bookkeeping that means nothing to a reader. */
 const META_HIDDEN = new Set(["promptId", "batchIndex", "pluginId", "panelId", "genWidth", "genHeight"]);
 
+interface FileProps {
+  file: import("./AgentPanel").PreviewMediaFile;
+  onClose: () => void;
+  onAdd?: () => void;
+}
+
+function FilePreview({ file, onClose, onAdd }: FileProps) {
+  const [view, setView] = useState({ scale: 1, x: 0, y: 0 });
+  const [failed, setFailed] = useState(false);
+  const src = mediaSrc(file.filePath);
+  useEffect(() => {
+    const close = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", close, true);
+    return () => window.removeEventListener("keydown", close, true);
+  }, [onClose]);
+
+  return (
+    <ModalSurface aria-label="파일 미리보기" className="pop-in fixed inset-0 z-[60] flex flex-col bg-stage">
+      <header className="glass-panel z-10 flex h-12 shrink-0 items-center gap-3 border-b border-line bg-band px-3">
+        <span className="min-w-0 flex-1 truncate text-[13px] text-fg" title={file.name}>{file.name}</span>
+        {view.scale !== 1 && <button className="pill-btn" onClick={() => setView({ scale: 1, x: 0, y: 0 })}>화면에 맞추기</button>}
+        {onAdd && <button className="btn" onClick={onAdd}>캔버스에 추가</button>}
+        <button className="icon-btn" aria-label="닫기" onClick={onClose}><X size={16} /></button>
+      </header>
+      <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden p-8"
+        onPointerDown={e => { if (e.target === e.currentTarget) onClose(); }}
+        onWheel={e => {
+          if (file.mediaKind !== "image" || failed) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const x = e.clientX - rect.left - rect.width / 2;
+          const y = e.clientY - rect.top - rect.height / 2;
+          setView(v => {
+            const scale = Math.min(12, Math.max(1, v.scale * Math.exp(-e.deltaY / 500)));
+            return scale === 1 ? { scale, x: 0, y: 0 } :
+              { scale, x: x - (x - v.x) * scale / v.scale, y: y - (y - v.y) * scale / v.scale };
+          });
+        }}>
+        {failed ? <span role="status" className="text-sm text-fg-muted">파일을 미리 볼 수 없습니다</span> :
+          file.mediaKind === "video" ?
+            <video src={src} controls autoPlay playsInline className="max-h-full max-w-full rounded-md" onError={() => setFailed(true)} /> :
+            <img src={src} alt={file.name} draggable={false} onError={() => setFailed(true)}
+              className="max-h-full max-w-full touch-none rounded-md"
+              style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`, cursor: view.scale > 1 ? "grab" : "default" }}
+              onPointerDown={e => { if (e.button === 0 && view.scale > 1) e.currentTarget.setPointerCapture(e.pointerId); }}
+              onPointerMove={e => {
+                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                const { movementX, movementY } = e;
+                setView(v => ({ ...v, x: v.x + movementX, y: v.y + movementY }));
+              }} />}
+      </div>
+    </ModalSurface>
+  );
+}
+
 interface Props {
   artifact: CanvasArtifact;
   spaceDir: string;
@@ -55,7 +114,11 @@ interface Props {
   onOpenPanel?: () => void;
 }
 
-export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect, onClose, onOpenMask, onToast, onOpenPanel }: Props) {
+export function LightboxModal(props: Props | FileProps) {
+  return "file" in props ? <FilePreview key={props.file.filePath} {...props} /> : <ArtifactPreview {...props} />;
+}
+
+function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onClose, onOpenMask, onToast, onOpenPanel }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | undefined>(undefined);
   // Measured natural size is keyed by artifact id so a stale measurement never leaks into the next item.
@@ -169,7 +232,6 @@ export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect,
     ? `${genWidth} × ${genHeight}` : undefined;
   const meta: [string, string | undefined][] = [
     ["주체", a.recipe?.createdBy === "agent" ? "에이전트" + agent : "사용자"],
-    ["단계", a.recipe?.stage === "draft" ? "시안" : a.recipe?.stage === "final" ? "최종" : undefined],
     ["방식", a.recipe?.method],
     ["모델", a.recipe?.model],
     ["체크포인트", a.recipe?.checkpoint],

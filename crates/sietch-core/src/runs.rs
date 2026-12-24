@@ -4,7 +4,12 @@ use chrono::Utc;
 use std::{collections::HashSet, fs, path::Path};
 use tokio::sync::oneshot;
 
+pub(crate) struct SteerPayload {
+    pub prompt: String,
+    pub extra_images: Vec<String>,
+}
 pub(crate) struct Active {
+    pub steer_tx: Option<tokio::sync::mpsc::UnboundedSender<SteerPayload>>,
     pub log: RunLogEntry,
     pub cancel: oneshot::Sender<()>,
     pub(crate) pending_images: Vec<String>,
@@ -107,6 +112,57 @@ fn context_estimate_stays_within_window() {
 }
 
 impl Backend {
+    pub fn steer_agent(
+        &self,
+        run_id: &str,
+        prompt: String,
+        extra_images: Vec<String>,
+    ) -> Result<SteerResult> {
+        let text = prompt.trim().to_owned();
+        ensure!(!text.is_empty(), "Empty steering prompt");
+        let failed = |reason: &str| {
+            Ok(SteerResult {
+                delivered: false,
+                reason: Some(reason.into()),
+            })
+        };
+        let space = {
+            let runs = self.runs.lock().unwrap();
+            let Some(active) = runs.get(run_id) else {
+                return failed("not_running");
+            };
+            if active.steer_tx.is_none() {
+                return failed("unsupported");
+            }
+            active.log.space_dir.clone()
+        };
+        let extra_images = codex::validated_images(&space, &extra_images)?;
+        let runs = self.runs.lock().unwrap();
+        let Some(active) = runs.get(run_id) else {
+            return failed("not_running");
+        };
+        let Some(tx) = &active.steer_tx else {
+            return failed("closed");
+        };
+        if tx
+            .send(SteerPayload {
+                prompt: text.clone(),
+                extra_images,
+            })
+            .is_err()
+        {
+            return failed("closed");
+        }
+        (self.emit)(AgentEvent::UserSteered {
+            run_id: run_id.into(),
+            text,
+        });
+        Ok(SteerResult {
+            delivered: true,
+            reason: None,
+        })
+    }
+
     pub(crate) fn usage_delta(&self, thread: &str, resumed: bool, counts: &mut RunLogUsage) {
         let mut map = self.watermarks.lock().unwrap();
         let previous = map.insert(thread.into(), counts.clone());
@@ -168,6 +224,7 @@ impl Backend {
         runs.insert(
             log.run_id.clone(),
             Active {
+                steer_tx: None,
                 resume_thread: log.thread_id.clone(),
                 pending_images: Vec::new(),
                 log,
@@ -303,6 +360,7 @@ impl Backend {
         let Some(mut active) = self.runs.lock().unwrap().remove(id) else {
             return;
         };
+        active.steer_tx = None;
         self.cleanup_pending(&mut active);
         if cancelled {
             let _ = active.cancel.send(());
@@ -412,7 +470,8 @@ impl Backend {
     pub(crate) fn emit_event(&self, mut event: AgentEvent) {
         use AgentEvent::*;
         let id = match &event {
-            Started { run_id, .. }
+            UserSteered { run_id, .. }
+            | Started { run_id, .. }
             | Thread { run_id, .. }
             | Thinking { run_id, .. }
             | CommandStart { run_id, .. }

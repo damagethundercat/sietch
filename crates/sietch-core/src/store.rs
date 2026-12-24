@@ -10,6 +10,11 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+const MAX_PASTE: usize = 16 * 1024 * 1024;
+// Generation constructs Import internally. Scope automatic placement to this request,
+// including subsequent outputs for which the generator supplies synthetic coordinates.
+tokio::task_local! { pub(crate) static GENERATION_SECTION: String; }
+
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -248,6 +253,67 @@ impl Store {
         contained_file(&assets, Path::new(&artifact.file_path))
     }
 
+    pub fn save_pasted_image_base64(
+        &self,
+        space_dir: &str,
+        filename: Option<&str>,
+        mime_type: &str,
+        encoded: &str,
+    ) -> Result<WorkspaceFileEntry> {
+        ensure!(
+            encoded.len() <= MAX_PASTE.div_ceil(3) * 4,
+            "Image exceeds 16 MiB"
+        );
+        self.save_pasted_image(space_dir, filename, mime_type, &STANDARD.decode(encoded)?)
+    }
+    pub fn save_pasted_image(
+        &self,
+        space_dir: &str,
+        _filename: Option<&str>,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<WorkspaceFileEntry> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_PASTE,
+            "Expected an image up to 16 MiB"
+        );
+        let b = self.board(space_dir)?;
+        let (mime, _, _) = media(bytes)?;
+        ensure!(
+            mime.starts_with("image/") && mime == mime_type,
+            "Invalid image MIME type"
+        );
+        let ext = if mime == "image/jpeg" {
+            "jpg"
+        } else {
+            &mime[6..]
+        };
+        let name = format!(
+            "pasted-{}-{}.{}",
+            Utc::now().timestamp_millis(),
+            &id()[..8],
+            ext
+        );
+        let scratch = Path::new(&b.scratch_dir);
+        fs::create_dir_all(scratch)?;
+        ensure!(
+            absolute(scratch)? == b.scratch_dir,
+            "Invalid scratch directory"
+        );
+        let path = scratch.join(&name);
+        atomic(&path, bytes)?;
+        let modified: chrono::DateTime<Utc> = path.metadata()?.modified()?.into();
+        Ok(WorkspaceFileEntry {
+            relative_path: format!("scratch/{name}"),
+            name,
+            file_path: display_path(&path),
+            scope: "scratch".into(),
+            mime_type: mime.into(),
+            is_media: true,
+            size_bytes: bytes.len() as u64,
+            modified_at: modified.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        })
+    }
     pub fn board(&self, d: &str) -> Result<SpaceBoard> {
         read(&absolute(Path::new(d))?)
     }
@@ -660,7 +726,21 @@ impl Store {
         let mut negative = None;
         let result = self.update(d, |b| {
             let parents = opt.parent_ids.unwrap_or_default();
-            let (x, y) = place(b, &parents, w, h, opt.x, opt.y)?;
+            let generated = GENERATION_SECTION.try_with(Clone::clone).ok();
+            let (x, y) = if generated.is_some() {
+                (None, None)
+            } else {
+                (opt.x, opt.y)
+            };
+            let (x, y) = place(
+                b,
+                &parents,
+                w,
+                h,
+                x,
+                y,
+                opt.section_id.as_deref().or(generated.as_deref()),
+            )?;
             let file_path = path_for(&b.assets_dir, &filename);
             atomic(Path::new(&file_path), &data)?;
             written = Some(file_path.clone());
@@ -1158,20 +1238,79 @@ fn backfill_thumbs(
 }
 
 fn place(
-    b: &SpaceBoard,
+    b: &mut SpaceBoard,
     ids: &[String],
     w: f64,
     h: f64,
     x: Option<f64>,
     y: Option<f64>,
+    section_id: Option<&str>,
 ) -> Result<(f64, f64)> {
     let parents: Vec<_> = b.artifacts.iter().filter(|a| ids.contains(&a.id)).collect();
-    let cards: Vec<_> = b
+    let mut cards: Vec<_> = b
         .artifacts
         .iter()
         .map(|a| (a.x, a.y, a.w, a.h))
         .chain(b.notes.iter().map(|a| (a.x, a.y, a.w, a.h)))
         .collect();
+    if x.is_none() && y.is_none() {
+        const PAD: f64 = 32.;
+        let contains = |s: &CanvasSection, x: f64, y: f64| {
+            x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h
+        };
+        let target = b
+            .sections
+            .iter()
+            .position(|s| Some(s.id.as_str()) == section_id)
+            .or_else(|| {
+                b.sections
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        parents
+                            .iter()
+                            .any(|a| contains(s, a.x + a.w / 2., a.y + a.h / 2.))
+                    })
+                    .min_by(|(_, a), (_, b)| (a.w * a.h).total_cmp(&(b.w * b.h)))
+                    .map(|(i, _)| i)
+            });
+        if let Some(i) = target {
+            let s = &mut b.sections[i];
+            let left = s.x + PAD;
+            let top = s.y + PAD;
+            let mut px = left;
+            let mut py = top;
+            let mut bottom = top;
+            for &(cx, cy, cw, ch) in &cards {
+                if contains(s, cx + cw / 2., cy + ch / 2.) {
+                    bottom = bottom.max(cy + ch + PAD);
+                    if cx + cw + PAD > px {
+                        px = cx + cw + PAD;
+                        py = cy.max(top);
+                    }
+                }
+            }
+            if px + w + PAD > s.x + s.w {
+                px = left;
+                py = bottom;
+            }
+            // Move below each obstruction, including cards crossing the section boundary.
+            let mut obstacles: Vec<_> = cards
+                .iter()
+                .filter(|&&(cx, _, cw, _)| px < cx + cw && px + w > cx)
+                .collect();
+            obstacles.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for &(_, cy, _, ch) in obstacles {
+                if py < cy + ch && py + h > cy {
+                    py = cy + ch + PAD;
+                }
+            }
+            s.w = s.w.max(px + w + PAD - s.x);
+            s.h = s.h.max(py + h + PAD - s.y);
+            return Ok((px, py));
+        }
+        cards.extend(b.sections.iter().map(|s| (s.x, s.y, s.w, s.h)));
+    }
     let anchor = if parents.is_empty() {
         let mut best: Option<(f64, f64)> = None;
         for &(cx, cy, cw, _) in &cards {

@@ -11,7 +11,7 @@ import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelF
 import { isTerminalId, panelSpecs } from "./lib/tileTree";
 import { isAgentId, useAgentSession } from "./agentSession";
 import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onOpenPanelRequest, onPluginsChanged, pickMediaFiles } from "./api";
-import { AgentPanel, type AgentPanelHandle } from "./components/AgentPanel";
+import { AgentPanel, type PreviewMediaFile, type AgentPanelHandle } from "./components/AgentPanel";
 import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
 import { LightboxModal, recipePanel } from "./components/LightboxModal";
 import { MaskEditorModal } from "./components/MaskEditorModal";
@@ -69,6 +69,7 @@ export default function App() {
   const loadVersion = useRef(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [maskFor, setMaskFor] = useState<string | null>(null);
+  const [previewFile, setPreviewFile] = useState<PreviewMediaFile | null>(null);
   const [lightboxFor, setLightboxFor] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(() => localStorage.getItem(LS_SIDEBAR_OPEN) !== "0");
   /** The name being typed in the Space list. Canvas and tile shortcuts pause meanwhile. */
@@ -170,6 +171,7 @@ export default function App() {
       setBoardState(b);
       setMaskFor(null);
       setLightboxFor(null);
+      setPreviewFile(null);
       remote.current = EMPTY_SEL;
       setSelectionState(EMPTY_SEL);
       const version = ++loadVersion.current;
@@ -629,7 +631,7 @@ export default function App() {
   const lightboxArtifacts = lightboxArtifact && board
     ? [...board.artifacts].sort((p, q) => p.x - q.x || p.y - q.y || p.createdAt.localeCompare(q.createdAt) || p.id.localeCompare(q.id))
     : [];
-  const modalOpen = settingsOpen || !!maskArtifact || !!lightboxArtifact;
+  const modalOpen = !!previewFile || settingsOpen || !!maskArtifact || !!lightboxArtifact;
   const naming = !!sidebarEdit || titleEditing;
   const showCaption = isTauri && !IS_MAC;
   const { theme } = useTheme();
@@ -700,7 +702,13 @@ export default function App() {
       onToast={toast}
     />
   );
-  const agent = (id: string) => (
+  const openSubagent = (runId: string) => {
+    const id = `subagent:${runId}`;
+    if (dock.visible.includes(id)) dock.select(id);
+    else dock.open(id);
+    dock.focusStage();
+  };
+  const agent = (id: string, onPreviewFile: (file: PreviewMediaFile) => void = setPreviewFile, onOpenSubagent = openSubagent) => (
     <AgentPanel
       key={spaceDir}
       panelButtons={[...panelSpecs.values()].map(p => (
@@ -709,6 +717,11 @@ export default function App() {
           else dock.reveal(p.id);
         }}>{p.title} 타일 열기</button>
       ))}
+      onPreviewFile={onPreviewFile}
+      onOpenSubagent={onOpenSubagent}
+      onForked={(next) => {
+        if (!popout) dock.switchSession(id, next);
+      }}
       sessionId={id}
       ref={(handle) => {
         if (handle) agentRefs.current.set(id, handle);
@@ -901,6 +914,7 @@ export default function App() {
                     <Files
                       key={board.spaceDir}
                       board={board}
+                      onPreviewFile={setPreviewFile}
                       promote={(paths) =>
                         importPaths(paths, !board.artifacts.length && !board.notes.length ? canvasRef.current?.viewportCenter() : undefined)
                       }
@@ -937,7 +951,7 @@ export default function App() {
               terminal(popout)
             ) : (
               popout ? pluginTile(popoutInstance ?? popout, true) :
-              <WorkspaceDock plugin={pluginTile} enabled={!modalOpen && !naming} dock={dock} board={board} canvas={canvas} agent={agent} terminal={terminal} session={session} />
+              <WorkspaceDock onFocusArtifact={focusArtifact} onPreviewFile={setPreviewFile} onOpenSubagent={openSubagent} plugin={pluginTile} enabled={!modalOpen && !naming} dock={dock} board={board} canvas={canvas} agent={agent} terminal={terminal} session={session} />
             )
           ) : (
             <div className="flex h-full items-center justify-center text-[13px] text-fg-muted">
@@ -1012,6 +1026,13 @@ export default function App() {
           onSaved={onMaskSaved}
           onToast={toast}
         />
+      )}
+      {previewFile && (
+        <LightboxModal file={previewFile} onClose={() => setPreviewFile(null)}
+          onAdd={board && !board.artifacts.some(a => a.filePath === previewFile.filePath) ? () => {
+            void importPaths([previewFile.filePath], canvasRef.current?.viewportCenter());
+            setPreviewFile(null);
+          } : undefined} />
       )}
       {lightboxArtifact && (
         <LightboxModal

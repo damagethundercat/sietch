@@ -9,6 +9,8 @@ export interface TurnRef {
   kind: "image" | "video" | "mask" | "note";
   artifactId?: string;
   noteId?: string;
+  /** An image pasted into the message. It lives in `scratch/`, not on the canvas. */
+  filePath?: string;
 }
 
 export type AssistantItem =
@@ -16,6 +18,10 @@ export type AssistantItem =
   | { type: "thinking"; text: string }
   | { type: "command"; id: string; command: string; running: boolean; exitCode?: number; output?: string }
   | { type: "artifact"; artifact: CanvasArtifact }
+  /** A message the user sent into the run while it was working. */
+  | { type: "steered"; text: string; refs: TurnRef[] }
+  /** The user stopped the run. Nothing went wrong. */
+  | { type: "cancelled" }
   | { type: "error"; message: string };
 
 /** A worker the lead run started. Its events stay here and never change the lead's own turn. */
@@ -88,7 +94,10 @@ type Action =
   | { kind: "profile"; id: string; profile: Pick<AgentProfile, "id" | "provider" | "accountId"> | null }
   | { kind: "fast"; id: string; fastMode: boolean }
   | { kind: "unqueue"; id: string; queueId: string }
-  | { kind: "sendQueued"; id: string }
+  /** The first message in line unless `queueId` names one. */
+  | { kind: "sendQueued"; id: string; queueId?: string }
+  | { kind: "interrupt"; id: string; queueId: string }
+  | { kind: "fork"; id: string; newId: string; turnId: string }
   | { kind: "send" | "enqueue"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
 
 type Assistant = Extract<Turn, { role: "assistant" }>;
@@ -138,6 +147,10 @@ function applyItems(current: AssistantItem[], e: AgentEvent): AssistantItem[] {
     case "artifact_committed":
       items.push({ type: "artifact", artifact: e.artifact });
       break;
+    case "user_steered":
+      closeText();
+      items.push({ type: "steered", text: e.text, refs: [] });
+      break;
     case "finished":
     case "error":
       closeText();
@@ -149,6 +162,11 @@ function applyItems(current: AssistantItem[], e: AgentEvent): AssistantItem[] {
   }
   return items;
 }
+
+/** `중단했습니다` and `취소되었습니다` are how chats saved before `cancelled` items say the same. */
+const CANCELLED = /^(?:사용자가 )?중단했습니다\.?$|^취소되었습니다\.?$/;
+const isCancelled = (e: { message: string; errorKind?: string }) =>
+  e.errorKind ? e.errorKind === "cancelled" : CANCELLED.test(e.message.trim());
 
 /** Events of the lead run. Subagent events go through `applyWorkerEvent` and never reach the chat. */
 function applyEvent(chat: Chat, e: AgentEvent) {
@@ -180,7 +198,7 @@ function applyEvent(chat: Chat, e: AgentEvent) {
       chat.runId = null;
       break;
     case "error":
-      next.items.push({ type: "error", message: e.message });
+      next.items.push(isCancelled(e) ? { type: "cancelled" } : { type: "error", message: e.message });
       next.status = "error";
       next.finishedAt = new Date().toISOString();
       chat.running = false;
@@ -229,7 +247,7 @@ export function chatTitle(chat: Pick<Chat, "id" | "title" | "turns">): string {
   return first?.role === "user" ? first.text.trim().replace(/\s+/g, " ").slice(0, 80) : chat.title;
 }
 /** How a reference reads in chat history. */
-export const refLabel = (ref: TurnRef) => ref.alias ?? (ref.kind === "note" ? "메모" : `@${ref.index}`);
+export const refLabel = (ref: TurnRef) => ref.filePath ? "붙여넣은 이미지" : ref.alias ?? (ref.kind === "note" ? "메모" : `@${ref.index}`);
 /** Most recently active first. Later sessions win ties. */
 export const byRecency = (sessions: Chat[]) =>
   [...sessions].reverse().sort((a, b) => (b.lastActiveAt ?? "").localeCompare(a.lastActiveAt ?? ""));
@@ -241,10 +259,15 @@ const nid = () => crypto.randomUUID();
 const MAX_TITLE = 80;
 const HANDOFF_TURNS = 6;
 const MAX_HANDOFF = 3200;
+const FORK_SUFFIX = " (분기)";
 const snippet = (text: string, max: number) => {
   const chars = [...text.replace(/\s+/g, " ").trim()];
   return chars.length > max ? chars.slice(0, max - 1).join("").trimEnd() + "…" : chars.join("");
 };
+/** What each reference of a message stands for, in a form an agent can look up. */
+const describeRefs = (refs: TurnRef[]) => refs.map((ref) => ref.filePath
+  ? 'pasted=' + ref.filePath
+  : (ref.alias ?? (ref.artifactId ? '@' + ref.index : 'note')) + '=' + (ref.artifactId ?? ref.noteId)).join(', ');
 /** What a new thread needs to know about the conversation so far. The newest turns win when space runs out. */
 function buildHandoff(turns: Turn[]): string | undefined {
   const blocks: string[] = [];
@@ -253,16 +276,18 @@ function buildHandoff(turns: Turn[]): string | undefined {
   for (const turn of turns.slice(-HANDOFF_TURNS).reverse()) {
     const lines: string[] = [];
     if (turn.role === "user") {
-      if (turn.refs.length) {
-        const refs = turn.refs.map(ref => (ref.alias ?? (ref.artifactId ? '@' + ref.index : 'note')) + '=' + (ref.artifactId ?? ref.noteId));
-        lines.push('[refs: ' + snippet(refs.join(', '), 320) + ']');
-      }
+      if (turn.refs.length) lines.push('[refs: ' + snippet(describeRefs(turn.refs), 320) + ']');
       if (turn.text.trim()) lines.push(`User: ${snippet(turn.text, 320)}`);
     } else {
       if (turn.runId && logs < 2) {
         lines.push('RunLog: runs/' + turn.runId + '.json');
         logs++;
       }
+      for (const it of turn.items) if (it.type === "steered") {
+        if (it.refs.length) lines.push('[refs: ' + snippet(describeRefs(it.refs), 320) + ']');
+        lines.push(`User (mid-run): ${snippet(it.text, 320)}`);
+      }
+      if (turn.items.some((it) => it.type === "cancelled")) lines.push('Stopped by the user before finishing.');
       const error = turn.items.filter(it => it.type === "error").at(-1);
       if (error) lines.push('Error: ' + snippet(error.message, 320));
       const reply = turn.items.filter((it) => it.type === "text" && it.text.trim()).at(-1);
@@ -315,7 +340,12 @@ function sanitizeItem(raw: unknown): AssistantItem | null {
         ? { type: "artifact", artifact: it.artifact as CanvasArtifact }
         : null;
     case "error":
-      return typeof it.message === "string" ? { type: "error", message: it.message } : null;
+      if (typeof it.message !== "string") return null;
+      return isCancelled({ message: it.message }) ? { type: "cancelled" } : { type: "error", message: it.message };
+    case "cancelled":
+      return { type: "cancelled" };
+    case "steered":
+      return typeof it.text === "string" ? { type: "steered", text: it.text, refs: Array.isArray(it.refs) ? (it.refs as TurnRef[]) : [] } : null;
     default:
       return null;
   }
@@ -441,6 +471,10 @@ function createSpaceSessions(dir: string, detached: boolean) {
   const ready = () => state.hydration === "ready";
   let saveTimer: number | undefined;
   const find = (id: string) => state.sessions.find((s) => s.id === id);
+  /** Messages handed to a run. The event and the answer both report one, in either order: `shown` keeps it single. */
+  const steering: { runId: string; sent: string; text: string; refs: TurnRef[]; shown: boolean }[] = [];
+  /** By session: the queued message that goes out as soon as the current run has stopped. */
+  const urgent = new Map<string, { queueId: string; stopped: boolean }>();
   let defaultProfile: AgentProfile | undefined;
   /** Sessions born here whose provider, account and profile nobody has chosen yet. They follow the default profile. */
   const untouched = new Set([first.id]);
@@ -581,6 +615,16 @@ function createSpaceSessions(dir: string, detached: boolean) {
   }
   function handleEvent(e: AgentEvent) {
     if (detached) return;
+    if (e.kind === "user_steered") {
+      const own = steering.filter((s) => s.runId === e.runId);
+      const entry = own.find((s) => s.sent.trim() === e.text.trim()) ?? own.find((s) => !s.shown);
+      if (entry) {
+        steering.splice(steering.indexOf(entry), 1);
+        if (!entry.shown) showSteered(entry);
+        entry.shown = true;
+        return;
+      }
+    }
     const owner = state.sessions.find((s) => s.runId === e.runId);
     if (owner) {
       const chat = { ...owner };
@@ -588,7 +632,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       dirty = true;
       const immediate = e.kind === "finished" || e.kind === "error" || e.kind === "thread" || e.kind === "artifact_committed";
       update(chat, immediate ? "immediate" : "debounce");
-      if (e.kind === "finished") settle(chat);
+      if (e.kind === "finished" || e.kind === "error") settle(chat);
     } else if (!handleWorkerEvent(e) && pending) {
       // The IPC event can beat runAgent's response. Never guess which send owns it.
       const queue = early.get(e.runId) ?? [];
@@ -597,12 +641,94 @@ function createSpaceSessions(dir: string, detached: boolean) {
     }
   }
 
-  /** After a run that went well: name the conversation, then send the next message waiting in line. */
+  /** After a run: name the conversation if it went well, then send the message the user could not wait with, or the next in line. */
   function settle(chat: Chat) {
+    for (let i = steering.length - 1; i >= 0; i--) if (steering[i].shown && !state.sessions.some((s) => s.runId === steering[i].runId)) steering.splice(i, 1);
     const last = chat.turns.at(-1);
-    if (last?.role !== "assistant" || last.status !== "done") return;
-    void autoTitle(chat);
-    void dispatch({ kind: "sendQueued", id: chat.id });
+    const done = last?.role === "assistant" && last.status === "done";
+    if (done) void autoTitle(chat);
+    if (urgent.has(chat.id)) sendUrgent(chat.id);
+    else if (done) void dispatch({ kind: "sendQueued", id: chat.id });
+  }
+
+  /** Goes on once the old run is over and its process was told to stop, whichever comes last. */
+  function sendUrgent(id: string) {
+    const next = urgent.get(id);
+    if (!next?.stopped || find(id)?.running) return;
+    urgent.delete(id);
+    if (find(id)?.queued?.some((q) => q.id === next.queueId)) void dispatch({ kind: "sendQueued", id, queueId: next.queueId });
+  }
+  async function interrupt(id: string, runId: string) {
+    const entry = urgent.get(id);
+    const stopped = await stopRun(id, runId);
+    if (!entry || urgent.get(id) !== entry) return;
+    if (stopped) entry.stopped = true;
+    // The run goes on. Its message keeps waiting in line.
+    else if (find(id)?.runId === runId) return void urgent.delete(id);
+    else entry.stopped = true;
+    sendUrgent(id);
+  }
+
+  /** Ends a run and its subagents. Returns false, and says why in the chat, when that failed. */
+  async function stopRun(id: string, runId: string): Promise<boolean> {
+    try {
+      await api.cancelAgent(runId);
+      window.setTimeout(() => {
+        if (find(id)?.runId === runId) handleEvent({ kind: "error", runId, message: "중단했습니다", errorKind: "cancelled" });
+        // Stopping the lead stops its subagents. Whatever did not say so by now is closed here.
+        patchWorkers((t) => t.runId === runId, (workers) =>
+          workers.map((w) => applyWorkerEvent(w, { kind: "error", runId: w.runId, message: "중단했습니다", errorKind: "cancelled" })), true);
+      }, 4000);
+      return true;
+    } catch (err) {
+      const chat = find(id);
+      const last = chat?.turns.at(-1);
+      if (chat?.runId === runId && last?.role === "assistant")
+        update({
+          ...chat,
+          turns: [...chat.turns.slice(0, -1), { ...last, items: [...last.items, { type: "error", message: errorText(err) }] }],
+        });
+      return false;
+    }
+  }
+
+  /** Puts a steered message where the run was when it arrived, even if the run has just ended. */
+  function showSteered({ runId, text, refs }: { runId: string; text: string; refs: TurnRef[] }) {
+    for (const chat of state.sessions) {
+      const turn = chat.turns.find((t): t is Assistant => t.role === "assistant" && t.runId === runId);
+      if (!turn) continue;
+      const items = applyItems(turn.items, { kind: "user_steered", runId, text });
+      items[items.length - 1] = { type: "steered", text, refs };
+      dirty = true;
+      return update({ ...chat, lastActiveAt: new Date().toISOString(), turns: chat.turns.map((t) => (t === turn ? { ...turn, items } : t)) }, "immediate");
+    }
+  }
+  /** Hands a message to the working run, or leaves it in line when the run cannot take it. */
+  async function steer(id: string, runId: string, message: Omit<QueuedMessage, "id">) {
+    const { prompt, refs, options } = message;
+    // A steered message carries text and images only, so canvas references are spelled out.
+    const canvas = refs.filter((r) => !r.filePath);
+    const sent = canvas.length ? `${prompt}\n\n[refs: ${describeRefs(canvas)}]` : prompt;
+    const entry = { runId, sent, text: prompt, refs, shown: false };
+    steering.push(entry);
+    let delivered = false;
+    try {
+      ({ delivered } = await api.steerAgent(runId, sent, options.extraImages));
+    } catch (err) {
+      console.warn(`[sietch] could not steer ${runId}: ${errorText(err)}`);
+    }
+    if (delivered || entry.shown) {
+      if (!entry.shown) showSteered(entry);
+      entry.shown = true;
+      return;
+    }
+    steering.splice(steering.indexOf(entry), 1);
+    const chat = find(id);
+    if (!chat) return;
+    update({ ...chat, queued: [...(chat.queued ?? []), { id: nid(), ...message }] });
+    // The run may have ended meanwhile. Then nothing else would send this.
+    const last = chat.turns.at(-1);
+    if (!chat.running && last?.role === "assistant" && last.status === "done") void dispatch({ kind: "sendQueued", id });
   }
 
   /** Names a conversation after its first finished reply. Best effort: a failure keeps the default title. */
@@ -742,13 +868,47 @@ function createSpaceSessions(dir: string, detached: boolean) {
       case "unqueue":
         return update({ ...current, queued: current.queued?.filter((q) => q.id !== action.queueId) });
       case "sendQueued": {
-        const [next, ...queued] = current.queued ?? [];
+        const next = action.queueId ? current.queued?.find((q) => q.id === action.queueId) : current.queued?.[0];
         if (!next || current.running) return;
-        update({ ...current, queued });
+        update({ ...current, queued: current.queued?.filter((q) => q !== next) });
         const { prompt, selection, refs } = next;
         // After an error the conversation may have moved to another provider, where the old model means nothing.
-        const options = next.options.provider === current.provider ? next.options : { references: next.options.references };
+        const options = next.options.provider === current.provider ? next.options : { references: next.options.references, extraImages: next.options.extraImages };
         return dispatch({ kind: "send", id, prompt, selection, refs, options });
+      }
+      case "interrupt":
+        if (!current.queued?.some((q) => q.id === action.queueId)) return;
+        if (!current.running) return dispatch({ kind: "sendQueued", id, queueId: action.queueId });
+        // A second click only changes which message goes next.
+        if (urgent.has(id)) {
+          urgent.get(id)!.queueId = action.queueId;
+          return;
+        }
+        urgent.set(id, { queueId: action.queueId, stopped: false });
+        // Without a run id yet, the run is stopped as soon as it has one.
+        return runId ? interrupt(id, runId) : undefined;
+      case "fork": {
+        if (find(action.newId) || !isAgentId(action.newId)) return;
+        const at = current.turns.findIndex((t) => t.id === action.turnId);
+        if (at < 0) return;
+        // A prompt brings its reply along.
+        const end = current.turns[at].role === "user" && current.turns[at + 1]?.role === "assistant" ? at + 1 : at;
+        const last = current.turns[end];
+        if (last.role === "assistant" && last.status === "running") return;
+        count = Math.max(count, Number(action.newId.slice(6)));
+        const now = new Date().toISOString();
+        const turns = current.turns.slice(0, end + 1).map((t): Turn => t.role === "assistant" && t.subagents?.some((w) => w.status === "running")
+          // Events of a running subagent only reach the original.
+          ? { ...t, subagents: t.subagents.map((w) => (w.status === "running" ? { ...w, status: "cancelled", finishedAt: now } : w)) } : t);
+        const title = chatTitle(current).replace(/ \(분기\)$/, "");
+        const { provider, accountId, profileId, fastMode } = current;
+        // No thread: the next message hands over the copied turns instead.
+        const chat: Chat = {
+          ...create(action.newId, provider), accountId, profileId, fastMode, turns, lastActiveAt: now,
+          title: snippet(title, MAX_TITLE - FORK_SUFFIX.length) + FORK_SUFFIX,
+        };
+        dirty = true;
+        return publish({ ...state, sessions: [...state.sessions, chat], activeSessionId: chat.id }, "immediate");
       }
       case "select":
         return publish({ ...state, activeSessionId: id }, "debounce");
@@ -756,6 +916,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const index = state.sessions.indexOf(current);
         const sessions = state.sessions.filter((s) => s.id !== id);
         untouched.delete(id);
+        urgent.delete(id);
         if (!sessions.length) {
           sessions.push(create("agent-1"));
           untouched.add("agent-1");
@@ -771,25 +932,9 @@ function createSpaceSessions(dir: string, detached: boolean) {
       }
       case "cancel":
         // Stopping by hand means stopping: nothing in line may start right after.
+        urgent.delete(id);
         if (current.queued?.length) update({ ...current, queued: undefined });
-        if (!runId) return;
-        try {
-          await api.cancelAgent(runId);
-          window.setTimeout(() => {
-            if (find(id)?.runId === runId) handleEvent({ kind: "error", runId, message: "중단했습니다" });
-            // Stopping the lead stops its subagents. Whatever did not say so by now is closed here.
-            patchWorkers((t) => t.runId === runId, (workers) =>
-              workers.map((w) => applyWorkerEvent(w, { kind: "error", runId: w.runId, message: "중단했습니다", errorKind: "cancelled" })), true);
-          }, 4000);
-        } catch (err) {
-          const chat = find(id);
-          const last = chat?.turns.at(-1);
-          if (chat?.runId === runId && last?.role === "assistant")
-            update({
-              ...chat,
-              turns: [...chat.turns.slice(0, -1), { ...last, items: [...last.items, { type: "error", message: errorText(err) }] }],
-            });
-        }
+        if (runId) await stopRun(id, runId);
         return;
       case "send":
       case "enqueue": {
@@ -797,7 +942,9 @@ function createSpaceSessions(dir: string, detached: boolean) {
         // A pop-out can be a moment behind, so whether to send or wait is decided here.
         if (current.running) {
           const { prompt, selection, refs, options } = action;
-          return update({ ...current, queued: [...(current.queued ?? []), { id: nid(), prompt, selection, refs, options }] });
+          const message = { prompt, selection, refs, options };
+          if (current.provider === "claude" && runId && !urgent.has(id)) return steer(id, runId, message);
+          return update({ ...current, queued: [...(current.queued ?? []), { id: nid(), ...message }] });
         }
         const { prompt, selection, refs, options } = action;
         const user = { id: nid(), role: "user" as const, text: prompt, refs };
@@ -830,12 +977,15 @@ function createSpaceSessions(dir: string, detached: boolean) {
             events.forEach(handleWorkerEvent);
           }
           if (!chat.running) settle(find(id)!);
+          else if (urgent.has(id)) void interrupt(id, runId);
         } catch (err) {
-          if (find(id)?.turns.at(-1)?.id === reply.id)
+          if (find(id)?.turns.at(-1)?.id === reply.id) {
             update(
               { ...find(id)!, running: false, turns: [...turns, { ...reply, status: "error", finishedAt: new Date().toISOString(), items: [{ type: "error", message: errorText(err) }] }] },
               "immediate",
             );
+            urgent.delete(id);
+          }
         } finally {
           pending--;
           if (pending === 0) early.clear();
@@ -855,6 +1005,12 @@ function createSpaceSessions(dir: string, detached: boolean) {
     },
     ensure(id: string) {
       if (!find(id)) void dispatch({ kind: "ensure", id });
+    },
+    async forkAt(id: string, turnId: string): Promise<string | null> {
+      if (!ready() || !find(id)) return null;
+      const newId = "agent-" + ++count;
+      await dispatch({ kind: "fork", id, newId, turnId });
+      return newId;
     },
     async create(provider: AgentProvider = "codex"): Promise<string | null> {
       if (state.hydration === "loading") return null;
@@ -920,6 +1076,8 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     get: store.get,
     ensure: store.ensure,
     create: store.create,
+    /** Copies a conversation up to and including one reply into a new one, and selects it. */
+    forkAt: store.forkAt,
     /** False while persisted sessions.json is still loading (mutations are blocked). */
     hydrated: state.hydration !== "loading",
     setProvider: (id: string, provider: AgentProvider) => store.dispatch({ kind: "provider", id, provider }),
@@ -930,12 +1088,14 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     /** `null` lets go of the current profile. */
     applyProfile: (id: string, profile: AgentProfile | null) =>
       store.dispatch({ kind: "profile", id, profile: profile && { id: profile.id, provider: profile.provider, accountId: profile.accountId } }),
-    /** Sends once the current run is done, or right away when nothing is running. */
+    /** Reaches a working Claude run right away. Otherwise it sends once the current run is done, or now when nothing is running. */
     enqueueFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "enqueue", id, prompt, selection, refs, options }),
     removeQueued: (id: string, queueId: string) => store.dispatch({ kind: "unqueue", id, queueId }),
     /** Resumes a queue that an error left waiting. */
     sendQueued: (id: string) => store.dispatch({ kind: "sendQueued", id }),
+    /** Stops the current run and sends this message next. The others keep waiting in line. */
+    interruptAndSendQueued: (id: string, queueId: string) => store.dispatch({ kind: "interrupt", id, queueId }),
     /** Stops one subagent. Its lead and the others go on. */
     cancelSubagent: (subRunId: string): Promise<void> => api.cancelAgent(subRunId),
     cancelFor: (id: string) => store.dispatch({ kind: "cancel", id }),

@@ -282,7 +282,6 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
           onClick={() => {
             if (!active) onOpen(dir);
           }}
-          onDoubleClick={rename}
         >
           {s.title}
         </button>
@@ -316,11 +315,9 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
             onPointerDown={(e) => start(e, { kind: "group", id: group.id, label: group.name })}
           >
             <button
-              className={`session-row h-[30px]! gap-1! pl-1! text-[13px]! font-semibold group-hover:pr-[52px]! group-focus-within:pr-[52px]! ${FOCUS} ${holdsActive ? "text-fg!" : "text-fg-soft!"}`}
+              className={`session-row h-[30px]! gap-1! pl-1! text-[13px]! font-semibold group-hover:pr-[76px]! group-focus-within:pr-[76px]! ${FOCUS} ${holdsActive ? "text-fg!" : "text-fg-soft!"}`}
               aria-expanded={!group.collapsed}
-              title="더블클릭해서 이름 변경"
               onClick={() => updateSpaceGroups((v) => patchGroup(v, group.id, { collapsed: !group.collapsed }))}
-              onDoubleClick={() => setEdit({ kind: "rename-group", id: group.id })}
             >
               <ChevronRight size={14} className={`shrink-0 transition-transform ${group.collapsed ? "" : "rotate-90"}`} />
               <span className="min-w-0 flex-1 truncate">{group.name}</span>
@@ -337,6 +334,14 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
                 }}
               >
                 <Plus size={13} />
+              </button>
+              <button
+                className={`icon-btn size-[22px]! ${FOCUS}`}
+                title="이름 변경"
+                aria-label={`${group.name} 이름 변경`}
+                onClick={() => setEdit({ kind: "rename-group", id: group.id })}
+              >
+                <Pencil size={12} />
               </button>
               <button
                 className={`icon-btn size-[22px]! ${FOCUS}`}

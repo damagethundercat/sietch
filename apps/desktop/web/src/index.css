@@ -455,8 +455,8 @@
 .terminal-panel :is(.xterm, .xterm-viewport, .xterm-scrollable-element) { background-color: transparent !important; }
 .user-bubble {
   max-width: 78%;
-  padding: 8px 12px;
-  border-radius: 12px;
+  padding: 11px 16px;
+  border-radius: 14px;
   background: var(--mx-bg-layer-1);
   color: var(--mx-text);
   font-size: 14px;
@@ -695,6 +695,20 @@
 .answer ol { list-style: decimal; }
 .answer :is(ul,ol) { padding-left: 1.4em; }
 .answer blockquote { padding-left: 10px; border-left: 2px solid var(--mx-quote); opacity: .8; }
+/* A formula scrolls inside its own line instead of widening the tile. */
+.answer .katex { font-size: 1.08em; }
+.answer .katex-display { margin: 0; padding: 4px 0; overflow: auto hidden; scrollbar-width: thin; }
+.answer.is-compact > * + * { margin-top: 5px; }
+.answer.is-compact h1 { font-size: 1.2em; }
+.answer.is-compact h2 { font-size: 1.1em; }
+.answer.is-compact h3 { font-size: 1em; }
+.answer.is-compact :is(ul,ol) { padding-left: 1.2em; }
+.answer.is-compact .katex-display { padding: 1px 0; }
+/* How long a run took. Both texts share one cell, so swapping them never moves anything. */
+.run-time { display: inline-grid; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.run-time > span { grid-area: 1 / 1; transition: opacity 0.12s; }
+.run-time > span + span, .run-time:hover > span:first-child { opacity: 0; }
+.run-time:hover > span + span { opacity: 1; }
 .answer hr { border-top: .5px solid var(--mx-rule); }
 .answer a { text-decoration: underline; text-underline-offset: 3px; }
 .answer a:focus-visible { outline: .5px solid var(--mx-link-focus); }
