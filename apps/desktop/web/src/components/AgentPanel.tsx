@@ -549,19 +549,86 @@ function TurnView({ turn, board, onFocusArtifact, onStopWorker }: ItemProps & { 
     );
   }
   return (
-    <RunItems items={turn.items} status={turn.status} board={board} onFocusArtifact={onFocusArtifact}>
+    <RunItems
+      items={turn.items}
+      status={turn.status}
+      board={board}
+      onFocusArtifact={onFocusArtifact}
+      footer={hasTime(turn) ? (idle) => <TurnFooter turn={turn} idle={idle} /> : undefined}
+    >
       {!!turn.subagents?.length && <SubagentTree workers={turn.subagents} board={board} onFocusArtifact={onFocusArtifact} onStop={onStopWorker} />}
     </RunItems>
   );
 }
 
-/** What a run did and said, in order. `children` sit below its opening steps. */
-function RunItems({ items: all, status, board, onFocusArtifact, children }: ItemProps & { items: AssistantItem[]; status: SubagentRun["status"]; children?: ReactNode }) {
+type Timed = Pick<SubagentRun, "status" | "finishedAt"> & { startedAt?: string };
+/** Whether a run can tell how long it took, or has been working. */
+const hasTime = (run: Timed) =>
+  Number.isFinite(Date.parse(run.startedAt ?? "")) && (run.status === "running" || Number.isFinite(Date.parse(run.finishedAt ?? "")));
+
+function durationText(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const [h, m, s] = [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60];
+  if (h) return m ? `${h}시간 ${m}분` : `${h}시간`;
+  if (m) return s ? `${m}분 ${s}초` : `${m}분`;
+  return `${s}초`;
+}
+
+const CLOCK = new Intl.DateTimeFormat("ko-KR", { hour: "numeric", minute: "2-digit", hour12: true });
+/** `오후 10:34`, with the date when that was not today. */
+function clockText(iso: string): string {
+  const at = new Date(iso);
+  const now = new Date();
+  if (at.toDateString() === now.toDateString()) return CLOCK.format(at);
+  const year = at.getFullYear() === now.getFullYear() ? "" : `${at.getFullYear()}년 `;
+  return `${year}${at.getMonth() + 1}월 ${at.getDate()}일 ${CLOCK.format(at)}`;
+}
+
+/** Ticks on its own, so the reply around it never renders again for a second passing. */
+function LiveElapsed({ since }: { since: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return durationText(now - Date.parse(since));
+}
+
+/** How long a run took, or has been working. Hovering tells the time of day. Needs `hasTime`. */
+function RunTime({ run, className = "" }: { run: Timed; className?: string }) {
+  const start = run.startedAt!;
+  if (run.status === "running") {
+    return <span data-run-time className={`tabular-nums ${className}`} title={`시작 ${clockText(start)}`}><LiveElapsed since={start} /></span>;
+  }
+  const ms = Date.parse(run.finishedAt!) - Date.parse(start);
+  const title = `${clockText(run.finishedAt!)} ${run.status === "done" ? "완료" : "종료"} · 시작 ${clockText(start)}`;
+  return <span data-run-time className={`tabular-nums ${className}`} title={title}>{ms < 1000 ? "1초 미만" : durationText(ms)}</span>;
+}
+
+/** The last line of a reply. `idle`: nothing has arrived yet. */
+function TurnFooter({ turn, idle }: { turn: Timed; idle: boolean }) {
+  const running = turn.status === "running";
+  return (
+    <div data-turn-footer className="flex items-center gap-1.5 text-[11.5px] text-fg-muted">
+      {running && <Loader2 size={11} className="shrink-0 animate-spin" />}
+      {running && idle && <span>생각 중… ·</span>}
+      <RunTime run={turn} />
+    </div>
+  );
+}
+
+/** What a run did and said, in order. `children` sit below its opening steps. A `footer` carries the spinner of the whole run. */
+function RunItems({ items: all, status, board, onFocusArtifact, children, footer }: ItemProps & {
+  items: AssistantItem[];
+  status: SubagentRun["status"];
+  children?: ReactNode;
+  footer?: (idle: boolean) => ReactNode;
+}) {
   // Some models send thinking blocks without any text.
   const items = all.filter((item) => item.type !== "thinking" || item.text.trim());
   const groups = groupSteps(items);
   const views = groups.map((item, i) => Array.isArray(item)
-    ? <Steps key={i + status} items={item} running={status === "running" && i === groups.length - 1} />
+    ? <Steps key={i + status} items={item} running={status === "running" && i === groups.length - 1} spinner={!footer} />
     : <AssistantItemView key={i} item={item} board={board} onFocusArtifact={onFocusArtifact} />);
   const opening = Array.isArray(groups[0]) ? 1 : 0;
   return (
@@ -569,11 +636,12 @@ function RunItems({ items: all, status, board, onFocusArtifact, children }: Item
       {views.slice(0, opening)}
       {children}
       {views.slice(opening)}
-      {status === "running" && !items.length && (
+      {!footer && status === "running" && !items.length && (
         <div className="flex items-center gap-2 text-[13px] text-fg-muted">
           <Loader2 size={13} className="animate-spin" /> 생각 중…
         </div>
       )}
+      {footer?.(!items.length)}
     </div>
   );
 }
@@ -650,6 +718,7 @@ function WorkerRow({ worker: w, onStop, onOpen, ...view }: ItemProps & { worker:
           <span className="min-w-0 truncate">{w.title}</span>
           {w.role && <span className="max-w-[96px] shrink-0 truncate rounded-[4px] bg-tint/[0.06] px-1.5 text-[11px] leading-[17px] text-fg-muted">{w.role}</span>}
           <span className="ml-auto flex shrink-0 items-center gap-2">
+            {hasTime(w) && <RunTime run={w} className="text-[11px] text-fg-muted" />}
             <SubagentStatus status={w.status} />
             {/* Room for the stop button, which cannot live inside another button. */}
             {running && <span className="w-[20px]" />}
@@ -703,7 +772,7 @@ export const QUIET_FOCUS = "outline-none! focus-visible:ring-1 focus-visible:rin
 export const WORKER_PILL = "inline-flex h-[18px] shrink-0 items-center gap-0.5 rounded-full border-[0.5px] border-line-2 pr-1 pl-1.5 text-[11px] text-fg-muted tabular-nums";
 const stepFailed = (item: Step) => item.type === "command" && !item.running && !!item.exitCode;
 
-function Steps({ items, running }: { items: Step[]; running: boolean }) {
+function Steps({ items, running, spinner }: { items: Step[]; running: boolean; spinner: boolean }) {
   const [open, setOpen] = useState(false);
   const last = items[items.length - 1];
   const commands = items.flatMap((item) => (item.type === "command" ? { command: item.command, failed: stepFailed(item) } : []));
@@ -717,7 +786,7 @@ function Steps({ items, running }: { items: Step[]; running: boolean }) {
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        {running && <Loader2 size={12} className="shrink-0 animate-spin" />}
+        {running && spinner && <Loader2 size={12} className="shrink-0 animate-spin" />}
         <span className={running ? "truncate" : "min-w-0 break-keep"}>{summary}</span>
         <ChevronRight size={14} className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} />
       </button>
