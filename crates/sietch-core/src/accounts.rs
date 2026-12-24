@@ -288,9 +288,17 @@ impl Settings {
             Antigravity => "AGY 사용량을 확인할 수 없습니다. CLI 설치, 로그인 및 네트워크 상태를 확인하세요.",
         };
         let value = match a.provider {
-            Codex => a
-                .codex_home()
-                .and_then(|d| codex_usage(&d.join("sessions"))),
+            Codex => tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|runtime| runtime.block_on(codex_rpc(&c.codex_path, a, 3)))
+                .as_ref()
+                .and_then(codex_live_usage)
+                .or_else(|| {
+                    a.codex_home()
+                        .and_then(|d| codex_usage(&d.join("sessions")))
+                }),
             Claude => {
                 let mut file = a.cache();
                 if a.is_default == Some(true) && !self.dir.join(&file).exists() {
@@ -312,7 +320,7 @@ impl Settings {
                     crate::codex::probe_command(
                         cmd.into_std(),
                         &["usage", "--json"],
-                        Duration::from_secs(4),
+                        Duration::from_secs(12),
                     )
                 });
                 out.as_deref().and_then(parse_agy_usage)
@@ -334,14 +342,23 @@ impl Settings {
     }
     pub fn get_accounts_usage(&self) -> Vec<ProviderAccountUsage> {
         let c = self.config().unwrap_or_default();
-        c.accounts
-            .iter()
-            .map(|a| ProviderAccountUsage {
-                account_id: a.id.clone(),
-                label: a.label.clone(),
-                usage: self.account_usage(&c, a),
-            })
-            .collect()
+        std::thread::scope(|scope| {
+            let probes: Vec<_> = c
+                .accounts
+                .iter()
+                .map(|a| {
+                    scope.spawn(|| ProviderAccountUsage {
+                        account_id: a.id.clone(),
+                        label: a.label.clone(),
+                        usage: self.account_usage(&c, a),
+                    })
+                })
+                .collect();
+            probes
+                .into_iter()
+                .map(|probe| probe.join().unwrap())
+                .collect()
+        })
     }
     pub async fn get_accounts_auth(&self) -> Vec<ProviderAccountAuthStatus> {
         let c = std::sync::Arc::new(self.config().unwrap_or_default());

@@ -1,15 +1,15 @@
-import { access, accessOptions, agentOptions, effortLabels, modelUpdate, Picker, profileSettings, providerKey } from "./AgentControls";
+import { access, accessOptions, agentOptions, effortLabels, Picker, profileSettings, providerKey } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Info, Keyboard,
-  Pencil, Plug, Plus, Puzzle, KeyRound, RefreshCw, RotateCcw, SlidersHorizontal, Trash2, X,
+  Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Keyboard,
+  Pencil, Plug, Plus, Puzzle, RefreshCw, RotateCcw, SlidersHorizontal, Trash2, X,
 } from "lucide-react";
 import { api, errorText, isTauri, mediaSrc, pickFolder, pickMediaFiles } from "../api";
 import { PluginsSettings } from "./PluginsSettings";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
-import type { PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate } from "../types";
+import type { PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
-import { pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
+import { pct, refreshUsage, resetClock, resetCountdown, useUsage } from "../lib/usage";
 import { setQuotaPosition, setToggle, useQuotaPosition, useToggle, type TogglePref } from "../lib/prefs";
 import { ModalSurface } from "./ModalSurface";
 
@@ -22,7 +22,7 @@ interface Props {
 }
 
 const categories = [
-  ["일반", SlidersHorizontal], ["프로바이더", Plug], ["에이전트", Bot], ["이미지 API", KeyRound], ["플러그인", Puzzle], ["단축키", Keyboard],
+  ["일반", SlidersHorizontal], ["프로바이더", Plug], ["에이전트", Bot], ["플러그인", Puzzle], ["단축키", Keyboard],
 ] as const;
 type Category = (typeof categories)[number][0];
 const folders = [
@@ -53,12 +53,12 @@ const row = "flex items-center justify-between gap-4 px-4 py-3.5";
 const label = "text-[13.5px] font-medium text-fg";
 const muted = "text-[12px] leading-5 text-fg-muted";
 const field = "h-8 min-w-0 rounded-[8px] border-[0.5px] border-line-2 bg-sheet px-2.5 text-[12px] text-fg hover:border-line-3";
-const button = "btn h-8 shrink-0 rounded-[8px] text-[12px]";
+/** Same quiet focus as the transcript: the global outline is blue on the light theme. */
+const quiet = "outline-none! focus-visible:ring-1 focus-visible:ring-line-3";
+const button = "btn h-8 shrink-0 rounded-[8px] text-[12px] " + quiet;
 const primary = (enabled: boolean) => enabled ? button + " btn-primary" : button;
 const keycap = "rounded-[5px] border-[0.5px] border-line-2 bg-layer-1 px-1.5 py-0.5 font-mono text-[11.5px] text-fg-soft";
 
-/** Same quiet focus as the transcript: the global outline is blue on the light theme. */
-const quiet = "outline-none! focus-visible:ring-1 focus-visible:ring-line-3";
 const badge = "shrink-0 rounded-full border-[0.5px] border-line-2 px-1.5 text-[11px] leading-[17px] text-fg-muted";
 
 type AuthJob = { accountId: string; kind: "login" | "logout"; done: Promise<void> };
@@ -68,23 +68,14 @@ let authJob: AuthJob | null = null;
 /** Drains a request sent before the accounts changed, then reads the new numbers. */
 const reloadUsage = () => void refreshUsage(Infinity).then(() => refreshUsage(0));
 
-const cliPaths = [
-  ["codexPath", "Codex", "비워두면 PATH에서 자동 감지합니다."],
-  ["claudePath", "Claude Code", "비워두면 PATH와 ~/.local/bin에서 찾습니다."],
-  ["agyPath", "Antigravity (agy)", "비워두면 PATH와 기본 설치 위치에서 찾습니다."],
-] as const;
-type PathKey = (typeof cliPaths)[number][0];
-
 export function SettingsModal({ plugins, settings, onChange, onClose, onToast }: Props) {
   const [category, setCategory] = useState<Category>("일반");
   const [rootDraft, setRootDraft] = useState<string>();
-  const [pathDrafts, setPathDrafts] = useState<Partial<Record<PathKey, string>>>({});
   const [busy, setBusy] = useState<"refresh" | "save" | null>("refresh");
   const [refreshId, setRefreshId] = useState(0);
   const [editing, setEditing] = useState<string | null>(null);
   const locked = busy !== null;
   const root = rootDraft ?? settings?.spacesRoot ?? "";
-  const [provider, setProvider] = useState<AgentProvider>("codex");
   // Null until the first probe answers: "not logged in" is never assumed.
   const [auth, setAuth] = useState<ProviderAccountAuthStatus[] | null>(null);
   const [authFailed, setAuthFailed] = useState(false);
@@ -223,7 +214,7 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
               aria-current={category === name ? "page" : undefined}
               title={name}
               onClick={() => { setEditing(null); setCategory(name); }}
-              className={`flex h-8 shrink-0 items-center gap-2.5 rounded-[8px] px-2.5 text-[13px] transition-colors max-sm:justify-center max-sm:px-0 ${
+              className={`flex h-8 shrink-0 items-center gap-2.5 rounded-[8px] px-2.5 text-[13px] transition-colors max-sm:justify-center max-sm:px-0 ${quiet} ${
                 category === name ? "bg-tint/[0.09] font-medium text-fg" : "text-fg-soft hover:bg-tint/[0.05] hover:text-fg"
               }`}
             >
@@ -245,7 +236,7 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
           <header className="flex h-[56px] shrink-0 items-center justify-between border-b border-line px-8 max-sm:px-4">
             <h2 className="text-[15px] font-semibold text-fg">{category}</h2>
             <div className="flex items-center gap-1.5">
-              <button className="icon-btn" title="닫기 (Esc)" aria-label="닫기" onClick={onClose}><X size={16} /></button>
+              <button className={`icon-btn ${quiet}`} title="닫기 (Esc)" aria-label="닫기" onClick={onClose}><X size={16} /></button>
             </div>
           </header>
           <div key={category} className="scroll-thin @container flex-1 space-y-6 overflow-y-auto px-8 py-6 max-sm:px-4">
@@ -260,6 +251,7 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
                 <ToggleRow pref="notifySound" title="완료 알림음" description="작업 완료 시 은은한 알림음 재생" />
               </Card>
             )}
+            {category === "일반" && <QuotaPlacement />}
             {settings && category === "일반" && (
               <>
                 <Card title="저장 공간">
@@ -287,69 +279,70 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
             )}
             {settings && category === "프로바이더" && (
               <>
-                <div className="flex items-stretch gap-2">
-                  <div role="group" aria-label="프로바이더" className="grid min-w-0 flex-1 grid-cols-3 gap-1.5">
-                    {providers.map(({ id, title, available, version }) => (
-                      <button key={id} aria-pressed={provider === id} title={[title, available ? version : "CLI 미감지"].filter(Boolean).join(" · ")}
-                        onClick={() => { setEditing(null); setProvider(id); }}
-                        className={`flex min-w-0 items-center gap-2 rounded-[9px] border-[0.5px] border-line px-3 py-2 text-left hover:bg-tint/5 aria-pressed:border-line-3 aria-pressed:bg-tint/[0.07] ${quiet}`}>
-                        <ProviderLogo provider={id} size={15} />
-                        <span className="min-w-0">
-                          <span className="flex items-center gap-1.5 text-[12.5px] font-medium text-fg"><span className="truncate">{title}</span><Dot active={available} /></span>
-                          <span className="block truncate text-[11.5px] text-fg-muted tabular-nums">{available ? /\d+(\.\d+)+/.exec(version ?? "")?.[0] ?? "감지됨" : "미감지"}</span>
-                        </span>
-                      </button>
-                    ))}
+                <section>
+                  <h3 className="mb-2 px-1 text-[12.5px] leading-5 font-medium text-fg-muted">OAuth 프로바이더</h3>
+                  <div className="space-y-3">
+                    {providers.map(({ id, title, available, version }) => {
+                      const accounts = settings.accounts.filter((a) => a.provider === id);
+                      const adding = editing === "account:" + id;
+                      return (
+                        <div key={id} role="group" aria-label={title} className="divide-y-[0.5px] divide-line rounded-[12px] border-[0.5px] border-line bg-band/65">
+                          <div className="flex h-11 items-center gap-2.5 pr-2.5 pl-4">
+                            <ProviderLogo provider={id} size={16} />
+                            <h4 className="text-[13.5px] font-medium text-fg" title={version ?? undefined}>{title}</h4>
+                            <span className="text-[12px] text-fg-muted tabular-nums">{available ? `계정 ${accounts.length}개` : "CLI 미감지"}</span>
+                            <div className="ml-auto flex items-center gap-0.5">
+                              <button className={`icon-btn h-7! w-7! ${quiet}`} title="다시 확인" aria-label={`${title} 다시 확인`} disabled={locked} onClick={refresh}>
+                                <RefreshCw size={13} className={busy === "refresh" ? "animate-spin" : ""} />
+                              </button>
+                              <button className={`icon-btn h-7! w-7! ${quiet}`} title="계정 추가" aria-label={`${title} 계정 추가`} aria-expanded={adding}
+                                onClick={() => setEditing(adding ? null : "account:" + id)}>
+                                <Plus size={15} />
+                              </button>
+                            </div>
+                          </div>
+                          {adding && (
+                            <AccountForm disabled={locked} cancel={() => setEditing(null)} commit={async (name) => {
+                              if (!(await mutate(() => api.addProviderAccount(id, name), "계정을 추가했습니다"))) return;
+                              setEditing(null);
+                              void loadAuth();
+                              reloadUsage();
+                            }} />
+                          )}
+                          {accounts.map((account) => (
+                            <AccountItem key={account.id} account={account} available={!!available}
+                              status={auth?.find((a) => a.accountId === account.id)} failed={authFailed}
+                              running={job?.accountId === account.id ? job.kind : undefined} jobActive={job !== null} disabled={locked}
+                              onAuth={(kind) => changeAuth(account, kind)}
+                              onDefault={() => void mutate(() => api.updateProviderAccount(account.id, { isDefault: true }))}
+                              onRemove={async () => {
+                                if (await mutate(() => api.removeProviderAccount(account.id), "계정을 삭제했습니다")) reloadUsage();
+                              }} />
+                          ))}
+                        </div>
+                      );
+                    })}
                   </div>
-                  <button className={`icon-btn h-auto! ${quiet}`} title="다시 확인" aria-label="다시 확인" disabled={locked} onClick={refresh}>
-                    <RefreshCw size={14} className={busy === "refresh" ? "animate-spin" : ""} />
-                  </button>
-                </div>
-                <Card title="계정" action={<AddButton onClick={() => setEditing("account")}>계정 추가</AddButton>}>
-                  {editing === "account" && (
-                    <AccountForm disabled={locked} cancel={() => setEditing(null)} commit={async (name) => {
-                      if (!(await mutate(() => api.addProviderAccount(provider, name), "계정을 추가했습니다"))) return;
-                      setEditing(null);
-                      void loadAuth();
-                      reloadUsage();
-                    }} />
-                  )}
-                  {settings.accounts.filter((a) => a.provider === provider).map((account) => (
-                    <AccountItem key={account.id} account={account} available={!!settings[`${providerKey(provider)}Available`]}
-                      status={auth?.find((a) => a.accountId === account.id)} failed={authFailed}
-                      running={job?.accountId === account.id ? job.kind : undefined} jobActive={job !== null} disabled={locked}
-                      onAuth={(kind) => changeAuth(account, kind)}
-                      onUpdate={(patch) => void mutate(() => api.updateProviderAccount(account.id, patch))}
-                      onRemove={async () => {
-                        if (await mutate(() => api.removeProviderAccount(account.id), "계정을 삭제했습니다")) reloadUsage();
-                      }} />
-                  ))}
-                </Card>
+                </section>
                 <Card title="자동 이어달리기">
                   <SwitchRow title="한도 도달 시 자동 전환" description="실행 중 크레딧·한도에 도달하면 같은 프로바이더의 다음 활성 계정으로 자동 이어달리기"
                     on={settings.autoFailover} disabled={locked} onClick={() => void save({ autoFailover: !settings.autoFailover })} />
                 </Card>
-                <QuotaPlacement />
-                <details className="group rounded-[12px] border-[0.5px] border-line bg-band/65">
-                  <summary className={`flex cursor-pointer list-none items-center justify-between rounded-[11px] px-4 py-3 text-[13px] text-fg-soft hover:bg-tint/[0.035] [&::-webkit-details-marker]:hidden ${quiet}`}>
-                    고급 · CLI 경로
-                    <ChevronDown size={15} className="text-fg-muted transition-transform group-open:rotate-180" />
-                  </summary>
-                  <div className="divide-y-[0.5px] divide-line border-t-[0.5px] border-line">
-                    {cliPaths.map(([key, title, description]) => {
-                      const value = pathDrafts[key] ?? settings[key];
-                      return (
-                        <PathRow key={key} title={title} description={description} value={value} disabled={locked} dirty={value.trim() !== settings[key]}
-                          onChange={(next) => setPathDrafts((d) => ({ ...d, [key]: next }))}
-                          onSave={async () => {
-                            if (!(await save({ [key]: value.trim() }, "실행 파일 경로를 저장했습니다"))) return;
-                            setPathDrafts((d) => ({ ...d, [key]: undefined }));
-                            void loadAuth();
-                          }} />
-                      );
-                    })}
-                  </div>
-                </details>
+                <Card title="이미지 API">
+                  {([
+                    ["Google Gemini", "Nano Banana 3", "geminiApiKey", settings.geminiApiKeyConfigured, settings.geminiApiKeyHint],
+                    ["OpenAI", "GPT Image 2.6 Flare / Sunburst", "openaiApiKey", settings.openaiApiKeyConfigured, settings.openaiApiKeyHint],
+                  ] as const).map(([name, model, key, configured, hint]) => (
+                    <Provider key={key} name={name} model={model} configured={configured} hint={hint}
+                      disabled={locked} open={editing === key} toggle={() => setEditing(editing === key ? null : key)}
+                      commit={async (value) => {
+                        if (await save({ [key]: value }, `${name} API 키를 ${value ? "저장" : "삭제"}했습니다`)) setEditing(null);
+                      }} />
+                  ))}
+                  <p className={muted + " px-4 py-2.5"}>
+                    키는 로컬 <code className="break-all">~/.sietch/secrets.json</code>에만 저장되며, 이미지 빠른 생성과 에이전트의 <code>/generate</code>에 사용됩니다.
+                  </p>
+                </Card>
               </>
             )}
             {settings && category === "에이전트" && (
@@ -364,30 +357,6 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
                       onDefault={() => void save({ defaultProfileId: settings.defaultProfileId === profile.id ? "" : profile.id })}
                       onEdit={() => setEditing("profile:" + profile.id)}
                       onRemove={() => void mutate(() => api.deleteAgentProfile(profile.id), "프로필을 삭제했습니다")} />
-                  ))}
-                </Card>
-                <Defaults provider={provider} onProvider={setProvider} settings={settings} disabled={locked} save={save} />
-              </>
-            )}
-            {settings && category === "이미지 API" && (
-              <>
-                <div className="flex gap-2.5 rounded-[10px] border border-line bg-band px-4 py-3 text-[12px] leading-relaxed text-fg-soft">
-                  <Info size={15} className="mt-0.5 shrink-0 text-fg-muted" />
-                  <div>
-                    API 키는 로컬 <code className="break-all">~/.sietch/secrets.json</code>에만 저장되며 원문은 다시 표시되지 않습니다.
-                    <p className="mt-1 text-fg-muted">클라우드 이미지 빠른 생성과 에이전트의 <code>/generate</code>에 선택적으로 사용됩니다.</p>
-                  </div>
-                </div>
-                <Card title="연결된 프로바이더">
-                  {([
-                    ["Google Gemini", "Nano Banana 3", "geminiApiKey", settings.geminiApiKeyConfigured, settings.geminiApiKeyHint],
-                    ["OpenAI", "GPT Image 2.6 Flare / Sunburst", "openaiApiKey", settings.openaiApiKeyConfigured, settings.openaiApiKeyHint],
-                  ] as const).map(([name, model, key, configured, hint]) => (
-                    <Provider key={key} name={name} model={model} configured={configured} hint={hint}
-                      disabled={locked} open={editing === key} toggle={() => setEditing(editing === key ? null : key)}
-                      commit={async (value) => {
-                        if (await save({ [key]: value }, `${name} API 키를 ${value ? "저장" : "삭제"}했습니다`)) setEditing(null);
-                      }} />
                   ))}
                 </Card>
               </>
@@ -456,7 +425,7 @@ function Appearance({ onToast }: { onToast: Props["onToast"] }) {
             WebkitBackdropFilter: sw.glass ? "blur(6px) saturate(160%)" : undefined,
           };
           return (
-            <button key={id} role="radio" aria-checked={theme === id} aria-pressed={theme === id} className="theme-card" onClick={() => updateTheme({ theme: id })}>
+            <button key={id} role="radio" aria-checked={theme === id} aria-pressed={theme === id} className="theme-card focus-visible:outline-line-3!" onClick={() => updateTheme({ theme: id })}>
               <span className="theme-swatch" style={{ background: bg }} aria-hidden>
                 <span />
                 <span style={tile} />
@@ -546,12 +515,12 @@ function SwitchRow({ title, description, on, disabled, onClick }: {
 function QuotaPlacement() {
   const position = useQuotaPosition();
   return (
-    <Card>
+    <Card title="사용량 표시">
       <div className={row + " flex-wrap gap-y-2"}>
         <span className={label}>한도 링 표시 위치</span>
         <div role="group" aria-label="한도 링 표시 위치" className="flex gap-1">
           {([["rail", "좌측 하단"], ["topbar", "상단 중앙"]] as const).map(([value, name]) => (
-            <button key={value} aria-pressed={position === value} className="segment" onClick={() => setQuotaPosition(value)}>{name}</button>
+            <button key={value} aria-pressed={position === value} className={`segment aria-pressed:border-line-3! ${quiet}`} onClick={() => setQuotaPosition(value)}>{name}</button>
           ))}
         </div>
       </div>
@@ -565,69 +534,81 @@ function authLabel(status: ProviderAuthStatus | undefined, failed: boolean) {
   return status.method === "api-key" ? "API 키 연결됨" : "OAuth 연결됨";
 }
 
-/** One account: who it is, what is left of its quota, and its controls. */
-function AccountItem({ account, available, status, failed, running, jobActive, disabled, onAuth, onUpdate, onRemove }: {
+/** One account: who it is, its controls, and how much of its quota is used. */
+function AccountItem({ account, available, status, failed, running, jobActive, disabled, onAuth, onDefault, onRemove }: {
   account: ProviderAccount; available: boolean; status?: ProviderAuthStatus; failed: boolean; running?: AuthJob["kind"];
   /** Some account is logging in or out. Only one can at a time. */
   jobActive: boolean; disabled: boolean;
-  onAuth: (kind: AuthJob["kind"]) => void; onUpdate: (patch: Partial<Pick<ProviderAccount, "enabled" | "isDefault">>) => void; onRemove: () => void;
+  onAuth: (kind: AuthJob["kind"]) => void; onDefault: () => void; onRemove: () => void;
 }) {
   const usage = useUsage().accounts?.find((u) => u.accountId === account.id);
   useEffect(() => {
     void refreshUsage(30_000);
   }, []);
   const loggedIn = !!status?.loggedIn;
-  const text = available ? [authLabel(status, failed), loggedIn && status?.account, loggedIn && status?.plan].filter(Boolean).join(" · ") : "CLI 미감지";
+  const connected = available && loggedIn;
+  const plan = connected ? status?.plan ?? usage?.plan : undefined;
+  const text = !available ? "CLI 미감지"
+    : loggedIn ? [status?.account, authLabel(status, failed)].filter(Boolean).join(" · ")
+    : status?.detail || authLabel(status, failed);
   const kind = running ?? (loggedIn ? "logout" : "login");
   return (
     <div className="px-4 py-3">
-      <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
-        <div className="min-w-0 flex-[1_1_200px]">
-          <div className="flex h-[18px] items-center gap-2">
-            <Dot active={available && loggedIn} />
-            <span className="truncate text-[13px] font-medium text-fg">{account.label}</span>
-            {account.isDefault ? <span className={badge}>기본</span> : (
-              <button className={`shrink-0 rounded-[5px] px-1 text-[11.5px] text-fg-faint hover:bg-hover hover:text-fg ${quiet}`} disabled={disabled}
-                onClick={() => onUpdate({ isDefault: true })}>기본으로 설정</button>
-            )}
-          </div>
-          <div role="status" className="mt-0.5 truncate pl-[14px] text-[12px] leading-[18px] text-fg-muted" title={status?.detail || text}>{text}</div>
+      <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="truncate text-[13px] font-medium text-fg" title={account.label}>{account.label}</span>
+          {account.isDefault ? (
+            <span className={badge + " flex items-center gap-1"}>{connected && <Dot active />}기본</span>
+          ) : (
+            <button className={`shrink-0 rounded-[5px] px-1 text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg ${quiet}`} disabled={disabled}
+              onClick={onDefault}>기본으로 설정</button>
+          )}
+          {plan && <span className={badge + " max-w-[96px] truncate capitalize"}>{plan}</span>}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {available && (status || failed || running) && (
-            <button className={`btn h-7 rounded-[7px] text-[12px] ${kind === "logout" ? "btn-ghost" : ""} ${quiet}`} disabled={jobActive} aria-busy={!!running}
+            <button className={`btn h-7 rounded-[7px] px-2.5 text-[12px] ${quiet}`} disabled={jobActive} aria-busy={!!running}
               title={running === "login" ? "브라우저에서 로그인을 마치세요" : undefined} onClick={() => onAuth(kind)}>
               {running && <RefreshCw size={12} className="animate-spin" />}
-              {kind === "logout" ? running ? "로그아웃 중…" : "로그아웃" : running ? "로그인 중…" : "로그인"}
+              {kind === "logout" ? running ? "해제 중…" : "연결 해제" : running ? "로그인 중…" : "로그인"}
             </button>
           )}
-          <button role="switch" aria-checked={account.enabled} aria-label={`${account.label} Failover`} title="한도 도달 시 자동 전환 대상에 포함" disabled={disabled}
-            className={`flex h-7 items-center gap-1.5 rounded-[7px] pr-1 pl-2 text-[11.5px] text-fg-muted hover:bg-hover ${quiet}`}
-            onClick={() => onUpdate({ enabled: !account.enabled })}>
-            Failover<span className="switch mr-0!" />
-          </button>
-          {account.isDefault ? <span className="w-7" aria-hidden /> : <RemoveButton name={account.label} disabled={disabled || !!running} onRemove={onRemove} />}
+          {!account.isDefault && <RemoveButton name={account.label} disabled={disabled || !!running} onRemove={onRemove} />}
         </div>
       </div>
-      {loggedIn && <UsageBars usage={usage} />}
+      <div role="status" className="truncate text-[12px] leading-[18px] text-fg-muted" title={status?.detail || text}>{text}</div>
+      {connected && <UsageBars usage={usage} />}
     </div>
   );
+}
+
+/** `5H`, `7D`, `Gemini · 5H`. Windows of another length keep the name the provider gave them. */
+function windowLabel({ label, windowMinutes }: UsageWindow) {
+  const is = (minutes: number, name: RegExp) => (windowMinutes == null ? name.test(label) : windowMinutes === minutes);
+  const short = is(300, /(?:^|\D)5\s*(?:h|시간)/i) ? "5H" : is(10080, /주간|weekly/i) ? "7D" : null;
+  if (!short) return label.replace(/\s*한도$/, "");
+  const split = label.lastIndexOf(" · ");
+  return split < 0 ? short : label.slice(0, split + 3) + short;
 }
 
 function UsageBars({ usage }: { usage?: ProviderAccountUsage }) {
   if (!usage) return null;
   if (usage.status !== "available" || !usage.windows.length)
-    return <p className="mt-1.5 truncate pl-[14px] text-[11.5px] text-fg-faint" title={usage.note}>{usage.note || "사용량을 확인할 수 없습니다"}</p>;
+    return <p className="mt-1.5 truncate text-[11.5px] text-fg-muted" title={usage.note}>{usage.note || "사용량을 확인할 수 없습니다"}</p>;
   return (
-    <div className="mt-2 grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-x-5 gap-y-1 pl-[14px]">
+    <div className="mt-2.5 space-y-2.5">
       {usage.windows.map((w) => (
-        <div key={w.id} className="flex items-center gap-2 text-[11.5px] text-fg-muted"
-          title={[`${w.label} · ${pct(w.remainingPct)} 남음`, resetClock(w.resetsAt), resetIn(w.resetsAt)].filter(Boolean).join(" · ")}>
-          <span className="shrink-0">{w.label.replace(/\s*한도$/, "")}</span>
-          <span className="usage-track h-[3px]! min-w-6 flex-1" role="meter" aria-label={`${w.label} 남은 사용량`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(w.remainingPct)}>
-            <span className="usage-fill block" data-level={w.remainingPct < 15 ? "low" : undefined} style={{ width: pct(w.remainingPct) }} />
-          </span>
-          <span className="w-8 shrink-0 text-right text-fg-soft tabular-nums">{pct(w.remainingPct)}</span>
+        <div key={w.id}>
+          <div className="flex items-center justify-between gap-3 text-[11.5px] leading-4">
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="truncate font-medium text-fg-soft" title={w.label}>{windowLabel(w)}</span>
+              <span className="shrink-0 text-fg-muted tabular-nums">{resetCountdown(w.resetsAt) ?? "—"}</span>
+            </span>
+            <span className="shrink-0 text-fg-soft tabular-nums" title={[`남음 ${pct(w.remainingPct)}`, resetClock(w.resetsAt)].filter(Boolean).join(" · ")}>{pct(w.usedPct)}</span>
+          </div>
+          <div className="usage-track mt-1.5 h-[3px]!" role="meter" aria-label={`${w.label} 사용량`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(Math.max(0, Math.min(100, w.usedPct)))}>
+            <div className="usage-fill" data-level={w.remainingPct < 15 ? "low" : undefined} style={{ width: pct(w.usedPct) }} />
+          </div>
         </div>
       ))}
     </div>
@@ -662,8 +643,8 @@ function AccountForm({ disabled, commit, cancel }: { disabled: boolean; commit: 
     }}>
       <input autoFocus className={field + " flex-1"} aria-label="계정 이름" placeholder="계정 이름 (예: 팀 계정)" maxLength={40} value={name}
         onChange={(event) => setName(event.target.value)} />
-      <button className={`${primary(!!name.trim())} ${quiet}`} disabled={disabled || !name.trim()}>추가</button>
-      <button type="button" className={`${button} btn-ghost ${quiet}`} onClick={cancel}>취소</button>
+      <button className={primary(!!name.trim())} disabled={disabled || !name.trim()}>추가</button>
+      <button type="button" className={`${button} btn-ghost`} onClick={cancel}>취소</button>
     </form>
   );
 }
@@ -746,8 +727,8 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
       <textarea rows={3} aria-label="지침" placeholder="지침 (선택) · 이 프로필로 실행할 때마다 함께 전달됩니다" maxLength={4000} value={draft.systemPrompt ?? ""}
         className={field + " scroll-thin block h-auto! w-full resize-y py-2 leading-[19px]"} onChange={(e) => set({ systemPrompt: e.target.value })} />
       <div className="flex justify-end gap-2">
-        <button type="button" className={`${button} btn-ghost ${quiet}`} onClick={cancel}>취소</button>
-        <button className={`${primary(ready)} ${quiet}`} disabled={!ready}>저장</button>
+        <button type="button" className={`${button} btn-ghost`} onClick={cancel}>취소</button>
+        <button className={primary(ready)} disabled={!ready}>저장</button>
       </div>
     </form>
   );
@@ -778,7 +759,7 @@ function Card({ title, action, children }: { title?: string; action?: ReactNode;
           {action}
         </div>
       )}
-      <div className="divide-y divide-line rounded-[12px] border-[0.5px] border-line bg-band/65">{children}</div>
+      <div className="divide-y-[0.5px] divide-line rounded-[12px] border-[0.5px] border-line bg-band/65">{children}</div>
     </section>
   );
 }
@@ -798,58 +779,12 @@ function PathRow({ title, description, value, dirty, disabled, onChange, onSave,
       </div>
       <div className="flex min-w-0 flex-[1_1_310px] flex-wrap justify-end gap-2">
         <input className={field + " flex-[1_1_145px] font-mono"} aria-label={title} title={value}
-          value={value} placeholder={children ? "폴더 경로" : "PATH 자동 감지"} disabled={disabled} spellCheck={false}
+          value={value} placeholder="폴더 경로" disabled={disabled} spellCheck={false}
           onChange={(event) => onChange(event.target.value)} />
         {children}
         {(dirty || children) && <button className={primary(dirty)} disabled={!dirty || disabled}>저장</button>}
       </div>
     </form>
-  );
-}
-
-/** What a conversation without a profile runs with. */
-function Defaults({ provider, onProvider, settings, disabled, save }: {
-  provider: AgentProvider; onProvider: (provider: AgentProvider) => void; settings: AppSettings; disabled: boolean; save: (update: SettingsUpdate) => void;
-}) {
-  const key = providerKey(provider);
-  const models = settings[`${key}Models`];
-  const { model: slug, reasoningEffort: effort, accessMode } = agentOptions(settings, provider);
-  const model = models.find((option) => option.slug === slug);
-  const efforts = model?.reasoningEfforts ?? [];
-
-  return (
-    <Card title="기본 모델 설정">
-      <div className="px-4 py-3"><ProviderSegments value={provider} onChange={onProvider} /></div>
-      <Dropdown title="기본 모델" description={model?.slug ?? "CLI 기본값"}
-        disabled={disabled || !model} value={model?.slug ?? ""} onChange={(value) => save(modelUpdate(settings, provider, value))}
-        options={models.map(({ slug, displayName }) => ({
-          value: slug, label: displayName === slug ? slug : `${displayName} · ${slug}`,
-        }))} />
-      {efforts.length > 0 && <Dropdown title="기본 추론 강도" description="답변에 들이는 추론량입니다."
-        disabled={disabled || !efforts.length} value={effort ?? ""}
-        onChange={(value) => save({ [`${key}ReasoningEffort`]: value })}
-        options={efforts.map((value) => ({ value, label: effortLabels[value] ?? value }))} />}
-      <Dropdown title="기본 실행 모드" description="에이전트가 묻지 않고 할 수 있는 범위입니다." disabled={disabled} value={accessMode ?? ""}
-        onChange={(value) => save({ [`${key}AccessMode`]: value })} options={accessOptions(provider)} />
-    </Card>
-  );
-}
-
-function Dropdown({ title, description, disabled, value, onChange, options }: {
-  title: string; description: string; disabled: boolean; value: string;
-  onChange: (value: string) => void; options: { value: string; label: string; desc?: string }[];
-}) {
-  return (
-    <div className={row + " flex-wrap gap-y-2"}>
-      <span className="min-w-0">
-        <span className={label}>{title}</span>
-        <span className={muted + " block truncate"}>{description}</span>
-      </span>
-      <div className="max-w-full [&>.agent-picker]:max-w-[220px]">
-        {disabled ? <span className={muted}>{options.find((o) => o.value === value)?.label ?? "자동"}</span>
-          : <Picker title={title} value={value} options={options} change={onChange} />}
-      </div>
-    </div>
   );
 }
 
@@ -861,13 +796,13 @@ function Provider({ name, model, configured, hint, disabled, open, toggle, commi
   return (
     <div>
       <button ref={trigger} aria-expanded={open} onClick={toggle} disabled={disabled}
-        className={row + " w-full flex-wrap gap-y-2 rounded-[11px] text-left hover:bg-tint/[0.035]"}>
+        className={row + " w-full flex-wrap gap-y-2 rounded-[11px] text-left hover:bg-tint/[0.035] " + quiet}>
         <span>
           <span className={label}>{name}</span>
           <span className={muted + " block"}>{model}</span>
         </span>
         <span className="flex items-center gap-3">
-          <span className="flex items-center gap-1.5 rounded-full border border-line bg-sheet px-2 py-1 text-[11.5px] text-fg-soft">
+          <span className="flex items-center gap-1.5 rounded-full border-[0.5px] border-line bg-sheet px-2 py-1 text-[11.5px] text-fg-soft">
             <Dot active={configured} />{configured ? "설정됨" : "미설정"}
             {configured && hint && <span className="font-mono text-fg-muted">· ****{hint.slice(-4)}</span>}
           </span>

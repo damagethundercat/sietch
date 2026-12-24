@@ -1490,6 +1490,83 @@ fn backfill_caches_negative_results_until_asset_changes() {
 }
 
 #[test]
+fn codex_app_server_auth() {
+    use settings::codex_live_auth;
+    let status = codex_live_auth(&json!({"id":2,"result":{"account":{
+        "type":"chatgpt","email":"test@example.org","planType":"team"
+    }}}))
+    .unwrap();
+    assert!(status.logged_in);
+    assert_eq!(status.account.as_deref(), Some("test@example.org"));
+    assert_eq!(status.plan.as_deref(), Some("team"));
+    assert_eq!(status.method.as_deref(), Some("chatgpt"));
+    let api = codex_live_auth(&json!({"id":2,"result":{"account":{"type":"apiKey"}}})).unwrap();
+    assert_eq!(api.method.as_deref(), Some("api-key"));
+    let logged_out =
+        codex_live_auth(&json!({"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}))
+            .unwrap();
+    assert!(!logged_out.logged_in);
+    assert_eq!(
+        logged_out.detail.as_deref(),
+        Some("OAuth 로그인이 필요합니다")
+    );
+    assert!(codex_live_auth(&json!({"id":2,"error":{"code":-32601}})).is_none());
+    assert!(codex_live_auth(&json!({"id":2,"result":{"requiresOpenaiAuth":true}})).is_none());
+}
+
+#[test]
+fn codex_app_server_limits() {
+    use settings::codex_live_usage;
+    let usage = codex_live_usage(&json!({"id":3,"result":{"rateLimits":{
+        "planType":"team",
+        "primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":0},
+        "secondary":{"usedPercent":69.5,"windowDurationMins":10080}
+    }}}))
+    .unwrap();
+    assert_eq!(usage.plan.as_deref(), Some("team"));
+    assert_eq!(usage.windows.len(), 2);
+    assert_eq!(usage.windows[0].label, "5시간 한도");
+    assert_eq!(usage.windows[0].remaining_pct, 100.);
+    assert_eq!(
+        usage.windows[0].resets_at.as_deref(),
+        Some("1970-01-01T00:00:00+00:00")
+    );
+    assert_eq!(usage.windows[1].label, "주간 한도");
+    assert_eq!(usage.windows[1].window_minutes, Some(10080));
+    assert_eq!(usage.windows[1].remaining_pct, 30.5);
+    let fallback = codex_live_usage(&json!({"id":3,"result":{"rateLimits":{},
+        "rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":110,"windowDurationMins":45}}}
+    }}))
+    .unwrap();
+    assert_eq!(fallback.windows[0].label, "45분 한도");
+    assert_eq!(fallback.windows[0].remaining_pct, 0.);
+    assert!(codex_live_usage(&json!({"id":3,"result":{"rateLimits":{}}})).is_none());
+}
+
+#[test]
+fn codex_unavailable_cli_uses_isolated_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = Settings::new(tmp.path().into());
+    settings
+        .add_account(AgentProvider::Codex, "Backup".into())
+        .unwrap();
+    let mut cfg = settings.config().unwrap();
+    cfg.codex_path = tmp
+        .path()
+        .join("missing-cli")
+        .to_string_lossy()
+        .into_owned();
+    let account = cfg.accounts.last().unwrap();
+    let sessions = Path::new(account.config_dir.as_ref().unwrap()).join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let event = json!({"type":"event_msg","payload":{"type":"token_count",
+        "rate_limits":{"primary":{"used_percent":25,"window_minutes":300}}}});
+    std::fs::write(sessions.join("rollout.jsonl"), event.to_string()).unwrap();
+    let usage = settings.account_usage(&cfg, account);
+    assert_eq!(usage.windows[0].remaining_pct, 75.);
+}
+
+#[test]
 fn provider_usage_snapshots() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("2026/12/20");
