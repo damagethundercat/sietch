@@ -1,9 +1,10 @@
 import { type CSSProperties, type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Bot, Images, LayoutGrid, Plus, Puzzle, Trash2, X } from "lucide-react";
+import { Bot, Images, LayoutGrid, Pencil, Plus, Puzzle, Trash2, X } from "lucide-react";
 import { api, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow } from "../api";
-import { agentTitle, byRecency, chatTitle, isAgentId, type AgentSession } from "../agentSession";
+import { agentTitle, byRecency, chatTitle, isAgentId, type AgentSession, type Chat } from "../agentSession";
 import type { PanelDockEvent, SpaceBoard, SpaceWorkspaceItem, SpaceWorkspacesState } from "../types";
 import { Menu } from "./AgentControls";
+import { InlineEditor } from "./Drawers";
 import { overviewSlots, WorkspaceOverview } from "./WorkspaceOverview";
 import {
   panelSpecs,
@@ -764,16 +765,30 @@ type Props = {
   dock: Dock;
   enabled: boolean;
 };
-/** The title of an agent tile. Opens the list of this Space's conversations. */
+/** The title of an agent tile. Opens the list of this Space's conversations. A double click renames it. */
 function SessionMenu({ id, session, dock }: { id: string; session: AgentSession; dock: Dock }) {
   const current = session.get(id);
+  const [renaming, setRenaming] = useState<{ id: string; inList: boolean } | null>(null);
+  const editor = (chat: Chat, className: string) => (
+    <InlineEditor
+      initial={chatTitle(chat)}
+      placeholder="대화 이름"
+      className={className}
+      onDone={(title) => {
+        setRenaming(null);
+        if (title?.trim()) void session.rename(chat.id, title);
+      }}
+    />
+  );
+  if (current && renaming && !renaming.inList && renaming.id === id) return editor(current, "h-[24px]! w-[200px]! max-w-full text-[12.5px]!");
   return (
     <Menu
       below
       chevron
-      title="대화 전환"
+      title="대화 전환 · 더블클릭해서 이름 변경"
+      onClose={() => setRenaming((r) => (r?.inList ? null : r))}
       className="agent-picker min-w-0 max-w-full px-2! text-[12.5px]! font-medium"
-      trigger={<span className="truncate">{current ? chatTitle(current) : agentTitle(id)}</span>}
+      trigger={<span className="truncate" onDoubleClick={() => setRenaming({ id, inList: false })}>{current ? chatTitle(current) : agentTitle(id)}</span>}
     >
       <button className="menu-item" onClick={() => void dock.newSession(id)}>
         <Plus size={14} className="shrink-0" />새 대화
@@ -782,12 +797,29 @@ function SessionMenu({ id, session, dock }: { id: string; session: AgentSession;
       {byRecency(session.sessions).map((chat) => {
         const title = chatTitle(chat);
         const turns = chat.turns.filter((t) => t.role === "user").length;
+        if (renaming?.inList && renaming.id === chat.id)
+          return (
+            <div key={chat.id} data-session={chat.id} className="p-0.5" onClick={(e) => e.stopPropagation()}>
+              {editor(chat, "h-[26px]!")}
+            </div>
+          );
         return (
           <div key={chat.id} data-session={chat.id} className="group relative">
-            <button className="menu-item" aria-pressed={chat.id === id} title={title} onClick={() => dock.switchSession(id, chat.id)}>
+            <button className="menu-item group-focus-within:pr-[50px]! group-hover:pr-[50px]!" aria-pressed={chat.id === id} title={title} onClick={() => dock.switchSession(id, chat.id)}>
               {chat.running && <span className="pulse-dot size-1.5 shrink-0 rounded-full bg-fg" />}
               <span className="min-w-0 flex-1 truncate">{title}</span>
               {turns > 0 && <small className="shrink-0 text-fg-muted tabular-nums group-focus-within:opacity-0 group-hover:opacity-0">{turns}턴</small>}
+            </button>
+            <button
+              className="icon-btn absolute top-1/2 right-[25px] size-[22px]! -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              title="이름 변경"
+              aria-label={`${title} 이름 변경`}
+              onClick={(e) => {
+                e.stopPropagation(); // Keeps the list open.
+                setRenaming({ id: chat.id, inList: true });
+              }}
+            >
+              <Pencil size={12} />
             </button>
             <button
               className="icon-btn absolute top-1/2 right-1 size-[22px]! -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
@@ -1051,7 +1083,7 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, ena
                   tabIndex={-1}
                   className={`grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[minmax(56px,1fr)_auto_minmax(56px,1fr)] items-center px-2.5 select-none active:cursor-grabbing ${floating ? "floating-header absolute inset-x-0 top-0 z-20" : ""}`}
                   onPointerDown={(e) => {
-                    if (!tree || e.button !== 0 || !e.isPrimary || (e.target as Element).closest("button, [popover]")) return;
+                    if (!tree || e.button !== 0 || !e.isPrimary || (e.target as Element).closest("button, input, [popover]")) return;
                     e.currentTarget.setPointerCapture(e.pointerId);
                     drag.current = { id, x: e.clientX, y: e.clientY, moving: false, live: tree, until: 0 };
                   }}

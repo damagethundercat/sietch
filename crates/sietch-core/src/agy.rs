@@ -479,6 +479,7 @@ pub(crate) async fn execute(
         let (input, images) = codex::context(
             &b,
             &selection,
+            &options.references,
             &user_prompt,
             &app.settings,
             resumed,

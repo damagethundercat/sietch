@@ -374,6 +374,98 @@ async fn upsert_note(
     .map_err(|e: anyhow::Error| e.to_string())
 }
 #[tauri::command]
+async fn upsert_section(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    id: Option<String>,
+    title: String,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: Option<String>,
+) -> Result<CanvasSection, String> {
+    app.store
+        .section(
+            &space_dir,
+            Move {
+                id: id.unwrap_or_default(),
+                x,
+                y,
+                w: Some(w),
+                h: Some(h),
+            },
+            title,
+            color,
+        )
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn move_sections(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    moves: Vec<Move>,
+) -> Result<SpaceBoard, String> {
+    app.store
+        .edit_sections(&space_dir, moves, vec![])
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn delete_sections(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    ids: Vec<String>,
+) -> Result<SpaceBoard, String> {
+    app.store
+        .edit_sections(&space_dir, vec![], ids)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn generate_session_title(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    provider: AgentProvider,
+    prompt: String,
+    response_snippet: Option<String>,
+) -> Result<String, String> {
+    title::generate(
+        app.inner(),
+        &space_dir,
+        provider,
+        &prompt,
+        response_snippet.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn get_space_storage_summary(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+) -> Result<SpaceStorageSummary, String> {
+    let backend = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.store.storage_summary(&space_dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn delete_scratch_paths(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    relative_paths: Vec<String>,
+) -> Result<SpaceStorageSummary, String> {
+    let backend = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        backend
+            .store
+            .delete_scratch_paths(&space_dir, relative_paths)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn sync_selection(
     handle: tauri::AppHandle,
     app: State<'_, Arc<Backend>>,
@@ -1053,8 +1145,10 @@ async fn run_agent(
     provider: Option<AgentProvider>,
     access_mode: Option<AgentAccessMode>,
     handoff_context: Option<String>,
+    references: Option<Vec<RunReference>>,
 ) -> Result<serde_json::Value, String> {
     let options = AgentRunOptions {
+        references: references.unwrap_or_default(),
         handoff_context,
         provider,
         model,
@@ -1337,6 +1431,12 @@ pub fn run() {
             move_notes,
             delete_notes,
             upsert_note,
+            delete_scratch_paths,
+            get_space_storage_summary,
+            generate_session_title,
+            delete_sections,
+            move_sections,
+            upsert_section,
             sync_selection,
             get_selection,
             list_run_logs,

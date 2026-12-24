@@ -323,10 +323,52 @@ async fn bridge_roundtrip() {
             &b.space_dir,
             SelectionSnapshot {
                 artifact_ids: vec![a.id.clone()],
-                note_ids: vec![n.id],
+                note_ids: vec![n.id.clone()],
             },
         )
         .unwrap();
+    let (cancel, _reference_rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "manifest".into(),
+            space_dir: b.space_dir.clone(),
+            status: "running".into(),
+            references: vec![
+                RunReference {
+                    alias: "@mask2".into(),
+                    kind: "mask".into(),
+                    artifact_id: Some(a.id.clone()),
+                    ..Default::default()
+                },
+                RunReference {
+                    alias: "@note3".into(),
+                    kind: "note".into(),
+                    note_id: Some(n.id.clone()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        runs::get(&b.space_dir, "manifest").unwrap().references[0].alias,
+        "@mask2"
+    );
+    let compact = context()
+        .bearer_auth(&app.token)
+        .query(&[("runId", "manifest")])
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(compact["references"][0]["alias"], "@mask2");
+    assert_eq!(compact["selectedArtifacts"][0]["id"], a.id);
+    assert_eq!(compact["selectedNotes"][0]["id"], n.id);
+    app.runs.lock().unwrap().remove("manifest");
     let ctx = context()
         .bearer_auth(&app.token)
         .query(&[("spaceDir", &b.space_dir)])
@@ -643,6 +685,7 @@ fn codex_exec_and_resume() {
         (AgentAccessMode::FullAccess, "danger-full-access"),
     ] {
         let opts = AgentRunOptions {
+            references: vec![],
             handoff_context: None,
             provider: None,
             model: Some("chosen".into()),
@@ -673,6 +716,7 @@ fn codex_exec_and_resume() {
         }
     }
     let mut opts = AgentRunOptions {
+        references: vec![],
         handoff_context: None,
         provider: None,
         model: Some(" ".into()),
@@ -1156,6 +1200,7 @@ fn codex_reasoning_view_image_and_tools_hint() {
     let (msg, _) = codex::context(
         &b,
         &SelectionSnapshot::default(),
+        &[],
         "hi",
         &Settings::new(tmp.path().into()),
         false,
@@ -1584,6 +1629,7 @@ fn resume_context_and_image_calls() {
         codex::context(
             &b,
             &s,
+            &[],
             "go",
             &settings,
             resume,
@@ -1601,6 +1647,7 @@ fn resume_context_and_image_calls() {
         codex::context(
             &b,
             &s,
+            &[],
             "go",
             &settings,
             resume,
@@ -1646,6 +1693,7 @@ fn resume_context_and_image_calls() {
         let (msg, images) = codex::context(
             &b,
             &s,
+            &[],
             "go",
             &settings,
             true,
@@ -1821,6 +1869,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
         codex::context(
             &b,
             &s,
+            &[],
             "retry",
             &app.settings,
             true,
@@ -2155,6 +2204,7 @@ async fn plugin_bridge_generation_and_prompt() {
         codex::context(
             &b,
             &s,
+            &[],
             "go",
             &app.settings,
             resume,
@@ -2172,6 +2222,7 @@ async fn plugin_bridge_generation_and_prompt() {
         codex::context(
             &b,
             &s,
+            &[],
             "go",
             &app.settings,
             false,
@@ -2997,6 +3048,13 @@ async fn local_only_persists_and_blocks_external_requests() {
     let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
         .await
         .unwrap();
+    assert_eq!(
+        title::generate(&app, d, AgentProvider::Claude, "hello", None)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "로컬 전용 Space에서는 자동 제목 생성을 사용할 수 없습니다"
+    );
     assert_eq!(
         app.generate(d, Generate::default(), false)
             .await
@@ -4386,4 +4444,249 @@ async fn helper_routes_and_error_bodies() {
         }
     }
     server.abort();
+}
+
+#[test]
+fn sections_roundtrip_legacy() {
+    let (_tmp, store, b, changes) = fixture();
+    let d = &b.space_dir;
+    let mut legacy = json!(b);
+    legacy.as_object_mut().unwrap().remove("sections");
+    std::fs::write(Path::new(d).join("board.json"), legacy.to_string()).unwrap();
+    assert!(store.board(d).unwrap().sections.is_empty());
+    let movement = |id: String, w| Move {
+        id,
+        x: 42.,
+        y: 81.,
+        w,
+        h: None,
+    };
+    let first = store
+        .section(d, movement(String::new(), None), " ".into(), None)
+        .unwrap();
+    assert_eq!((&*first.title, first.w, first.h), ("섹션", 640., 420.));
+    let second = store
+        .section(
+            d,
+            movement(first.id.clone(), Some(2.)),
+            "  name ".into(),
+            Some("red".into()),
+        )
+        .unwrap();
+    assert_eq!(second.created_at, first.created_at);
+    assert_eq!((&*second.title, second.w), ("name", 160.));
+    let changed = store
+        .edit_sections(
+            d,
+            vec![Move {
+                x: 90.,
+                h: Some(5.),
+                ..movement(first.id.clone(), Some(300.))
+            }],
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(changed.sections.len(), 1);
+    let a = &changed.sections[0];
+    assert_eq!((a.x, a.w, a.h), (90., 300., 120.));
+    assert!(store
+        .edit_sections(d, vec![], vec![first.id])
+        .unwrap()
+        .sections
+        .is_empty());
+    assert_eq!(changes.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn derived_cards_wrap() {
+    let (_tmp, store, b, _) = fixture();
+    let data = std::fs::read(Path::new(&b.scratch_dir).join("sample.png")).unwrap();
+    let mut parents = None;
+    let mut cards: Vec<CanvasArtifact> = vec![];
+    for _ in 0..11 {
+        let a = store
+            .commit(
+                &b.space_dir,
+                "sample.png".into(),
+                data.clone(),
+                Import {
+                    parent_ids: parents,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(a.x <= 80. + 2200.);
+        for p in &cards {
+            assert!(a.x >= p.x + p.w || a.x + a.w <= p.x || a.y >= p.y + p.h || a.y + a.h <= p.y);
+        }
+        parents = Some(vec![a.id.clone()]);
+        cards.push(a);
+    }
+    assert!(cards.last().unwrap().y > cards[0].y);
+}
+
+#[test]
+fn scratch_usage_and_cleanup() {
+    use std::fs;
+    let (tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let root = Path::new(&b.scratch_dir);
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/data"), [0; 4096]).unwrap();
+    fs::write(Path::new(&b.assets_dir).join("data"), [0; 11]).unwrap();
+    fs::create_dir_all(Path::new(d).join("runs")).unwrap();
+    fs::write(Path::new(d).join("runs/log"), [0; 8]).unwrap();
+    let summary = store.storage_summary(d).unwrap();
+    assert_eq!(summary.total_bytes, summary.scratch_bytes + 19);
+    assert_eq!((summary.assets_count, summary.scratch_count), (1, 2));
+    assert_eq!(summary.scratch_entries[0].relative_path, "nested");
+    assert_eq!(summary.scratch_entries[0].size_bytes, 4096);
+    for bad in [
+        "",
+        "..",
+        "../assets",
+        "/root",
+        r"\root",
+        r"C:\test",
+        ".plugin-jobs",
+        ".",
+        "nested/../data",
+    ] {
+        assert!(store
+            .delete_scratch_paths(d, vec!["sample.png".into(), bad.into()])
+            .is_err());
+    }
+    let summary = store
+        .delete_scratch_paths(d, vec!["nested".into(), "sample.png".into()])
+        .unwrap();
+    assert_eq!(summary.scratch_count, 0);
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), "safe").unwrap();
+    fs::create_dir(root.join("folder")).unwrap();
+    let link = root.join("folder").join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&outside)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(store.storage_summary(d).unwrap().scratch_bytes, 0);
+    for bad in ["folder", "folder/link", "folder/link/keep"] {
+        assert!(store.delete_scratch_paths(d, vec![bad.into()]).is_err());
+    }
+    assert!(outside.join("keep").exists());
+}
+
+#[test]
+fn manifest_prioritizes_explicit_images() {
+    let (tmp, _, mut b, _) = fixture();
+    let mut refs = vec![];
+    for i in 0..6 {
+        let path = tmp.path().join(format!("{i}.png"));
+        std::fs::copy(Path::new(&b.scratch_dir).join("sample.png"), &path).unwrap();
+        b.artifacts.push(CanvasArtifact {
+            id: i.to_string(),
+            file_path: path.to_string_lossy().into(),
+            ..Default::default()
+        });
+        refs.push(RunReference {
+            alias: format!("@image{}", 9 - i),
+            artifact_id: Some(i.to_string()),
+            kind: "image".into(),
+            explicit: Some(i == 5),
+            ..Default::default()
+        });
+    }
+    b.artifacts[4].media_kind = MediaKind::Video;
+    b.artifacts[4].width = 1920;
+    b.artifacts[4].thumb_path = Some("preview".into());
+    refs[4].alias = "@video3".into();
+    refs[4].kind = "video".into();
+    b.notes.push(CanvasNote {
+        id: "memo".into(),
+        ..Default::default()
+    });
+    refs.push(RunReference {
+        alias: "@note6".into(),
+        kind: "note".into(),
+        note_id: Some("memo".into()),
+        ..Default::default()
+    });
+    let (msg, images) = codex::context(
+        &b,
+        &Default::default(),
+        &refs,
+        "go",
+        &Settings::new(tmp.path().into()),
+        true,
+        &Default::default(),
+        None,
+        None,
+        AgentProvider::Claude,
+    );
+    assert_eq!(
+        images,
+        [5, 0, 1, 2].map(|i| b.artifacts[i].file_path.clone())
+    );
+    let selected: Value = serde_json::from_str(
+        msg.split_once("Selected artifacts: ")
+            .unwrap()
+            .1
+            .split_once(". Selected notes")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(selected[0]["ref"], "@image9");
+    assert_eq!(selected[3]["attached"], false);
+    assert_eq!(selected[4]["ref"], "@video3");
+    assert_eq!(selected[4]["attached"], false);
+    assert_eq!(selected[4]["width"], 1920);
+    assert_eq!(selected[4]["thumbPath"], "preview");
+    assert!(msg.contains("@note6"));
+}
+
+#[test]
+fn lightweight_title_models_and_cleanup() {
+    use AgentProvider::*;
+    let mut cfg = AppSettings::default();
+    let model = |slug: &str, name: &str| CodexModelOption {
+        slug: slug.into(),
+        display_name: name.into(),
+        default_reasoning_effort: String::new(),
+        reasoning_efforts: vec![],
+    };
+    assert_eq!(title::pick_title_model(Claude, &cfg).unwrap(), "haiku");
+    assert!(title::pick_title_model(Codex, &cfg).is_none());
+    cfg.claude_models = vec![model("small", "Haiku")];
+    cfg.codex_models = vec![model("mini", ""), model("best", "LUNA"), model("other", "")];
+    cfg.agy_models = vec![model("flash", ""), model("helium-1", "")];
+    for (p, name) in [
+        (Claude, "small"),
+        (Codex, "best"),
+        (Antigravity, "helium-1"),
+    ] {
+        assert_eq!(title::pick_title_model(p, &cfg).unwrap(), name);
+    }
+    cfg.codex_models.remove(1);
+    cfg.agy_models.pop();
+    assert_eq!(title::pick_title_model(Codex, &cfg).unwrap(), "mini");
+    assert_eq!(title::pick_title_model(Antigravity, &cfg).unwrap(), "flash");
+    cfg.codex_models.remove(0);
+    assert_eq!(title::pick_title_model(Codex, &cfg).unwrap(), "other");
+    assert_eq!(
+        title::clean_title("\n ## **『봄   풍경.』**\nnext").unwrap(),
+        "봄 풍경"
+    );
+    assert_eq!(
+        title::clean_title(&"봄".repeat(40)).unwrap(),
+        "봄".repeat(28)
+    );
+    assert!(title::clean_title("### **").is_none());
 }

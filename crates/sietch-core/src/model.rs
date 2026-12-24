@@ -99,6 +99,8 @@ pub struct CanvasNote {
 #[serde(rename_all = "camelCase")]
 pub struct SpaceBoard {
     #[serde(default)]
+    pub sections: Vec<CanvasSection>,
+    #[serde(default)]
     pub local_only: bool,
     pub id: String,
     pub title: String,
@@ -394,6 +396,8 @@ pub struct PanelOpenRequestEvent {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunOptions {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<RunReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_context: Option<String>,
     pub provider: Option<AgentProvider>,
@@ -559,6 +563,8 @@ pub struct UsageSnapshot {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLogEntry {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<RunReference>,
     pub run_id: String,
     pub space_dir: String,
     pub provider: AgentProvider,
@@ -842,4 +848,55 @@ pub struct PluginPanelSessionInfo {
     pub media_base_url: String,
     pub commit_url: String,
     pub snapshot_url: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasSection {
+    pub id: String,
+    pub title: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunReference {
+    pub alias: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<bool>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchEntry {
+    pub name: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub modified_at: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceStorageSummary {
+    pub space_dir: String,
+    pub total_bytes: u64,
+    pub assets_bytes: u64,
+    pub assets_count: u64,
+    pub scratch_bytes: u64,
+    pub scratch_count: u64,
+    pub runs_bytes: u64,
+    pub scratch_entries: Vec<ScratchEntry>,
 }

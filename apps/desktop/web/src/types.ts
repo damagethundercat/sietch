@@ -279,6 +279,34 @@ export interface UsageSnapshot {
   claude: ProviderUsage;
 }
 
+export interface RunReference {
+  alias: string;
+  kind: "image" | "video" | "mask" | "note";
+  artifactId?: string;
+  noteId?: string;
+  explicit?: boolean;
+}
+
+export interface ScratchEntry {
+  name: string;
+  relativePath: string;
+  isDir: boolean;
+  sizeBytes: number;
+  fileCount: number;
+  modifiedAt: string;
+}
+
+export interface SpaceStorageSummary {
+  spaceDir: string;
+  totalBytes: number;
+  assetsBytes: number;
+  assetsCount: number;
+  scratchBytes: number;
+  scratchCount: number;
+  runsBytes: number;
+  scratchEntries: ScratchEntry[];
+}
+
 export interface RunLogEntry {
   runId: string;
   spaceDir: string;
@@ -290,6 +318,7 @@ export interface RunLogEntry {
   prompt: string;
   selectedArtifactIds: string[];
   selectedNoteIds: string[];
+  references?: RunReference[];
   status: "running" | "done" | "error" | "cancelled";
   startedAt: string;
   finishedAt?: string;
@@ -331,6 +360,17 @@ export interface CanvasNote {
   createdAt: string;
 }
 
+export interface CanvasSection {
+  id: string;
+  title: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color?: string;
+  createdAt: string;
+}
+
 export interface SpaceBoard {
   localOnly?: boolean;
   id: string;
@@ -341,6 +381,7 @@ export interface SpaceBoard {
   seq: number;
   artifacts: CanvasArtifact[];
   notes: CanvasNote[];
+  sections?: CanvasSection[];
 }
 
 export interface SpaceSummary {
@@ -532,6 +573,18 @@ export interface AgentOptions {
   reasoningEffort?: string;
   accessMode?: AgentAccessMode;
   handoffContext?: string;
+  references?: RunReference[];
+}
+
+export interface UpsertSectionArgs {
+  spaceDir: string;
+  id?: string;
+  title: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color?: string;
 }
 
 export interface PanelWindowArgs {

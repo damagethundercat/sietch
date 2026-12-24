@@ -3,7 +3,9 @@ import { api, errorText } from "./api";
 import type { AgentOptions, AgentProvider, AgentEvent, CanvasArtifact, RunLogUsage, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
-  index: number; // 1-based display index for artifacts, 0 for notes
+  index: number; // 1-based position among the references of this prompt
+  /** `@image1`. Missing in chats saved before typed aliases. */
+  alias?: string;
   kind: "image" | "video" | "mask" | "note";
   artifactId?: string;
   noteId?: string;
@@ -24,6 +26,8 @@ export interface Chat {
   provider: AgentProvider;
   id: string;
   title: string;
+  /** The user named this conversation, so an automatic title never replaces it. */
+  titleCustomized?: boolean;
   turns: Turn[];
   threadId?: string;
   runId: string | null;
@@ -40,6 +44,7 @@ type Action =
   | { kind: "ensure" | "create"; id: string; provider?: AgentProvider }
   | { kind: "provider"; id: string; provider: AgentProvider }
   | { kind: "request" }
+  | { kind: "rename"; id: string; title: string; customized?: boolean }
   | { kind: "select" | "remove" | "cancel"; id: string }
   | { kind: "send"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
 
@@ -149,6 +154,8 @@ export function chatTitle(chat: Pick<Chat, "id" | "title" | "turns">): string {
   const first = chat.turns.find((t) => t.role === "user" && t.text.trim());
   return first?.role === "user" ? first.text.trim().replace(/\s+/g, " ").slice(0, 80) : chat.title;
 }
+/** How a reference reads in chat history. */
+export const refLabel = (ref: TurnRef) => ref.alias ?? (ref.kind === "note" ? "메모" : `@${ref.index}`);
 /** Most recently active first. Later sessions win ties. */
 export const byRecency = (sessions: Chat[]) =>
   [...sessions].reverse().sort((a, b) => (b.lastActiveAt ?? "").localeCompare(a.lastActiveAt ?? ""));
@@ -157,6 +164,7 @@ export const isAgentId = (id: unknown): id is string =>
 
 const nid = () => crypto.randomUUID();
 
+const MAX_TITLE = 80;
 const HANDOFF_TURNS = 6;
 const MAX_HANDOFF = 3200;
 const snippet = (text: string, max: number) => {
@@ -172,7 +180,7 @@ function buildHandoff(turns: Turn[]): string | undefined {
     const lines: string[] = [];
     if (turn.role === "user") {
       if (turn.refs.length) {
-        const refs = turn.refs.map(ref => ref.artifactId ? '@' + ref.index + '=' + ref.artifactId : 'note=' + ref.noteId);
+        const refs = turn.refs.map(ref => (ref.alias ?? (ref.artifactId ? '@' + ref.index : 'note')) + '=' + (ref.artifactId ?? ref.noteId));
         lines.push('[refs: ' + snippet(refs.join(', '), 320) + ']');
       }
       if (turn.text.trim()) lines.push(`User: ${snippet(turn.text, 320)}`);
@@ -273,7 +281,8 @@ function sanitizeLoaded(raw: unknown): State | null {
     const threadId = typeof s.threadId === "string" && s.threadId ? s.threadId : undefined;
     const turns = Array.isArray(s.turns) ? s.turns.map(sanitizeTurn).filter((x): x is Turn => x !== null) : [];
     const lastActiveAt = typeof s.lastActiveAt === "string" ? s.lastActiveAt : undefined;
-    sessions.push({ id: s.id, provider, title, threadId, turns, lastActiveAt, runId: null, running: false });
+    const titleCustomized = s.titleCustomized === true || undefined;
+    sessions.push({ id: s.id, provider, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
   }
   if (!sessions.length) return null;
   const activeSessionId =
@@ -310,10 +319,11 @@ function createSpaceSessions(dir: string, detached: boolean) {
   function snapshotPayload() {
     return {
       activeSessionId: state.activeSessionId,
-      sessions: state.sessions.map(({ id, provider, title, threadId, turns, lastActiveAt }) => ({
+      sessions: state.sessions.map(({ id, provider, title, titleCustomized, threadId, turns, lastActiveAt }) => ({
         id,
         provider,
         title,
+        titleCustomized,
         threadId,
         turns,
         lastActiveAt,
@@ -394,11 +404,32 @@ function createSpaceSessions(dir: string, detached: boolean) {
       dirty = true;
       const immediate = e.kind === "finished" || e.kind === "error" || e.kind === "thread" || e.kind === "artifact_committed";
       update(chat, immediate ? "immediate" : "debounce");
+      if (e.kind === "finished") void autoTitle(chat);
     } else if (pending) {
       // The IPC event can beat runAgent's response. Never guess which send owns it.
       const queue = early.get(e.runId) ?? [];
       queue.push(e);
       early.set(e.runId, queue);
+    }
+  }
+
+  /** Names a conversation after its first finished reply. Best effort: a failure keeps the default title. */
+  async function autoTitle(chat: Chat) {
+    const reply = chat.turns.at(-1);
+    const done = chat.turns.filter((t) => t.role === "assistant" && t.status === "done");
+    if (chat.titleCustomized || reply?.role !== "assistant" || done.length !== 1 || done[0] !== reply) return;
+    const prompt = chat.turns.filter((t) => t.role === "user").at(-1)?.text.trim();
+    if (!prompt) return;
+    const text = reply.items.filter((it) => it.type === "text" && it.text.trim()).at(-1);
+    try {
+      if ((await api.getBoard(dir)).localOnly) return;
+      const title = await api.generateSessionTitle(dir, chat.provider, prompt, text?.type === "text" ? snippet(text.text, 600) : undefined);
+      // Meanwhile the user may have renamed the conversation, or deleted it and reused its id.
+      const now = find(chat.id);
+      if (now && !now.titleCustomized && now.turns.some((t) => t.id === reply.id))
+        void dispatch({ kind: "rename", id: chat.id, title, customized: false });
+    } catch {
+      /* The first prompt keeps standing in for a title. */
     }
   }
 
@@ -434,7 +465,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
       const merged: Chat[] = [];
       for (const saved of loaded.sessions) {
         const live = byId.get(saved.id);
-        merged.push(live ? { ...live, threadId: live.threadId ?? saved.threadId, turns: mergeTurns(saved.turns, live.turns) } : saved);
+        const { title, titleCustomized } = live?.titleCustomized ? live : saved;
+        merged.push(live ? { ...live, title, titleCustomized, threadId: live.threadId ?? saved.threadId, turns: mergeTurns(saved.turns, live.turns) } : saved);
         byId.delete(saved.id);
       }
       for (const rest of byId.values()) merged.push(rest);
@@ -469,6 +501,12 @@ function createSpaceSessions(dir: string, detached: boolean) {
     if (!current) return;
     const { id, runId } = current;
     switch (action.kind) {
+      case "rename": {
+        const title = snippet(action.title, MAX_TITLE);
+        if (!title) return;
+        dirty = true;
+        return update({ ...current, title, titleCustomized: action.customized ?? true }, "immediate");
+      }
       case "provider":
         if (current.running || current.provider === action.provider) return;
         dirty = true;
@@ -522,14 +560,16 @@ function createSpaceSessions(dir: string, detached: boolean) {
             void api.cancelAgent(runId).catch(() => {});
             return;
           }
-          const chat: Chat = { ...current, lastActiveAt, running: true, runId, turns: [...turns, { ...reply, runId }] };
+          // Read again: the conversation may have been renamed while the run was starting.
+          const chat: Chat = { ...find(id)!, runId, turns: [...turns, { ...reply, runId }] };
           for (const event of early.get(runId) ?? []) if (chat.running) applyEvent(chat, event);
           early.delete(runId);
           update(chat, "immediate");
+          if (!chat.running) void autoTitle(chat);
         } catch (err) {
           if (find(id)?.turns.at(-1)?.id === reply.id)
             update(
-              { ...current, lastActiveAt, turns: [...turns, { ...reply, status: "error", items: [{ type: "error", message: errorText(err) }] }] },
+              { ...find(id)!, running: false, turns: [...turns, { ...reply, status: "error", items: [{ type: "error", message: errorText(err) }] }] },
               "immediate",
             );
         } finally {
@@ -616,6 +656,8 @@ export function useAgentSession(spaceDir = "", detached = false) {
     cancelFor: (id: string) => store.dispatch({ kind: "cancel", id }),
     sendFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "send", id, prompt, selection, refs, options }),
+    /** `customized: false` marks an automatic title, which may still be replaced. */
+    rename: (id: string, title: string, customized = true) => store.dispatch({ kind: "rename", id, title, customized }),
     select: (id: string) => store.dispatch({ kind: "select", id }),
     /** Deletes a conversation for good, cancelling its run. */
     remove: (id: string) => store.dispatch({ kind: "remove", id }),

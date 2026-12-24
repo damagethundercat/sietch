@@ -740,6 +740,7 @@ fn inline_image(path: &str) -> std::io::Result<bool> {
 pub(crate) fn context(
     b: &SpaceBoard,
     s: &SelectionSnapshot,
+    references: &[RunReference],
     prompt: &str,
     settings: &settings::Settings,
     resuming: bool,
@@ -748,30 +749,81 @@ pub(crate) fn context(
     handoff: Option<&str>,
     provider: AgentProvider,
 ) -> (String, Vec<String>) {
-    let mut images = vec![];
+    let fallback;
+    let references = if references.is_empty() {
+        let mut counts = [0; 3];
+        fallback = s
+            .artifact_ids
+            .iter()
+            .filter_map(|id| {
+                let a = b.artifacts.iter().find(|a| a.id == *id)?;
+                let i = if a.media_kind == MediaKind::Video {
+                    1
+                } else if a.media_kind == MediaKind::Mask || a.mask_for_id.is_some() {
+                    2
+                } else {
+                    0
+                };
+                let kind = ["image", "video", "mask"][i];
+                counts[i] += 1;
+                Some(RunReference {
+                    alias: format!("@{kind}{}", counts[i]),
+                    kind: kind.into(),
+                    artifact_id: Some(id.clone()),
+                    ..Default::default()
+                })
+            })
+            .chain(s.note_ids.iter().enumerate().map(|(i, id)| RunReference {
+                alias: format!("@note{}", i + 1),
+                kind: "note".into(),
+                note_id: Some(id.clone()),
+                ..Default::default()
+            }))
+            .collect::<Vec<_>>();
+        &fallback
+    } else {
+        references
+    };
     let mut selected = vec![];
-    for id in &s.artifact_ids {
-        if let Some(a) = b.artifacts.iter().find(|a| a.id == *id) {
-            let eligible = a.media_kind != MediaKind::Video
-                && Path::new(&a.file_path).is_file()
-                && (provider == AgentProvider::Codex
-                    || inline_image(&a.file_path).unwrap_or(false));
-            let previous = eligible
-                && resuming
-                && !previously_attached.is_empty()
-                && attachment_key(&a.file_path)
-                    .is_some_and(|key| previously_attached.contains(&key));
-            let attach = eligible && !previous && images.len() < 4;
-            if attach {
-                images.push(a.file_path.clone())
-            }
-            selected.push(json!({"ref":format!("@{}",selected.len()+1),"id":id,"filePath":a.file_path,"mediaKind":a.media_kind,"maskForId":a.mask_for_id,"attached":attach,"previouslyAttached":previous}))
+    let mut notes = vec![];
+    let mut candidates = vec![];
+    for r in references {
+        if let Some(note) = r
+            .note_id
+            .as_ref()
+            .and_then(|id| b.notes.iter().find(|n| n.id == *id))
+        {
+            let mut value = json!(note);
+            value["ref"] = json!(r.alias);
+            notes.push(value);
         }
+        let Some(a) = r
+            .artifact_id
+            .as_ref()
+            .and_then(|id| b.artifacts.iter().find(|a| a.id == *id))
+        else {
+            continue;
+        };
+        let eligible = a.media_kind != MediaKind::Video
+            && Path::new(&a.file_path).is_file()
+            && (provider == AgentProvider::Codex || inline_image(&a.file_path).unwrap_or(false));
+        let previous = eligible
+            && resuming
+            && !previously_attached.is_empty()
+            && attachment_key(&a.file_path).is_some_and(|key| previously_attached.contains(&key));
+        if eligible && !previous {
+            candidates.push((r.explicit == Some(true), selected.len(), &a.file_path));
+        }
+        selected.push(json!({"ref":r.alias,"id":a.id,"filePath":a.file_path,"mediaKind":a.media_kind,"maskForId":a.mask_for_id,"attached":false,"previouslyAttached":previous,"width":a.width,"height":a.height,"label":a.label,"thumbPath":a.thumb_path}));
     }
-    let notes: Vec<_> = s
-        .note_ids
-        .iter()
-        .filter_map(|id| b.notes.iter().find(|a| a.id == *id))
+    candidates.sort_by_key(|(explicit, _, _)| !*explicit);
+    let images = candidates
+        .into_iter()
+        .take(4)
+        .map(|(_, index, path)| {
+            selected[index]["attached"] = json!(true);
+            path.clone()
+        })
         .collect();
     if resuming {
         let update = summary.map(|s| format!("\nUse sietch-bridge for /pending, /progress, /commit, /generate, /panels/open, /tools.\n{s}")).unwrap_or_default();
@@ -1001,6 +1053,7 @@ impl Backend {
                 access_mode: options.access_mode,
                 thread_id: thread_id.clone(),
                 prompt: prompt.clone(),
+                references: options.references.clone(),
                 selected_artifact_ids: s.artifact_ids.clone(),
                 selected_note_ids: s.note_ids.clone(),
                 status: "running".into(),
@@ -1028,6 +1081,7 @@ impl Backend {
                     let (input, images) = context(
                         &b,
                         &s,
+                        &options.references,
                         &prompt,
                         &app.settings,
                         resume.is_some(),

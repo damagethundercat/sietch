@@ -38,7 +38,7 @@ const ALT = IS_MAC ? "Option" : "Alt";
 const shortcuts: [string, string[][], string?][] = [
   ["캔버스", [
     ["캔버스 이동", "Space", "드래그"], ["다중 선택", "Shift", "드래그"],
-    ["전체 맞춤", "F"], ["메모 추가", "T"], ["크게 보기", "Space"],
+    ["전체 맞춤", "Shift", "1"], ["섹션 추가", "F"], ["메모 추가", "T"], ["크게 보기", "Space"],
     ["이미지 붙여넣기", "Ctrl", "V"], ["선택 삭제", "Delete"],
   ]],
   ["크게 보기", [
