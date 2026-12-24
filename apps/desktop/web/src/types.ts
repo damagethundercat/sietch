@@ -205,6 +205,14 @@ export interface PanelSnapshotRequestEvent {
   panelId: string;
 }
 
+export interface PanelOpenRequestEvent {
+  spaceDir: string;
+  pluginId: string;
+  panelId: string;
+  title: string;
+  runId?: string;
+}
+
 export interface PluginPanelSessionInfo {
   panelUrl: string;
   mediaBaseUrl: string;
@@ -488,7 +496,7 @@ export interface FocusArtifactEvent {
 export type AgentEvent =
   | { kind: "started"; runId: string; threadId?: string }
   | { kind: "thread"; runId: string; threadId: string }
-  | { kind: "thinking"; runId: string; text: string }
+  | { kind: "thinking"; runId: string; text: string; delta?: boolean }
   | { kind: "command_start"; runId: string; id: string; command: string }
   | { kind: "command_end"; runId: string; id: string; command: string; exitCode?: number; output?: string }
   | { kind: "message_delta"; runId: string; text: string }
@@ -523,6 +531,7 @@ export interface AgentOptions {
   model?: string;
   reasoningEffort?: string;
   accessMode?: AgentAccessMode;
+  handoffContext?: string;
 }
 
 export interface PanelWindowArgs {

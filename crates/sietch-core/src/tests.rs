@@ -629,6 +629,7 @@ fn codex_exec_and_resume() {
         (AgentAccessMode::FullAccess, "danger-full-access"),
     ] {
         let opts = AgentRunOptions {
+            handoff_context: None,
             provider: None,
             model: Some("chosen".into()),
             reasoning_effort: Some("high".into()),
@@ -658,6 +659,7 @@ fn codex_exec_and_resume() {
         }
     }
     let mut opts = AgentRunOptions {
+        handoff_context: None,
         provider: None,
         model: Some(" ".into()),
         reasoning_effort: Some("".into()),
@@ -702,7 +704,7 @@ fn agy_updates() {
     let mut titles = std::collections::HashMap::new();
     let mut event = |u: Value| agy::update("run", &u, &mut titles);
     assert!(
-        matches!(event(json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"think"}})),Some(Thinking{run_id,text}) if run_id=="run" && text=="think")
+        matches!(event(json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"think"}})),Some(Thinking{run_id,text,delta:None}) if run_id=="run" && text=="think")
     );
     assert!(
         matches!(event(json!({"sessionUpdate":"agent_message_chunk","content":{"text":"reply"}})),Some(MessageDelta{text,..}) if text=="reply")
@@ -827,11 +829,23 @@ async fn logs_and_pending_cleanup() {
             cancel,
         )
         .unwrap();
-        for text in ["one", "two"] {
+        for (text, delta) in [
+            ("o", Some(true)),
+            ("ne", Some(true)),
+            ("two", Some(false)),
+            ("three", None),
+        ] {
             app.emit_event(Thinking {
+                delta,
                 run_id: run_id.clone(),
                 text: text.into(),
             })
+        }
+        for text in ["be", "fore"] {
+            app.emit_event(MessageDelta {
+                run_id: run_id.clone(),
+                text: text.into(),
+            });
         }
         app.emit_event(CommandStart {
             run_id: run_id.clone(),
@@ -849,6 +863,10 @@ async fn logs_and_pending_cleanup() {
             run_id: run_id.clone(),
             text: "partial".into(),
         });
+        assert_eq!(
+            app.runs.lock().unwrap()[id].log.response_text,
+            "before\n\npartial"
+        );
         app.emit_event(MessageDone {
             run_id: run_id.clone(),
             text: app.token.clone(),
@@ -884,7 +902,7 @@ async fn logs_and_pending_cleanup() {
     assert_eq!(logs[1].status, "cancelled");
     assert_eq!(logs[0].error.as_deref(), Some("[redacted]"));
     assert_eq!(logs[0].response_text, "[redacted]");
-    assert_eq!(logs[0].thinking, ["onetwo"]);
+    assert_eq!(logs[0].thinking, ["one\ntwo\nthree"]);
     assert_eq!(logs[0].commands.len(), 1);
     assert_eq!(
         logs[0].commands[0].output.as_ref().unwrap().chars().count(),
@@ -1113,6 +1131,7 @@ fn codex_reasoning_view_image_and_tools_hint() {
         &Settings::new(tmp.path().into()),
         false,
         &Default::default(),
+        None,
         None,
     );
     assert!(msg.contains("Local media tools: python="));
@@ -1531,11 +1550,15 @@ fn resume_context_and_image_calls() {
     let keys = [codex::attachment_key(&a.file_path).unwrap()]
         .into_iter()
         .collect();
-    let ctx = |resume| codex::context(&b, &s, "go", &settings, resume, &keys, None);
+    let ctx = |resume| codex::context(&b, &s, "go", &settings, resume, &keys, None, None);
     let (full, images) = ctx(false);
     assert_eq!(images.len(), 1);
-    assert_eq!(full.contains("\npwsh: Invoke-RestMethod"), cfg!(windows));
-    assert_eq!(full.contains("\nsh: curl"), cfg!(not(windows)));
+    assert!(full.contains("sietch-bridge progress") && full.contains("sietch-bridge open-panel"));
+    let handoff = "한".repeat(4001);
+    let with_handoff =
+        |resume| codex::context(&b, &s, "go", &settings, resume, &keys, None, Some(&handoff)).0;
+    assert!(with_handoff(false).ends_with(&format!("Previous conversation handoff (from earlier provider/session in this chat):\n{}\n\nUser request:\ngo","한".repeat(4000))));
+    assert_eq!(with_handoff(true), ctx(true).0);
     let (short, images) = ctx(true);
     assert!(
         images.is_empty()
@@ -1717,7 +1740,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
             .get(thread)
             .cloned()
             .unwrap_or_default();
-        codex::context(&b, &s, "retry", &app.settings, true, &keys, None).1
+        codex::context(&b, &s, "retry", &app.settings, true, &keys, None, None).1
     };
     for id in ["failed", "cancelled", "success", "changed"] {
         let thread = if id == "changed" {
@@ -2050,12 +2073,13 @@ async fn plugin_bridge_generation_and_prompt() {
             app.tool_context(&b.space_dir, resume.then_some("thread"))
                 .1
                 .as_deref(),
+            None,
         )
         .0
     };
     assert_eq!(
         prompt(false),
-        codex::context(&b, &s, "go", &app.settings, false, &keys, None).0
+        codex::context(&b, &s, "go", &app.settings, false, &keys, None, None).0
     );
     app.plugins.install(tmp.path()).await.unwrap();
     assert_eq!(changed.try_recv().unwrap()[0].status, PluginStatus::Running);
@@ -3292,6 +3316,11 @@ async fn panel_plugins_are_discoverable() {
     assert_eq!(get("tools/glsl").await.1, contract);
     assert_eq!(get("tools/panel:glsl:lab").await.1, contract);
     assert_eq!(get("tools/panel:missing").await.0, 404);
+    assert_eq!(contract["openEndpoint"], "/panels/open");
+    assert_eq!(
+        contract["openBody"],
+        json!({"pluginId":"glsl","panelId":"lab"})
+    );
     let endpoints = &contract["endpoints"];
     assert_eq!(endpoints["writeDoc"]["url"], "/docs/glsl/{relPath}");
     assert_eq!(endpoints["snapshot"]["url"], "/panels/glsl/lab/snapshot");
@@ -3317,7 +3346,115 @@ async fn panel_plugins_are_discoverable() {
     assert_eq!(get("tools/panel:glsl:two").await.1["panelId"], "two");
     assert_eq!(get("tools/panel:glsl").await.1["panelId"], "lab");
 
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    assert!(app
+        .panels
+        .open_request
+        .set(Arc::new(move |e| tx.send(e).unwrap()))
+        .is_ok());
+    let open = |body: Value| {
+        client
+            .post(format!("{}/panels/open", app.url))
+            .bearer_auth(&app.token)
+            .json(&body)
+            .send()
+    };
+    for body in [
+        json!({"pluginId":"missing"}),
+        json!({"pluginId":"glsl","panelId":"missing"}),
+    ] {
+        let res = open(body).await.unwrap();
+        assert_eq!(res.status(), 404);
+        assert!(res.json::<Value>().await.unwrap()["error"].is_string());
+    }
+    assert_eq!(
+        open(json!({"pluginId":"glsl","panelId":"two"}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(rx.try_recv().unwrap().panel_id, "two");
+    let (cancel, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "test-run".into(),
+            space_dir: b.space_dir.clone(),
+            ..Default::default()
+        },
+        cancel,
+    )
+    .unwrap();
+    let path = helper::prepend_bin_to_path(tmp.path());
+    let bin = tmp.path().join("bin");
+    assert_eq!(std::env::split_paths(&path).next().unwrap(), bin);
+    assert!(bin.join("sietch-bridge").is_file());
+    #[cfg(windows)]
+    assert!(bin.join("sietch-bridge.ps1").is_file() && bin.join("sietch-bridge.cmd").is_file());
+    let cli = |args: &[&str]| {
+        #[cfg(windows)]
+        let mut cmd = tokio::process::Command::new(bin.join("sietch-bridge.cmd"));
+        #[cfg(unix)]
+        let mut cmd = tokio::process::Command::new(bin.join("sietch-bridge"));
+        cmd.env("PATH", &path)
+            .env("SIETCH_API_URL", &app.url)
+            .env("SIETCH_API_TOKEN", &app.token)
+            .env("SIETCH_RUN_ID", "test-run")
+            .args(args);
+        let token = &app.token;
+        async move {
+            let out = cmd.output().await.unwrap();
+            for bytes in [&out.stdout, &out.stderr] {
+                assert!(!String::from_utf8_lossy(bytes).contains(token));
+            }
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        }
+    };
+    assert_eq!(cli(&["context"]).await["spaceDir"], b.space_dir);
+    assert_eq!(
+        cli(&["tools", "panel:glsl"]).await["openEndpoint"],
+        "/panels/open"
+    );
+    assert_eq!(cli(&["note", "한글 메모"]).await["text"], "한글 메모");
+    let pending = cli(&["pending", "--label", "시안 A", "--stage", "draft"]).await;
+    let pid = pending["pendingId"].as_str().unwrap();
+    assert_eq!(
+        cli(&["progress", pid, "--percent", "25", "--message", "작업 중"]).await["ok"],
+        true
+    );
+    assert_eq!(
+        cli(&["open-panel", "glsl"]).await,
+        json!({"ok":true,"pluginId":"glsl","panelId":"lab","title":"Lab"})
+    );
+    let file = Path::new(&b.scratch_dir).join("sample.png");
+    let committed = cli(&[
+        "commit",
+        file.to_str().unwrap(),
+        "--pending",
+        pid,
+        "--label",
+        "결과 A",
+        "--stage",
+        "final",
+    ])
+    .await;
+    assert_eq!(committed["label"], "결과 A");
+    let event = rx.try_recv().unwrap();
+    assert_eq!(
+        json!(event),
+        json!({"pluginId":"glsl","panelId":"lab","title":"Lab","spaceDir":b.space_dir,"runId":"test-run"})
+    );
     app.plugins.set_enabled("glsl", false).await.unwrap();
+    assert_eq!(
+        open(json!({"pluginId":"glsl"})).await.unwrap().status(),
+        404
+    );
+    assert!(rx.try_recv().is_err());
     assert_eq!(get("tools").await.1, json!([]));
     assert!(app.plugins.prompt_summary().is_none());
 }
@@ -3983,4 +4120,29 @@ esac
             .logged_in
     );
     assert!(!cache.exists());
+}
+
+#[test]
+fn artifact_label_edit() {
+    let (_tmp, store, b, changes) = fixture();
+    let d = &b.space_dir;
+    let a = store
+        .file(
+            d,
+            &Path::new(&b.scratch_dir).join("sample.png"),
+            Import::default(),
+        )
+        .unwrap();
+    for (label, expected) in [
+        (Some(" test ".to_owned()), Some("test".to_owned())),
+        (Some("한".repeat(300)), Some("한".repeat(240))),
+        (Some("  ".into()), None),
+        (None, None),
+    ] {
+        let board = store.update_artifact_label(d, &a.id, label).unwrap();
+        assert_eq!(board.artifacts[0].label, expected);
+        assert_eq!(store.board(d).unwrap().artifacts[0].label, expected);
+        assert_eq!(changes.lock().unwrap().last(), Some(&board.seq));
+    }
+    assert!(store.update_artifact_label(d, "missing", None).is_err());
 }

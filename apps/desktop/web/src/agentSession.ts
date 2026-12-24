@@ -62,7 +62,7 @@ function applyEvent(chat: Chat, e: AgentEvent) {
     case "thinking":
       patch((items) => {
         const last = items[items.length - 1];
-        if (last?.type === "thinking") items[items.length - 1] = { ...last, text: `${last.text}${last.text ? "\n" : ""}${e.text}` };
+        if (last?.type === "thinking") items[items.length - 1] = { ...last, text: `${last.text}${last.text && !e.delta ? "\n" : ""}${e.text}` };
         else items.push({ type: "thinking", text: e.text });
         return {};
       });
@@ -156,6 +156,37 @@ export const isAgentId = (id: unknown): id is string =>
   typeof id === "string" && /^agent-[1-9]\d*$/.test(id) && Number(id.slice(6)) < Number.MAX_SAFE_INTEGER;
 
 const nid = () => crypto.randomUUID();
+
+const HANDOFF_TURNS = 6;
+const MAX_HANDOFF = 2800;
+const snippet = (text: string, max: number) => {
+  const chars = [...text.replace(/\s+/g, " ").trim()];
+  return chars.length > max ? chars.slice(0, max - 1).join("").trimEnd() + "…" : chars.join("");
+};
+/** What a new thread needs to know about the conversation so far. The newest turns win when space runs out. */
+function buildHandoff(turns: Turn[]): string | undefined {
+  const blocks: string[] = [];
+  let size = 0;
+  for (const turn of turns.slice(-HANDOFF_TURNS).reverse()) {
+    const lines: string[] = [];
+    if (turn.role === "user") {
+      if (turn.text.trim()) lines.push(`User: ${snippet(turn.text, 320)}`);
+    } else {
+      const reply = turn.items.filter((it) => it.type === "text" && it.text.trim()).at(-1);
+      if (reply?.type === "text") lines.push(`Assistant: ${snippet(reply.text, 480)}`);
+      for (const it of turn.items.filter((it) => it.type === "artifact").slice(-4)) {
+        const { id, label, filename } = it.artifact;
+        lines.push(`Artifact: id=${id}${label ? ` label="${snippet(label, 60)}"` : ""} file=${snippet(filename, 80)}`);
+      }
+    }
+    if (!lines.length) continue;
+    const block = lines.join("\n");
+    if (size + block.length + 1 > MAX_HANDOFF) break;
+    size += block.length + 1;
+    blocks.unshift(block);
+  }
+  return blocks.length ? blocks.join("\n") : undefined;
+}
 
 /** Max stored command output per item, so huge logs never bloat sessions.json. */
 const MAX_COMMAND_OUTPUT = 4096;
@@ -473,7 +504,9 @@ function createSpaceSessions(dir: string, detached: boolean) {
         dirty = true;
         update({ ...current, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
         try {
-          const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, { ...options, provider: current.provider });
+          // Without a thread (another provider, or an error before one started) the CLI knows nothing of this chat.
+          const handoffContext = options.handoffContext ?? (current.threadId ? undefined : buildHandoff(current.turns));
+          const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, { ...options, provider: current.provider, handoffContext });
           if (find(id)?.turns.at(-1)?.id !== reply.id) {
             void api.cancelAgent(runId).catch(() => {});
             return;
@@ -549,6 +582,10 @@ export function useAgentSession(spaceDir = "", detached = false) {
   const [spaces] = useState(() => new Map<string, ReturnType<typeof createSpaceSessions>>());
   if (!spaces.has(spaceDir)) spaces.set(spaceDir, createSpaceSessions(spaceDir, detached));
   const store = spaces.get(spaceDir)!;
+  const [spaceOfRun] = useState(() => (runId: string) => {
+    for (const [dir, s] of spaces)
+      if (s.read().sessions.some((c) => c.turns.some((t) => t.role === "assistant" && t.runId === runId))) return dir;
+  });
   const [handleEvent] = useState(() => (event: AgentEvent) => spaces.forEach((s) => s.handleEvent(event)));
   useEffect(store.connect, [store]);
   const state = useSyncExternalStore(store.subscribe, store.read);
@@ -557,6 +594,8 @@ export function useAgentSession(spaceDir = "", detached = false) {
     ...state,
     ...active,
     handleEvent,
+    /** The Space whose conversation started this run. */
+    spaceOfRun,
     get: store.get,
     ensure: store.ensure,
     create: store.create,

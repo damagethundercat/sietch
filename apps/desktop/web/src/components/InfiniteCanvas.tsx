@@ -1,4 +1,4 @@
-import { Loader2, Brush, FileUp, LayoutGrid, Maximize, Maximize2, MessageSquare, Network, StickyNote, Trash2 } from "lucide-react";
+import { Loader2, Brush, Copy, ExternalLink, FileUp, FolderOpen, LayoutGrid, Maximize, Maximize2, MessageSquare, Network, Pencil, StickyNote, Trash2 } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type MouseEvent as RMouseEvent,
   type PointerEvent as RPointerEvent,
   type ReactNode,
@@ -18,7 +19,7 @@ import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, m
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import { cardSize, fitView, freeSlot, resizeView, revealView, type Size, type View, type ViewMode } from "../lib/viewport";
 import type { CanvasArtifact, CanvasNote, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
-import { ArtifactCard, type ResizeCorner } from "./canvas/ArtifactCard";
+import { ArtifactCard, type ResizeHandle } from "./canvas/ArtifactCard";
 import { NoteCard } from "./canvas/NoteCard";
 import { QuickPopover, type QuickGenerateRequest } from "./canvas/QuickPopover";
 
@@ -43,6 +44,8 @@ interface Props {
   onFocusAgent: () => void;
   onOpenMask: (id: string) => void;
   onOpenLightbox: (id: string) => void;
+  /** A generation started here finished or failed. Cancelled ones are not reported. */
+  onGenerationEnd?: (spaceDir: string, ok: boolean) => void;
   onToast: (msg: string, kind?: "info" | "error") => void;
 }
 
@@ -62,20 +65,29 @@ type Drag =
       wasSelected: boolean;
     }
   | { kind: "marquee"; wx: number; wy: number; base: SelectionSnapshot }
-  | { kind: "resize-artifact"; id: string; corner: ResizeCorner; sx: number; sy: number;
+  | { kind: "resize-artifact"; id: string; handle: ResizeHandle; sx: number; sy: number;
       x0: number; y0: number; w0: number; h0: number; aspect: number }
   | { kind: "resize"; id: string; sx: number; sy: number; w0: number; h0: number };
 
 function artifactRect(d: Extract<Drag, { kind: "resize-artifact" }>, e: PointerEvent, z: number) {
-  const west = d.corner.includes("w"), north = d.corner.includes("n");
+  const west = d.handle.includes("w"), north = d.handle.includes("n");
+  const across = west || d.handle.includes("e"), down = north || d.handle.includes("s");
   const dx = (e.clientX - d.sx) * (west ? -1 : 1) / z;
   const dy = (e.clientY - d.sy) * (north ? -1 : 1) / z;
-  // Project onto the aspect diagonal so either pointer axis drives the grip.
+  // An edge follows its own axis. A corner projects onto the aspect diagonal so either pointer axis drives it.
   const slope = 1 / d.aspect;
-  const width = d.w0 + (dx + dy * slope) / (1 + slope * slope);
-  const w = Math.min(1600, 1600 * d.aspect, Math.max(120, 80 * d.aspect, width));
+  const grown = !down ? dx : !across ? dy * d.aspect : (dx + dy * slope) / (1 + slope * slope);
+  // A card already past a limit keeps its size instead of jumping to the limit.
+  const min = Math.min(d.w0, Math.max(120, 80 * d.aspect));
+  const max = Math.max(d.w0, Math.min(1600, 1600 * d.aspect));
+  const w = clamp(d.w0 + grown, min, max);
   const h = w / d.aspect;
-  return { id: d.id, x: west ? d.x0 + d.w0 - w : d.x0, y: north ? d.y0 + d.h0 - h : d.y0, w, h };
+  // The opposite side stays put. The axis an edge does not control grows from its center.
+  return {
+    id: d.id, w, h,
+    x: west ? d.x0 + d.w0 - w : across ? d.x0 : d.x0 + (d.w0 - w) / 2,
+    y: north ? d.y0 + d.h0 - h : down ? d.y0 : d.y0 + (d.h0 - h) / 2,
+  };
 }
 
 const REVEAL_MS = 260;
@@ -143,6 +155,7 @@ export function InfiniteCanvas({
   onFocusAgent,
   onOpenMask,
   onOpenLightbox,
+  onGenerationEnd,
   onToast,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -168,6 +181,7 @@ export function InfiniteCanvas({
   hoverRef.current = hoverId;
   const [editingNote, setEditingNote] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const [placingNote, setPlacingNote] = useState(false);
   const [pointer, setPointer] = useState({ x: 0, y: 0 });
@@ -352,6 +366,7 @@ export function InfiniteCanvas({
     setPlacingNote(false);
     setPopover(null);
     setMenu(null);
+    setEditingLabelId(null);
     // Before paint, so the new board never shows through the old viewport.
     fit();
   }, [spaceDir, fit]);
@@ -471,6 +486,31 @@ export function InfiniteCanvas({
     setEditingNote(id);
   }, []);
 
+  const onLabelDone = useCallback(
+    (id: string, value: string | null) => {
+      setEditingLabelId((cur) => (cur === id ? null : cur));
+      const a = boardRef.current.artifacts.find((x) => x.id === id);
+      if (value === null || !a) return;
+      const before = a.label;
+      const label = value.trim() || undefined;
+      if (label === before) return;
+      const put = (from: string | undefined, to: string | undefined) =>
+        setBoard((b) => (b.spaceDir !== spaceDir ? b : { ...b, artifacts: b.artifacts.map((x) => (x.id === id && x.label === from ? { ...x, label: to } : x)) }));
+      put(before, label);
+      api.updateArtifactLabel(spaceDir, id, label ?? null).catch((err) => {
+        put(label, before);
+        onToast(`이름을 저장하지 못했습니다: ${errorText(err)}`, "error");
+      });
+    },
+    [setBoard, spaceDir, onToast],
+  );
+
+  /** Runs a file command of the OS on one artifact. */
+  const fileAction = (run: Promise<void>, failed: string, done?: string) => {
+    setMenu(null);
+    run.then(() => done && onToast(done), (err) => onToast(`${failed}: ${errorText(err)}`, "error"));
+  };
+
   const arrangeGrid = useCallback(() => {
     const b = boardRef.current;
     const s = selRef.current;
@@ -544,9 +584,13 @@ export function InfiniteCanvas({
           void api.moveArtifacts(spaceDir, results.map(({ id, x, y }) => ({ id, x, y }))).catch((err) =>
             onToast("위치를 저장하지 못했습니다. " + errorText(err), "error"));
         }
+        onGenerationEnd?.(spaceDir, true);
       } catch (err) {
         if (isCancelling(activity) || isCancelError(err)) onToast("생성을 취소했습니다.");
-        else onToast(`생성 실패: ${errorText(err)}`, "error");
+        else {
+          onToast(`생성 실패: ${errorText(err)}`, "error");
+          onGenerationEnd?.(spaceDir, false);
+        }
         throw err;
       } finally {
         trackGenerationEnd(activity);
@@ -554,7 +598,7 @@ export function InfiniteCanvas({
         setJobs((p) => p.filter((x) => x.id !== pid));
       }
     },
-    [spaceDir, setBoard, setSelection, onToast, reveal],
+    [spaceDir, setBoard, setSelection, onToast, onGenerationEnd, reveal],
   );
   useImperativeHandle(ref, () => ({
     screenToWorld, viewportCenter, centerOn, fit,
@@ -662,6 +706,9 @@ export function InfiniteCanvas({
       if (e.type === "pointerup" && (e.clientX !== d.sx || e.clientY !== d.sy)) {
         const r = artifactRect(d, e, viewRef.current.z);
         void applyMoves([{ id: r.id, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) }], []);
+      } else if (e.type === "pointerup") {
+        // A plain click on the border still selects the card.
+        setSelection({ artifactIds: [d.id], noteIds: [] });
       }
     } else if (d.kind === "resize") {
       setResize((r) => {
@@ -748,14 +795,19 @@ export function InfiniteCanvas({
 
   const onDeleteArtifact = useCallback((id: string) => void deleteItems([id], []), [deleteItems]);
 
-  const onArtifactResizeStart = useCallback((e: RPointerEvent<HTMLDivElement>, id: string, corner: ResizeCorner) => {
+  const onArtifactResizeStart = useCallback((e: RPointerEvent<HTMLDivElement>, id: string, handle: ResizeHandle) => {
     const a = boardRef.current.artifacts.find((item) => item.id === id);
-    if (!a || e.button !== 0 || !e.isPrimary) return;
-    e.preventDefault();
+    // Panning, shift-selecting and the context menu work on the border as on the rest of the card.
+    if (!a || e.button !== 0 || !e.isPrimary || e.shiftKey || spaceRef.current.held) return;
+    e.stopPropagation();
+    closeOverlays();
     e.currentTarget.setPointerCapture(e.pointerId);
-    beginDrag({ kind: "resize-artifact", id, corner, sx: e.clientX, sy: e.clientY,
+    // Saved sizes are whole pixels. The natural ratio keeps repeated resizes from drifting, unless the card has its own.
+    const box = a.w / a.h, natural = a.width / a.height;
+    beginDrag({ kind: "resize-artifact", id, handle, sx: e.clientX, sy: e.clientY,
       x0: a.x, y0: a.y, w0: a.w, h0: a.h,
-      aspect: a.width > 0 && a.height > 0 ? a.width / a.height : a.w / a.h });
+      aspect: Math.abs(natural / box - 1) < 0.01 ? natural : box });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const onNoteResizeStart = useCallback(
@@ -798,7 +850,7 @@ export function InfiniteCanvas({
     e.stopPropagation();
     if (!selRef.current.artifactIds.includes(id)) setSelection({ artifactIds: [id], noteIds: [] });
     setPopover(null);
-    setMenu({ kind: "artifact", ...localPoint(e.clientX, e.clientY, 220, 200), id });
+    setMenu({ kind: "artifact", ...localPoint(e.clientX, e.clientY, 220, 262), id });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setSelection]);
 
@@ -990,7 +1042,7 @@ export function InfiniteCanvas({
       onContextMenu={onCanvasContextMenu}
     >
       {/* World layer */}
-      <div className="absolute top-0 left-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}>
+      <div className="absolute top-0 left-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--canvas-chrome": clamp(1 / view.z, 1, 2) } as CSSProperties}>
         <svg className="pointer-events-none absolute top-0 left-0 overflow-visible" width={1} height={1}>
           {wires.map((w) => (
             <g key={w.key}>
@@ -1058,6 +1110,9 @@ export function InfiniteCanvas({
               onOpenMask={onOpenMask}
               onOpenLightbox={onOpenLightbox}
               onDelete={onDeleteArtifact}
+              editingLabel={editingLabelId === a.id}
+              onEditLabel={setEditingLabelId}
+              onLabelDone={onLabelDone}
             />
           );
         })}
@@ -1225,6 +1280,14 @@ export function InfiniteCanvas({
                 <MenuItem icon={<Brush size={15} />} label="브러시 마스크 그리기" onClick={() => (setMenu(null), onOpenMask(menu.id))} />
               )}
               <MenuItem icon={<Maximize2 size={15} />} label="크게 보기" kbd="Space" onClick={() => (setMenu(null), onOpenLightbox(menu.id))} />
+              <div className="menu-sep" />
+              <MenuItem icon={<Pencil size={15} />} label="이름 / 각주 편집" onClick={() => (setMenu(null), setEditingLabelId(menu.id))} />
+              <MenuItem icon={<FolderOpen size={15} />} label="폴더에서 보기"
+                onClick={() => fileAction(api.revealArtifactInFolder(spaceDir, menu.id), "폴더를 열지 못했습니다")} />
+              <MenuItem icon={<Copy size={15} />} label="파일 복사"
+                onClick={() => fileAction(api.copyArtifactFileToClipboard(spaceDir, menu.id), "파일을 복사하지 못했습니다", "파일을 클립보드에 복사했습니다")} />
+              <MenuItem icon={<ExternalLink size={15} />} label="외부 앱으로 열기"
+                onClick={() => fileAction(api.openArtifactExternal(spaceDir, menu.id), "외부 앱으로 열지 못했습니다")} />
               <div className="menu-sep" />
               <MenuItem icon={<Trash2 size={15} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
             </>

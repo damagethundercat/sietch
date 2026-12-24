@@ -10,12 +10,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
 import { panelSpecs } from "./lib/tileTree";
 import { isAgentId, useAgentSession } from "./agentSession";
-import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onPluginsChanged, pickFolder, pickMediaFiles } from "./api";
+import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onOpenPanelRequest, onPluginsChanged, pickFolder, pickMediaFiles } from "./api";
 import { AgentPanel, type AgentPanelHandle } from "./components/AgentPanel";
 import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
 import { LightboxModal, recipePanel } from "./components/LightboxModal";
 import { MaskEditorModal } from "./components/MaskEditorModal";
 import { QuotaRings } from "./components/QuotaRings";
+import { notifyTaskDone, type DoneKind } from "./lib/notify";
 import { useQuotaPosition } from "./lib/prefs";
 import { SettingsModal } from "./components/SettingsModal";
 import type { PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
@@ -274,6 +275,18 @@ export default function App() {
 
   // ------------------------------------------------------------------ live events
 
+  const spacesRef = useRef(spaces);
+  spacesRef.current = spaces;
+  const notifyDone = useCallback((dir: string | undefined, body: string, kind: DoneKind) => {
+    const b = boardRef.current;
+    const title = !dir || dir === b?.spaceDir ? b?.title : spacesRef.current.find((s) => s.spaceDir === dir)?.title;
+    notifyTaskDone(title ?? "Sietch", body, kind);
+  }, []);
+  const onGenerationEnd = useCallback(
+    (dir: string, ok: boolean) => notifyDone(dir, ok ? "생성 완료" : "생성 실패", ok ? "done" : "error"),
+    [notifyDone],
+  );
+
   useEffect(() => {
     let un1: (() => void) | undefined;
     let un2: (() => void) | undefined;
@@ -292,7 +305,14 @@ export default function App() {
         return sameSel(s, next) ? s : next;
       });
     }).then((u) => (disposed ? u() : (un1 = u)));
-    onAgentEvent((e) => session.handleEvent(e)).then((u) => (disposed ? u() : (un2 = u)));
+    onAgentEvent((e) => {
+      session.handleEvent(e);
+      // Pop-outs receive the same events, so only the main window reports them.
+      if (popout) return;
+      if (e.kind === "finished") notifyDone(session.spaceOfRun(e.runId), "에이전트 작업 완료", "done");
+      else if (e.kind === "error" && !isCancelError(e.message) && !/중단했습니다\.?$/.test(e.message.trim()))
+        notifyDone(session.spaceOfRun(e.runId), "에이전트 오류", "error");
+    }).then((u) => (disposed ? u() : (un2 = u)));
     return () => {
       disposed = true;
       un1?.();
@@ -499,6 +519,28 @@ export default function App() {
     };
   }, []);
 
+  /** Shows a plugin panel on the active workspace, like opening it from `+` but never a second copy. */
+  const openRequestedPanel = (panelId: string) => {
+    if (!panelSpecs.has(panelId)) return;
+    if (dock.overview) dock.toggleOverview(false);
+    const shown = dock.visible.includes(panelId) ? panelId : dock.visible.find((id) => dock.panelOf(id) === panelId);
+    const popped = dock.popped.find((p) => p.panelId === panelId);
+    if (shown) dock.select(shown);
+    else if (popped) void dock.restore(popped.id);
+    else dock.open(panelId);
+  };
+  const openPanelRef = useRef(openRequestedPanel);
+  openPanelRef.current = openRequestedPanel;
+  useEffect(() => {
+    if (popout) return;
+    const off = onOpenPanelRequest((e) => {
+      if (e.spaceDir === boardRef.current?.spaceDir) openPanelRef.current(`plugin:${e.pluginId}:${e.panelId}`);
+    });
+    return () => {
+      void off.then((f) => f());
+    };
+  }, []);
+
   const [openDoc, setOpenDoc] = useState<{ tileId: string; spaceDir: string; request: OpenDocRequest } | null>(null);
   const clearOpenDoc = useCallback((request: OpenDocRequest) => setOpenDoc(cur => (cur?.request === request ? null : cur)), []);
   const openFromRecipe = (artifactId: string) => {
@@ -609,11 +651,16 @@ export default function App() {
         }
         const activity = trackGenerationStart({ ...req, spaceDir: board.spaceDir });
         try {
-          return await api.generateImage({ spaceDir: board.spaceDir, modelId: req.modelId, prompt: req.prompt,
+          const artifact = await api.generateImage({ spaceDir: board.spaceDir, modelId: req.modelId, prompt: req.prompt,
             jobId: req.jobId, params: req.params, parentIds: req.referenceIds });
+          onGenerationEnd(board.spaceDir, true);
+          return artifact;
         } catch (err) {
           if (isCancelling(activity) || isCancelError(err)) toast("생성을 취소했습니다.");
-          else toast(`생성 실패: ${errorText(err)}`, "error");
+          else {
+            toast(`생성 실패: ${errorText(err)}`, "error");
+            onGenerationEnd(board.spaceDir, false);
+          }
           throw err;
         } finally {
           trackGenerationEnd(activity);
@@ -636,6 +683,7 @@ export default function App() {
         setMaskFor(id);
       }}
       onOpenLightbox={setLightboxFor}
+      onGenerationEnd={onGenerationEnd}
       onToast={toast}
     />
   );
@@ -1032,6 +1080,7 @@ export default function App() {
             setLightboxFor(null);
             setMaskFor(id);
           }}
+          onToast={toast}
           onOpenPanel={recipePanel(lightboxArtifact, panelSpecs) ? () => openFromRecipe(lightboxArtifact.id) : undefined}
         />
       )}

@@ -3,6 +3,7 @@ pub mod bridge;
 mod claude;
 pub mod codex;
 pub mod generate;
+pub mod helper;
 pub mod marketplace;
 pub mod model;
 pub mod panels;

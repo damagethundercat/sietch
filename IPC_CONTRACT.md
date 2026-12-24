@@ -214,6 +214,14 @@ export interface PanelSnapshotRequestEvent {
   panelId: string;
 }
 
+export interface PanelOpenRequestEvent {
+  spaceDir: string;
+  pluginId: string;
+  panelId: string;
+  title: string;
+  runId?: string;
+}
+
 export interface PluginPanelSessionInfo {
   panelUrl: string;
   mediaBaseUrl: string;      // Append "/<artifactId>?space=<urlEncodedSpaceDir>"
@@ -488,7 +496,7 @@ export interface FocusArtifactEvent {
 export type AgentEvent =
   | { kind: "started"; runId: string; threadId?: string }
   | { kind: "thread"; runId: string; threadId: string }
-  | { kind: "thinking"; runId: string; text: string }
+  | { kind: "thinking"; runId: string; text: string; delta?: boolean }
   | { kind: "command_start"; runId: string; id: string; command: string }
   | { kind: "command_end"; runId: string; id: string; command: string; exitCode?: number; output?: string }
   | { kind: "message_delta"; runId: string; text: string }
@@ -502,6 +510,16 @@ export type AgentEvent =
       label: string;
       method?: string;
       stage?: ArtifactStage;
+    }
+  | {
+      kind: "artifact_pending_progress";
+      runId: string;
+      pendingId: string;
+      spaceDir: string;
+      percent?: number;
+      stage?: string;
+      message?: string;
+      previewPath?: string;
     }
   | { kind: "artifact_pending_done"; runId: string; pendingId: string; artifactId?: string }
   | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact; pendingId?: string }
@@ -532,8 +550,8 @@ export type AgentEvent =
 18. **`generate_image`** `({ spaceDir: string, modelId: string, prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number, params?: Record<string, unknown>, jobId?: string })` -> `CanvasArtifact`
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
     - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
-19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode })` -> `{ runId: string }`
-    - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks.
+19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, handoffContext?: string })` -> `{ runId: string }`
+    - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied (e.g. after switching providers in the same chat), the host injects a bounded prior-conversation handoff block into the initial prompt.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
 21. **`open_panel_window`** `({ panelId: string, instanceId?: string, title: string, spaceDir: string, width?: number, height?: number, x?: number, y?: number })` -> `{ windowLabel: string }`
 22. **`close_panel_window`** `({ panelId: string, instanceId?: string })` -> `void`
@@ -577,6 +595,10 @@ export type AgentEvent =
 58. **`logout_provider_oauth`** `({ provider: AgentProvider })` -> `ProviderAuthStatus` (runs official CLI logout: `claude auth logout`, `codex logout`, or `agy logout`, clears cached Claude usage on Claude logout, and returns refreshed status)
 59. **`open_external_url`** `({ url: string })` -> `void` (validates `https://` or `http://` scheme only and opens in the OS default browser)
 60. **`open_artifact_external`** `({ spaceDir: string, artifactId: string })` -> `void` (looks up the registered artifact in `<spaceDir>/board.json`, verifies canonical path under `<spaceDir>/assets/`, and opens it in the OS default application)
+61. **`update_artifact_label`** `({ spaceDir: string, artifactId: string, label: string | null })` -> `SpaceBoard` (trims `label`, sets `None` when empty/null, persists atomically, and emits `sietch:board-changed`)
+62. **`reveal_artifact_in_folder`** `({ spaceDir: string, artifactId: string })` -> `void` (verifies canonical path under `<spaceDir>/assets/` and opens the OS file manager with the file selected)
+63. **`copy_artifact_file_to_clipboard`** `({ spaceDir: string, artifactId: string })` -> `void` (verifies canonical path under `<spaceDir>/assets/` and places the file object on the OS clipboard for direct paste into Explorer/Finder/chat/NLE apps)
+64. **`notify_completion`** `({ title: string, body: string })` -> `void` (dispatches a non-blocking OS desktop notification)
 
 ## Tauri Events (`listen`)
 
@@ -593,6 +615,7 @@ export type AgentEvent =
 - **`sietch:plugin-doc-changed`**: payload `PluginDocChangedEvent` (emitted when a file under `<spaceDir>/docs/<pluginId>/` is created or modified on disk or via API)
 - **`sietch:gpu-busy`**: payload `GpuBusyEvent` (emitted when a `gpu-vram` plugin operation acquires or releases GPU ownership)
 - **`sietch:panel-snapshot-request`**: payload `PanelSnapshotRequestEvent` (emitted when an agent requests a live frame snapshot from an open plugin panel)
+- **`sietch:open-panel-request`**: payload `PanelOpenRequestEvent` (emitted when an agent requests opening/focusing a plugin panel tile via `POST /panels/open`)
 - **`sietch:marketplace-progress`**: payload `MarketplaceProgressEvent` (`{ itemId, stage, message, percent? }` — emitted during `install_marketplace_plugin`)
 
 ## Pop-out Window URL Convention
@@ -618,6 +641,8 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `GET /docs/{pluginId}?spaceDir=...`, `GET /docs/{pluginId}/{*path}?spaceDir=...`, `PUT /docs/{pluginId}/{*path}` (`{ spaceDir?, content, expectedRevision? }`) read/write watched plugin documents under `<spaceDir>/docs/<pluginId>/`.
 - `GET /panels/{pluginId}/{panelId}/diagnostics?spaceDir=...` returns the latest `PanelDiagnosticsReport` reported by that panel (or 404 if none).
 - `POST /panels/{pluginId}/{panelId}/snapshot` (`{ spaceDir? }`) requests a live frame snapshot from an open panel (up to 3s wait, falling back to last cached snapshot), writes `<spaceDir>/scratch/panel-<pluginId>-<panelId>.png`, and returns `{ path, docPath?, diagnostics? }`.
+- `POST /panels/open` (`{ runId?, spaceDir?, pluginId, panelId? }`) validates that `pluginId` is enabled and supported, resolves `panelId` (defaulting to the plugin's first panel when omitted), emits `sietch:open-panel-request`, and returns `{ ok: true, pluginId, panelId, title }`.
+- **Agent CLI helper (`sietch-bridge`)**: Sietch materializes a lightweight cross-platform helper in `~/.sietch/bin/` and prepends it to `PATH` for agent child processes, exposing `sietch-bridge context | tools [id] | open-panel <pluginId> [panelId] | pending ... | progress <pendingId> ... | commit <path> ... | note <text>` using `$SIETCH_API_URL`, `$SIETCH_API_TOKEN`, and `$SIETCH_RUN_ID` without printing the token.
 - `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
 - `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas, options and doctor checks. Both views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`.
 - Successful actions and imported generations update `<settings_dir>/plugin_usage.json` atomically as `spaceDir -> operationId -> lastUsedUnixSecs`. Legacy plugin-only keys remain readable but do not rank individual operations. Prompts show up to three recent active operations or six cold-start IDs (generators first). Resumed Codex threads receive updates only on a new discovery revision.

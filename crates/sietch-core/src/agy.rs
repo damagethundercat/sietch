@@ -46,6 +46,7 @@ pub(crate) fn update(
     };
     Some(match u["sessionUpdate"].as_str()? {
         "agent_thought_chunk" => Thinking {
+            delta: None,
             run_id,
             text: text()?,
         },
@@ -372,6 +373,10 @@ pub(crate) async fn execute(
     cmd.process_group(0);
     let mut child = cmd
         .current_dir(&b.space_dir)
+        .env(
+            "PATH",
+            crate::helper::prepend_bin_to_path(app.settings.dir()),
+        )
         .env("SIETCH_API_URL", &app.url)
         .env("SIETCH_API_TOKEN", &app.token)
         .env("SIETCH_SPACE_DIR", &b.space_dir)
@@ -425,6 +430,7 @@ pub(crate) async fn execute(
             resumed,
             &previous,
             summary.as_deref(),
+            options.handoff_context.as_deref(),
         );
         app.emit_event(AgentEvent::Thread {
             run_id: run.into(),

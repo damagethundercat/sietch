@@ -279,6 +279,8 @@ pub enum AgentEvent {
     },
     Thinking {
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta: Option<bool>,
         text: String,
     },
     CommandStart {
@@ -378,8 +380,22 @@ pub enum AgentProvider {
     Claude,
 }
 
-#[derive(Default)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelOpenRequestEvent {
+    pub space_dir: String,
+    pub plugin_id: String,
+    pub panel_id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentRunOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_context: Option<String>,
     pub provider: Option<AgentProvider>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,

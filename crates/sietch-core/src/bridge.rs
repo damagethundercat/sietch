@@ -84,6 +84,7 @@ impl Backend {
             .route("/plugins/{plugin_id}", get(plugin_detail))
             .route("/plugins/{plugin_id}/{action}", post(plugin_action))
             .route("/context", get(context))
+            .route("/panels/open", post(open_panel))
             .route("/pending", post(pending))
             .route("/pending/{pending_id}/progress", post(pending_progress))
             .route("/commit", post(commit))
@@ -207,6 +208,51 @@ impl Target {
             })
             .unwrap_or_else(|| app.store.active())
     }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenPanel {
+    #[serde(flatten)]
+    target: Target,
+    plugin_id: String,
+    panel_id: Option<String>,
+}
+async fn open_panel(
+    State(app): State<App>,
+    Json(p): Json<OpenPanel>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let unavailable = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"Unavailable plugin or panel"})),
+        )
+    };
+    let plugin = app
+        .plugins
+        .info(&p.plugin_id)
+        .filter(|i| i.enabled && i.supported)
+        .ok_or_else(unavailable)?;
+    let panel = match p.panel_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        Some(id) => plugin.panels.iter().find(|panel| panel.panel_id == id),
+        None => plugin.panels.first(),
+    }
+    .ok_or_else(unavailable)?;
+    let emit = app.panels.open_request.get().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"Panel host unavailable"})),
+        )
+    })?;
+    emit(PanelOpenRequestEvent {
+        space_dir: p.target.dir(&app),
+        plugin_id: plugin.id.clone(),
+        panel_id: panel.panel_id.clone(),
+        title: panel.title.clone(),
+        run_id: p.target.run_id,
+    });
+    Ok(Json(
+        json!({"ok":true,"pluginId":plugin.id,"panelId":panel.panel_id,"title":panel.title}),
+    ))
 }
 async fn context(State(app): State<App>, Query(t): Query<Target>) -> Reply<Value> {
     let b = app.store.board(&t.dir(&app)).map_err(bad)?;
@@ -463,12 +509,18 @@ async fn tool_detail(
     State(app): State<App>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
-    app.plugins
-        .discovery()
-        .contracts
-        .get(&id)
-        .map(cached_json)
-        .ok_or(StatusCode::NOT_FOUND)
+    let discovery = app.plugins.discovery();
+    let bytes = discovery.contracts.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+    if id.starts_with("panel:") || !id.contains([':', '.']) {
+        let mut detail: Value =
+            serde_json::from_slice(bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if detail["kind"] == "panel" {
+            detail["openEndpoint"] = json!("/panels/open");
+            detail["openBody"] = json!({"pluginId":detail["pluginId"],"panelId":detail["panelId"]});
+            return Ok(Json(detail).into_response());
+        }
+    }
+    Ok(cached_json(bytes))
 }
 #[derive(Deserialize)]
 struct OptionsQuery {

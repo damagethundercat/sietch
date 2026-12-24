@@ -53,6 +53,7 @@ type Callback<T> = Arc<dyn Fn(T) + Send + Sync>;
 type WatchMap = HashMap<(String, String), (SystemTime, u64, String)>;
 #[derive(Default)]
 pub struct Panels {
+    pub open_request: OnceLock<Callback<PanelOpenRequestEvent>>,
     pub changed: OnceLock<Callback<PluginDocChangedEvent>>,
     pub request: OnceLock<Callback<PanelSnapshotRequestEvent>>,
     storage: Mutex<()>,

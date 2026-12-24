@@ -465,11 +465,175 @@ async fn open_artifact_external(
     space_dir: String,
     artifact_id: String,
 ) -> Result<(), String> {
-    let path = app
-        .store
-        .external_artifact_path(&space_dir, &artifact_id)
-        .map_err(|e| e.to_string())?;
-    open_default(&path)
+    let path = resolve_artifact_asset_path(&app, &space_dir, &artifact_id)?;
+    open_default(path.to_str().ok_or("Invalid path")?)
+}
+
+fn resolve_artifact_asset_path(
+    app: &Backend,
+    space_dir: &str,
+    artifact_id: &str,
+) -> Result<PathBuf, String> {
+    // Store rejects linked assets directories and checks canonical containment.
+    app.store
+        .external_artifact_path(space_dir, artifact_id)
+        .map(PathBuf::from)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_artifact_label(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    artifact_id: String,
+    label: Option<String>,
+) -> Result<SpaceBoard, String> {
+    app.store
+        .update_artifact_label(&space_dir, &artifact_id, label)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reveal_artifact_in_folder(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    artifact_id: String,
+) -> Result<(), String> {
+    let path = resolve_artifact_asset_path(&app, &space_dir, &artifact_id)?;
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        // Explorer expects /select,"path with spaces" as a single switch.
+        cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg("-R").arg(path);
+        cmd
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(path.parent().ok_or("Missing parent")?);
+        cmd
+    };
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(windows)]
+fn powershell(script: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.creation_flags(0x08000000).args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-Command",
+        script,
+    ]);
+    cmd
+}
+
+#[tauri::command]
+async fn copy_artifact_file_to_clipboard(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    artifact_id: String,
+) -> Result<(), String> {
+    let path = resolve_artifact_asset_path(&app, &space_dir, &artifact_id)?;
+    tauri::async_runtime::spawn_blocking(move || copy_file(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn copy_file(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let status = powershell(
+        "$ErrorActionPreference='Stop'; Set-Clipboard -LiteralPath $env:SIETCH_CLIP_PATH",
+    )
+    .env("SIETCH_CLIP_PATH", path)
+    .status();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv\nset the clipboard to (POSIX file (item 1 of argv))\nend run",
+            "--",
+        ])
+        .arg(path)
+        .status();
+    if status.map_err(|e| e.to_string())?.success() {
+        Ok(())
+    } else {
+        Err("Clipboard copy failed".into())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn copy_file(path: &std::path::Path) -> Result<(), String> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let uri = tauri::Url::from_file_path(path).map_err(|_| "Invalid file URI")?;
+    for (exe, args) in [
+        ("wl-copy", &["--type", "text/uri-list"][..]),
+        (
+            "xclip",
+            &["-selection", "clipboard", "-t", "text/uri-list"][..],
+        ),
+    ] {
+        if let Ok(mut child) = Command::new(exe).args(args).stdin(Stdio::piped()).spawn() {
+            let written = write!(child.stdin.take().unwrap(), "{uri}\r\n");
+            if child.wait().is_ok_and(|s| s.success()) && written.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err("Clipboard copy failed with wl-copy and xclip".into())
+}
+
+#[tauri::command]
+fn notify_completion(title: String, body: String) -> Result<(), String> {
+    let clean = |s: String, n| {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .take(n)
+            .collect::<String>()
+    };
+    let title = clean(title, 120);
+    let body = clean(body, 240);
+    if title.trim().is_empty() && body.trim().is_empty() {
+        return Ok(());
+    }
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        let _=powershell(r#"
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null
+$title = [Security.SecurityElement]::Escape($env:SIETCH_NOTIF_TITLE)
+$body = [Security.SecurityElement]::Escape($env:SIETCH_NOTIF_BODY)
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$title</text><text>$body</text></binding></visual></toast>")
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($toast)
+"#).env("SIETCH_NOTIF_TITLE",title).env("SIETCH_NOTIF_BODY",body).status();
+        #[cfg(target_os="macos")]
+        let _=std::process::Command::new("osascript").args(["-e","on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run","--",&title,&body]).status();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let _ = std::process::Command::new("notify-send")
+            .args(["--", &title, &body])
+            .status();
+    });
+    Ok(())
 }
 
 fn open_default(target: &str) -> Result<(), String> {
@@ -888,8 +1052,10 @@ async fn run_agent(
     reasoning_effort: Option<String>,
     provider: Option<AgentProvider>,
     access_mode: Option<AgentAccessMode>,
+    handoff_context: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let options = AgentRunOptions {
+        handoff_context,
         provider,
         model,
         reasoning_effort,
@@ -1079,6 +1245,10 @@ pub fn run() {
             let docs = app.handle().clone();
             let snapshot = docs.clone();
             let gpu = docs.clone();
+            let panels = docs.clone();
+            let _ = backend.panels.open_request.set(Arc::new(move |event| {
+                let _ = panels.emit("sietch:open-panel-request", event);
+            }));
             let _ = backend.panels.changed.set(Arc::new(move |event| {
                 let _ = docs.emit("sietch:plugin-doc-changed", event);
             }));
@@ -1179,6 +1349,10 @@ pub fn run() {
             open_space_skills_folder,
             open_external_url,
             open_artifact_external,
+            update_artifact_label,
+            reveal_artifact_in_folder,
+            copy_artifact_file_to_clipboard,
+            notify_completion,
             list_workspace_files,
             open_panel_window,
             close_panel_window,

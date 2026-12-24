@@ -251,6 +251,27 @@ impl Store {
     pub fn board(&self, d: &str) -> Result<SpaceBoard> {
         read(&absolute(Path::new(d))?)
     }
+    pub fn update_artifact_label(
+        &self,
+        dir: &str,
+        artifact_id: &str,
+        label: Option<String>,
+    ) -> Result<SpaceBoard> {
+        ensure!(valid_artifact_id(artifact_id), "Invalid artifact id");
+        let label = label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect());
+        self.update(dir, |b| {
+            b.artifacts
+                .iter_mut()
+                .find(|a| a.id == artifact_id)
+                .context("Unknown artifact")?
+                .label = label;
+            Ok(b.clone())
+        })
+    }
     pub fn set_local_only(&self, dir: &str, local_only: bool) -> Result<SpaceBoard> {
         self.update(dir, |b| {
             b.local_only = local_only;

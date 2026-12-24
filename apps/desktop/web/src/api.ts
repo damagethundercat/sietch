@@ -5,6 +5,7 @@ import type {
   PluginInfo, PluginProgressEvent, AgentEvent, RunLogEntry,
   GpuBusyEvent,
   PanelDiagnosticsReport,
+  PanelOpenRequestEvent,
   PanelSnapshotRequestEvent,
   PluginDocChangedEvent,
   PluginDocSnapshot,
@@ -131,6 +132,13 @@ export interface SietchApi {
   openExternalUrl(url: string): Promise<void>;
   /** Opens a registered artifact in the OS default application. */
   openArtifactExternal(spaceDir: string, artifactId: string): Promise<void>;
+  /** A null or blank label clears it. */
+  updateArtifactLabel(spaceDir: string, artifactId: string, label: string | null): Promise<SpaceBoard>;
+  /** Shows the artifact's file selected in the OS file manager. */
+  revealArtifactInFolder(spaceDir: string, artifactId: string): Promise<void>;
+  /** Puts the file itself on the OS clipboard, ready to paste into other apps. */
+  copyArtifactFileToClipboard(spaceDir: string, artifactId: string): Promise<void>;
+  notifyCompletion(title: string, body: string): Promise<void>;
 }
 
 const tauriApi: SietchApi = {
@@ -181,7 +189,8 @@ const tauriApi: SietchApi = {
   runPluginAction: (pluginId, action, params, spaceDir) => invoke("run_plugin_action", { pluginId, action, params, spaceDir }),
   cancelPluginJob: (pluginId, jobId) => invoke("cancel_plugin_job", { pluginId, jobId }),
   generateImage: (args) => invoke("generate_image", { ...args }),
-  runAgent: (spaceDir, prompt, threadId, selection, options) => invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options, provider: options?.provider }),
+  runAgent: (spaceDir, prompt, threadId, selection, options) =>
+    invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options, provider: options?.provider, handoffContext: options?.handoffContext }),
   listRunLogs: (spaceDir) => invoke("list_run_logs", { spaceDir }),
   getRunLog: (spaceDir, runId) => invoke("get_run_log", { spaceDir, runId }),
   getSessions: (spaceDir) => invoke("get_sessions", { spaceDir }),
@@ -198,6 +207,10 @@ const tauriApi: SietchApi = {
   repairThumbnail: (spaceDir, artifactId) => invoke("repair_thumbnail", { spaceDir, artifactId }),
   openExternalUrl: (url) => invoke("open_external_url", { url }),
   openArtifactExternal: (spaceDir, artifactId) => invoke("open_artifact_external", { spaceDir, artifactId }),
+  updateArtifactLabel: (spaceDir, artifactId, label) => invoke("update_artifact_label", { spaceDir, artifactId, label }),
+  revealArtifactInFolder: (spaceDir, artifactId) => invoke("reveal_artifact_in_folder", { spaceDir, artifactId }),
+  copyArtifactFileToClipboard: (spaceDir, artifactId) => invoke("copy_artifact_file_to_clipboard", { spaceDir, artifactId }),
+  notifyCompletion: (title, body) => invoke("notify_completion", { title, body }),
 };
 
 function subscribe<T>(event: string) {
@@ -210,6 +223,8 @@ export const onMarketplaceProgress = subscribe<MarketplaceProgressEvent>("sietch
 export const onPluginDocChanged = subscribe<PluginDocChangedEvent>("sietch:plugin-doc-changed");
 export const onGpuBusy = subscribe<GpuBusyEvent>("sietch:gpu-busy");
 export const onPanelSnapshotRequest = subscribe<PanelSnapshotRequestEvent>("sietch:panel-snapshot-request");
+/** An agent asked to open or focus a plugin panel tile. */
+export const onOpenPanelRequest = subscribe<PanelOpenRequestEvent>("sietch:open-panel-request");
 
 export async function pickFile(title = "파일 선택"): Promise<string | null> {
   if (!isTauri) return null;
@@ -1007,7 +1022,11 @@ class MockBackend {
         await sleep(300);
         if (!live()) return;
         log.thinking.push("선택한 자료와 캔버스 구성을 확인합니다.");
-        emit({ kind: "thinking", runId, text: log.thinking[0] });
+        if (log.provider === "claude") {
+          // Claude streams its thinking in small pieces, the other CLIs send whole blocks.
+          log.thinking[0] += " 배경과 인물의 톤을 비교합니다.\n\n시안을 먼저 만들고 최종본을 다듬습니다.";
+          for (const text of log.thinking[0].match(/.{1,4}/gs) ?? []) emit({ kind: "thinking", runId, text, delta: true });
+        } else emit({ kind: "thinking", runId, text: log.thinking[0] });
         const cmd = `curl -s "$SIETCH_API_URL/context"`;
         this.emit(AGENT_EVENT, { kind: "command_start", runId, id: "c1", command: cmd } satisfies AgentEvent);
         await sleep(700);
@@ -1105,6 +1124,19 @@ class MockBackend {
       window.open(url, "_blank", "noopener,noreferrer");
     },
     openArtifactExternal: async () => {},
+    updateArtifactLabel: async (spaceDir, artifactId, label) => {
+      const b = this.board(spaceDir);
+      const a = b.artifacts.find((x) => x.id === artifactId);
+      if (!a) throw new Error("항목을 찾을 수 없습니다");
+      a.label = label?.trim() || undefined;
+      this.touch(b);
+      return this.snapshot(b);
+    },
+    revealArtifactInFolder: async () => {},
+    copyArtifactFileToClipboard: async () => {},
+    notifyCompletion: async (title, body) => {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") new Notification(title, { body });
+    },
     cancelAgent: async (runId) => {
       const log = this.logs.get(runId);
       if (!log || log.status !== "running") return;
