@@ -301,8 +301,14 @@ export interface AgentProfile {
   reasoningEffort: string;
   accessMode: AgentAccessMode;
   fastMode?: boolean;
+  contextWindow?: number;
   accountId?: string;
   systemPrompt?: string;
+}
+
+export interface SteerResult {
+  delivered: boolean;
+  reason?: "unsupported" | "not_running" | "closed";
 }
 
 export type AgentErrorKind = "quota" | "auth" | "resume_missing" | "cancelled" | "other";
@@ -466,6 +472,8 @@ export interface AppSettings {
   agentProfiles: AgentProfile[];
   defaultProfileId?: string;
   autoFailover: boolean;
+  contextWindowOverrides?: Record<string, number>;
+  customHarnessPrompt?: string;
 }
 
 export interface SettingsUpdate {
@@ -488,6 +496,8 @@ export interface SettingsUpdate {
   openaiApiKey?: string;
   defaultProfileId?: string;
   autoFailover?: boolean;
+  contextWindowOverrides?: Record<string, number>;
+  customHarnessPrompt?: string;
 }
 
 export interface SelectionSnapshot {
@@ -643,6 +653,7 @@ export type AgentEvent =
     }
   | { kind: "artifact_pending_done"; runId: string; pendingId: string; artifactId?: string }
   | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact; pendingId?: string }
+  | { kind: "user_steered"; runId: string; text: string }
   | { kind: "finished"; runId: string; threadId?: string; accountId?: string; usage?: RunLogUsage }
   | { kind: "error"; runId: string; message: string; errorKind?: AgentErrorKind };
 
@@ -654,6 +665,7 @@ export interface AgentOptions {
   fastMode?: boolean;
   handoffContext?: string;
   references?: RunReference[];
+  extraImages?: string[];
   accountId?: string;
   profileId?: string;
   autoFailover?: boolean;

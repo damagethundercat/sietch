@@ -1275,6 +1275,7 @@ fn codex_reasoning_view_image_and_tools_hint() {
         &b,
         &SelectionSnapshot::default(),
         &[],
+        &[],
         "hi",
         &Settings::new(tmp.path().into()),
         false,
@@ -1486,6 +1487,12 @@ fn linked_thumbs_directory_is_rejected() {
             .success());
     }
     assert!(store.open(Path::new(d), None).is_err());
+    fs::copy(
+        Path::new(&b.scratch_dir).join("sample.png"),
+        tmp.path().join("escaped.png"),
+    )
+    .unwrap();
+    assert!(codex::validated_images(d, &["thumbs/escaped.png".into()]).is_err());
     assert!(store.repair_thumbnail(d, &a.id).is_err());
     assert!(store.board(d).unwrap().artifacts[0].thumb_path.is_none());
     store.edit(d, false, vec![], vec![a.id]).unwrap();
@@ -1782,6 +1789,7 @@ fn resume_context_and_image_calls() {
             &b,
             &s,
             &[],
+            &[],
             "go",
             &settings,
             resume,
@@ -1800,6 +1808,7 @@ fn resume_context_and_image_calls() {
         codex::context(
             &b,
             &s,
+            &[],
             &[],
             "go",
             &settings,
@@ -1847,6 +1856,7 @@ fn resume_context_and_image_calls() {
         let (msg, images) = codex::context(
             &b,
             &s,
+            &[],
             &[],
             "go",
             &settings,
@@ -2024,6 +2034,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
         codex::context(
             &b,
             &s,
+            &[],
             &[],
             "retry",
             &app.settings,
@@ -2364,6 +2375,7 @@ async fn plugin_bridge_generation_and_prompt() {
             &b,
             &s,
             &[],
+            &[],
             "go",
             &app.settings,
             resume,
@@ -2382,6 +2394,7 @@ async fn plugin_bridge_generation_and_prompt() {
         codex::context(
             &b,
             &s,
+            &[],
             &[],
             "go",
             &app.settings,
@@ -3481,8 +3494,21 @@ async fn guide_handshake_and_gpu_events() {
             if key == "other" { &default } else { &recipe }.clone()
         );
     }
+    app.store
+        .section(
+            &b.space_dir,
+            Move {
+                id: "results".into(),
+                x: 2000.,
+                y: 1000.,
+                ..Default::default()
+            },
+            "Results".into(),
+            None,
+        )
+        .unwrap();
     let request = |rev: &str| {
-        client.post(format!("{}/generate",app.url)).bearer_auth(&app.token).json(&json!({"spaceDir":b.space_dir,"modelId":model,"guideRev":rev,"prompt":"sky","params":{"recipe":"alias","batchCount":3}})).send()
+        client.post(format!("{}/generate",app.url)).bearer_auth(&app.token).json(&json!({"spaceDir":b.space_dir,"modelId":model,"guideRev":rev,"sectionId":"results","prompt":"sky","params":{"recipe":"alias","batchCount":3}})).send()
     };
     let first = request("stale").await.unwrap();
     assert_eq!(first.status(), 409);
@@ -3493,6 +3519,16 @@ async fn guide_handshake_and_gpu_events() {
     assert!(events.lock().unwrap().is_empty());
     let response = request("r2").await.unwrap();
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let board = app.store.board(&b.space_dir).unwrap();
+    let frame = &board.sections[0];
+    assert!(!board.artifacts.is_empty());
+    for card in board.artifacts {
+        assert!(card.x >= frame.x + 32. && card.y >= frame.y + 32.);
+        assert!(
+            card.x + card.w <= frame.x + frame.w - 32.
+                && card.y + card.h <= frame.y + frame.h - 32.
+        );
+    }
     assert_eq!(
         events
             .lock()
@@ -3765,9 +3801,24 @@ async fn panel_plugins_are_discoverable() {
         json!({"ok":true,"pluginId":"glsl","panelId":"lab","title":"Lab"})
     );
     let file = Path::new(&b.scratch_dir).join("sample.png");
+    app.store
+        .section(
+            &b.space_dir,
+            Move {
+                id: "target".into(),
+                x: 3000.,
+                y: 4000.,
+                ..Default::default()
+            },
+            "Target".into(),
+            None,
+        )
+        .unwrap();
     let committed = cli(&[
         "commit",
         file.to_str().unwrap(),
+        "--section",
+        "target",
         "--pending",
         pid,
         "--label",
@@ -3777,6 +3828,7 @@ async fn panel_plugins_are_discoverable() {
     ])
     .await;
     assert_eq!(committed["label"], "결과 A");
+    assert_eq!(committed["x"], 3032.0);
     let card = committed["id"].as_str().unwrap();
     let frame = cli(&["section", "--title", "Group", "--artifact", card]).await;
     for (key, padding) in [("x", -36.), ("y", -36.), ("w", 72.), ("h", 72.)] {
@@ -4667,6 +4719,8 @@ async fn helper_routes_and_error_bodies() {
                 "m",
                 "--guide-rev",
                 "r",
+                "--section",
+                "results",
                 "--parent",
                 "a",
                 "--parent",
@@ -4741,6 +4795,7 @@ async fn helper_routes_and_error_bodies() {
             if status == 409 {
                 assert_eq!(data["body"]["parentIds"], json!(["a", "b"]));
                 assert_eq!(data["body"]["guideRev"], "r");
+                assert_eq!(data["body"]["sectionId"], "results");
             }
             if status == 400 {
                 assert_eq!(data["body"]["params"], json!({}));
@@ -4926,6 +4981,7 @@ fn manifest_prioritizes_explicit_images() {
         &b,
         &Default::default(),
         &refs,
+        &[],
         "go",
         &Settings::new(tmp.path().into()),
         true,
@@ -5051,6 +5107,7 @@ fn profiles_and_role_context() {
         let (msg, _) = codex::context(
             &b,
             &Default::default(),
+            &[],
             &[],
             "go",
             &s,
@@ -5446,4 +5503,259 @@ echo '{"type":"turn.completed"}'
         .await
         .unwrap();
     assert_eq!(status["workers"], result["workers"]);
+}
+
+#[test]
+fn section_placement_wraps_expands_and_keeps_unrelated_cards_outside() {
+    let (_tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let image = Path::new(&b.scratch_dir).join("sample.png");
+    let add = |opt| store.file(d, &image, opt).unwrap();
+    let parent = add(Import::default());
+    let section = |id: &str, x, w, h| {
+        store
+            .section(
+                d,
+                Move {
+                    id: id.into(),
+                    x,
+                    y: 0.,
+                    w: Some(w),
+                    h: Some(h),
+                },
+                id.into(),
+                None,
+            )
+            .unwrap()
+    };
+    section("outer", 0., 1800., 1500.);
+    section("inner", 32., parent.w + 100., parent.h + 100.);
+    section("other", 2100., 160., 120.);
+    let child = add(Import {
+        parent_ids: Some(vec![parent.id.clone()]),
+        ..Default::default()
+    });
+    assert!(child.y >= parent.y + parent.h + 32.);
+    let explicit = add(Import {
+        section_id: Some("other".into()),
+        parent_ids: Some(vec![parent.id]),
+        ..Default::default()
+    });
+    let independent = add(Import::default());
+    let board = store.board(d).unwrap();
+    for (id, card) in [("inner", child), ("other", explicit)] {
+        let s = board.sections.iter().find(|s| s.id == id).unwrap();
+        assert!(card.x >= s.x + 32. && card.y >= s.y + 32.);
+        assert!(card.x + card.w + 32. <= s.x + s.w && card.y + card.h + 32. <= s.y + s.h);
+    }
+    for s in board.sections {
+        assert!(
+            independent.x >= s.x + s.w
+                || independent.y >= s.y + s.h
+                || independent.x + independent.w <= s.x
+                || independent.y + independent.h <= s.y
+        );
+    }
+}
+
+#[test]
+fn pasted_images_stay_in_scratch_and_validate_content_and_containment() {
+    let (tmp, store, b, changes) = fixture();
+    let d = &b.space_dir;
+    let png = std::fs::read(Path::new(&b.scratch_dir).join("sample.png")).unwrap();
+    let before = changes.lock().unwrap().len();
+    let paste = |data: &[u8]| store.save_pasted_image(d, Some("../../bad.jpg"), "image/png", data);
+    for invalid in [&[][..], b"bad", &vec![0; 16 * 1024 * 1024 + 1]] {
+        assert!(paste(invalid).is_err());
+    }
+    assert!(store
+        .save_pasted_image(d, None, "image/jpeg", &png)
+        .is_err());
+    let file = paste(&png).unwrap();
+    assert!(
+        file.is_media
+            && file.relative_path.starts_with("scratch/pasted-")
+            && file.name.ends_with(".png")
+    );
+    assert_eq!(file.scope, "scratch");
+    assert_eq!(file.size_bytes, png.len() as u64);
+    assert_eq!(std::fs::read(&file.file_path).unwrap(), png);
+    assert_eq!(store.board(d).unwrap().seq, b.seq);
+    assert_eq!(changes.lock().unwrap().len(), before);
+    assert_eq!(std::fs::read_dir(&b.assets_dir).unwrap().count(), 0);
+    assert_eq!(
+        codex::validated_images(d, &[file.relative_path]).unwrap(),
+        [file.file_path]
+    );
+    std::fs::write(tmp.path().join("outside.png"), png).unwrap();
+    assert!(codex::validated_images(d, &["../outside.png".into()]).is_err());
+    assert!(codex::validated_images(d, &["missing.png".into()]).is_err());
+}
+
+#[test]
+fn harness_settings_roundtrip_and_compaction() {
+    let (tmp, _, b, _) = fixture();
+    let s = Settings::new(tmp.path().into());
+    std::fs::write(tmp.path().join("settings.json"), "{}").unwrap();
+    assert!(s.config().unwrap().context_window_overrides.is_empty());
+    let update = |key: &str, n: u64| {
+        s.update(SettingsUpdate {
+            context_window_overrides: Some([(key.into(), n)].into()),
+            custom_harness_prompt: Some(format!("  {}  ", "w".repeat(8001))),
+            ..Default::default()
+        })
+    };
+    for (key, n) in [(" ", 10000), ("m", 9999), ("m", 10000001)] {
+        assert!(update(key, n).is_err());
+    }
+    update(" m ", 10000).unwrap();
+    let p:AgentProfile=serde_json::from_value(json!({"id":"","name":"Writer","provider":"codex","model":"m","accessMode":"plan","reasoningEffort":"high","contextWindow":10000000})).unwrap();
+    let mut invalid = p.clone();
+    invalid.context_window = Some(9999);
+    assert!(s.upsert_profile(invalid).is_err());
+    s.upsert_profile(p).unwrap();
+    let cfg = s.config().unwrap();
+    assert_eq!(cfg.context_window_overrides["m"], 10000);
+    assert_eq!(cfg.agent_profiles[0].context_window, Some(10000000));
+    assert_eq!(cfg.custom_harness_prompt, "w".repeat(8000));
+    for (resume, summary, expected) in [
+        (false, None, true),
+        (true, None, false),
+        (true, Some("restored"), true),
+    ] {
+        let (msg, _) = codex::context(
+            &b,
+            &Default::default(),
+            &[],
+            &[],
+            "go",
+            &s,
+            resume,
+            &Default::default(),
+            summary,
+            None,
+            Some("role"),
+            AgentProvider::Codex,
+        );
+        assert_eq!(
+            msg.contains(&format!(
+                "Custom workspace instructions:\n{}\n",
+                "w".repeat(4000)
+            )),
+            expected
+        );
+        if !resume {
+            assert!(msg.find("Custom workspace").unwrap() < msg.find("Role instructions").unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_steering_delivers_two_messages_and_closes_stdin_on_result() {
+    use std::time::Duration;
+    let (tmp, store, b, _) = fixture();
+    let settings = Settings::new(tmp.path().into());
+    let script = r#"import json, sys, pathlib
+def message():
+    v=json.loads(sys.stdin.readline())
+    assert v["type"]=="user" and v["message"]["role"]=="user"
+    return v["message"]["content"]
+first=message()
+assert "initial" in first[0]["text"] and "sample.png" in first[0]["text"] and first[1]["type"]=="image"
+print(json.dumps(dict(type="system",subtype="init",session_id="ready")),flush=True)
+second=message()
+assert "follow up" in second[0]["text"] and second[1]["type"]=="image"
+print(json.dumps(dict(type="result",result="done")),flush=True)
+assert sys.stdin.read()==""
+pathlib.Path("clean-exit").touch()
+"#;
+    #[cfg(windows)]
+    let path = {
+        let path = tmp.path().join("mock.cmd");
+        std::fs::write(tmp.path().join("mock.py"), script).unwrap();
+        std::fs::write(&path, "@echo off\r\npython -u \"%~dp0mock.py\"\r\n").unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tmp.path().join("mock");
+        std::fs::write(&path, format!("#!/usr/bin/env python3\n{script}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    settings
+        .update(SettingsUpdate {
+            claude_path: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let app = Backend::start(
+        store,
+        settings,
+        Arc::new(move |e| {
+            let _ = tx.send(e);
+        }),
+    )
+    .await
+    .unwrap();
+    let steer = |id: &str| {
+        app.steer_agent(id, "follow up".into(), vec!["scratch/sample.png".into()])
+            .unwrap()
+    };
+    assert_eq!(steer("none").reason.as_deref(), Some("not_running"));
+    assert!(app.steer_agent("none", " ".into(), vec![]).is_err());
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "other".into(),
+            space_dir: b.space_dir.clone(),
+            ..Default::default()
+        },
+        tx,
+    )
+    .unwrap();
+    assert_eq!(steer("other").reason.as_deref(), Some("unsupported"));
+    app.runs.lock().unwrap().get_mut("other").unwrap().steer_tx =
+        Some(tokio::sync::mpsc::unbounded_channel().0);
+    assert_eq!(steer("other").reason.as_deref(), Some("closed"));
+    app.cancel("other");
+    let run = app
+        .run(
+            b.space_dir.clone(),
+            "initial".into(),
+            None,
+            Default::default(),
+            AgentRunOptions {
+                provider: Some(AgentProvider::Claude),
+                extra_images: vec!["scratch/sample.png".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut delivered = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await.unwrap() {
+                AgentEvent::Thread { run_id, .. } if run_id == run => {
+                    assert!(steer(&run).delivered);
+                }
+                AgentEvent::UserSteered { run_id, text } => {
+                    assert_eq!(run_id, run);
+                    assert_eq!(text, "follow up");
+                    delivered = true;
+                }
+                AgentEvent::Error {
+                    run_id, message, ..
+                } if run_id == run => panic!("{message}"),
+                AgentEvent::Finished { run_id, .. } if run_id == run => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(delivered && Path::new(&b.space_dir).join("clean-exit").exists());
+    assert_eq!(steer(&run).reason.as_deref(), Some("not_running"));
 }

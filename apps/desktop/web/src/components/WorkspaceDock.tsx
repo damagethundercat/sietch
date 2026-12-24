@@ -4,7 +4,8 @@ import { api, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow
 import { agentTitle, byRecency, chatSubagents, chatTitle, isAgentId, type AgentSession, type Chat } from "../agentSession";
 import type { PanelDockEvent, SpaceBoard, SpaceWorkspaceItem, SpaceWorkspacesState } from "../types";
 import { Menu } from "./AgentControls";
-import { QUIET_FOCUS, SubagentStatus, WORKER_PILL } from "./AgentPanel";
+import { findWorker, SubagentViewerPanel } from "./SubagentViewerPanel";
+import { type PreviewMediaFile, QUIET_FOCUS, SubagentStatus, WORKER_PILL } from "./AgentPanel";
 import { InlineEditor } from "./Drawers";
 import { ProviderLogo } from "./ProviderLogo";
 import { overviewSlots, WorkspaceOverview } from "./WorkspaceOverview";
@@ -17,6 +18,7 @@ import {
   insertBeside,
   insertDwindle,
   isSpacer,
+  isSubagentPanel,
   isTerminalId,
   leaf,
   leafPanelId,
@@ -52,7 +54,7 @@ const TEAR_OFF_PX = 24;
 export const TILE_HEADER_H = 34;
 
 export const panelTitle = (id: string) =>
-  id.startsWith("plugin:") ? panelSpecs.get(id)?.title ?? id : id === "canvas" ? "캔버스" : isTerminalId(id) ? terminalTitle(id) : agentTitle(id);
+  isSubagentPanel(id) ? "서브에이전트" : id.startsWith("plugin:") ? panelSpecs.get(id)?.title ?? id : id === "canvas" ? "캔버스" : isTerminalId(id) ? terminalTitle(id) : agentTitle(id);
 /** Extra plugin instances carry their number at the end of the tile id. */
 export const tileTitle = ({ id, panelId = id }: { id: string; panelId?: string }) =>
   panelTitle(panelId) + (id === panelId ? "" : ` (${/-(\d+)$/.exec(id)?.[1] ?? id})`);
@@ -76,7 +78,7 @@ function readTree(raw: unknown, seen = new Set<string>()): Tree {
   }
   if (node.type !== "leaf" || typeof node.id !== "string" || isSpacer(node) || seen.has(node.id)) return null;
   seen.add(node.id);
-  if (isPanel(node.id)) return leaf(node.id);
+  if (isSubagentPanel(node.id) || isPanel(node.id)) return leaf(node.id);
   return isInstanceId(node.id) && isPluginPanel(node.panelId) ? leaf(node.id, { panelId: node.panelId }) : null;
 }
 
@@ -775,7 +777,10 @@ type Props = {
   board: SpaceBoard;
   canvas: ReactNode;
   plugin: (id: string, visible: boolean) => ReactNode;
-  agent: (id: string) => ReactNode;
+  onPreviewFile: (file: PreviewMediaFile) => void;
+  onOpenSubagent: (runId: string) => void;
+  onFocusArtifact: (id: string) => void;
+  agent: (id: string, preview: Props["onPreviewFile"], open: Props["onOpenSubagent"]) => ReactNode;
   terminal: (id: string) => ReactNode;
   session: AgentSession;
   dock: Dock;
@@ -904,7 +909,7 @@ function SessionMenu({ id, session, dock }: { id: string; session: AgentSession;
 
 type Tile = { pane: Pane; owner: SpaceWorkspaceItem; inActive: boolean; zoom: string | null };
 type Drag = { id: string; x: number; y: number; live: TileNode; moving: boolean; until: number };
-export function WorkspaceDock({ dock, session, board, canvas, agent, terminal, plugin, enabled }: Props) {
+export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, dock, session, board, canvas, agent, terminal, plugin, enabled }: Props) {
   const { tree, setTree, stage, focused, zoom, setZoom } = dock;
   const drag = useRef<Drag | null>(null);
   const gutter = useRef<{ start: number; length: number; live: TileNode } | null>(null);
@@ -1077,7 +1082,7 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, terminal, p
       setLiveTree(s.live);
     }
     if (outside(x, y) > 0) {
-      if (outside(x, y) <= TEAR_OFF_PX) return;
+      if (isSubagentPanel(s.id) || outside(x, y) <= TEAR_OFF_PX) return;
       // Ends the drag first: more moves arrive before the window opens.
       const r = e.currentTarget.parentElement!.getBoundingClientRect();
       cancel();
@@ -1128,7 +1133,8 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, terminal, p
             const { id, panelId } = tile.pane;
             const active = drag.current?.moving && drag.current.id === id;
             const hidden = (!tile.inActive && !dock.overview) || (!!tile.zoom && tile.zoom !== id);
-            const title = tileTitle({ id, panelId });
+            const runId = isSubagentPanel(panelId) ? panelId.slice("subagent:".length) : null;
+            const title = (runId && findWorker(session, runId)?.title) || tileTitle({ id, panelId });
             const floating = id === "canvas" || isTerminalId(id) || (panelId ?? id).startsWith("plugin:");
             return (
               <section
@@ -1138,13 +1144,18 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, terminal, p
                 style={place(tile)}
                 inert={hidden || !dock.ready || dock.overview}
                 aria-hidden={hidden || undefined}
+                onDoubleClick={isAgentId(id) ? e => {
+                  const row = (e.target as Element).closest("[data-worker] > div > button[aria-expanded]");
+                  const runId = row?.closest<HTMLElement>("[data-worker]")?.dataset.worker;
+                  if (runId) onOpenSubagent(runId);
+                } : undefined}
                 onPointerDownCapture={() => dock.select(id)}
                 onFocusCapture={() => dock.select(id)}
                 className={`tile absolute flex flex-col overflow-hidden rounded-[12px] border-[0.5px] bg-sheet ${dock.overview || leaving ? "z-[31]" : tile.zoom === id ? "z-10" : ""} ${active ? "z-20 border-accent/60 shadow-lg ring-1 ring-accent/20" : focused === id ? "border-tint/[0.14]" : "border-line"} ${hidden ? "pointer-events-none invisible" : ""}`}
               >
                 <header
                   tabIndex={-1}
-                  className={`grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[minmax(56px,1fr)_auto_minmax(56px,1fr)] items-center px-2.5 select-none active:cursor-grabbing ${floating ? "floating-header absolute inset-x-0 top-0 z-20" : ""}`}
+                  className={`grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[minmax(56px,1fr)_minmax(0,auto)_minmax(56px,1fr)] items-center px-2.5 select-none active:cursor-grabbing ${floating ? "floating-header absolute inset-x-0 top-0 z-20" : ""}`}
                   onPointerDown={(e) => {
                     if (!tree || e.button !== 0 || !e.isPrimary || (e.target as Element).closest("button, input, [popover]")) return;
                     e.currentTarget.setPointerCapture(e.pointerId);
@@ -1183,7 +1194,12 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, terminal, p
                     </button>
                   </div>
                 </header>
-                <div className="relative min-h-0 flex-1">{id === "canvas" ? canvas : isAgentId(id) ? agent(id) : isTerminalId(id) ? dock.ready && terminal(id) : dock.ready && plugin(id, dock.overview ? !hidden : dock.isTileVisible(id))}</div>
+                <div className="relative min-h-0 flex-1">
+                  {id === "canvas" ? canvas : isAgentId(id) ? agent(id, onPreviewFile, onOpenSubagent) :
+                    runId ? <SubagentViewerPanel runId={runId} session={session} board={board}
+                      onFocusArtifact={onFocusArtifact} onPreviewFile={onPreviewFile} /> :
+                    isTerminalId(id) ? dock.ready && terminal(id) : dock.ready && plugin(id, dock.overview ? !hidden : dock.isTileVisible(id))}
+                </div>
               </section>
             );
           })}

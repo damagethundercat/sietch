@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MediaKind {
@@ -125,6 +125,10 @@ pub struct SpaceSummary {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_window_overrides: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_harness_prompt: String,
     pub accounts: Vec<ProviderAccount>,
     pub agent_profiles: Vec<AgentProfile>,
     pub auto_failover: bool,
@@ -181,6 +185,10 @@ pub struct AppSettings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_overrides: Option<BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_harness_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +249,8 @@ pub struct Move {
 #[serde(rename_all = "camelCase")]
 pub struct Generate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide_rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<ArtifactStage>,
@@ -267,6 +277,8 @@ pub struct Generate {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Import {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,6 +301,11 @@ pub struct Import {
     rename_all_fields = "camelCase"
 )]
 pub enum AgentEvent {
+    #[serde(rename = "user_steered")]
+    UserSteered {
+        run_id: String,
+        text: String,
+    },
     Started {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_run_id: Option<String>,
@@ -436,7 +453,16 @@ pub struct PanelOpenRequestEvent {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SteerResult {
+    pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentRunOptions {
+    #[serde(default)]
+    pub extra_images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1009,6 +1035,8 @@ pub struct ProviderAccount {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     pub id: String,
     pub name: String,
     pub provider: AgentProvider,

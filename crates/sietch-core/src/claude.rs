@@ -453,6 +453,7 @@ pub(crate) async fn execute(
         &b,
         &selection,
         &options.references,
+        &options.extra_images,
         &user_prompt,
         &app.settings,
         thread.is_some(),
@@ -495,20 +496,59 @@ pub(crate) async fn execute(
         .spawn()
         .context("Claude CLI를 실행할 수 없습니다")?;
     let mut stdin = child.stdin.take().unwrap();
+    let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<runs::SteerPayload>();
+    app.runs
+        .lock()
+        .unwrap()
+        .get_mut(run)
+        .context("Run cancelled")?
+        .steer_tx = Some(steer_tx);
+    let space = b.space_dir.clone();
     let writer = async move {
         stdin.write_all(&payload).await?;
         stdin.flush().await?;
+        while let Some(next) = steer_rx.recv().await {
+            let paths = codex::validated_images(&space, &next.extra_images)?;
+            let mut prompt = next.prompt;
+            if !paths.is_empty() {
+                prompt.push_str(&format!("\nPasted image paths: {}", json!(paths)));
+            }
+            let (content, _) = blocks(prompt, paths).await?;
+            let mut data = serde_json::to_vec(
+                &json!({"type":"user","message":{"role":"user","content":content}}),
+            )?;
+            data.push(b'\n');
+            stdin.write_all(&data).await?;
+            stdin.flush().await?;
+        }
         Ok::<_, anyhow::Error>(())
     };
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let stderr = child.stderr.take().unwrap();
+    let close_input = || {
+        if let Some(active) = app.runs.lock().unwrap().get_mut(run) {
+            active.steer_tx = None;
+        }
+    };
+    // Dropping the sender alone would still drain queued messages after a result.
+    let (shutdown, stop_writing) = oneshot::channel::<()>();
+    let writer = async move {
+        tokio::select! {
+            biased;
+            _ = stop_writing => Ok(()),
+            result = writer => result,
+        }
+    };
     let reader = async {
+        let mut shutdown = Some(shutdown);
         let mut stream = Stream::default();
         let mut grace = codex::Grace::default();
         while let Some(line) = grace.next(&mut lines).await? {
             let was_compacted = stream.compacted;
             stream.line(&line, &app.token, run, |event| app.emit_event(event))?;
             if stream.finished {
+                close_input();
+                drop(shutdown.take());
                 grace.start();
             }
             if stream.compacted && !was_compacted {
@@ -540,6 +580,9 @@ pub(crate) async fn execute(
                 }
             }
         }
+        close_input();
+        drop(shutdown);
+        grace.start();
         let status = grace.wait(&mut child).await?;
         Ok::<_, anyhow::Error>((stream, status))
     };
@@ -588,6 +631,7 @@ pub(crate) async fn execute(
         _=rx=>Err(anyhow::anyhow!("Run cancelled")),
         result=collect=>result,
     };
+    close_input();
     if result.is_err() {
         codex::stop(&mut child).await;
     }

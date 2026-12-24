@@ -1,8 +1,8 @@
 import { MarkdownView } from "./MarkdownView";
 import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
-import { ArrowUp, Check, ChevronDown, ChevronRight, Film, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert, X } from "lucide-react";
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
-import { errorText } from "../api";
+import { ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode, type Ref } from "react";
+import { api, blobToBase64, errorText, mediaSrc } from "../api";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
 import { contextUsage } from "../lib/usage";
@@ -19,6 +19,12 @@ export interface AgentPanelHandle {
   focus(insert?: string): void;
 }
 
+export interface PreviewMediaFile {
+  filePath: string;
+  name: string;
+  mediaKind: "image" | "video";
+}
+
 interface Props {
   panelButtons?: import("react").ReactNode;
   ref?: Ref<AgentPanelHandle>;
@@ -29,6 +35,12 @@ interface Props {
   selection: SelectionSnapshot;
   onOpenSettings: () => void;
   onFocusArtifact: (id: string) => void;
+  /** Opens a local scratch/CoT media file in the lightbox. */
+  onPreviewFile?: (file: PreviewMediaFile) => void;
+  /** Opens a subagent run in its own dedicated tile/tab. */
+  onOpenSubagent?: (workerRunId: string) => void;
+  /** Shows the conversation just forked from this one, already created and selected. */
+  onForked?: (sessionId: string) => void;
   /** Opens the file picker. Imported files land on the canvas, selected. */
   onAttach: () => void;
   update: (u: import("../types").SettingsUpdate) => void;
@@ -50,13 +62,20 @@ interface Draft {
   /** Ids attached from the `+` menu without a mention. */
   attached: string[];
   pins: AliasPins;
+  /** Clipboard images, already saved in `scratch/`. */
+  pasted: PastedImage[];
 }
-const EMPTY_DRAFT: Draft = { text: "", attached: [], pins: {} };
+interface PastedImage {
+  filePath: string;
+  name: string;
+}
+const EMPTY_DRAFT: Draft = { text: "", attached: [], pins: {}, pasted: [] };
+const PASTE_TYPES = /^image\/(png|jpeg|webp|gif)$/;
 /** Unsent messages by Space and session. They outlive the tile, which remounts when it switches sessions. */
 const savedDrafts = new Map<string, Draft>();
 const MAX_SUGGESTIONS = 40;
 
-export function AgentPanel({ panelButtons, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, onAttach, update }: Props) {
+export function AgentPanel({ panelButtons, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, onPreviewFile, onOpenSubagent, onForked, onAttach, update }: Props) {
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
@@ -69,7 +88,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   const draftKey = JSON.stringify([board?.spaceDir, id]);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const draft = drafts[draftKey] ?? savedDrafts.get(draftKey) ?? EMPTY_DRAFT;
-  const { text: input, attached, pins } = draft;
+  const { text: input, attached, pins, pasted } = draft;
   const refs = useMemo(() => (board ? canvasReferences(board, selection, pins) : []), [board, selection, pins]);
   const active = useMemo(() => activeReferences(refs, input, attached), [refs, input, attached]);
   const mentioned = useMemo(() => new Set(mentionedAliases(input)), [input]);
@@ -81,9 +100,46 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
       if (target) nextPins[alias] = target;
     }
     for (const r of refs) if (nextAttached.includes(r.id)) nextPins[r.alias] = r.id;
-    const next = { text, attached: nextAttached, pins: nextPins };
-    savedDrafts.set(draftKey, next);
-    setDrafts((prev) => ({ ...prev, [draftKey]: next }));
+    patchDraft(draftKey, { text, attached: nextAttached, pins: nextPins });
+  };
+  /** Builds on the latest draft, so an image that took a while to save never undoes what was typed since. */
+  const patchDraft = (key: string, patch: Partial<Draft> | ((draft: Draft) => Partial<Draft>)) => {
+    const last = savedDrafts.get(key) ?? EMPTY_DRAFT;
+    const next = { ...last, ...(typeof patch === "function" ? patch(last) : patch) };
+    savedDrafts.set(key, next);
+    setDrafts((prev) => ({ ...prev, [key]: next }));
+  };
+  /** How many clipboard images are still being saved, by draft. */
+  const [saving, setSaving] = useState<Record<string, number>>({});
+  const [pasteError, setPasteError] = useState<string | null>(null);
+  const isSaving = !!saving[draftKey];
+  const paste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = [...e.clipboardData.items].flatMap((item) => (item.kind === "file" && PASTE_TYPES.test(item.type) ? item.getAsFile() ?? [] : []));
+    if (!files.length || !board || loading) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setPasteError(null);
+    const { spaceDir } = board;
+    const key = draftKey;
+    const count = (n: number) => setSaving((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + n }));
+    count(1);
+    void (async () => {
+      try {
+        // One by one, so the images keep the order of the clipboard.
+        for (const file of files) {
+          const { filePath, name } = await api.savePastedImage(spaceDir, file.type, await blobToBase64(file), file.name || undefined);
+          patchDraft(key, ({ pasted }) => ({ pasted: [...pasted, { filePath, name }] }));
+        }
+      } catch (err) {
+        setPasteError(`이미지를 붙여넣지 못했습니다: ${errorText(err)}`);
+      } finally {
+        count(-1);
+      }
+    })();
+  };
+  const fork = async (turnId: string) => {
+    const next = await session.forkAt(id, turnId);
+    if (next) onForked?.(next);
   };
   useEffect(() => { stickRef.current = true; }, [id]);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -158,7 +214,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     });
     observer.observe(ta);
     return () => observer.disconnect();
-  }, [input, chips.length]);
+  }, [input, chips.length, pasted.length]);
 
   // Stick to bottom while streaming unless the user scrolled up.
   useEffect(() => {
@@ -197,15 +253,19 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
 
   const send = () => {
     const text = input.trim();
-    if (!text || !board || board.localOnly || loading) return;
+    if (!canSend || !board) return;
     // Only references in use are sent. The rest of the canvas selection stays a suggestion.
     const references = active.map(toRunReference);
     const sent: SelectionSnapshot = {
       artifactIds: references.flatMap((r) => r.artifactId ?? []),
       noteIds: references.flatMap((r) => r.noteId ?? []),
     };
-    const turnRefs: TurnRef[] = references.map(({ alias, kind, artifactId, noteId }, i) => ({ index: i + 1, alias, kind, artifactId, noteId }));
-    setDraft("", []);
+    const turnRefs: TurnRef[] = [
+      ...references.map(({ alias, kind, artifactId, noteId }, i) => ({ index: i + 1, alias, kind, artifactId, noteId })),
+      ...pasted.map(({ filePath }, i) => ({ index: references.length + i + 1, kind: "image" as const, filePath })),
+    ];
+    patchDraft(draftKey, EMPTY_DRAFT);
+    setPasteError(null);
     setCaret(null);
     stickRef.current = true;
     // An account removed in Settings takes its thread with it.
@@ -213,6 +273,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     void (running ? session.enqueueFor : session.sendFor)(id, text, sent, turnRefs, {
       ...(chatSettings ? agentOptions(chatSettings, provider) : { provider }),
       references,
+      extraImages: pasted.length ? pasted.map((p) => p.filePath) : undefined,
       profileId: profile?.id,
       // A profile bound to one account stays on it.
       autoFailover: profile?.accountId && profile.accountId === accountId ? false : settings?.autoFailover,
@@ -232,7 +293,11 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
 
   const available = settings?.[`${providerKey(provider)}Available`];
 
-  const context = contextUsage(usage, provider, chatSettings ? agentOptions(chatSettings, provider).model : undefined);
+  const context = contextUsage(usage, {
+    provider, profile, model: chatSettings ? agentOptions(chatSettings, provider).model : undefined, overrides: settings?.contextWindowOverrides,
+  });
+  /** Only Claude takes a message while it works. The others get it once they are done. */
+  const steers = running && provider === "claude";
   const composerRef = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(true);
   useLayoutEffect(() => {
@@ -243,7 +308,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
-  const canSend = !!input.trim() && !!board && !board.localOnly && !loading;
+  const canSend = !!input.trim() && !!board && !board.localOnly && !loading && !isSaving;
 
   return (
     <div className="agent-panel flex h-full min-w-0 flex-col bg-sheet">
@@ -261,7 +326,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
         className="scroll-thin min-h-0 flex-1 overflow-y-auto px-[16px] py-[16px] [overflow-wrap:anywhere]"
         onScroll={onScroll}
       >
-        <div className="mx-auto flex min-h-full w-full max-w-[760px] flex-col gap-[16px]">
+        <div className="mx-auto flex min-h-full w-full max-w-[1040px] flex-col gap-[16px]">
           {loading && turns.length === 0 ? (
             <div role="status" className="flex flex-1 items-center justify-center gap-2 px-4 text-[13px] text-fg-muted">
               <Loader2 size={14} className="animate-spin" /> 대화 기록을 불러오는 중…
@@ -271,7 +336,8 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               캔버스에서 항목을 선택하고 지시하세요
             </div>
           ) : (
-            turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} onStopWorker={session.cancelSubagent} />)
+            turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} onPreviewFile={onPreviewFile}
+              onOpenSubagent={onOpenSubagent} onStopWorker={session.cancelSubagent} onFork={fork} />)
           )}
         </div>
       </div>
@@ -279,7 +345,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
       <div className="relative shrink-0 px-[12px] pb-[12px]">
         {suggesting && (
           <div className="pointer-events-none absolute inset-x-[12px] bottom-full z-30 mb-1.5">
-            <div id={listId} role="listbox" aria-label="캔버스 참조" className="menu pop-in scroll-thin pointer-events-auto mx-auto max-h-[min(264px,40vh)] w-full max-w-[760px] overflow-y-auto">
+            <div id={listId} role="listbox" aria-label="캔버스 참조" className="menu pop-in scroll-thin pointer-events-auto mx-auto max-h-[min(264px,40vh)] w-full max-w-[1040px] overflow-y-auto">
               {suggestions.map((r, i) => (
                 <div
                   key={r.id}
@@ -303,8 +369,14 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
             </div>
           </div>
         )}
-        <div ref={composerRef} className="composer mx-auto w-full max-w-[760px] p-[10px]">
-          {chips.length > 0 && (
+        <div ref={composerRef} className="composer mx-auto w-full max-w-[1040px] p-[10px]">
+          {pasteError && (
+            <p role="alert" className="flex items-center gap-2 px-2 pb-1.5 text-[12px] text-fg-soft">
+              <span className="min-w-0 flex-1 truncate" title={pasteError}>{pasteError}</span>
+              <button className={`${QUEUE_BTN} ${QUIET_FOCUS}`} title="닫기" aria-label="닫기" onClick={() => setPasteError(null)}><X size={12} /></button>
+            </p>
+          )}
+          {(chips.length > 0 || pasted.length > 0 || isSaving) && (
             <div className="scroll-thin flex gap-1.5 overflow-x-auto px-2 pb-1">
               {chips.map((r) => (
                 <RefChip key={r.id} r={r} active={active.includes(r)} spaceDir={board?.spaceDir}
@@ -315,6 +387,26 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
                   }}
                   onRemove={() => detach(r)} />
               ))}
+              {pasted.map((p) => (
+                <span key={p.filePath} data-pasted className="flex h-[24px] shrink-0 items-center rounded-[6px] border border-line-3 bg-pressed text-[12px] text-fg"
+                  onMouseDown={(e) => e.preventDefault()}>
+                  <button className={`flex h-full items-center gap-1.5 rounded-[5px] pr-1 pl-[3px] ${QUIET_FOCUS}`} title={`${p.name} · 전송에 포함됨`}
+                    onClick={() => onPreviewFile?.({ ...p, mediaKind: "image" })}>
+                    <FileThumb filePath={p.filePath} size={18} />
+                    <span className="max-w-[120px] truncate">{p.name}</span>
+                  </button>
+                  <button className={`mr-0.5 flex size-[18px] items-center justify-center rounded-[4px] text-fg-muted hover:bg-hover hover:text-fg ${QUIET_FOCUS}`}
+                    title="붙여넣은 이미지 제거" aria-label={`${p.name} 제거`}
+                    onClick={() => patchDraft(draftKey, (d) => ({ pasted: d.pasted.filter((x) => x !== p) }))}>
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+              {isSaving && (
+                <span role="status" className="flex h-[24px] shrink-0 items-center gap-1.5 px-1 text-[12px] text-fg-muted">
+                  <Loader2 size={12} className="animate-spin" />이미지 저장 중…
+                </span>
+              )}
             </div>
           )}
           {queued.length > 0 && (
@@ -322,8 +414,9 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               {queued.map((q, i) => (
                 <li key={q.id} className="flex h-[27px] items-center gap-1 pr-1 pl-2.5 text-[12px] text-fg-soft">
                   <span className="min-w-0 flex-1 truncate" title={q.prompt}><span className="text-fg-muted">대기 중 · </span>{q.prompt}</span>
-                  {!running && i === 0 && (
-                    <button className={`${QUEUE_BTN} ${QUIET_FOCUS}`} title="지금 전송" aria-label="대기 중인 메시지 지금 전송" onClick={() => void session.sendQueued(id)}>
+                  {(running || i === 0) && (
+                    <button className={`${QUEUE_BTN} ${QUIET_FOCUS}`} title={running ? "현재 작업 중단하고 지금 전송" : "지금 전송"} aria-label="지금 바로 보내기"
+                      onClick={() => void (running ? session.interruptAndSendQueued(id, q.id) : session.sendQueued(id))}>
                       <ArrowUp size={12} />
                     </button>
                   )}
@@ -356,6 +449,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
             }}
             onSelect={(e) => setCaret(e.currentTarget.selectionStart === e.currentTarget.selectionEnd ? e.currentTarget.selectionStart : null)}
             onBlur={() => setCaret(null)}
+            onPaste={paste}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (suggesting && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
@@ -376,7 +470,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               }
             }}
             rows={1}
-            placeholder={loading ? "대화 기록을 불러오는 중…" : running ? "다음 지시를 미리 남겨 두세요" : suggested.length ? `선택 ${suggested.length}개 · ${suggested[0].alias} 등으로 참조` : "무엇을 할까요?"}
+            placeholder={loading ? "대화 기록을 불러오는 중…" : steers ? "실행 중 바로 전달 (Enter)" : running ? "다음 지시를 미리 남겨 두세요" : suggested.length ? `선택 ${suggested.length}개 · ${suggested[0].alias} 등으로 참조` : "무엇을 할까요?"}
             className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[8px] pt-[4px] pb-[6px] text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
           <div className="composer-footer flex min-w-0 items-center gap-[2px] pt-[6px]">
@@ -402,7 +496,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               )}
               {(!running || canSend) && (
                 <button className="send-btn" disabled={!canSend} onClick={send}
-                  title={loading ? "대화 기록을 불러오는 중…" : running ? "끝나면 이어서 전송 (Enter)" : "전송 (Enter)"}>
+                  title={loading ? "대화 기록을 불러오는 중…" : steers ? "실행 중 바로 전달 (Enter)" : running ? "끝나면 이어서 전송 (Enter)" : "전송 (Enter)"}>
                   <ArrowUp size={16} />
                 </button>
               )}
@@ -526,45 +620,63 @@ function Thumb({ a, size, spaceDir }: { a: CanvasArtifact; size: number; spaceDi
   );
 }
 
+/** An image file that is not on the canvas. An icon stands in once the file is gone. */
+function FileThumb({ filePath, size }: { filePath: string; size: number }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <span className="flex shrink-0 items-center justify-center overflow-hidden rounded-[4px] bg-tint/[0.08] text-fg-muted" style={{ width: size, height: size }}>
+      {failed ? <ImageIcon size={Math.round(size * 0.6)} />
+        : <img src={mediaSrc(filePath)} alt="" draggable={false} className="h-full w-full object-cover" onError={() => setFailed(true)} />}
+    </span>
+  );
+}
+
 type StopWorker = AgentSession["cancelSubagent"];
 
-function TurnView({ turn, board, onFocusArtifact, onStopWorker }: ItemProps & { turn: Turn; onStopWorker: StopWorker }) {
-  if (turn.role === "user") {
-    return (
-      <div className="flex flex-col items-end gap-1">
-        <div className="user-bubble whitespace-pre-wrap select-text">
-          {turn.refs.length > 0 && (
-            <span className="mr-1.5 inline-flex flex-wrap gap-1 align-[1px]">
-              {turn.refs.map((r, i) => {
-                const a = r.artifactId ? board?.artifacts.find((x) => x.id === r.artifactId) : undefined;
-                return (
-                  <button
-                    key={i}
-                    className="inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-tint/[0.08] pr-1.5 pl-0.5 text-[12px] leading-none text-fg-soft hover:bg-tint/[0.14]"
-                    onClick={() => r.artifactId && onFocusArtifact(r.artifactId)}
-                  >
-                    {a ? <Thumb a={a} size={16} spaceDir={board?.spaceDir} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
-                    {refLabel(r)}
-                    {r.kind === "mask" && !r.alias && <span className="text-fg-muted">마스크</span>}
-                  </button>
-                );
-              })}
-            </span>
-          )}
-          {turn.text}
-        </div>
+/** What the user wrote, as a prompt or into a run that was already working. */
+function UserBubble({ text, refs, board, onFocusArtifact, onPreviewFile }: ItemProps & { text: string; refs: TurnRef[] }) {
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <div className="user-bubble whitespace-pre-wrap select-text">
+        {refs.length > 0 && (
+          <span className="mr-1.5 inline-flex flex-wrap gap-1 align-[1px]">
+            {refs.map((r, i) => {
+              const a = r.artifactId ? board?.artifacts.find((x) => x.id === r.artifactId) : undefined;
+              return (
+                <button
+                  key={i}
+                  className={`inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-tint/[0.08] pr-1.5 pl-0.5 text-[12px] leading-none text-fg-soft hover:bg-tint/[0.14] ${QUIET_FOCUS}`}
+                  onClick={() => {
+                    if (r.filePath) onPreviewFile?.({ filePath: r.filePath, name: r.filePath.split(/[\\/]/).pop()!, mediaKind: "image" });
+                    else if (r.artifactId) onFocusArtifact(r.artifactId);
+                  }}
+                >
+                  {r.filePath ? <FileThumb filePath={r.filePath} size={16} /> : a ? <Thumb a={a} size={16} spaceDir={board?.spaceDir} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
+                  {refLabel(r)}
+                  {r.kind === "mask" && !r.alias && <span className="text-fg-muted">마스크</span>}
+                </button>
+              );
+            })}
+          </span>
+        )}
+        {text}
       </div>
-    );
-  }
+    </div>
+  );
+}
+
+function TurnView({ turn, onStopWorker, onOpenSubagent, onFork, ...view }: ItemProps & Pick<Props, "onOpenSubagent"> & {
+  turn: Turn; onStopWorker: StopWorker; onFork: (turnId: string) => void;
+}) {
+  if (turn.role === "user") return <UserBubble text={turn.text} refs={turn.refs} {...view} />;
   return (
     <RunItems
       items={turn.items}
       status={turn.status}
-      board={board}
-      onFocusArtifact={onFocusArtifact}
-      footer={hasTime(turn) ? (idle) => <TurnFooter turn={turn} idle={idle} /> : undefined}
+      footer={hasTime(turn) || turn.status !== "running" ? (idle) => <TurnFooter turn={turn} idle={idle} onFork={() => onFork(turn.id)} /> : undefined}
+      {...view}
     >
-      {!!turn.subagents?.length && <SubagentTree workers={turn.subagents} board={board} onFocusArtifact={onFocusArtifact} onStop={onStopWorker} />}
+      {!!turn.subagents?.length && <SubagentTree workers={turn.subagents} onStop={onStopWorker} onOpenSubagent={onOpenSubagent} {...view} />}
     </RunItems>
   );
 }
@@ -602,31 +714,38 @@ function LiveElapsed({ since }: { since: string }) {
   return durationText(now - Date.parse(since));
 }
 
-/** How long a run took, or has been working. Hovering tells the time of day. Needs `hasTime`. */
+/** How long a run took, or has been working. Hovering swaps in when it ended, or started. Needs `hasTime`. */
 function RunTime({ run, className = "" }: { run: Timed; className?: string }) {
   const start = run.startedAt!;
-  if (run.status === "running") {
-    return <span data-run-time className={`tabular-nums ${className}`} title={`시작 ${clockText(start)}`}><LiveElapsed since={start} /></span>;
-  }
-  const ms = Date.parse(run.finishedAt!) - Date.parse(start);
-  const title = `${clockText(run.finishedAt!)} ${run.status === "done" ? "완료" : "종료"} · 시작 ${clockText(start)}`;
-  return <span data-run-time className={`tabular-nums ${className}`} title={title}>{ms < 1000 ? "1초 미만" : durationText(ms)}</span>;
+  const running = run.status === "running";
+  const ms = running ? 0 : Date.parse(run.finishedAt!) - Date.parse(start);
+  return (
+    <span data-run-time className={`run-time ${className}`}>
+      <span>{running ? <LiveElapsed since={start} /> : ms < 1000 ? "1초 미만" : durationText(ms)}</span>
+      <span>{running ? `${clockText(start)} 시작` : clockText(run.finishedAt!)}</span>
+    </span>
+  );
 }
 
 /** The last line of a reply. `idle`: nothing has arrived yet. */
-function TurnFooter({ turn, idle }: { turn: Timed; idle: boolean }) {
+function TurnFooter({ turn, idle, onFork }: { turn: Timed; idle: boolean; onFork: () => void }) {
   const running = turn.status === "running";
   return (
     <div data-turn-footer className="flex items-center gap-1.5 text-[11.5px] text-fg-muted">
-      {running && <Loader2 size={11} className="shrink-0 animate-spin" />}
+      {running ? <Loader2 size={11} className="shrink-0 animate-spin" /> : (
+        <button className={`-ml-1 flex size-[20px] shrink-0 items-center justify-center rounded-[5px] text-fg-faint hover:bg-hover hover:text-fg ${QUIET_FOCUS}`}
+          title="여기서 채팅 분기" aria-label="여기서 채팅 분기" onClick={onFork}>
+          <GitBranch size={12} />
+        </button>
+      )}
       {running && idle && <span>생각 중… ·</span>}
-      <RunTime run={turn} />
+      {hasTime(turn) && <RunTime run={turn} />}
     </div>
   );
 }
 
 /** What a run did and said, in order. `children` sit below its opening steps. A `footer` carries the spinner of the whole run. */
-function RunItems({ items: all, status, board, onFocusArtifact, children, footer }: ItemProps & {
+function RunItems({ items: all, status, children, footer, ...view }: ItemProps & {
   items: AssistantItem[];
   status: SubagentRun["status"];
   children?: ReactNode;
@@ -634,11 +753,22 @@ function RunItems({ items: all, status, board, onFocusArtifact, children, footer
 }) {
   // Some models send thinking blocks without any text.
   const items = all.filter((item) => item.type !== "thinking" || item.text.trim());
-  const groups = groupSteps(items);
-  const views = groups.map((item, i) => Array.isArray(item)
-    ? <Steps key={i + status} items={item} running={status === "running" && i === groups.length - 1} spinner={!footer} />
-    : <AssistantItemView key={i} item={item} board={board} onFocusArtifact={onFocusArtifact} />);
-  const opening = Array.isArray(groups[0]) ? 1 : 0;
+  const groups = groupItems(items);
+  const views = groups.map((group, i) => {
+    switch (group.type) {
+      case "steps":
+        return <Steps key={i + status} items={group.steps} running={status === "running" && i === groups.length - 1} spinner={!footer} {...view} />;
+      case "artifacts":
+        return (
+          <div key={i} className="flex flex-wrap gap-1.5">
+            {group.artifacts.map((a, n) => <ArtifactChip key={n} a={a} {...view} />)}
+          </div>
+        );
+      default:
+        return <AssistantItemView key={i} item={group} {...view} />;
+    }
+  });
+  const opening = groups[0]?.type === "steps" ? 1 : 0;
   return (
     <div className="space-y-[10px]">
       {views.slice(0, opening)}
@@ -671,7 +801,7 @@ function workersSummary(workers: SubagentRun[]): string {
 }
 
 /** The subagents of one reply. Open while any of them works, until the user decides otherwise. */
-function SubagentTree({ workers, onStop, ...view }: ItemProps & { workers: SubagentRun[]; onStop: StopWorker }) {
+function SubagentTree({ workers, onStop, ...view }: ItemProps & Pick<Props, "onOpenSubagent"> & { workers: SubagentRun[]; onStop: StopWorker }) {
   const [choice, setChoice] = useState<boolean | null>(null);
   const running = workers.some((w) => w.status === "running");
   const open = choice ?? running;
@@ -700,7 +830,7 @@ function SubagentTree({ workers, onStop, ...view }: ItemProps & { workers: Subag
   );
 }
 
-function WorkerRow({ worker: w, onStop, onOpen, ...view }: ItemProps & { worker: SubagentRun; onStop: StopWorker; onOpen: () => void }) {
+function WorkerRow({ worker: w, onStop, onOpen, onOpenSubagent, ...view }: ItemProps & Pick<Props, "onOpenSubagent"> & { worker: SubagentRun; onStop: StopWorker; onOpen: () => void }) {
   const [open, setOpen] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string>();
@@ -712,7 +842,7 @@ function WorkerRow({ worker: w, onStop, onOpen, ...view }: ItemProps & { worker:
   };
   return (
     <div data-worker={w.runId}>
-      <div className="relative">
+      <div className="group/worker relative">
         <button
           className={`flex h-[28px] w-full items-center gap-2 rounded-[6px] px-1.5 text-left text-[12.5px] text-fg-soft hover:bg-tint/[0.04] hover:text-fg focus-visible:ring-inset ${QUIET_FOCUS}`}
           aria-expanded={open}
@@ -721,18 +851,33 @@ function WorkerRow({ worker: w, onStop, onOpen, ...view }: ItemProps & { worker:
             if (!open) onOpen();
             setOpen(!open);
           }}
+          onDoubleClick={onOpenSubagent && ((e) => {
+            e.stopPropagation();
+            onOpenSubagent(w.runId);
+          })}
         >
           <ProviderLogo provider={w.provider} size={13} />
           <span className="min-w-0 truncate">{w.title}</span>
           {w.role && <span className="max-w-[96px] shrink-0 truncate rounded-[4px] bg-tint/[0.06] px-1.5 text-[11px] leading-[17px] text-fg-muted">{w.role}</span>}
           <span className="ml-auto flex shrink-0 items-center gap-2">
-            {hasTime(w) && <RunTime run={w} className="text-[11px] text-fg-muted" />}
+            {hasTime(w) && <RunTime run={w} className="justify-items-end text-[11px] text-fg-muted" />}
             <SubagentStatus status={w.status} />
-            {/* Room for the stop button, which cannot live inside another button. */}
+            {/* Room for the open and stop buttons, which cannot live inside another button. */}
+            {onOpenSubagent && <span className="w-[20px]" />}
             {running && <span className="w-[20px]" />}
             <ChevronRight size={14} className={`text-fg-faint transition-transform ${open ? "rotate-90" : ""}`} />
           </span>
         </button>
+        {onOpenSubagent && (
+          <button
+            className={`absolute top-[4px] ${running ? "right-[56px]" : "right-[28px]"} flex size-[20px] items-center justify-center rounded-[5px] text-fg-muted opacity-0 group-hover/worker:opacity-100 hover:bg-hover hover:text-fg focus-visible:opacity-100 ${QUIET_FOCUS}`}
+            title="별도 탭에서 열기"
+            aria-label={`${w.title} 별도 탭에서 열기`}
+            onClick={() => onOpenSubagent(w.runId)}
+          >
+            <SquareArrowOutUpRight size={11} />
+          </button>
+        )}
         {running && (
           <button
             className={`absolute top-[4px] right-[28px] flex size-[20px] items-center justify-center rounded-[5px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 ${QUIET_FOCUS}`}
@@ -760,18 +905,55 @@ function WorkerRow({ worker: w, onStop, onOpen, ...view }: ItemProps & { worker:
   );
 }
 
-type ItemProps = Pick<Props, "board" | "onFocusArtifact">;
+type ItemProps = Pick<Props, "board" | "onFocusArtifact" | "onPreviewFile">;
 type Step = Extract<AssistantItem, { type: "thinking" | "command" }>;
 
-function groupSteps(items: AssistantItem[]) {
-  const groups: (Exclude<AssistantItem, Step> | Step[])[] = [];
+type PlainItem = Exclude<AssistantItem, Step | { type: "artifact" }>;
+
+/** Consecutive steps share one summary, and consecutive artifacts one strip. */
+function groupItems(items: AssistantItem[]) {
+  const groups: (PlainItem | { type: "steps"; steps: Step[] } | { type: "artifacts"; artifacts: CanvasArtifact[] })[] = [];
   for (const item of items) {
     const last = groups.at(-1);
-    if (item.type !== "command" && item.type !== "thinking") groups.push(item);
-    else if (Array.isArray(last)) last.push(item);
-    else groups.push([item]);
+    if (item.type === "command" || item.type === "thinking") {
+      if (last?.type === "steps") last.steps.push(item);
+      else groups.push({ type: "steps", steps: [item] });
+    } else if (item.type === "artifact") {
+      if (last?.type === "artifacts") last.artifacts.push(item.artifact);
+      else groups.push({ type: "artifacts", artifacts: [item.artifact] });
+    } else groups.push(item);
   }
   return groups;
+}
+
+const IMAGE = "\\.(?:png|jpe?g|webp|gif)(?![\\w.-])";
+const MAX_STEP_IMAGES = 4;
+/** Image files of this Space a step mentions, as absolute paths. Whether they still exist shows when they load. */
+function stepImages(text: string, spaceDir: string): string[] {
+  // One kind of slash, also where JSON has doubled them.
+  const slashes = (path: string) => path.replace(/\\+/g, "/");
+  const source = slashes(text);
+  const root = slashes(spaceDir).replace(/\/+$/, "");
+  const windows = /^[a-z]:/i.test(root);
+  const same = (path: string) => (windows ? path.toLowerCase() : path);
+  const literal = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Paths known to be in the Space may contain spaces, up to where another file name ends. Any other path ends at one.
+  const pattern = new RegExp(`(?:${literal}|(?:scratch|assets)(?=/))/(?:(?!\\.\\w+\\s)[^\\n"'\`<>|*?:])*?${IMAGE}|[^\\s"'\`<>|()\\[\\]{},;=*?]+${IMAGE}`, "gi");
+  const found = new Map<string, string>();
+  for (const [match] of source.matchAll(pattern)) {
+    let path = match.replace(/^file:\/\/\/?(?=[a-z]:|\/)/i, "").replace(/^(?:\.\/)+/, "");
+    if (windows) path = path.replace(/^\/([a-z])\//i, "$1:/");
+    if (/^(?:[a-z]:)?\//i.test(path)) {
+      if (!same(path).startsWith(same(root) + "/")) continue;
+      path = path.slice(root.length + 1);
+    }
+    // A bare name could be anywhere, and a URL is not a file.
+    else if (!path.includes("/") || path.includes(":")) continue;
+    if (path.split("/").includes("..")) continue;
+    const full = `${root}/${path}`;
+    if (!found.has(same(full))) found.set(same(full), spaceDir.includes("\\") ? full.replaceAll("/", "\\") : full);
+  }
+  return [...found.values()];
 }
 
 /** Replaces the global focus outline, which is blue on the light theme. */
@@ -780,7 +962,7 @@ export const QUIET_FOCUS = "outline-none! focus-visible:ring-1 focus-visible:rin
 export const WORKER_PILL = "inline-flex h-[18px] shrink-0 items-center gap-0.5 rounded-full border-[0.5px] border-line-2 pr-1 pl-1.5 text-[11px] text-fg-muted tabular-nums";
 const stepFailed = (item: Step) => item.type === "command" && !item.running && !!item.exitCode;
 
-function Steps({ items, running, spinner }: { items: Step[]; running: boolean; spinner: boolean }) {
+function Steps({ items, running, spinner, ...view }: ItemProps & { items: Step[]; running: boolean; spinner: boolean }) {
   const [open, setOpen] = useState(false);
   const last = items[items.length - 1];
   const commands = items.flatMap((item) => (item.type === "command" ? { command: item.command, failed: stepFailed(item) } : []));
@@ -800,14 +982,20 @@ function Steps({ items, running, spinner }: { items: Step[]; running: boolean; s
       </button>
       {open && (
         <div className="mt-1.5 divide-y-[0.5px] divide-line overflow-hidden rounded-[10px] border-[0.5px] border-line bg-band/55">
-          {items.map((item, i) => <StepRow key={i} item={item} />)}
+          {items.map((item, i) => <StepRow key={i} item={item} {...view} />)}
         </div>
       )}
     </div>
   );
 }
 
-function StepRow({ item }: { item: Step }) {
+function StepRow({ item, board, onPreviewFile }: ItemProps & { item: Step }) {
+  const spaceDir = board?.spaceDir;
+  // A running step may name files it has yet to write.
+  const source = item.type === "command" && !item.running ? `${item.command}\n${item.output ?? ""}` : "";
+  const found = useMemo(() => (source && spaceDir ? stepImages(source, spaceDir) : []), [source, spaceDir]);
+  const [missing, setMissing] = useState<string[]>([]);
+  const images = found.filter((path) => !missing.includes(path)).slice(0, MAX_STEP_IMAGES);
   const [open, setOpen] = useState(false);
   const failed = stepFailed(item);
   const thinking = item.type === "thinking";
@@ -827,6 +1015,21 @@ function StepRow({ item }: { item: Step }) {
         {!thinking && failed && <span className="shrink-0 text-[12px] text-danger tabular-nums">종료 코드 {item.exitCode}</span>}
         <ChevronRight size={14} className={`shrink-0 text-fg-faint transition-transform ${open ? "rotate-90" : ""}`} />
       </button>
+      {images.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 px-3 pb-2">
+          {images.map((filePath) => {
+            const name = filePath.split(/[\\/]/).pop()!;
+            return (
+              <button key={filePath} data-step-image title={name} aria-label={`${name} 크게 보기`}
+                className={`h-[32px] w-[44px] overflow-hidden rounded-[5px] border-[0.5px] border-line-2 bg-layer-1 hover:border-line-3 ${QUIET_FOCUS}`}
+                onClick={() => onPreviewFile?.({ filePath, name, mediaKind: "image" })}>
+                <img src={mediaSrc(filePath)} alt="" loading="lazy" draggable={false} className="h-full w-full object-cover"
+                  onError={() => setMissing((prev) => [...prev, filePath])} />
+              </button>
+            );
+          })}
+        </div>
+      )}
       {open && (thinking ? (
         <div className="border-t-[0.5px] border-line/60 bg-sheet/60 px-3 py-2 text-[12.5px] leading-[20px] whitespace-pre-wrap text-fg-muted select-text">
           {item.text.trim()}
@@ -841,37 +1044,39 @@ function StepRow({ item }: { item: Step }) {
   );
 }
 
-function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item: Exclude<AssistantItem, Step> }) {
+/** An item the run put on the canvas. */
+function ArtifactChip({ a, board, onFocusArtifact }: ItemProps & { a: CanvasArtifact }) {
+  const caption = artifactCaption(a);
+  const method = a.recipe?.method;
+  return (
+    <button
+      data-artifact-chip
+      className={`flex h-[32px] max-w-[min(300px,100%)] min-w-0 items-center gap-2 rounded-[8px] border-[0.5px] border-line-2 bg-band pr-2.5 pl-[3.5px] text-left transition-colors hover:bg-base ${QUIET_FOCUS}`}
+      onClick={() => onFocusArtifact(a.id)}
+      title={["캔버스에서 보기", caption, method].filter(Boolean).join(" · ")}
+    >
+      <span className="relative shrink-0">
+        <Thumb a={a} size={24} spaceDir={board?.spaceDir} />
+        {a.mediaKind === "video" && <Play size={10} className="absolute inset-0 m-auto text-white drop-shadow" fill="currentColor" />}
+      </span>
+      <span className="min-w-[40px] truncate text-[12.5px] text-fg">{caption}</span>
+      {method && <span className="min-w-0 shrink-[3] truncate text-[11.5px] text-fg-muted">{method}</span>}
+    </button>
+  );
+}
+
+function AssistantItemView({ item, board, onFocusArtifact, onPreviewFile }: ItemProps & { item: PlainItem }) {
   switch (item.type) {
     case "text":
       return (
-        <div className="max-w-[72ch] text-[14px] leading-[23px] text-fg select-text">
+        <div className="text-[14px] leading-[23px] text-fg select-text">
           <MarkdownView text={item.text} board={board} onFocusArtifact={onFocusArtifact} />
         </div>
       );
-    case "artifact": {
-      const a = item.artifact;
-      return (
-        <button
-          className={`group flex w-full items-center gap-2.5 rounded-[10px] border-[0.5px] border-line-2 bg-band p-2 text-left transition-colors hover:bg-base ${QUIET_FOCUS}`}
-          onClick={() => onFocusArtifact(a.id)}
-          title="캔버스에서 보기"
-        >
-          <span className="relative">
-            <Thumb a={a} size={40} spaceDir={board?.spaceDir} />
-            {a.mediaKind === "video" && (
-              <Play size={12} className="absolute inset-0 m-auto text-white drop-shadow" fill="currentColor" />
-            )}
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-[13px] text-fg">{artifactCaption(a)}</span>
-            <span className="block text-[12px] text-fg-muted">{a.recipe?.stage === "draft" ? <span className="stage-pill">시안</span> : "캔버스에 추가됨"}
-              {a.recipe?.method && " · " + a.recipe.method}</span>
-          </span>
-          <ChevronRight size={15} className="mr-1 text-fg-faint group-hover:text-fg-muted" />
-        </button>
-      );
-    }
+    case "steered":
+      return <UserBubble text={item.text} refs={item.refs} board={board} onFocusArtifact={onFocusArtifact} onPreviewFile={onPreviewFile} />;
+    case "cancelled":
+      return <div data-cancelled className="flex items-center gap-1.5 text-[12.5px] text-fg-muted"><Ban size={12} className="shrink-0" />중단됨</div>;
     case "error":
       return (
         <div className="flex items-start gap-2 rounded-[10px] border border-danger/25 bg-danger-bg/60 px-3 py-2 text-[13px] text-fg">

@@ -435,6 +435,7 @@ async fn import_bytes(
             mime_type,
             bytes_base64,
             Import {
+                section_id: None,
                 x,
                 y,
                 media_kind,
@@ -1298,6 +1299,7 @@ async fn generate_image(
         app.generate(
             &space_dir,
             Generate {
+                section_id: None,
                 guide_rev: None,
                 model_id: Some(model_id),
                 prompt,
@@ -1319,6 +1321,28 @@ async fn generate_image(
     .map_err(|e: anyhow::Error| e.to_string())
 }
 #[tauri::command]
+async fn save_pasted_image(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    filename: Option<String>,
+    mime_type: String,
+    bytes_base64: String,
+) -> Result<WorkspaceFileEntry, String> {
+    app.store
+        .save_pasted_image_base64(&space_dir, filename.as_deref(), &mime_type, &bytes_base64)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn steer_agent(
+    app: State<'_, Arc<Backend>>,
+    run_id: String,
+    prompt: String,
+    extra_images: Option<Vec<String>>,
+) -> Result<SteerResult, String> {
+    app.steer_agent(&run_id, prompt, extra_images.unwrap_or_default())
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn run_agent(
     app: State<'_, Arc<Backend>>,
     space_dir: String,
@@ -1331,12 +1355,14 @@ async fn run_agent(
     fast_mode: Option<bool>,
     access_mode: Option<AgentAccessMode>,
     handoff_context: Option<String>,
+    extra_images: Option<Vec<String>>,
     references: Option<Vec<RunReference>>,
     account_id: Option<String>,
     profile_id: Option<String>,
     auto_failover: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let options = AgentRunOptions {
+        extra_images: extra_images.unwrap_or_default(),
         account_id,
         profile_id,
         auto_failover,
@@ -1670,6 +1696,8 @@ pub fn run() {
             broadcast_focus_artifact,
             generate_image,
             run_agent,
+            steer_agent,
+            save_pasted_image,
             cancel_agent
         ])
         .build(tauri::generate_context!())

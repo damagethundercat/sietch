@@ -105,7 +105,7 @@ try {
             $route = '/tools/' + [uri]::EscapeDataString($args[$i++]) + '/options/' + [uri]::EscapeDataString($args[$i++])
             $allowed = 'q','limit'
         }
-        'generate' { $allowed = 'prompt','model','aspect','size','stage','summary','guide-rev','parent','params-json' }
+        'generate' { $allowed = 'prompt','model','aspect','size','stage','summary','guide-rev','parent','section','params-json' }
         'action' {
             $route = '/plugins/' + [uri]::EscapeDataString($args[$i++]) + '/' + [uri]::EscapeDataString($args[$i++])
             $allowed = @('params-json')
@@ -132,7 +132,7 @@ try {
         'pending' { $allowed = 'label','method','parent','stage' }
         'commit' {
             $data.path = $args[$i++]
-            $allowed = 'pending','label','method','summary','prompt','parent','stage'
+            $allowed = 'pending','label','method','summary','prompt','parent','section','stage'
         }
         default { throw 'Unknown command' }
     }
@@ -161,6 +161,7 @@ try {
             'size' { $data.imageSize = $value }
             'guide-rev' { $data.guideRev = $value }
             'params-json' { $data.params = ConvertFrom-Json -InputObject $value }
+            'section' { $data.sectionId = $value }
             'parent' { $data.parentIds = @($data.parentIds + @($value)) }
             'percent' { $data.percent = [double]$value }
             'pending' { $data.pendingId = $value }
@@ -258,6 +259,7 @@ def main(token):
     generate.add_argument('--stage', choices=('draft','final'))
     generate.add_argument('--summary')
     generate.add_argument('--guide-rev', dest='guideRev')
+    generate.add_argument('--section', dest='sectionId')
     generate.add_argument('--parent', dest='parentIds', action='append')
     for p in (action, generate):
         p.add_argument('--params-json', dest='params', type=json.loads)
@@ -282,6 +284,7 @@ def main(token):
     progress.add_argument('--preview', dest='previewPath')
     commit = commands.add_parser('commit')
     commit.add_argument('path')
+    commit.add_argument('--section', dest='sectionId')
     commit.add_argument('--pending', dest='pendingId')
     commit.add_argument('--summary')
     commit.add_argument('--prompt')

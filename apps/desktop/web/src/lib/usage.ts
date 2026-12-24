@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { api, errorText } from "../api";
-import type { AgentProvider, ProviderAccountUsage, ProviderUsage, RunLogUsage, UsageWindow } from "../types";
+import type { AgentProfile, AgentProvider, ProviderAccountUsage, ProviderUsage, RunLogUsage, UsageWindow } from "../types";
 
 interface UsageState {
   /** Usage of every configured account. Null until the first answer. */
@@ -169,12 +169,24 @@ function fallbackWindow(provider: AgentProvider, model = ""): number {
   return name.includes("gpt-6") ? 400_000 : 272_000;
 }
 
-/** How full the model's context is after the latest turn: `컨텍스트 42% (114k / 272k)`. */
-export function contextUsage(usage: RunLogUsage | undefined, provider: AgentProvider, model?: string) {
+/** Limits that hold in practice, below the window the model reports: Neon compacts around 400–500K of its 1M. */
+const EFFECTIVE_WINDOWS: Record<string, number> = { "gemini-4-neon": 400_000 };
+export const defaultContextWindow = (model?: string): number | undefined => EFFECTIVE_WINDOWS[model ?? ""];
+
+/**
+ * How full the model's context is after the latest turn: `컨텍스트 114K / 272K (42%)`.
+ * The limit is the profile's own, else the one saved for the model, else the built-in one, else what the run reported.
+ */
+export function contextUsage(usage: RunLogUsage | undefined, { provider, model, profile, overrides }: {
+  provider: AgentProvider; model?: string; profile?: Pick<AgentProfile, "contextWindow">; overrides?: Record<string, number>;
+}) {
   if (!usage) return { value: 0, label: "컨텍스트 0%" };
   const used = usage.contextTokens ?? usage.inputTokens + usage.outputTokens;
-  const size = usage.contextWindow || fallbackWindow(provider, model);
+  const raw = usage.contextWindow || fallbackWindow(provider, model);
+  const custom = [profile?.contextWindow, model ? overrides?.[model] : undefined].find((n) => n && n > 0);
+  // The built-in limit only ever lowers what the run reported.
+  const size = custom ?? Math.min(defaultContextWindow(model) ?? raw, raw);
   const value = Math.max(0, Math.min(1, used / size));
-  const short = (n: number) => compactTokens(n).replace("K", "k");
-  return { value, label: `컨텍스트 ${pct(value * 100)} (${short(used)} / ${short(size)})` };
+  const notes = [pct(value * 100), custom ? "사용자 설정" : size !== raw && "권장 한도", size !== raw && `모델 전체 ${compactTokens(raw)}`];
+  return { value, label: `컨텍스트 ${compactTokens(used)} / ${compactTokens(size)} (${notes.filter(Boolean).join(" · ")})` };
 }

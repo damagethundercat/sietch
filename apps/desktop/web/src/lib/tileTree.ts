@@ -17,6 +17,8 @@ export type Pane = { id: TileId; panelId: string; rect: Rect };
 export type Divider = { path: string; axis: Axis; ratio: number; host: Rect; rect: Rect };
 export const GAP = 8;
 export const leaf = (id: string, opts?: Omit<Leaf, "type" | "id">): Leaf => ({ type: "leaf", id, ...opts });
+export const isSubagentPanel = (id: unknown): id is `subagent:${string}` =>
+  typeof id === "string" && /^subagent:[a-zA-Z0-9_.:-]+$/.test(id);
 const TERMINAL_ID = /^terminal-[1-9]\d*$/;
 export const isTerminalId = (id: unknown): boolean => typeof id === "string" && TERMINAL_ID.test(id);
 export const terminalTitle = (id: string) => (id === "terminal-1" ? "터미널" : "터미널 " + id.slice("terminal-".length));
@@ -44,6 +46,7 @@ const MIN_TERMINAL = { x: 320, y: 200 };
 export function minExtent(node: TileNode, axis: Axis): number {
   if (node.type === "leaf") {
     const panelId = leafPanelId(node);
+    if (isSubagentPanel(panelId)) return axis === "x" ? 340 : 240;
     if (panelId.startsWith("plugin:")) {
       const panel = panelSpecs.get(panelId);
       return axis === "x" ? panel?.minWidth ?? 340 : panel?.minHeight ?? 240;

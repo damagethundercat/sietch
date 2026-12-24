@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -11,6 +12,20 @@ use std::{
 use tokio::process::Command;
 #[path = "accounts.rs"]
 mod accounts;
+// Profile upserts and settings updates share the atomic config serialization path.
+fn serialize_profiles<S: serde::Serializer>(
+    profiles: &[AgentProfile],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if profiles
+        .iter()
+        .filter_map(|p| p.context_window)
+        .any(|n| !(10_000..=10_000_000).contains(&n))
+    {
+        return Err(serde::ser::Error::custom("Invalid profile context window"));
+    }
+    profiles.serialize(serializer)
+}
 fn root() -> String {
     #[cfg(windows)]
     if Path::new(r"D:\Projects").is_dir() {
@@ -26,7 +41,12 @@ fn root() -> String {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_window_overrides: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_harness_prompt: String,
     pub accounts: Vec<ProviderAccount>,
+    #[serde(serialize_with = "serialize_profiles")]
     pub agent_profiles: Vec<AgentProfile>,
     pub auto_failover: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +75,8 @@ impl Default for Config {
         Self {
             accounts: accounts::seed(),
             agent_profiles: vec![],
+            context_window_overrides: Default::default(),
+            custom_harness_prompt: String::new(),
             default_profile_id: None,
             auto_failover: true,
             spaces_root: root(),
@@ -141,6 +163,24 @@ impl Settings {
     pub fn update(&self, u: SettingsUpdate) -> Result<()> {
         let _guard = self.lock.lock().unwrap();
         let mut c = self.config()?;
+        if let Some(map) = u.context_window_overrides {
+            let mut overrides = BTreeMap::new();
+            for (key, value) in map {
+                let key = key.trim();
+                anyhow::ensure!(
+                    !key.is_empty() && (10_000..=10_000_000).contains(&value),
+                    "Invalid model context window"
+                );
+                anyhow::ensure!(
+                    overrides.insert(key.to_owned(), value).is_none(),
+                    "Duplicate model context window"
+                );
+            }
+            c.context_window_overrides = overrides;
+        }
+        if let Some(prompt) = u.custom_harness_prompt {
+            c.custom_harness_prompt = prompt.trim().chars().take(8000).collect();
+        }
         if let Some(id) = u.default_profile_id {
             c.default_profile_id = clean(id);
         }
@@ -250,6 +290,8 @@ impl Settings {
         Ok(AppSettings {
             accounts: c.accounts,
             agent_profiles: c.agent_profiles,
+            context_window_overrides: c.context_window_overrides,
+            custom_harness_prompt: c.custom_harness_prompt,
             default_profile_id: c.default_profile_id,
             auto_failover: c.auto_failover,
             claude_path: c.claude_path,

@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, type MouseEvent, type PointerEvent } from "react";
+import { MarkdownView } from "../MarkdownView";
 import type { CanvasNote } from "../../types";
 
 interface Props {
@@ -36,6 +37,17 @@ export const NoteCard = memo(function NoteCard({
   onContextMenu,
   onHover,
 }: Props) {
+  const bodyRef = useRef<HTMLDivElement>(null);
+  // Canvas zoom is native, so intercept the wheel before React's delegated events.
+  useEffect(() => {
+    const body = bodyRef.current!;
+    const wheel = (e: WheelEvent) => {
+      const el = body.firstElementChild;
+      if (el && !e.ctrlKey && !e.metaKey && el.scrollHeight > el.clientHeight + 1) e.stopPropagation();
+    };
+    body.addEventListener("wheel", wheel, { passive: true });
+    return () => body.removeEventListener("wheel", wheel);
+  }, []);
   const taRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -52,7 +64,7 @@ export const NoteCard = memo(function NoteCard({
       className="group absolute"
       style={{ left: x, top: y, width: w, height: h }}
       onPointerDown={(e) => {
-        if (editing) {
+        if (editing || (e.target as Element).closest("a")) {
           e.stopPropagation();
           return;
         }
@@ -60,13 +72,14 @@ export const NoteCard = memo(function NoteCard({
       }}
       onDoubleClick={(e) => {
         e.stopPropagation();
-        onStartEdit(note.id);
+        if (!editing && !(e.target as Element).closest("a")) onStartEdit(note.id);
       }}
       onContextMenu={(e) => onContextMenu(e, note.id)}
       onMouseEnter={() => onHover(note.id)}
       onMouseLeave={() => onHover(null)}
     >
       <div
+        ref={bodyRef}
         className={`flex h-full w-full flex-col overflow-hidden rounded-[10px] border bg-base transition-[box-shadow,border-color] duration-100 ${
           editing ? "border-tint/[0.24]" : selected ? "border-accent" : "border-tint/[0.10] group-hover:border-tint/[0.18]"
         }`}
@@ -91,8 +104,8 @@ export const NoteCard = memo(function NoteCard({
             className="scroll-thin min-h-0 flex-1 resize-none bg-transparent p-3 text-[13.5px] leading-[22px] text-fg outline-none focus:outline-none focus-visible:outline-none! placeholder:text-fg-faint"
           />
         ) : (
-          <div className="scroll-thin flex-1 overflow-hidden p-3 text-[13.5px] leading-[22px] whitespace-pre-wrap break-words text-fg">
-            {note.text || <span className="text-fg-faint">더블클릭해서 메모 작성</span>}
+          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto p-3 text-[13.5px] leading-[22px] break-words text-fg">
+            {note.text.trim() ? <MarkdownView text={note.text} compact /> : <span className="text-fg-faint">더블클릭해서 메모 작성</span>}
           </div>
         )}
       </div>

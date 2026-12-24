@@ -39,6 +39,7 @@ import type {
   ProviderUsage,
   SelectionSnapshot,
   SettingsUpdate,
+  SteerResult,
   SpaceBoard,
   SpaceSkillEntry,
   SpaceStorageSummary,
@@ -128,6 +129,10 @@ export interface SietchApi {
     selection: SelectionSnapshot,
     options?: AgentOptions,
   ): Promise<{ runId: string }>;
+  /** Hands a message to a run that is still working. `delivered: false` means it has to wait for the next run. */
+  steerAgent(runId: string, prompt: string, extraImages?: string[]): Promise<SteerResult>;
+  /** Stores a clipboard image in `scratch/`, where a chat can attach it without touching the canvas. */
+  savePastedImage(spaceDir: string, mimeType: string, bytesBase64: string, filename?: string): Promise<WorkspaceFileEntry>;
   listRunLogs(spaceDir: string): Promise<RunLogEntry[]>;
   getRunLog(spaceDir: string, runId: string): Promise<RunLogEntry>;
   getSessions(spaceDir: string): Promise<unknown | null>;
@@ -247,8 +252,11 @@ const tauriApi: SietchApi = {
       spaceDir, prompt, threadId, selection,
       provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode,
       handoffContext: options?.handoffContext, references: options?.references,
+      extraImages: options?.extraImages?.length ? options.extraImages : undefined,
       accountId: options?.accountId, profileId: options?.profileId, autoFailover: options?.autoFailover,
     }),
+  steerAgent: (runId, prompt, extraImages) => invoke("steer_agent", { runId, prompt, extraImages: extraImages?.length ? extraImages : undefined }),
+  savePastedImage: (spaceDir, mimeType, bytesBase64, filename) => invoke("save_pasted_image", { spaceDir, filename, mimeType, bytesBase64 }),
   listRunLogs: (spaceDir) => invoke("list_run_logs", { spaceDir }),
   getRunLog: (spaceDir, runId) => invoke("get_run_log", { spaceDir, runId }),
   getSessions: (spaceDir) => invoke("get_sessions", { spaceDir }),
@@ -611,6 +619,8 @@ class MockBackend {
   private auth: ProviderAuthSnapshot = { ...this.accounts };
   private logs = new Map<string, RunLogEntry>();
   private cancelled = new Set<string>();
+  /** Messages steered into a run, answered before its final reply. */
+  private steered = new Map<string, string[]>();
 
   subscribe(event: string, cb: Listener): UnlistenFn {
     let set = this.listeners.get(event);
@@ -1049,6 +1059,8 @@ class MockBackend {
       s.codexFastMode = u.codexFastMode ?? s.codexFastMode;
       s.claudeFastMode = u.claudeFastMode ?? s.claudeFastMode;
       s.autoFailover = u.autoFailover ?? s.autoFailover;
+      if (u.contextWindowOverrides) s.contextWindowOverrides = { ...u.contextWindowOverrides };
+      if (u.customHarnessPrompt !== undefined) s.customHarnessPrompt = u.customHarnessPrompt.trim();
       if (u.defaultProfileId !== undefined) s.defaultProfileId = u.defaultProfileId || undefined;
       if (u.spacesRoot !== undefined) s.spacesRoot = u.spacesRoot;
       if (u.codexPath !== undefined) s.codexPath = u.codexPath;
@@ -1366,10 +1378,15 @@ class MockBackend {
         const command = { id: "c1", command: cmd, exitCode: 0, output: JSON.stringify({ ...selection, references: options?.references }, null, 2) };
         log.commands.push(command);
         emit({ kind: "command_end", runId, ...command });
+        // Images the run looks at on the way. The last one is gone from the disk by the time it is shown.
+        const frames = ["check-1.png", "check-2.png"].map((name) => `${b.scratchDir}\\${name}`);
+        for (const [i, path] of frames.entries()) this.media.set(path, placeholderSvg(`확인 ${i + 1}`, "1:1").url);
         // One of each step kind, a failure and an empty thought, as real runs send them.
         const steps: [string, number, string][] = [
           ["Read D:\\Projects\\Spaces\\lookbook\\scratch\\palette.json", 0, '{ "tone": "warm" }'],
           ["Edit scratch/compose.py", 0, "1 file changed"],
+          [`Read ${frames[0]}`, 0, "image/svg+xml"],
+          ["python scratch/preview.py", 0, `saved ${frames[1]}\nsaved scratch/deleted.png`],
           ["WebFetch", 0, "200 OK"],
           ["python scratch/compose.py --preview", 1, "ModuleNotFoundError: No module named 'cv2'"],
         ];
@@ -1410,6 +1427,8 @@ class MockBackend {
           parentIds = [artifact.id];
           path = encodeURI(artifact.filePath.replaceAll("\\", "/").replace(/^\/+/, "")).replaceAll("#", "%23");
         }
+        for (const text of this.steered.get(runId) ?? []) emit({ kind: "message_done", runId, text: `추가 지시를 반영했습니다: ${text}` });
+        this.steered.delete(runId);
         const reply = "### 주요 수정 사항\n- **배경**을 제거했습니다.\n- `Python`으로 톤을 보정했습니다.\n\n[lookbook.png](file:///" + path + ")";
         let acc = "";
         for (const ch of reply.match(/.{1,6}/gs) ?? []) {
@@ -1423,10 +1442,32 @@ class MockBackend {
         log.status = "done";
         log.finishedAt = new Date().toISOString();
         this.emit(AGENT_EVENT, { kind: "message_done", runId, text: acc } satisfies AgentEvent);
-        log.usage = { inputTokens: 83512, cachedInputTokens: 77660, outputTokens: 695, reasoningOutputTokens: 212, totalTokens: 84207, contextTokens: 114200, contextWindow: 272000 };
+        log.usage = { inputTokens: 83512, cachedInputTokens: 77660, outputTokens: 695, reasoningOutputTokens: 212, totalTokens: 84207, contextTokens: 114200, contextWindow: provider === "antigravity" ? 1_000_000 : 272_000 };
         this.emit(AGENT_EVENT, { kind: "finished", runId, threadId: thread, accountId, usage: log.usage } satisfies AgentEvent);
       })();
       return { runId };
+    },
+    steerAgent: async (runId, prompt) => {
+      const log = this.logs.get(runId);
+      await new Promise((r) => setTimeout(r, 80));
+      if (!log || log.status !== "running") return { delivered: false, reason: "not_running" };
+      if (log.provider !== "claude") return { delivered: false, reason: "unsupported" };
+      this.steered.set(runId, [...(this.steered.get(runId) ?? []), prompt]);
+      this.emit(AGENT_EVENT, { kind: "user_steered", runId, text: prompt } satisfies AgentEvent);
+      return { delivered: true };
+    },
+    savePastedImage: async (spaceDir, mimeType, bytesBase64, filename) => {
+      const b = this.board(spaceDir);
+      if (!/^image\/(png|jpeg|webp|gif)$/.test(mimeType)) throw new Error("지원하지 않는 이미지 형식입니다");
+      const relativePath = `${uid("pasted")}.${mimeType.slice(6).replace("jpeg", "jpg")}`;
+      const filePath = `${b.scratchDir}\\${relativePath}`;
+      this.media.set(filePath, `data:${mimeType};base64,${bytesBase64}`);
+      const entry: WorkspaceFileEntry = {
+        scope: "scratch", filePath, name: filename || relativePath, relativePath, mimeType, isMedia: true,
+        sizeBytes: Math.floor(bytesBase64.length * 0.75), modifiedAt: new Date().toISOString(),
+      };
+      this.scratch.set(spaceDir, [...this.scratchFiles(b), entry]);
+      return entry;
     },
     getProviderUsage: async () => {
       const at = (h: number) => new Date(Date.now() + h * 3600_000).toISOString();

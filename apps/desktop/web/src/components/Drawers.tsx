@@ -148,16 +148,20 @@ function IconTile({ icon: Icon }: { icon: typeof Film }) {
   return <span className={`flex items-center justify-center text-fg-muted ${TILE}`}><Icon size={15} /></span>;
 }
 
-const FileRow = memo(function FileRow({ file, selected, onSelect, onAdd }: {
+type PreviewFile = (file: import("./AgentPanel").PreviewMediaFile) => void;
+
+const FileRow = memo(function FileRow({ file, selected, onSelect, onAdd, onPreviewFile }: {
   file: WorkspaceFileEntry;
   selected: boolean;
   onSelect: (path: string) => void;
+  onPreviewFile?: PreviewFile;
   onAdd?: (path: string) => void;
 }) {
   const video = file.mimeType.startsWith("video/");
   return (
     <div data-file={file.relativePath} className={`group relative rounded-[6px] ${selected ? "bg-pressed" : "hover:bg-hover"}`}>
       <button
+        onDoubleClick={() => file.isMedia && onPreviewFile?.({ filePath: file.filePath, name: file.name, mediaKind: video ? "video" : "image" })}
         aria-pressed={selected}
         title={file.relativePath}
         onClick={() => onSelect(file.filePath)}
@@ -168,15 +172,15 @@ const FileRow = memo(function FileRow({ file, selected, onSelect, onAdd }: {
           : <IconTile icon={video ? Film : File} />}
         <span className="min-w-0 flex-1">
           <span className="block truncate text-fg-soft">{file.name}</span>
-          {selected && (
-            <span className="block text-[11px] leading-[15px] text-fg-muted select-text [overflow-wrap:anywhere]">
-              {file.relativePath}
-              <span className="block text-fg-faint">{new Date(file.modifiedAt).toLocaleString("ko-KR", { dateStyle: "medium", timeStyle: "short" })}</span>
-            </span>
-          )}
         </span>
         <span className={onAdd ? `group-focus-within:opacity-0 group-hover:opacity-0 ${selected ? "opacity-0" : ""}` : ""}>{size(file.sizeBytes)}</span>
       </button>
+      {selected && (
+        <div className="mr-2 ml-12 pb-1 text-[11px] leading-[15px] text-fg-muted select-text [overflow-wrap:anywhere]">
+          {file.relativePath}
+          <span className="block text-fg-faint">{new Date(file.modifiedAt).toLocaleString("ko-KR", { dateStyle: "medium", timeStyle: "short" })}</span>
+        </div>
+      )}
       {onAdd && (
         <button
           title="캔버스에 추가"
@@ -256,7 +260,7 @@ function ScratchCleaner({ summary, onDelete }: { summary: SpaceStorageSummary; o
   );
 }
 
-export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: string[]) => void }) {
+export function Files({ board, promote, onPreviewFile }: { onPreviewFile?: PreviewFile; board: SpaceBoard; promote: (paths: string[]) => void }) {
   const { spaceDir } = board;
   const [files, setFiles] = useState<WorkspaceFileEntry[] | null>(null);
   const [summary, setSummary] = useState<SpaceStorageSummary | null>(null);
@@ -346,7 +350,7 @@ export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: 
             {scratch && cleaning && summary && <ScratchCleaner summary={summary} onDelete={clean} />}
             {files && !rows.length && <p className="px-1 pb-3">파일이 없습니다</p>}
             {rows.slice(0, limits[scope]).map((f) => (
-              <FileRow key={f.filePath} file={f} selected={selected === f.filePath} onSelect={select} onAdd={scratch && f.isMedia ? add : undefined} />
+              <FileRow key={f.filePath} file={f} onPreviewFile={onPreviewFile} selected={selected === f.filePath} onSelect={select} onAdd={scratch && f.isMedia ? add : undefined} />
             ))}
             <MoreButton left={rows.length - limits[scope]} onClick={() => setLimits({ ...limits, [scope]: limits[scope] + PAGE })} />
           </section>

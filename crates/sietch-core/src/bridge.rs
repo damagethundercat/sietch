@@ -726,10 +726,17 @@ async fn generate(
         );
         pid
     });
-    match app
-        .generate_with_run(&dir, g.options, true, run.clone(), pid.clone())
-        .await
-    {
+    let section = g
+        .options
+        .section_id
+        .clone()
+        .filter(|_| g.options.target_x.is_none() && g.options.target_y.is_none());
+    let request = app.generate_with_run(&dir, g.options, true, run.clone(), pid.clone());
+    let result = match section {
+        Some(id) => crate::store::GENERATION_SECTION.scope(id, request).await,
+        None => request.await,
+    };
+    match result {
         Ok(a) => {
             app.notify(run, pid, &a);
             Ok(Json(a))
