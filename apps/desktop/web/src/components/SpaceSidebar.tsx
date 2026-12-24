@@ -299,13 +299,13 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
     );
   };
 
-  const groupSection = (group: SpaceGroup) => {
+  const groupSection = (group: SpaceGroup, index: number) => {
     const members = unpinnedRows(group.spaceDirs);
     const holdsActive = group.collapsed && members.some((s) => s.spaceDir === activeDir);
     const creating = edit?.kind === "new-space" && edit.groupId === group.id;
     const dragged = drag?.item.kind === "group" && drag.item.id === group.id;
     return (
-      <section key={group.id} data-group={group.name} data-group-id={group.id} aria-label={group.name} className={`relative shrink-0 ${dragged ? "opacity-40" : ""}`}>
+      <section key={group.id} data-group={group.name} data-group-id={group.id} aria-label={group.name} className={`relative shrink-0 ${index ? "mt-1.5" : ""} ${dragged ? "opacity-40" : ""}`}>
         {target?.kind === "group" && target.id === group.id && <DropLine after={target.after} />}
         {edit?.kind === "rename-group" && edit.id === group.id ? (
           editor(group.name, "그룹 이름", (name) => updateSpaceGroups((v) => patchGroup(v, group.id, { name })))
@@ -316,17 +316,17 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
             onPointerDown={(e) => start(e, { kind: "group", id: group.id, label: group.name })}
           >
             <button
-              className={`session-row h-[28px]! gap-1! pl-1! text-[12px]! group-hover:pr-[52px]! group-focus-within:pr-[52px]! ${FOCUS} ${holdsActive ? "text-fg!" : "text-fg-muted!"}`}
+              className={`session-row h-[30px]! gap-1! pl-1! text-[13px]! font-semibold group-hover:pr-[52px]! group-focus-within:pr-[52px]! ${FOCUS} ${holdsActive ? "text-fg!" : "text-fg-soft!"}`}
               aria-expanded={!group.collapsed}
               title="더블클릭해서 이름 변경"
               onClick={() => updateSpaceGroups((v) => patchGroup(v, group.id, { collapsed: !group.collapsed }))}
               onDoubleClick={() => setEdit({ kind: "rename-group", id: group.id })}
             >
-              <ChevronRight size={13} className={`shrink-0 transition-transform ${group.collapsed ? "" : "rotate-90"}`} />
+              <ChevronRight size={14} className={`shrink-0 transition-transform ${group.collapsed ? "" : "rotate-90"}`} />
               <span className="min-w-0 flex-1 truncate">{group.name}</span>
-              <span className="min-w-[24px] shrink-0 text-center tabular-nums group-hover:hidden group-focus-within:hidden">{members.length}</span>
+              <span className="min-w-[24px] shrink-0 text-center text-[12px] font-normal text-fg-muted tabular-nums group-hover:hidden group-focus-within:hidden">{members.length}</span>
             </button>
-            <div data-no-drag className="absolute top-[3px] right-1 flex gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+            <div data-no-drag className="absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
               <button
                 className={`icon-btn size-[22px]! ${FOCUS}`}
                 title="이 그룹에 Space 추가"

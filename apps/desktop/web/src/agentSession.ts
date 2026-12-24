@@ -37,7 +37,12 @@ export interface SubagentRun {
 
 export type Turn =
   | { id: string; role: "user"; text: string; refs: TurnRef[] }
-  | { id: string; role: "assistant"; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error"; subagents?: SubagentRun[] };
+  | {
+      id: string; role: "assistant"; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error"; subagents?: SubagentRun[];
+      /** ISO times. Missing in chats saved before turns were timed. */
+      startedAt?: string;
+      finishedAt?: string;
+    };
 
 /** A follow-up written while the agent was working. It lives in memory only. */
 export interface QueuedMessage {
@@ -150,6 +155,7 @@ function applyEvent(chat: Chat, e: AgentEvent) {
   chat.turns = [...chat.turns.slice(0, -1), next];
   switch (e.kind) {
     case "started":
+      next.startedAt ??= new Date().toISOString();
       if (e.accountId) {
         // Another account cannot resume the old thread.
         if (chat.accountId && chat.accountId !== e.accountId) chat.threadId = undefined;
@@ -166,12 +172,14 @@ function applyEvent(chat: Chat, e: AgentEvent) {
       if (e.accountId) chat.accountId = e.accountId;
       if (e.usage) chat.usage = e.usage;
       next.status = "done";
+      next.finishedAt = new Date().toISOString();
       chat.running = false;
       chat.runId = null;
       break;
     case "error":
       next.items.push({ type: "error", message: e.message });
       next.status = "error";
+      next.finishedAt = new Date().toISOString();
       chat.running = false;
       chat.runId = null;
       break;
@@ -335,6 +343,8 @@ function sanitizeSubagent(raw: unknown): SubagentRun | null {
   };
 }
 
+const isoTime = (v: unknown) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : undefined);
+
 function sanitizeTurn(raw: unknown): Turn | null {
   if (!raw || typeof raw !== "object") return null;
   const t = raw as Record<string, unknown>;
@@ -346,14 +356,18 @@ function sanitizeTurn(raw: unknown): Turn | null {
   if (t.role === "assistant" && Array.isArray(t.items)) {
     const items = t.items.map(sanitizeItem).filter((x): x is AssistantItem => x !== null);
     let status: "running" | "done" | "error" = t.status === "error" ? "error" : t.status === "running" ? "running" : "done";
+    const startedAt = isoTime(t.startedAt);
+    let finishedAt = isoTime(t.finishedAt);
     if (status === "running") {
       status = "error";
+      finishedAt ??= new Date().toISOString();
       if (items.at(-1)?.type !== "error") items.push({ type: "error", message: INTERRUPTED });
     }
     const subagents = Array.isArray(t.subagents) ? t.subagents.map(sanitizeSubagent).filter((x): x is SubagentRun => x !== null) : [];
     return {
       id, role: "assistant", runId: typeof t.runId === "string" ? t.runId : null, items, status,
       ...(subagents.length > 0 && { subagents }),
+      ...(startedAt && { startedAt, finishedAt }),
     };
   }
   return null;
@@ -616,12 +630,15 @@ function createSpaceSessions(dir: string, detached: boolean) {
     hydrating = true;
     try {
       const raw = await api.getSessions(dir);
+      const openedAt = new Date().toISOString();
       const loaded = sanitizeLoaded(raw);
       // A missing file (`null`) is a fresh Space: ready, and new sessions may save.
       if (!loaded) return publish({ ...state, hydration: "ready" });
       for (const chat of loaded.sessions) count = Math.max(count, Number(chat.id.slice(6)));
       for (const chat of loaded.sessions) untouched.delete(chat.id);
-      if (!dirty) return publish(loaded, "none");
+      // A run the last exit cut off was closed just now. Saving that keeps its end from moving at every start.
+      const repaired = loaded.sessions.some((s) => s.turns.some((t) => t.role === "assistant" && !!t.finishedAt && t.finishedAt >= openedAt));
+      if (!dirty) return publish(loaded, repaired ? "immediate" : "none");
       // Merge persisted sessions with anything live, by turn id, so saved turns are never dropped.
       const byId = new Map(state.sessions.map((s) => [s.id, s]));
       const merged: Chat[] = [];
@@ -756,9 +773,9 @@ function createSpaceSessions(dir: string, detached: boolean) {
         }
         const { prompt, selection, refs, options } = action;
         const user = { id: nid(), role: "user" as const, text: prompt, refs };
-        const reply: Assistant = { id: nid(), role: "assistant", items: [], status: "running", runId: null };
-        const turns = [...current.turns, user];
         const lastActiveAt = new Date().toISOString();
+        const reply: Assistant = { id: nid(), role: "assistant", items: [], status: "running", runId: null, startedAt: lastActiveAt };
+        const turns = [...current.turns, user];
         pending++;
         dirty = true;
         untouched.delete(id);
@@ -788,7 +805,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         } catch (err) {
           if (find(id)?.turns.at(-1)?.id === reply.id)
             update(
-              { ...find(id)!, running: false, turns: [...turns, { ...reply, status: "error", items: [{ type: "error", message: errorText(err) }] }] },
+              { ...find(id)!, running: false, turns: [...turns, { ...reply, status: "error", finishedAt: new Date().toISOString(), items: [{ type: "error", message: errorText(err) }] }] },
               "immediate",
             );
         } finally {
