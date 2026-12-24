@@ -60,9 +60,11 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
-  const { turns = [], running = false, provider = "codex", usage, accountId, profileId, queued = [] } = session.get(id) ?? {};
+  const { turns = [], running = false, provider = "codex", usage, accountId, profileId, fastMode, queued = [] } = session.get(id) ?? {};
   // A profile deleted in Settings simply stops applying.
-  const profile = settings?.agentProfiles.find((p) => p.id === profileId && p.provider === provider);
+  const savedProfile = settings?.agentProfiles.find((p) => p.id === profileId && p.provider === provider);
+  // Fast Mode set by hand wins over the profile and leaves the rest of it alone.
+  const profile = savedProfile && fastMode !== undefined ? { ...savedProfile, fastMode } : savedProfile;
   const chatSettings = settings && profileSettings(settings, profile);
   const draftKey = JSON.stringify([board?.spaceDir, id]);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
@@ -223,6 +225,11 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     update(own ? { ...profileUpdate(settings!, profile), ...patch } : patch);
   };
 
+  const setFastMode = (on: boolean) => {
+    if (profile) void session.setFastMode(id, on);
+    else update({ [`${providerKey(provider)}FastMode`]: on });
+  };
+
   const available = settings?.[`${providerKey(provider)}Available`];
 
   const context = contextUsage(usage, provider, chatSettings ? agentOptions(chatSettings, provider).model : undefined);
@@ -381,7 +388,8 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
             {chatSettings && <AgentControls compact={compact} settings={chatSettings} update={change} provider={provider} locked={loading || running}
               onProviderChange={(p) => void session.setProvider(id, p)}
               profileId={profile?.id} onProfile={(p) => void session.applyProfile(id, p)}
-              accountId={accountId} onAccount={(a) => void session.setAccount(id, a)} />}
+              accountId={accountId} onAccount={(a) => void session.setAccount(id, a)}
+              onFastMode={setFastMode} />}
             <div className="ml-auto flex shrink-0 items-center gap-2 pl-1">
               <span role="meter" aria-label={context.label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(context.value * 100)}
                 title={context.label} className="context-ring">

@@ -1328,6 +1328,7 @@ async fn run_agent(
     model: Option<String>,
     reasoning_effort: Option<String>,
     provider: Option<AgentProvider>,
+    fast_mode: Option<bool>,
     access_mode: Option<AgentAccessMode>,
     handoff_context: Option<String>,
     references: Option<Vec<RunReference>>,
@@ -1345,6 +1346,7 @@ async fn run_agent(
         model,
         reasoning_effort,
         access_mode,
+        fast_mode,
         ..Default::default()
     };
     let id = app

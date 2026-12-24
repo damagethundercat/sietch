@@ -671,6 +671,70 @@ fn access_modes_and_prompt() {
 }
 
 #[test]
+fn fast_mode_settings_and_profile_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("config.json"), r#"{"codexModel":"old"}"#).unwrap();
+    let settings = Settings::new(tmp.path().into());
+    let legacy = settings.config().unwrap();
+    assert_eq!(legacy.codex_model, "old");
+    assert!(!legacy.codex_fast_mode && !legacy.claude_fast_mode);
+    for (update, expected) in [
+        (json!({"codexFastMode":true}), (true, false)),
+        (json!({"claudeFastMode":true}), (true, true)),
+        (json!({"codexFastMode":false}), (false, true)),
+        (json!({"claudeFastMode":false}), (false, false)),
+    ] {
+        settings
+            .update(serde_json::from_value(update).unwrap())
+            .unwrap();
+        let cfg = settings.config().unwrap();
+        assert_eq!((cfg.codex_fast_mode, cfg.claude_fast_mode), expected);
+    }
+
+    let mut profile = json!({
+        "id":"test", "name":"Test", "provider":"codex", "model":"gpt",
+        "reasoningEffort":"medium", "accessMode":"auto"
+    });
+    for fast in [None, Some(true), Some(false)] {
+        if let Some(value) = fast {
+            profile["fastMode"] = json!(value);
+        }
+        let parsed: AgentProfile = serde_json::from_value(profile.clone()).unwrap();
+        assert_eq!(parsed.fast_mode, fast);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), profile);
+    }
+}
+
+#[test]
+fn codex_fast_mode_exec_and_resume() {
+    for (default, fast_mode, expected) in [
+        (false, None, false),
+        (true, None, true),
+        (false, Some(true), true),
+        (true, Some(false), false),
+    ] {
+        let cfg = settings::Config {
+            codex_fast_mode: default,
+            ..Default::default()
+        };
+        let opts = AgentRunOptions {
+            fast_mode,
+            ..Default::default()
+        };
+        for thread in [None, Some("thread")] {
+            let args = codex::exec_args(&cfg, &opts, thread, "dir").unwrap();
+            if expected {
+                assert!(args
+                    .windows(2)
+                    .any(|w| w == ["-c", r#"service_tier="fast""#]));
+            } else {
+                assert!(!args.iter().any(|arg| arg.contains("service_tier")));
+            }
+        }
+    }
+}
+
+#[test]
 fn codex_exec_and_resume() {
     let cfg = settings::Config {
         codex_model: "saved".into(),

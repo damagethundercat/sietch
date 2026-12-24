@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { api, errorText } from "./api";
-import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, CanvasArtifact, RunLogUsage, SelectionSnapshot } from "./types";
+import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, CanvasArtifact, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
   index: number; // 1-based position among the references of this prompt
@@ -58,6 +58,8 @@ export interface Chat {
   /** Account the thread belongs to. Missing means the default account. */
   accountId?: string;
   profileId?: string;
+  /** Fast Mode chosen by hand for this conversation. It wins over the profile, and goes when the profile changes. */
+  fastMode?: boolean;
   id: string;
   title: string;
   /** The user named this conversation, so an automatic title never replaces it. */
@@ -84,6 +86,7 @@ type Action =
   | { kind: "select" | "remove" | "cancel"; id: string }
   | { kind: "account"; id: string; accountId?: string }
   | { kind: "profile"; id: string; profile: Pick<AgentProfile, "id" | "provider" | "accountId"> | null }
+  | { kind: "fast"; id: string; fastMode: boolean }
   | { kind: "unqueue"; id: string; queueId: string }
   | { kind: "sendQueued"; id: string }
   | { kind: "send" | "enqueue"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
@@ -345,6 +348,18 @@ function sanitizeSubagent(raw: unknown): SubagentRun | null {
 
 const isoTime = (v: unknown) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : undefined);
 
+/** Fills in the times a run was saved without, from its log. Returns the same object when there is nothing to add. */
+function withLogTimes<T extends { status: string; startedAt?: string; finishedAt?: string }>(run: T, log?: RunLogEntry): T {
+  const startedAt = isoTime(run.startedAt) ?? isoTime(log?.startedAt) ?? run.startedAt;
+  const finishedAt = isoTime(run.finishedAt) ?? (run.status === "running" ? undefined : isoTime(log?.finishedAt)) ?? run.finishedAt;
+  return startedAt === run.startedAt && finishedAt === run.finishedAt ? run : { ...run, startedAt, finishedAt };
+}
+function timedTurn(turn: Assistant, byRun: Map<string, RunLogEntry>): Assistant {
+  const timed = turn.runId ? withLogTimes(turn, byRun.get(turn.runId)) : turn;
+  const subagents = turn.subagents?.map((w) => withLogTimes(w, byRun.get(w.runId)));
+  return subagents?.some((w, i) => w !== turn.subagents![i]) ? { ...timed, subagents } : timed;
+}
+
 function sanitizeTurn(raw: unknown): Turn | null {
   if (!raw || typeof raw !== "object") return null;
   const t = raw as Record<string, unknown>;
@@ -391,8 +406,9 @@ function sanitizeLoaded(raw: unknown): State | null {
     const lastActiveAt = typeof s.lastActiveAt === "string" ? s.lastActiveAt : undefined;
     const titleCustomized = s.titleCustomized === true || undefined;
     const accountId = typeof s.accountId === "string" && s.accountId ? s.accountId : undefined;
+    const fastMode = typeof s.fastMode === "boolean" ? s.fastMode : undefined;
     const profileId = typeof s.profileId === "string" && s.profileId ? s.profileId : undefined;
-    sessions.push({ id: s.id, provider, accountId, profileId, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
+    sessions.push({ id: s.id, provider, accountId, profileId, fastMode, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
   }
   if (!sessions.length) return null;
   const activeSessionId =
@@ -435,7 +451,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
     const accountId = profile.accountId || (sameProvider ? chat.accountId : undefined);
     const sameThread = sameProvider && accountId === chat.accountId;
     return {
-      ...chat, provider: profile.provider, profileId: profile.id, accountId,
+      ...chat, provider: profile.provider, profileId: profile.id, fastMode: undefined, accountId,
       threadId: sameThread ? chat.threadId : undefined, usage: sameThread ? chat.usage : undefined,
     };
   }
@@ -451,11 +467,12 @@ function createSpaceSessions(dir: string, detached: boolean) {
   function snapshotPayload() {
     return {
       activeSessionId: state.activeSessionId,
-      sessions: state.sessions.map(({ id, provider, accountId, profileId, title, titleCustomized, threadId, turns, lastActiveAt }) => ({
+      sessions: state.sessions.map(({ id, provider, accountId, profileId, fastMode, title, titleCustomized, threadId, turns, lastActiveAt }) => ({
         id,
         provider,
         accountId,
         profileId,
+        fastMode,
         title,
         titleCustomized,
         threadId,
@@ -608,11 +625,18 @@ function createSpaceSessions(dir: string, detached: boolean) {
     }
   }
 
-  /** Restores each thread's context usage and last activity from its latest run. Nothing is saved, and live values win. */
+  /**
+   * Restores each thread's context usage and last activity from its latest run, and the times of replies saved
+   * before they were timed. Nothing is saved, and live values win.
+   */
   async function hydrateUsage() {
     try {
-      const logs = (await api.listRunLogs(dir)).filter((l) => l.threadId).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
-      const sessions = state.sessions.map((s) => {
+      const allLogs = await api.listRunLogs(dir);
+      const byRun = new Map(allLogs.map((l) => [l.runId, l]));
+      const logs = allLogs.filter((l) => l.threadId).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+      const sessions = state.sessions.map((chat) => {
+        const turns = chat.turns.map((t) => (t.role === "assistant" ? timedTurn(t, byRun) : t));
+        const s = turns.some((t, i) => t !== chat.turns[i]) ? { ...chat, turns } : chat;
         if (!s.threadId || (s.usage && s.lastActiveAt)) return s;
         const own = logs.filter((l) => l.threadId === s.threadId && l.provider === s.provider);
         const usage = s.usage ?? own.find((l) => l.usage)?.usage;
@@ -646,7 +670,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const live = byId.get(saved.id);
         const { title, titleCustomized } = live?.titleCustomized ? live : saved;
         merged.push(live ? { ...live, title, titleCustomized, threadId: live.threadId ?? saved.threadId,
-          accountId: live.threadId ? live.accountId : saved.accountId, profileId: live.profileId ?? saved.profileId, turns: mergeTurns(saved.turns, live.turns) } : saved);
+          accountId: live.threadId ? live.accountId : saved.accountId, profileId: live.profileId ?? saved.profileId, fastMode: live.fastMode ?? saved.fastMode, turns: mergeTurns(saved.turns, live.turns) } : saved);
         byId.delete(saved.id);
       }
       for (const rest of byId.values()) merged.push(rest);
@@ -697,7 +721,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         dirty = true;
         untouched.delete(id);
         return update(
-          { ...current, provider: action.provider, accountId: undefined, profileId: undefined, threadId: undefined, usage: undefined },
+          { ...current, provider: action.provider, accountId: undefined, profileId: undefined, fastMode: undefined, threadId: undefined, usage: undefined },
           "immediate",
         );
       case "account":
@@ -710,7 +734,11 @@ function createSpaceSessions(dir: string, detached: boolean) {
         if (current.running && action.profile) return;
         dirty = true;
         untouched.delete(id);
-        return update(action.profile ? withProfile(current, action.profile) : { ...current, profileId: undefined }, "immediate");
+        return update(action.profile ? withProfile(current, action.profile) : { ...current, profileId: undefined, fastMode: undefined }, "immediate");
+      case "fast":
+        if (current.running || current.fastMode === action.fastMode) return;
+        dirty = true;
+        return update({ ...current, fastMode: action.fastMode }, "immediate");
       case "unqueue":
         return update({ ...current, queued: current.queued?.filter((q) => q.id !== action.queueId) });
       case "sendQueued": {
@@ -897,6 +925,8 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     setProvider: (id: string, provider: AgentProvider) => store.dispatch({ kind: "provider", id, provider }),
     /** No account means the default one. A thread never moves to another account. */
     setAccount: (id: string, accountId?: string) => store.dispatch({ kind: "account", id, accountId }),
+    /** Overrides the Fast Mode of the current profile, which stays applied. */
+    setFastMode: (id: string, fastMode: boolean) => store.dispatch({ kind: "fast", id, fastMode }),
     /** `null` lets go of the current profile. */
     applyProfile: (id: string, profile: AgentProfile | null) =>
       store.dispatch({ kind: "profile", id, profile: profile && { id: profile.id, provider: profile.provider, accountId: profile.accountId } }),

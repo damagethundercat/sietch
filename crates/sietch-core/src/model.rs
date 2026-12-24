@@ -137,6 +137,8 @@ pub struct AppSettings {
     #[serde(default = "default_effort")]
     pub claude_reasoning_effort: String,
     #[serde(default)]
+    pub claude_fast_mode: bool,
+    #[serde(default)]
     pub claude_access_mode: AgentAccessMode,
     #[serde(default)]
     pub claude_models: Vec<CodexModelOption>,
@@ -164,6 +166,8 @@ pub struct AppSettings {
     #[serde(default = "default_effort")]
     pub codex_reasoning_effort: String,
     #[serde(default)]
+    pub codex_fast_mode: bool,
+    #[serde(default)]
     pub codex_access_mode: AgentAccessMode,
     #[serde(default)]
     pub codex_models: Vec<CodexModelOption>,
@@ -187,6 +191,8 @@ pub struct SettingsUpdate {
     pub claude_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_fast_mode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_access_mode: Option<AgentAccessMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -205,6 +211,8 @@ pub struct SettingsUpdate {
     pub codex_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_fast_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_access_mode: Option<AgentAccessMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -429,6 +437,8 @@ pub struct PanelOpenRequestEvent {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1005,6 +1015,8 @@ pub struct AgentProfile {
     pub model: String,
     pub reasoning_effort: String,
     pub access_mode: AgentAccessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

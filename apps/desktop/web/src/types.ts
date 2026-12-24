@@ -300,6 +300,7 @@ export interface AgentProfile {
   model: string;
   reasoningEffort: string;
   accessMode: AgentAccessMode;
+  fastMode?: boolean;
   accountId?: string;
   systemPrompt?: string;
 }
@@ -438,6 +439,7 @@ export interface AppSettings {
   codexModel: string;        // Default "" (use Codex config default or first discovered model)
   codexReasoningEffort: string; // Default "medium" (or "" for Codex default)
   codexAccessMode: AgentAccessMode; // Default "auto"
+  codexFastMode: boolean;
   codexModels: CodexModelOption[];  // Discovered from $CODEX_HOME/models_cache.json (visibility === "list") with fallback
   geminiApiKeyConfigured: boolean;
   geminiApiKeyHint: string | null;
@@ -456,6 +458,7 @@ export interface AppSettings {
   claudeModel: string;
   claudeReasoningEffort: string;
   claudeAccessMode: AgentAccessMode;
+  claudeFastMode: boolean;
   claudeModels: CodexModelOption[];
   claudeAvailable: boolean;
   claudeVersion: string | null;
@@ -471,6 +474,7 @@ export interface SettingsUpdate {
   codexModel?: string;
   codexReasoningEffort?: string;
   codexAccessMode?: AgentAccessMode;
+  codexFastMode?: boolean;
   agyPath?: string;
   agyModel?: string;
   agyReasoningEffort?: string;
@@ -479,6 +483,7 @@ export interface SettingsUpdate {
   claudeModel?: string;
   claudeReasoningEffort?: string;
   claudeAccessMode?: AgentAccessMode;
+  claudeFastMode?: boolean;
   geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
   defaultProfileId?: string;
@@ -646,6 +651,7 @@ export interface AgentOptions {
   model?: string;
   reasoningEffort?: string;
   accessMode?: AgentAccessMode;
+  fastMode?: boolean;
   handoffContext?: string;
   references?: RunReference[];
   accountId?: string;
