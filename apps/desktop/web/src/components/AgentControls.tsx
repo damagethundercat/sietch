@@ -1,4 +1,4 @@
-import { Brain, Check, ChevronDown, CircleUser, Shield, UserCog } from "lucide-react";
+import { Brain, Check, ChevronDown, CircleUser, Shield, UserCog, Zap } from "lucide-react";
 import { useId, useRef, useState, type ReactNode } from "react";
 import type { AgentAccessMode, AgentOptions, AgentProfile, AgentProvider, AppSettings, SettingsUpdate } from "../types";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
@@ -7,6 +7,9 @@ import { ProviderLogo, providerNames } from "./ProviderLogo";
 export function providerKey(provider: AgentProvider): "codex" | "agy" | "claude" {
   return provider === "antigravity" ? "agy" : provider;
 }
+
+/** Fast Mode exists for Codex and Claude only. */
+export const hasFastMode = (provider: AgentProvider) => provider !== "antigravity";
 
 export const effortLabels: Record<string, string> = {
   minimal: "최소",
@@ -52,7 +55,8 @@ export function agentOptions(s: AppSettings, provider: AgentProvider = "codex"):
   const efforts = current?.reasoningEfforts ?? [];
   const reasoningEffort = [s[`${key}ReasoningEffort`], current?.defaultReasoningEffort]
     .find((v) => v && efforts.includes(v)) ?? efforts[0] ?? (current ? "" : undefined);
-  return { provider, model: current?.slug || saved || undefined, reasoningEffort, accessMode: s[`${key}AccessMode`] };
+  const fastMode = provider === "codex" ? s.codexFastMode : provider === "claude" ? s.claudeFastMode : undefined;
+  return { provider, model: current?.slug || saved || undefined, reasoningEffort, accessMode: s[`${key}AccessMode`], fastMode };
 }
 
 /** Settings as a chat with this profile sees them. Whatever the profile leaves open keeps the saved default. */
@@ -65,6 +69,7 @@ export function profileUpdate(settings: AppSettings, profile: AgentProfile): Set
     [`${key}Model`]: profile.model || settings[`${key}Model`],
     [`${key}ReasoningEffort`]: profile.reasoningEffort,
     [`${key}AccessMode`]: profile.accessMode,
+    ...(profile.fastMode !== undefined && hasFastMode(profile.provider) && { [`${key}FastMode`]: profile.fastMode }),
   };
 }
 
@@ -193,6 +198,7 @@ interface ControlProps {
   onProfile: (profile: AgentProfile | null) => void;
   accountId?: string;
   onAccount: (accountId?: string) => void;
+  onFastMode: (fastMode: boolean) => void;
 }
 
 /** Profile and account of this chat. Each row shows up only when there is something to choose. */
@@ -268,6 +274,20 @@ function ModelList({ settings, update, provider, locked, onProviderChange, class
   );
 }
 
+/** Fast Mode of this chat. Apart from `update`, because it never lets go of the profile. */
+function FastToggle({ settings, provider, locked, onFastMode }: ControlProps) {
+  if (!hasFastMode(provider)) return null;
+  const on = !!agentOptions(settings, provider).fastMode;
+  return (
+    <button type="button" aria-label="빠른 모드 (Fast)" aria-pressed={on} title={on ? "빠른 모드 (Fast) 켜짐" : "빠른 모드 (Fast) 켜기"} disabled={locked}
+      className={`flex size-[26px] shrink-0 items-center justify-center rounded-[7px] border-[0.5px] outline-none! focus-visible:ring-1 focus-visible:ring-line-3 disabled:opacity-45 ${
+        on ? "border-line-2 bg-tint/[0.08] text-accent" : "border-transparent text-fg-muted enabled:hover:bg-hover enabled:hover:text-fg"}`}
+      onClick={() => onFastMode(!on)}>
+      <Zap size={13} fill={on ? "currentColor" : "none"} />
+    </button>
+  );
+}
+
 /** Composer toolbar: one combined button when narrow, separate dropdowns when there is room. */
 export function AgentControls({ compact, ...props }: ControlProps & { compact: boolean }) {
   const { settings, update, provider } = props;
@@ -289,22 +309,26 @@ export function AgentControls({ compact, ...props }: ControlProps & { compact: b
         </Menu>
         {efforts.length > 0 && <Picker title="추론 강도" icon={<Brain size={14} />} value={reasoningEffort} options={efforts} change={setEffort} />}
         <Picker title="실행 모드" icon={<Shield size={14} />} value={accessMode} options={accessOptions(provider)} change={setAccess} />
+        <FastToggle {...props} />
       </>
     );
   return (
-    <Menu chevron={false} popoverClassName="picker-split" title={["모델", name, effort].filter(Boolean).join(" · ")}
-      trigger={<><ProviderLogo provider={provider} /><span className="ml-0.5">{name}</span>{effort && <span className="shrink-0 text-fg-muted">{effort}</span>}</>}>
-      {/* Several settings are adjusted in one visit, so picking one keeps the menu open. */}
-      <div className="contents" onClick={(e) => e.stopPropagation()}>
-        <ChatIdentity {...props} />
-        {/* Only the models scroll. Effort and access stay in view below them. */}
-        <ModelList {...props} className="scroll-thin max-h-[220px] min-h-[64px] overflow-y-auto" />
-        {efforts.length > 0 && (
-          <Segments title="추론 강도" icon={<Brain size={12} />} value={reasoningEffort} options={efforts} change={setEffort} />
-        )}
-        <Segments title="실행 모드" icon={<Shield size={12} />} value={accessMode} options={accessOptions(provider)} change={setAccess} />
-      </div>
-    </Menu>
+    <>
+      <Menu chevron={false} popoverClassName="picker-split" title={["모델", name, effort].filter(Boolean).join(" · ")}
+        trigger={<><ProviderLogo provider={provider} /><span className="ml-0.5">{name}</span>{effort && <span className="shrink-0 text-fg-muted">{effort}</span>}</>}>
+        {/* Several settings are adjusted in one visit, so picking one keeps the menu open. */}
+        <div className="contents" onClick={(e) => e.stopPropagation()}>
+          <ChatIdentity {...props} />
+          {/* Only the models scroll. Effort and access stay in view below them. */}
+          <ModelList {...props} className="scroll-thin max-h-[220px] min-h-[64px] overflow-y-auto" />
+          {efforts.length > 0 && (
+            <Segments title="추론 강도" icon={<Brain size={12} />} value={reasoningEffort} options={efforts} change={setEffort} />
+          )}
+          <Segments title="실행 모드" icon={<Shield size={12} />} value={accessMode} options={accessOptions(provider)} change={setAccess} />
+        </div>
+      </Menu>
+      <FastToggle {...props} />
+    </>
   );
 }
 

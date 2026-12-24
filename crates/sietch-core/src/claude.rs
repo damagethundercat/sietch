@@ -42,6 +42,7 @@ fn args(
     model: &str,
     effort: &str,
     thread: Option<&str>,
+    fast: bool,
 ) -> Result<Vec<String>> {
     let permission = match mode {
         AgentAccessMode::Default => "dontAsk",
@@ -98,6 +99,14 @@ fn args(
         );
         args.extend(["--resume".into(), id.trim().into()]);
     }
+    args.extend([
+        "--settings".into(),
+        if fast {
+            r#"{"fastMode":true}"#.into()
+        } else {
+            r#"{"fastMode":false}"#.into()
+        },
+    ]);
     Ok(args)
 }
 
@@ -433,7 +442,8 @@ pub(crate) async fn execute(
         .trim();
 
     let model = if model.is_empty() { "opus" } else { model };
-    let argv = args(mode, model, effort, thread.as_deref())?;
+    let fast = options.fast_mode.unwrap_or(cfg.claude_fast_mode);
+    let argv = args(mode, model, effort, thread.as_deref(), fast)?;
     let previous = thread
         .as_ref()
         .and_then(|id| app.attached.lock().unwrap().get(id).cloned())
@@ -588,6 +598,17 @@ pub(crate) async fn execute(
 mod tests {
     use super::*;
     #[test]
+    fn fast_mode_always_overrides_global_settings() {
+        for (fast, settings) in [
+            (true, r#"{"fastMode":true}"#),
+            (false, r#"{"fastMode":false}"#),
+        ] {
+            let argv = args(AgentAccessMode::Auto, "opus", "", None, fast).unwrap();
+            assert!(argv.windows(2).any(|w| w == ["--settings", settings]));
+        }
+    }
+
+    #[test]
     fn permissions_and_arguments() {
         use AgentAccessMode::*;
         for (mode, wire) in [
@@ -597,7 +618,7 @@ mod tests {
             (Auto, "auto"),
             (FullAccess, "bypassPermissions"),
         ] {
-            let a = args(mode, "opus", "medium", Some("sid")).unwrap();
+            let a = args(mode, "opus", "medium", Some("sid"), false).unwrap();
             assert_eq!(
                 a.iter().any(|s| s == "--allowedTools"),
                 matches!(mode, Plan | Default | AcceptEdits)
@@ -633,7 +654,7 @@ mod tests {
             ("", "", Some(" ")),
             ("", "", Some(" -x")),
         ] {
-            assert!(args(Auto, model, effort, id).is_err());
+            assert!(args(Auto, model, effort, id, false).is_err());
         }
     }
     #[test]

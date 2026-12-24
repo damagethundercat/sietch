@@ -309,6 +309,7 @@ export interface AgentProfile {
   model: string;             // "" = provider default
   reasoningEffort: string;
   accessMode: AgentAccessMode;
+  fastMode?: boolean;        // Optional Fast Mode toggle (Codex / Claude)
   accountId?: string;        // Empty/omitted = automatic (default account + failover)
   systemPrompt?: string;     // Optional role/style instruction prepended to agent prompt
 }
@@ -454,6 +455,7 @@ export interface AppSettings {
   claudeModel: string;       // Default "" (uses first model alias, e.g. "opus")
   claudeReasoningEffort: string; // Default "medium"
   claudeAccessMode: AgentAccessMode; // Default "auto"
+  claudeFastMode: boolean;   // Default false (passes --settings '{"fastMode":true/false}')
   claudeModels: CodexModelOption[];  // Curated official Claude CLI aliases (opus/sonnet/haiku)
   claudeAvailable: boolean;  // CLI probe only, does not indicate login
   claudeVersion: string | null;
@@ -461,6 +463,7 @@ export interface AppSettings {
   codexModel: string;        // Default "" (use Codex config default or first discovered model)
   codexReasoningEffort: string; // Default "medium" (or "" for Codex default)
   codexAccessMode: AgentAccessMode; // Default "auto"
+  codexFastMode: boolean;    // Default false (passes -c service_tier="fast" when true)
   codexModels: CodexModelOption[];  // Discovered from $CODEX_HOME/models_cache.json (visibility === "list") with fallback
   geminiApiKeyConfigured: boolean;
   geminiApiKeyHint: string | null;
@@ -484,10 +487,12 @@ export interface SettingsUpdate {
   claudeModel?: string;
   claudeReasoningEffort?: string;
   claudeAccessMode?: AgentAccessMode;
+  claudeFastMode?: boolean;
   codexPath?: string;
   codexModel?: string;
   codexReasoningEffort?: string;
   codexAccessMode?: AgentAccessMode;
+  codexFastMode?: boolean;
   geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
   defaultProfileId?: string;
@@ -665,7 +670,7 @@ export type AgentEvent =
 18. **`generate_image`** `({ spaceDir: string, modelId: string, prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number, params?: Record<string, unknown>, jobId?: string })` -> `CanvasArtifact`
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
     - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
-19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
+19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, fastMode?: boolean, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
     - Keep thread IDs scoped to their provider and account. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and per-account `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied, the host injects a bounded prior-conversation handoff block into the initial prompt. When `references` is provided, the host uses its exact ordered aliases (`@image1`, `@video1`, etc.), prioritizes explicit references for image attachment slots, persists them in `RunLogEntry`, and exposes them in `GET /context`. When `autoFailover` is enabled (defaults to `Config.autoFailover`, `true`) and a run fails with `errorKind === "quota"`, the runner automatically switches to the next enabled account of the same provider, emits a visible failover notice, starts a fresh thread with handoff context, and reports the new `accountId`/`threadId`.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
 21. **`open_panel_window`** `({ panelId: string, instanceId?: string, title: string, spaceDir: string, width?: number, height?: number, x?: number, y?: number })` -> `{ windowLabel: string }`

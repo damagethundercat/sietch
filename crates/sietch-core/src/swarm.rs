@@ -134,6 +134,7 @@ async fn spawn(State(app): State<App>, Json(body): Json<Spawn>) -> Reply {
         opts.profile_id = Some(p.id.clone());
         opts.provider = Some(p.provider);
         opts.model = Some(p.model.clone());
+        opts.fast_mode = p.fast_mode;
         opts.role = p.role.clone();
         opts.reasoning_effort = Some(p.reasoning_effort.clone());
         opts.access_mode = Some(p.access_mode);

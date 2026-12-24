@@ -1037,6 +1037,9 @@ pub(crate) fn exec_args(
         anyhow::ensure!(settings::valid_effort(effort), "Invalid reasoning effort");
         args.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
     }
+    if options.fast_mode.unwrap_or(cfg.codex_fast_mode) {
+        args.extend(["-c".into(), r#"service_tier="fast""#.into()]);
+    }
     Ok(args)
 }
 
@@ -1090,6 +1093,9 @@ impl Backend {
             }
             options.reasoning_effort = Some(p.reasoning_effort.clone());
             options.access_mode = Some(p.access_mode);
+        }
+        if options.fast_mode.is_none() {
+            options.fast_mode = profile.and_then(|p| p.fast_mode);
         }
         let system_prompt = profile.and_then(|p| p.system_prompt.clone());
         let delegated = options.parent_run_id.is_some();

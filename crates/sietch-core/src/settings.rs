@@ -35,10 +35,14 @@ pub struct Config {
     pub codex_path: String,
     pub codex_model: String,
     pub codex_reasoning_effort: String,
+    #[serde(default)]
+    pub codex_fast_mode: bool,
     pub codex_access_mode: AgentAccessMode,
     pub claude_path: String,
     pub claude_model: String,
     pub claude_reasoning_effort: String,
+    #[serde(default)]
+    pub claude_fast_mode: bool,
     pub claude_access_mode: AgentAccessMode,
     pub agy_path: String,
     pub agy_model: String,
@@ -57,10 +61,12 @@ impl Default for Config {
             codex_path: String::new(),
             codex_model: String::new(),
             codex_reasoning_effort: default_effort(),
+            codex_fast_mode: false,
             codex_access_mode: AgentAccessMode::default(),
             claude_path: String::new(),
             claude_model: String::new(),
             claude_reasoning_effort: default_effort(),
+            claude_fast_mode: false,
             claude_access_mode: AgentAccessMode::Auto,
             agy_path: String::new(),
             agy_model: String::new(),
@@ -154,6 +160,9 @@ impl Settings {
         if let Some(p) = u.codex_model {
             c.codex_model = p.trim().into()
         }
+        if let Some(fast) = u.codex_fast_mode {
+            c.codex_fast_mode = fast;
+        }
         if let Some(effort) = u.codex_reasoning_effort {
             let effort = effort.trim();
             anyhow::ensure!(
@@ -170,6 +179,9 @@ impl Settings {
         }
         if let Some(model) = u.claude_model {
             c.claude_model = model.trim().into();
+        }
+        if let Some(fast) = u.claude_fast_mode {
+            c.claude_fast_mode = fast;
         }
         if let Some(effort) = u.claude_reasoning_effort {
             let effort = effort.trim();
@@ -243,6 +255,7 @@ impl Settings {
             claude_path: c.claude_path,
             claude_model: c.claude_model,
             claude_reasoning_effort: c.claude_reasoning_effort,
+            claude_fast_mode: c.claude_fast_mode,
             claude_access_mode: c.claude_access_mode,
             claude_available: claude_version.is_some(),
             claude_version,
@@ -258,6 +271,7 @@ impl Settings {
             codex_path: c.codex_path,
             codex_model: c.codex_model,
             codex_reasoning_effort: c.codex_reasoning_effort,
+            codex_fast_mode: c.codex_fast_mode,
             codex_access_mode: c.codex_access_mode,
             codex_models: model_options(home.as_deref()),
             gemini_api_key_configured: g.is_some(),

@@ -1,8 +1,8 @@
-import { access, accessOptions, agentOptions, effortLabels, Picker, profileSettings, providerKey } from "./AgentControls";
+import { access, accessOptions, agentOptions, effortLabels, hasFastMode, Picker, profileSettings, providerKey } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Keyboard,
-  Pencil, Plug, Plus, Puzzle, RefreshCw, RotateCcw, SlidersHorizontal, Trash2, X,
+  Pencil, Plug, Plus, Puzzle, RefreshCw, RotateCcw, SlidersHorizontal, Trash2, X, Zap,
 } from "lucide-react";
 import { api, errorText, isTauri, mediaSrc, pickFolder, pickMediaFiles } from "../api";
 import { PluginsSettings } from "./PluginsSettings";
@@ -657,6 +657,7 @@ function ProfileItem({ profile, settings, disabled, onDefault, onEdit, onRemove 
   const detail = [
     model, effortLabels[profile.reasoningEffort] ?? profile.reasoningEffort, access.find((a) => a.value === profile.accessMode)?.label,
     settings.accounts.find((a) => a.id === profile.accountId)?.label ?? "자동",
+    hasFastMode(profile.provider) && profile.fastMode && "Fast",
   ].filter(Boolean).join(" · ");
   return (
     <div className="flex items-center gap-3 px-4 py-3">
@@ -688,7 +689,7 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
   const { provider } = draft;
   const models = settings[`${providerKey(provider)}Models`];
   // What a run with this draft would use, so an effort the model lacks is never shown or saved.
-  const { model, reasoningEffort } = agentOptions(profileSettings(settings, draft), provider);
+  const { model, reasoningEffort, fastMode } = agentOptions(profileSettings(settings, draft), provider);
   const efforts = models.find((m) => m.slug === model)?.reasoningEfforts ?? [];
   const accounts = settings.accounts.filter((a) => a.provider === provider);
   const ready = !!draft.name.trim() && !disabled;
@@ -697,7 +698,7 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
     <form className="space-y-3 px-4 py-3.5" onSubmit={(event) => {
       event.preventDefault();
       if (ready) commit({
-        ...draft, name: draft.name.trim(), role: draft.role?.trim() || undefined, reasoningEffort: reasoningEffort || "medium",
+        ...draft, name: draft.name.trim(), role: draft.role?.trim() || undefined, reasoningEffort: reasoningEffort || "medium", fastMode,
         systemPrompt: draft.systemPrompt?.trim() || undefined,
       });
     }}>
@@ -705,7 +706,7 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
         <input autoFocus required className={field + " flex-[2]"} aria-label="이름" placeholder="이름" maxLength={40} value={draft.name} onChange={(e) => set({ name: e.target.value })} />
         <input className={field + " flex-1"} aria-label="역할" placeholder="역할 (예: 구현)" maxLength={12} value={draft.role ?? ""} onChange={(e) => set({ role: e.target.value })} />
       </div>
-      <ProviderSegments value={provider} onChange={(next) => next !== provider && set({ provider: next, model: "", accountId: undefined })} />
+      <ProviderSegments value={provider} onChange={(next) => next !== provider && set({ provider: next, model: "", accountId: undefined, ...(!hasFastMode(next) && { fastMode: undefined }) })} />
       <div className="grid gap-x-8 gap-y-2 @[460px]:grid-cols-2">
         <div className={cell}>모델
           <Picker title="모델" value={draft.model} change={(value) => set({ model: value })}
@@ -723,6 +724,12 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
           <Picker title="계정" value={draft.accountId ?? ""} change={(value) => set({ accountId: value || undefined })}
             options={[{ value: "", label: "자동 (Failover)" }, ...accounts.map((a) => ({ value: a.id, label: a.label }))]} />
         </div>
+        {hasFastMode(provider) && (
+          <button type="button" role="switch" aria-checked={!!fastMode} className={`${cell} h-[26px] rounded-[6px] text-left ${quiet}`} onClick={() => set({ fastMode: !fastMode })}>
+            <span className="flex items-center gap-1.5"><Zap size={13} className="shrink-0 text-fg-muted" />빠른 모드 (Fast)</span>
+            <span className="switch" />
+          </button>
+        )}
       </div>
       <textarea rows={3} aria-label="지침" placeholder="지침 (선택) · 이 프로필로 실행할 때마다 함께 전달됩니다" maxLength={4000} value={draft.systemPrompt ?? ""}
         className={field + " scroll-thin block h-auto! w-full resize-y py-2 leading-[19px]"} onChange={(e) => set({ systemPrompt: e.target.value })} />
