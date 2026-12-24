@@ -313,11 +313,16 @@ export default function App() {
         return sameSel(s, next) ? s : next;
       });
     }).then((u) => (disposed ? u() : (un1 = u)));
+    const subagents = new Set<string>();
     onAgentEvent((e) => {
       session.handleEvent(e);
+      if (e.kind === "started" && e.parentRunId) subagents.add(e.runId);
       // Pop-outs receive the same events, so only the main window reports them.
       if (popout) return;
-      if (e.kind === "finished" || e.kind === "error") void refreshUsage(15_000);
+      if (e.kind === "finished" || e.kind === "error") {
+        void refreshUsage(15_000);
+        if (subagents.delete(e.runId)) return;
+      }
       if (e.kind === "finished") notifyDone(session.spaceOfRun(e.runId), "에이전트 작업 완료", "done");
       else if (e.kind === "error" && e.errorKind !== "cancelled" && !isCancelError(e.message) && !/중단했습니다\.?$/.test(e.message.trim()))
         notifyDone(session.spaceOfRun(e.runId), "에이전트 오류", "error");

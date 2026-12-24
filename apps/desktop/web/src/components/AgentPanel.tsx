@@ -1,16 +1,18 @@
 import { MarkdownView } from "./MarkdownView";
 import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
-import { ArrowUp, Check, ChevronRight, Film, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert, X } from "lucide-react";
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { ArrowUp, Check, ChevronDown, ChevronRight, Film, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert, X } from "lucide-react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { errorText } from "../api";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
 import { contextUsage } from "../lib/usage";
+import { ProviderLogo, providerNames } from "./ProviderLogo";
 import { Ring } from "./Ring";
 import {
   activeReferences, aliasQuery, canvasReferences, matchReferences, mentionedAliases, removeMention, toRunReference,
   type AliasPins, type CanvasReference,
 } from "../lib/references";
-import { refLabel, type AgentSession, type AssistantItem, type Turn, type TurnRef } from "../agentSession";
+import { refLabel, type AgentSession, type AssistantItem, type SubagentRun, type Turn, type TurnRef } from "../agentSession";
 import type { AgentProvider, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard } from "../types";
 
 export interface AgentPanelHandle {
@@ -262,7 +264,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               캔버스에서 항목을 선택하고 지시하세요
             </div>
           ) : (
-            turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} />)
+            turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} onStopWorker={session.cancelSubagent} />)
           )}
         </div>
       </div>
@@ -516,7 +518,9 @@ function Thumb({ a, size, spaceDir }: { a: CanvasArtifact; size: number; spaceDi
   );
 }
 
-function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBoard | null; onFocusArtifact: (id: string) => void }) {
+type StopWorker = AgentSession["cancelSubagent"];
+
+function TurnView({ turn, board, onFocusArtifact, onStopWorker }: ItemProps & { turn: Turn; onStopWorker: StopWorker }) {
   if (turn.role === "user") {
     return (
       <div className="flex flex-col items-end gap-1">
@@ -544,17 +548,135 @@ function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBo
       </div>
     );
   }
+  return (
+    <RunItems items={turn.items} status={turn.status} board={board} onFocusArtifact={onFocusArtifact}>
+      {!!turn.subagents?.length && <SubagentTree workers={turn.subagents} board={board} onFocusArtifact={onFocusArtifact} onStop={onStopWorker} />}
+    </RunItems>
+  );
+}
+
+/** What a run did and said, in order. `children` sit below its opening steps. */
+function RunItems({ items: all, status, board, onFocusArtifact, children }: ItemProps & { items: AssistantItem[]; status: SubagentRun["status"]; children?: ReactNode }) {
   // Some models send thinking blocks without any text.
-  const items = turn.items.filter((item) => item.type !== "thinking" || item.text.trim());
+  const items = all.filter((item) => item.type !== "thinking" || item.text.trim());
   const groups = groupSteps(items);
+  const views = groups.map((item, i) => Array.isArray(item)
+    ? <Steps key={i + status} items={item} running={status === "running" && i === groups.length - 1} />
+    : <AssistantItemView key={i} item={item} board={board} onFocusArtifact={onFocusArtifact} />);
+  const opening = Array.isArray(groups[0]) ? 1 : 0;
   return (
     <div className="space-y-[10px]">
-      {groups.map((item, i) => Array.isArray(item)
-        ? <Steps key={i + turn.status} items={item} running={turn.status === "running" && i === groups.length - 1} />
-        : <AssistantItemView key={i} item={item} board={board} onFocusArtifact={onFocusArtifact} />)}
-      {turn.status === "running" && !items.length && (
+      {views.slice(0, opening)}
+      {children}
+      {views.slice(opening)}
+      {status === "running" && !items.length && (
         <div className="flex items-center gap-2 text-[13px] text-fg-muted">
           <Loader2 size={13} className="animate-spin" /> 생각 중…
+        </div>
+      )}
+    </div>
+  );
+}
+
+const WORKER_STATUS: Record<SubagentRun["status"], string> = { running: "실행 중", done: "완료", error: "실패", cancelled: "중단됨" };
+export function SubagentStatus({ status }: { status: SubagentRun["status"] }) {
+  const label = WORKER_STATUS[status];
+  if (status === "running") return <Loader2 size={12} role="img" aria-label={label} className="shrink-0 animate-spin text-fg-muted" />;
+  const color = status === "done" ? "bg-emerald-500/80" : status === "error" ? "bg-danger/80" : "bg-fg-faint";
+  return <span role="img" aria-label={label} title={label} className={`mx-[3px] size-[6px] shrink-0 rounded-full ${color}`} />;
+}
+
+function workersSummary(workers: SubagentRun[]): string {
+  const count = (status: SubagentRun["status"]) => workers.filter((w) => w.status === status).length;
+  if (count("running")) return `${count("running")}개 실행 중`;
+  if (count("error")) return count("error") === workers.length ? "실패" : "일부 실패";
+  if (count("cancelled")) return count("cancelled") === workers.length ? "중단됨" : "일부 중단";
+  return "완료";
+}
+
+/** The subagents of one reply. Open while any of them works, until the user decides otherwise. */
+function SubagentTree({ workers, onStop, ...view }: ItemProps & { workers: SubagentRun[]; onStop: StopWorker }) {
+  const [choice, setChoice] = useState<boolean | null>(null);
+  const running = workers.some((w) => w.status === "running");
+  const open = choice ?? running;
+  return (
+    <div data-subagents>
+      <button
+        className={`group flex w-full items-center gap-1.5 rounded-[4px] py-0.5 text-left text-[13px] text-fg-muted hover:text-fg ${QUIET_FOCUS}`}
+        aria-expanded={open}
+        onClick={() => setChoice(!open)}
+      >
+        <span className="shrink-0 font-medium text-fg-soft">서브에이전트 {workers.length}</span>
+        {running && <Loader2 size={12} className="shrink-0 animate-spin" />}
+        <span className="min-w-0 truncate text-[12.5px]">{workersSummary(workers)}</span>
+        <span className={`${WORKER_PILL} ml-auto group-hover:bg-hover`}>
+          {workers.length}
+          <ChevronDown size={11} className={`transition-transform ${open ? "" : "-rotate-90"}`} />
+        </span>
+      </button>
+      {open && (
+        <div className="mt-1 ml-[6px] border-l-[0.5px] border-line-2 pl-[8px]">
+          {/* Whoever reads a worker keeps the tree open after the last one finishes. */}
+          {workers.map((w) => <WorkerRow key={w.runId} worker={w} onStop={onStop} onOpen={() => setChoice(true)} {...view} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function WorkerRow({ worker: w, onStop, onOpen, ...view }: ItemProps & { worker: SubagentRun; onStop: StopWorker; onOpen: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string>();
+  const running = w.status === "running";
+  const stop = () => {
+    setStopping(true);
+    setStopError(undefined);
+    onStop(w.runId).catch((err) => setStopError(errorText(err))).finally(() => setStopping(false));
+  };
+  return (
+    <div data-worker={w.runId}>
+      <div className="relative">
+        <button
+          className={`flex h-[28px] w-full items-center gap-2 rounded-[6px] px-1.5 text-left text-[12.5px] text-fg-soft hover:bg-tint/[0.04] hover:text-fg focus-visible:ring-inset ${QUIET_FOCUS}`}
+          aria-expanded={open}
+          title={[w.title, providerNames[w.provider], w.model].filter(Boolean).join(" · ")}
+          onClick={() => {
+            if (!open) onOpen();
+            setOpen(!open);
+          }}
+        >
+          <ProviderLogo provider={w.provider} size={13} />
+          <span className="min-w-0 truncate">{w.title}</span>
+          {w.role && <span className="max-w-[96px] shrink-0 truncate rounded-[4px] bg-tint/[0.06] px-1.5 text-[11px] leading-[17px] text-fg-muted">{w.role}</span>}
+          <span className="ml-auto flex shrink-0 items-center gap-2">
+            <SubagentStatus status={w.status} />
+            {/* Room for the stop button, which cannot live inside another button. */}
+            {running && <span className="w-[20px]" />}
+            <ChevronRight size={14} className={`text-fg-faint transition-transform ${open ? "rotate-90" : ""}`} />
+          </span>
+        </button>
+        {running && (
+          <button
+            className={`absolute top-[4px] right-[28px] flex size-[20px] items-center justify-center rounded-[5px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 ${QUIET_FOCUS}`}
+            title="서브에이전트 중단"
+            aria-label={`${w.title} 중단`}
+            disabled={stopping}
+            onClick={(e) => {
+              e.stopPropagation();
+              stop();
+            }}
+          >
+            <Square size={9} fill="currentColor" />
+          </button>
+        )}
+      </div>
+      {running && stopError && <div className="px-1.5 pb-1 text-[12px] text-danger select-text">중단하지 못했습니다: {stopError}</div>}
+      {open && (
+        <div className="space-y-[10px] pt-1 pr-1.5 pb-2.5 pl-[27px]">
+          <RunItems items={w.items} status={w.status} {...view} />
+          {w.error && <AssistantItemView item={{ type: "error", message: w.error }} {...view} />}
+          {!running && !w.error && !w.items.length && <div className="text-[12.5px] text-fg-muted">응답이 없습니다</div>}
         </div>
       )}
     </div>
@@ -576,7 +698,9 @@ function groupSteps(items: AssistantItem[]) {
 }
 
 /** Replaces the global focus outline, which is blue on the light theme. */
-const QUIET_FOCUS = "outline-none! focus-visible:ring-1 focus-visible:ring-line-3";
+export const QUIET_FOCUS = "outline-none! focus-visible:ring-1 focus-visible:ring-line-3";
+/** `N ⌄`: how many subagents there are, and whether their list is open. */
+export const WORKER_PILL = "inline-flex h-[18px] shrink-0 items-center gap-0.5 rounded-full border-[0.5px] border-line-2 pr-1 pl-1.5 text-[11px] text-fg-muted tabular-nums";
 const stepFailed = (item: Step) => item.type === "command" && !item.running && !!item.exitCode;
 
 function Steps({ items, running }: { items: Step[]; running: boolean }) {
@@ -652,7 +776,7 @@ function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item:
       const a = item.artifact;
       return (
         <button
-          className="group flex w-full items-center gap-2.5 rounded-[10px] border-[0.5px] border-line-2 bg-band p-2 text-left transition-colors hover:bg-base"
+          className={`group flex w-full items-center gap-2.5 rounded-[10px] border-[0.5px] border-line-2 bg-band p-2 text-left transition-colors hover:bg-base ${QUIET_FOCUS}`}
           onClick={() => onFocusArtifact(a.id)}
           title="캔버스에서 보기"
         >

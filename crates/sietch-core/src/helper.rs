@@ -74,6 +74,22 @@ try {
     $allowed = @()
     $query = @()
     switch ($cmd) {
+        'swarm' {
+            $op = $args[$i++]
+            $route = "/swarm/$op"
+            switch ($op) {
+                'profiles' { $method = 'GET' }
+                'spawn' { $allowed = 'prompt','profile','title','artifact','note' }
+                'status' {
+                    $method = 'GET'
+                    $allowed = @('id')
+                    $query += 'runId=' + [uri]::EscapeDataString($data.runId)
+                }
+                'wait' { $allowed = 'id','timeout' }
+                'stop' { $data.workerId = $args[$i++] }
+                default { throw 'Unknown swarm command' }
+            }
+        }
         'context' {
             $method = 'GET'
             if ($args[$i] -eq '--all') { $query += 'all=1'; $i++ }
@@ -126,8 +142,11 @@ try {
         $key = $flag.Substring(2)
         if ($key -notin $allowed) { throw 'Unknown option' }
         $value = $args[$i++]
+        if ($cmd -eq 'swarm' -and $key -eq 'id') { $data.workerIds = @($data.workerIds + @($value)); continue }
         if ($method -eq 'GET') { $query += $key + '=' + [uri]::EscapeDataString($value); continue }
         switch ($key) {
+            'note' { $data.noteIds = @($data.noteIds + @($value)) }
+            'timeout' { $data.timeoutSecs = [int]$value }
             'artifact' { $data.artifactIds = @($data.artifactIds + @($value)) }
             { $_ -in 'x','y','w','h','padding' } { $data[$key] = [double]$value }
             'moves-json' {
@@ -151,6 +170,7 @@ try {
     }
     if ($i -gt $args.Count -or ($cmd -eq 'pending' -and !$data.label)) { throw 'Missing argument' }
     if ($cmd -eq 'layout' -and !$moves) { throw 'Missing moves object' }
+    if ($method -eq 'GET' -and $data.workerIds) { $query += 'ids=' + [uri]::EscapeDataString(($data.workerIds -join ',')) }
     if ($query.Count) { $route += '?' + ($query -join '&') }
     if ($cmd -eq 'generate' -and !$data.prompt) { throw 'Missing prompt' }
     if ($cmd -in 'pending','commit','generate' -and $data.stage -and $data.stage -notin 'draft','final') { throw 'Invalid stage' }
@@ -159,7 +179,7 @@ try {
         Headers = @{Authorization="Bearer $token"}
         Method = $method
         MaximumRedirection = 0
-        TimeoutSec = $(if ($cmd -in 'action','generate') { 600 } else { 60 })
+        TimeoutSec = $(if ($route -eq "/swarm/wait") { 660 } elseif ($cmd -in 'action','generate') { 600 } else { 60 })
     }
     if ($method -eq 'POST') {
         $request.ContentType = 'application/json; charset=utf-8'
@@ -189,9 +209,10 @@ try {
 ];
 
 #[cfg(unix)]
-const SCRIPTS: &[(&str, &str)] = &[(
-    "sietch-bridge",
-    r#"#!/usr/bin/env python3
+const SCRIPTS: &[(&str, &str)] = &[("sietch-bridge", PYTHON)];
+
+#[cfg(any(unix, test))]
+pub(crate) const PYTHON: &str = r#"#!/usr/bin/env python3
 # sietch-bridge v1
 import urllib.error
 import argparse, json, os, sys, urllib.parse as url, urllib.request as http
@@ -204,6 +225,20 @@ def main(token):
     parser = SafeParser()
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('context').add_argument('--all', action='store_const', const='1')
+    swarm = commands.add_parser('swarm').add_subparsers(dest='op', required=True)
+    swarm.add_parser('profiles')
+    spawn = swarm.add_parser('spawn')
+    spawn.add_argument('--prompt', required=True)
+    spawn.add_argument('--profile')
+    spawn.add_argument('--title')
+    spawn.add_argument('--artifact', dest='artifactIds', action='append')
+    spawn.add_argument('--note', dest='noteIds', action='append')
+    status = swarm.add_parser('status')
+    wait = swarm.add_parser('wait')
+    for sub in (status, wait):
+        sub.add_argument('--id', dest='workerIds', action='append')
+    wait.add_argument('--timeout', dest='timeoutSecs', type=int)
+    swarm.add_parser('stop').add_argument('workerId')
     guide = commands.add_parser('guide')
     guide.add_argument('id')
     guide.add_argument('--key')
@@ -260,7 +295,14 @@ def main(token):
     if command not in ('guide','options','tools') and os.getenv('SIETCH_RUN_ID'):
         data['runId'] = os.environ['SIETCH_RUN_ID']
     route = '/' + command
-    if command == 'section':
+    if command == 'swarm':
+        op = data.pop('op')
+        route += '/' + op
+        if op == 'status':
+            if 'workerIds' in data:
+                data['ids'] = ','.join(data.pop('workerIds'))
+            route += '?' + url.urlencode(data)
+    elif command == 'section':
         route = '/sections'
     elif command == 'layout':
         route = '/canvas/move'
@@ -285,11 +327,11 @@ def main(token):
         route = '/panels/open'
     elif command == 'progress':
         route = '/pending/' + url.quote(data.pop('id'), safe='') + '/progress'
-    body = None if command in ('tools','context','guide','options') else json.dumps(data, ensure_ascii=False).encode()
+    body = None if route.startswith(('/swarm/status?', '/swarm/profiles')) or command in ('tools','context','guide','options') else json.dumps(data, ensure_ascii=False).encode()
     req = http.Request(os.environ['SIETCH_API_URL'].rstrip('/') + route, body,
                        {'Content-Type':'application/json'})
     req.add_unredirected_header('Authorization','Bearer ' + token)
-    with http.build_opener(http.ProxyHandler({})).open(req, timeout=600 if command in ('generate','action') else 60) as response:
+    with http.build_opener(http.ProxyHandler({})).open(req, timeout=660 if route == "/swarm/wait" else 600 if command in ('generate','action') else 60) as response:
         sys.stdout.buffer.write(response.read().replace(token.encode(), b'[redacted]') + b'\n')
 
 token = os.getenv('SIETCH_API_TOKEN')
@@ -303,5 +345,4 @@ except urllib.error.HTTPError as e:
     sys.exit(1)
 except Exception as exc:
     sys.exit(str(exc).replace(token, '[redacted]'))
-"#,
-)];
+"#;

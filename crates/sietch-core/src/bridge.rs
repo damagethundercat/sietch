@@ -33,6 +33,8 @@ pub struct Backend {
     pub(crate) last_context_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) announced: Mutex<HashMap<String, u64>>,
     pub(crate) attached: Mutex<HashMap<String, HashSet<String>>>,
+    pub(crate) swarm_notify: tokio::sync::Notify,
+    pub(crate) workers: Mutex<HashMap<String, Vec<swarm::Worker>>>,
     pub(crate) runs: Mutex<HashMap<String, runs::Active>>,
 }
 type App = Arc<Backend>;
@@ -76,10 +78,13 @@ impl Backend {
             last_context_tokens: Default::default(),
             announced: Default::default(),
             attached: Default::default(),
+            swarm_notify: Default::default(),
+            workers: Default::default(),
             runs: Default::default(),
         });
         let router = Router::new()
             .merge(panels::agent_routes())
+            .merge(swarm::routes())
             .route("/tools/{id}/guide", get(tool_guide))
             .route("/tools", get(tool_list))
             .route("/tools/{id}", get(tool_detail))

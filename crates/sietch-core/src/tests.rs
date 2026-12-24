@@ -695,6 +695,7 @@ fn codex_exec_and_resume() {
             model: Some("chosen".into()),
             reasoning_effort: Some("high".into()),
             access_mode: Some(mode),
+            ..Default::default()
         };
         for thread in [None, Some("thread")] {
             let args = codex::exec_args(&cfg, &opts, thread, "dir").unwrap();
@@ -729,6 +730,7 @@ fn codex_exec_and_resume() {
         model: Some(" ".into()),
         reasoning_effort: Some("".into()),
         access_mode: None,
+        ..Default::default()
     };
     let args = codex::exec_args(&cfg, &opts, None, "dir").unwrap();
     assert!(args.windows(2).any(|w| w == ["-m", "saved"]));
@@ -4551,6 +4553,36 @@ async fn helper_routes_and_error_bodies() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     for (args, route, status) in [
+        (vec!["swarm", "profiles"], "/swarm/profiles", 200),
+        (
+            vec![
+                "swarm",
+                "spawn",
+                "--prompt",
+                "test",
+                "--profile",
+                "abc",
+                "--artifact",
+                "a",
+                "--artifact",
+                "b",
+                "--note",
+                "n",
+            ],
+            "/swarm/spawn",
+            200,
+        ),
+        (
+            vec!["swarm", "wait", "--id", "a", "--id", "b", "--timeout", "5"],
+            "/swarm/wait",
+            200,
+        ),
+        (vec!["swarm", "stop", "a"], "/swarm/stop", 200),
+        (
+            vec!["swarm", "status", "--id", "a", "--id", "b"],
+            "/swarm/status?runId=run&ids=a%2Cb",
+            200,
+        ),
         (vec!["context", "--all"], "/context?all=1&runId=run", 200),
         (
             vec!["guide", "foo", "--key", "k"],
@@ -4590,36 +4622,65 @@ async fn helper_routes_and_error_bodies() {
         } else {
             "sietch-bridge"
         };
-        let out = tokio::process::Command::new(bin.join(exe))
-            .args(args)
-            .env("SIETCH_API_URL", &url)
-            .env("SIETCH_API_TOKEN", "hidden-token")
-            .env("SIETCH_RUN_ID", "run")
-            .output()
-            .await
-            .unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.success(), status == 200, "{err}");
-        let text = if status == 200 {
-            String::from_utf8_lossy(&out.stdout)
-        } else {
-            assert!(err.contains(&status.to_string()), "{err}");
-            err
-        };
-        assert!(
-            !text.contains("hidden-token") && text.contains("[redacted]"),
-            "{text}"
-        );
-        let data: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
-        assert_eq!(data["uri"], route);
-        assert_eq!(data["guideRev"], "rev42");
-        assert_eq!(data["method"], if status == 200 { "GET" } else { "POST" });
-        if status == 409 {
-            assert_eq!(data["body"]["parentIds"], json!(["a", "b"]));
-            assert_eq!(data["body"]["guideRev"], "r");
+        let native = tokio::process::Command::new(bin.join(exe));
+        let mut commands = vec![native];
+        if cfg!(windows) && args[0] == "swarm" {
+            let mut python = tokio::process::Command::new("python");
+            python.args(["-c", helper::PYTHON]);
+            commands.push(python);
         }
-        if status == 400 {
-            assert_eq!(data["body"]["params"], json!({}));
+        for mut command in commands {
+            let out = command
+                .args(&args)
+                .env("SIETCH_API_URL", &url)
+                .env("SIETCH_API_TOKEN", "hidden-token")
+                .env("SIETCH_RUN_ID", "run")
+                .output()
+                .await
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), status == 200, "{err}");
+            let text = if status == 200 {
+                String::from_utf8_lossy(&out.stdout)
+            } else {
+                assert!(err.contains(&status.to_string()), "{err}");
+                err
+            };
+            assert!(
+                !text.contains("hidden-token") && text.contains("[redacted]"),
+                "{text}"
+            );
+            let data: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+            assert_eq!(data["uri"], route);
+            assert_eq!(data["guideRev"], "rev42");
+            match route {
+                "/swarm/spawn" => assert_eq!(
+                    data["body"],
+                    json!({"runId":"run","prompt":"test","profile":"abc","artifactIds":["a","b"],"noteIds":["n"]})
+                ),
+                "/swarm/wait" => assert_eq!(
+                    data["body"],
+                    json!({"runId":"run","workerIds":["a","b"],"timeoutSecs":5})
+                ),
+                "/swarm/stop" => assert_eq!(data["body"]["workerId"], "a"),
+                _ => {}
+            }
+            assert_eq!(
+                data["method"],
+                if status == 200 && !matches!(route, "/swarm/spawn" | "/swarm/wait" | "/swarm/stop")
+                {
+                    "GET"
+                } else {
+                    "POST"
+                }
+            );
+            if status == 409 {
+                assert_eq!(data["body"]["parentIds"], json!(["a", "b"]));
+                assert_eq!(data["body"]["guideRev"], "r");
+            }
+            if status == 400 {
+                assert_eq!(data["body"]["params"], json!({}));
+            }
         }
     }
     server.abort();
@@ -5137,4 +5198,188 @@ fn agy_account_acp_flags_follow_subcommand() {
         usage.note.as_deref(),
         Some("Antigravity 보조 계정은 CLI 개별 사용량 조회를 지원하지 않습니다.")
     );
+}
+
+#[tokio::test]
+async fn swarm_limits_and_cascading_cancel() {
+    let (tmp, store, b, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let begin = |id: &str, parent: Option<&str>| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: id.into(),
+                parent_run_id: parent.map(str::to_owned),
+                space_dir: b.space_dir.clone(),
+                status: "running".into(),
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+        rx
+    };
+    let _lead = begin("lead", None);
+    let children: Vec<_> = (0..4)
+        .map(|i| begin(&format!("worker{i}"), Some("lead")))
+        .collect();
+    let post = |route: &str, data: Value| {
+        reqwest::Client::new()
+            .post(format!("{}/swarm/{route}", app.url))
+            .bearer_auth(&app.token)
+            .json(&data)
+            .send()
+    };
+    for (parent, code) in [("lead", 429), ("worker0", 403), ("unknown", 404)] {
+        let response = post("spawn", json!({"runId":parent,"prompt":"test"}))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), code);
+        assert!(response.json::<Value>().await.unwrap()["error"].is_string());
+    }
+    for op in ["stop", "wait"] {
+        assert_eq!(
+            post(
+                op,
+                json!({"runId":"other","workerId":"worker0","workerIds":["worker0"]})
+            )
+            .await
+            .unwrap()
+            .status(),
+            404
+        );
+    }
+    let waiting = tokio::spawn(post("wait", json!({"runId":"lead"})));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished());
+    app.cancel("lead");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["timedOut"], false);
+    assert_eq!(result["workers"].as_array().unwrap().len(), 4);
+    for (i, rx) in children.into_iter().enumerate() {
+        rx.await.unwrap();
+        assert_eq!(
+            runs::get(&b.space_dir, &format!("worker{i}"))
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+    }
+}
+
+#[tokio::test]
+async fn swarm_fake_cli_lead_waits_for_both_workers() {
+    let (tmp, store, b, _) = fixture();
+    let settings = Settings::new(tmp.path().into());
+    #[cfg(windows)]
+    let (name, script) = (
+        "swarm.cmd",
+        r#"@echo off
+findstr /C:"You are a delegated subagent" >nul
+if not errorlevel 1 goto worker
+call sietch-bridge swarm spawn --prompt first >nul || exit /b 1
+call sietch-bridge swarm spawn --prompt second >nul || exit /b 1
+call sietch-bridge swarm wait --timeout 15 >"%~dp0result.json" || exit /b 1
+goto done
+:worker
+echo {"type":"item.completed","item":{"type":"agent_message","text":"verified"}}
+:done
+echo {"type":"turn.completed"}
+exit /b 0
+"#,
+    );
+    #[cfg(unix)]
+    let (name, script) = (
+        "swarm",
+        r#"#!/bin/sh
+set -e
+if grep 'You are a delegated subagent' >/dev/null; then
+ echo '{"type":"item.completed","item":{"type":"agent_message","text":"verified"}}'
+else
+ sietch-bridge swarm spawn --prompt first >/dev/null
+ sietch-bridge swarm spawn --prompt second >/dev/null
+ sietch-bridge swarm wait --timeout 15 >"$(dirname "$0")/result.json"
+fi
+echo '{"type":"turn.completed"}'
+"#,
+    );
+    let path = tmp.path().join(name);
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    settings
+        .update(SettingsUpdate {
+            codex_path: Some(path.to_string_lossy().into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Backend::start(
+        store,
+        settings,
+        Arc::new(move |e| {
+            let _ = tx.send(json!(e));
+        }),
+    )
+    .await
+    .unwrap();
+    let lead = app
+        .run(
+            b.space_dir.clone(),
+            "lead".into(),
+            None,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let mut started = vec![];
+    loop {
+        let e = tokio::time::timeout(std::time::Duration::from_secs(35), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(e["kind"], "error", "{e}");
+        if e["kind"] == "started" && e["runId"] != lead {
+            assert_eq!(e["parentRunId"], lead);
+            assert_eq!(e["rootRunId"], lead);
+            assert_eq!(e["provider"], "codex");
+            started.push(e["runId"].clone());
+        }
+        if e["kind"] == "finished" && e["runId"] == lead {
+            break;
+        }
+    }
+    assert_eq!(started.len(), 2);
+    let result: Value =
+        serde_json::from_slice(&std::fs::read(tmp.path().join("result.json")).unwrap()).unwrap();
+    assert_eq!(result["timedOut"], false);
+    let workers = result["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 2);
+    for w in workers {
+        assert!(started.contains(&w["runId"]));
+        assert_eq!(w["status"], "done");
+        assert_eq!(w["responseText"], "verified");
+    }
+    let status = reqwest::Client::new()
+        .get(format!("{}/swarm/status?runId={lead}", app.url))
+        .bearer_auth(&app.token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["workers"], result["workers"]);
 }

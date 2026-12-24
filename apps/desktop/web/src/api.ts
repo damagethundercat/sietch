@@ -614,6 +614,95 @@ class MockBackend {
     return () => set!.delete(cb);
   }
 
+  private async playSwarm(lead: RunLogEntry) {
+    const { runId: parentRunId, spaceDir } = lead;
+    const emit = (e: AgentEvent) => this.emit(AGENT_EVENT, e);
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const live = (log: RunLogEntry) => !this.cancelled.has(log.runId);
+    const finish = (log: RunLogEntry) => {
+      log.status = "done";
+      log.finishedAt = new Date().toISOString();
+      emit({ kind: "finished", runId: log.runId, threadId: log.threadId, accountId: log.accountId });
+    };
+    /** Streams a reply. False when the run was stopped on the way. */
+    const say = async (log: RunLogEntry, text: string) => {
+      for (const part of text.match(/.{1,6}/gs) ?? []) {
+        if (!live(log)) return false;
+        log.responseText += part;
+        emit({ kind: "message_delta", runId: log.runId, text: part });
+        await sleep(40);
+      }
+      if (!live(log)) return false;
+      emit({ kind: "message_done", runId: log.runId, text });
+      return true;
+    };
+    const think = (log: RunLogEntry, text: string) => {
+      log.thinking.push(text);
+      emit({ kind: "thinking", runId: log.runId, text });
+    };
+    const work = async (
+      worker: { provider: AgentProvider; title: string; role: string; model: string },
+      thought: string, steps: [string, string][], reply: string, artifactLabel?: string,
+    ) => {
+      const runId = uid("run");
+      const log: RunLogEntry = {
+        ...worker, runId, parentRunId, rootRunId: parentRunId, spaceDir, prompt: worker.title,
+        selectedArtifactIds: [], selectedNoteIds: [], startedAt: new Date().toISOString(), status: "running",
+        thinking: [], commands: [], committedArtifactIds: [], responseText: "",
+      };
+      this.logs.set(runId, log);
+      emit({ kind: "started", runId, parentRunId, rootRunId: parentRunId, ...worker });
+      await sleep(500);
+      if (!live(log)) return;
+      think(log, thought);
+      for (const [i, [command, output]] of steps.entries()) {
+        const id = `w${i}`;
+        await sleep(400);
+        if (!live(log)) return;
+        emit({ kind: "command_start", runId, id, command });
+        await sleep(1300);
+        if (!live(log)) return;
+        log.commands.push({ id, command, exitCode: 0, output });
+        emit({ kind: "command_end", runId, id, command, exitCode: 0, output });
+      }
+      if (artifactLabel) {
+        const pendingId = uid("pending");
+        const method = "GLSL";
+        emit({ kind: "artifact_pending", runId, spaceDir, parentIds: [], label: artifactLabel, method, stage: "draft", pendingId });
+        await sleep(700);
+        if (!live(log)) return;
+        const ph = placeholderSvg(artifactLabel, "16:9");
+        const artifact = await this.addArtifact(this.board(spaceDir), ph.url, "shader.png", "image/svg+xml", "image", {
+          label: artifactLabel, parentIds: [], width: ph.width, height: ph.height,
+          recipe: { createdBy: "agent", provider: worker.provider, runId, stage: "draft", prompt: worker.title, method },
+        });
+        log.committedArtifactIds.push(artifact.id);
+        emit({ kind: "artifact_committed", runId, artifact, pendingId });
+        emit({ kind: "artifact_pending_done", runId, pendingId, artifactId: artifact.id });
+      }
+      if (await say(log, reply)) finish(log);
+    };
+
+    think(lead, "작업을 두 서브에이전트에 분배합니다");
+    await sleep(500);
+    if (!live(lead)) return;
+    await Promise.all([
+      work({ provider: "codex", title: "쉐이더 코드 구현", role: "구현", model: "gpt-6.3-astra" }, "노이즈 함수와 색상 램프를 먼저 나눕니다.",
+        [["Read shaders/base.glsl", "void main() {}"], ["Edit shaders/ripple.glsl", "1 file changed"], ["npm run check:shaders", "ok"]],
+        "`ripple.glsl`에 **물결 쉐이더**를 구현했습니다.\n\n- 노이즈 2옥타브\n- 색상 램프 분리", "물결 쉐이더"),
+      work({ provider: "claude", title: "UI 레이아웃 검수", role: "검수", model: "claude-opus-5-6" }, "좁은 폭에서 패널이 겹치는지 확인합니다.",
+        [["Read src/layout.css", ".panel { min-width: 320px }"], ["Grep min-width src", "3 matches"]],
+        "레이아웃을 검수했습니다. **320px** 폭에서도 겹치지 않습니다."),
+    ]);
+    if (!live(lead)) return;
+    await sleep(400);
+    const stopped = [...this.logs.values()].filter((l) => l.parentRunId === parentRunId && l.status === "cancelled").map((l) => l.title);
+    const summary = stopped.length
+      ? `중단된 작업(${stopped.join(", ")})을 빼고 결과를 정리했습니다.`
+      : "두 서브에이전트의 결과를 합쳤습니다.\n\n- **쉐이더**: 물결 효과 구현 완료\n- **레이아웃**: 좁은 폭 검수 통과";
+    if (await say(lead, summary)) finish(lead);
+  }
+
   private emit(event: string, payload: unknown) {
     this.listeners.get(event)?.forEach((cb) => cb(payload));
   }
@@ -1241,6 +1330,8 @@ class MockBackend {
         this.emit(AGENT_EVENT, { kind: "started", runId, threadId: thread, accountId } satisfies AgentEvent);
         await sleep(300);
         if (!live()) return;
+        // `스웜` in a prompt plays a lead with two parallel subagents.
+        if (/스웜|swarm/i.test(prompt)) return this.playSwarm(log);
         // `한도` in a prompt plays a run that hits the quota of its account.
         if (prompt.includes("한도")) {
           const next = (options?.autoFailover ?? this.settings.autoFailover) && accounts.find((a) => a.enabled && a.id !== accountId);
@@ -1471,6 +1562,8 @@ class MockBackend {
       log.finishedAt = new Date().toISOString();
       this.cancelled.add(runId);
       this.emit(AGENT_EVENT, { kind: "error", runId, message: "사용자가 중단했습니다", errorKind: "cancelled" } satisfies AgentEvent);
+      // Stopping a lead stops its subagents.
+      for (const child of this.logs.values()) if (child.parentRunId === runId) await this.api.cancelAgent(child.runId);
     },
   };
 }

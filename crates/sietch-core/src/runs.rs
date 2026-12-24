@@ -148,8 +148,24 @@ impl Backend {
             .map(|a| a.log.run_id.clone())
     }
     pub(crate) fn begin_run(&self, log: RunLogEntry, cancel: oneshot::Sender<()>) -> Result<()> {
+        // Admission and insertion share the lock with parent removal.
+        let mut runs = self.runs.lock().unwrap();
+        if let Some(parent) = &log.parent_run_id {
+            swarm::admit(&runs, parent)?;
+        }
         save(&log, &self.token)?;
-        self.runs.lock().unwrap().insert(
+        if let Some(parent) = &log.parent_run_id {
+            self.workers
+                .lock()
+                .unwrap()
+                .entry(parent.clone())
+                .or_default()
+                .push(swarm::Worker {
+                    id: log.run_id.clone(),
+                    snapshot: swarm::summary(&log, &self.token),
+                });
+        }
+        runs.insert(
             log.run_id.clone(),
             Active {
                 resume_thread: log.thread_id.clone(),
@@ -256,6 +272,18 @@ impl Backend {
             },
             true,
         );
+        let children: Vec<_> = self
+            .runs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|a| a.log.parent_run_id.as_deref() == Some(id))
+            .map(|a| a.log.run_id.clone())
+            .collect();
+        for child in children {
+            self.cancel(&child);
+        }
+        self.swarm_notify.notify_waiters();
     }
     pub async fn cancel_all_and_wait(&self, timeout: std::time::Duration) {
         self.cancel_all();
@@ -364,6 +392,20 @@ impl Backend {
         }
         if let Err(e) = save(log, &self.token) {
             eprintln!("Failed to save run log: {e}")
+        }
+        if let Some(parent) = &log.parent_run_id {
+            if let Some(worker) = self
+                .workers
+                .lock()
+                .unwrap()
+                .get_mut(parent)
+                .and_then(|ws| ws.iter_mut().find(|w| w.id == id))
+            {
+                worker.snapshot = swarm::summary(log, &self.token);
+            }
+        }
+        if !cancelled {
+            self.swarm_notify.notify_waiters();
         }
         (self.emit)(event)
     }

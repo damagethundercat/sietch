@@ -18,9 +18,26 @@ export type AssistantItem =
   | { type: "artifact"; artifact: CanvasArtifact }
   | { type: "error"; message: string };
 
+/** A worker the lead run started. Its events stay here and never change the lead's own turn. */
+export interface SubagentRun {
+  runId: string;
+  parentRunId: string;
+  title: string;
+  role?: string;
+  provider: AgentProvider;
+  model?: string;
+  profileId?: string;
+  status: "running" | "done" | "error" | "cancelled";
+  items: AssistantItem[];
+  committedArtifactIds: string[];
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
+}
+
 export type Turn =
   | { id: string; role: "user"; text: string; refs: TurnRef[] }
-  | { id: string; role: "assistant"; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error" };
+  | { id: string; role: "assistant"; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error"; subagents?: SubagentRun[] };
 
 /** A follow-up written while the agent was working. It lives in memory only. */
 export interface QueuedMessage {
@@ -67,20 +84,70 @@ type Action =
   | { kind: "send" | "enqueue"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
 
 type Assistant = Extract<Turn, { role: "assistant" }>;
-function applyEvent(chat: Chat, e: AgentEvent) {
-  const turn = chat.turns.at(-1);
-  if (turn?.role !== "assistant" || turn.runId !== e.runId) return;
-  const patch = (fn: (items: AssistantItem[]) => Partial<Assistant>) => {
-    const items = turn.items.slice();
-    chat.turns = [...chat.turns.slice(0, -1), { ...turn, items, ...fn(items) }];
-  };
+/** Folds what a run said or did into its items. A lead and its subagents read the same way. */
+function applyItems(current: AssistantItem[], e: AgentEvent): AssistantItem[] {
+  const items = current.slice();
+  const last = items.at(-1);
   /** Anything after a reply closes it, so it never looks unfinished. */
-  const closeText = (items: AssistantItem[]) => {
+  const closeText = () => {
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (it.type === "text" && it.streaming) items[i] = { ...it, streaming: false };
     }
   };
+  switch (e.kind) {
+    case "thinking":
+      closeText();
+      if (last?.type === "thinking") items[items.length - 1] = { ...last, text: `${last.text}${last.text && !e.delta ? "\n" : ""}${e.text}` };
+      else items.push({ type: "thinking", text: e.text });
+      break;
+    case "command_start":
+      closeText();
+      items.push({ type: "command", id: e.id, command: e.command, running: true });
+      break;
+    case "command_end": {
+      const i = items.findIndex((it) => it.type === "command" && it.id === e.id);
+      const item: AssistantItem = {
+        type: "command",
+        id: e.id,
+        command: e.command,
+        running: false,
+        exitCode: e.exitCode,
+        output: capOutput(e.output),
+      };
+      if (i >= 0) items[i] = item;
+      else items.push(item);
+      break;
+    }
+    case "message_delta":
+      if (last?.type === "text" && last.streaming) items[items.length - 1] = { ...last, text: last.text + e.text };
+      else items.push({ type: "text", text: e.text, streaming: true });
+      break;
+    case "message_done":
+      if (last?.type === "text" && last.streaming) items[items.length - 1] = { type: "text", text: e.text || last.text, streaming: false };
+      else if (e.text) items.push({ type: "text", text: e.text, streaming: false });
+      break;
+    case "artifact_committed":
+      items.push({ type: "artifact", artifact: e.artifact });
+      break;
+    case "finished":
+    case "error":
+      closeText();
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.type === "command" && it.running) items[i] = { ...it, running: false };
+      }
+      break;
+  }
+  return items;
+}
+
+/** Events of the lead run. Subagent events go through `applyWorkerEvent` and never reach the chat. */
+function applyEvent(chat: Chat, e: AgentEvent) {
+  const turn = chat.turns.at(-1);
+  if (turn?.role !== "assistant" || turn.runId !== e.runId) return;
+  const next: Assistant = { ...turn, items: applyItems(turn.items, e) };
+  chat.turns = [...chat.turns.slice(0, -1), next];
   switch (e.kind) {
     case "started":
       if (e.accountId) {
@@ -89,96 +156,58 @@ function applyEvent(chat: Chat, e: AgentEvent) {
         chat.accountId = e.accountId;
       }
       if (e.threadId) chat.threadId = e.threadId;
-      patch(() => ({}));
       break;
     case "thread":
       chat.threadId = e.threadId;
       if (e.accountId) chat.accountId = e.accountId;
       break;
-    case "thinking":
-      patch((items) => {
-        closeText(items);
-        const last = items[items.length - 1];
-        if (last?.type === "thinking") items[items.length - 1] = { ...last, text: `${last.text}${last.text && !e.delta ? "\n" : ""}${e.text}` };
-        else items.push({ type: "thinking", text: e.text });
-        return {};
-      });
-      break;
-    case "command_start":
-      patch((items) => {
-        closeText(items);
-        items.push({ type: "command", id: e.id, command: e.command, running: true });
-        return {};
-      });
-      break;
-    case "command_end":
-      patch((items) => {
-        const i = items.findIndex((it) => it.type === "command" && it.id === e.id);
-        const item: AssistantItem = {
-          type: "command",
-          id: e.id,
-          command: e.command,
-          running: false,
-          exitCode: e.exitCode,
-          output: capOutput(e.output),
-        };
-        if (i >= 0) items[i] = item;
-        else items.push(item);
-        return {};
-      });
-      break;
-    case "message_delta":
-      patch((items) => {
-        const last = items[items.length - 1];
-        if (last?.type === "text" && last.streaming) items[items.length - 1] = { ...last, text: last.text + e.text };
-        else items.push({ type: "text", text: e.text, streaming: true });
-        return {};
-      });
-      break;
-    case "message_done":
-      patch((items) => {
-        const last = items[items.length - 1];
-        if (last?.type === "text" && last.streaming)
-          items[items.length - 1] = { type: "text", text: e.text || last.text, streaming: false };
-        else if (e.text) items.push({ type: "text", text: e.text, streaming: false });
-        return {};
-      });
-      break;
-    case "artifact_committed":
-      patch((items) => {
-        items.push({ type: "artifact", artifact: e.artifact });
-        return {};
-      });
-      break;
     case "finished":
       if (e.threadId) chat.threadId = e.threadId;
       if (e.accountId) chat.accountId = e.accountId;
       if (e.usage) chat.usage = e.usage;
-      patch((items) => {
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i];
-          if (it.type === "text" && it.streaming) items[i] = { ...it, streaming: false };
-          if (it.type === "command" && it.running) items[i] = { ...it, running: false };
-        }
-        return { status: "done" };
-      });
+      next.status = "done";
       chat.running = false;
       chat.runId = null;
       break;
     case "error":
-      patch((items) => {
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i];
-          if (it.type === "text" && it.streaming) items[i] = { ...it, streaming: false };
-          if (it.type === "command" && it.running) items[i] = { ...it, running: false };
-        }
-        items.push({ type: "error", message: e.message });
-        return { status: "error" };
-      });
+      next.items.push({ type: "error", message: e.message });
+      next.status = "error";
       chat.running = false;
       chat.runId = null;
       break;
   }
+}
+
+function applyWorkerEvent(worker: SubagentRun, e: AgentEvent): SubagentRun {
+  // Whatever arrives after the end is late: a stopped worker stays stopped.
+  if (worker.status !== "running") return worker;
+  switch (e.kind) {
+    case "thinking":
+    case "command_start":
+    case "command_end":
+    case "message_delta":
+    case "message_done":
+      return { ...worker, items: applyItems(worker.items, e) };
+    case "artifact_committed":
+      return { ...worker, items: applyItems(worker.items, e), committedArtifactIds: [...worker.committedArtifactIds, e.artifact.id] };
+    case "finished":
+      return { ...worker, items: applyItems(worker.items, e), status: "done", finishedAt: new Date().toISOString() };
+    case "error": {
+      const cancelled = e.errorKind === "cancelled";
+      return {
+        ...worker, items: applyItems(worker.items, e), status: cancelled ? "cancelled" : "error",
+        finishedAt: new Date().toISOString(), error: cancelled ? undefined : e.message,
+      };
+    }
+    default:
+      return worker;
+  }
+}
+
+/** Subagents worth listing next to a conversation: those of its latest reply, and any still running. */
+export function chatSubagents(chat: Pick<Chat, "turns">): SubagentRun[] {
+  const replies = chat.turns.filter((t) => t.role === "assistant");
+  return replies.flatMap((t, i) => (t.subagents ?? []).filter((w) => i === replies.length - 1 || w.status === "running"));
 }
 
 export const agentTitle = (id: string) => id === "agent-1" ? "에이전트" : "에이전트 " + id.slice(6);
@@ -241,6 +270,8 @@ function buildHandoff(turns: Turn[]): string | undefined {
   return blocks.length ? blocks.join("\n") : undefined;
 }
 
+const DEFAULT_WORKER_TITLE = "서브에이전트";
+const INTERRUPTED = "앱 종료로 중단되었습니다";
 /** Max stored command output per item, so huge logs never bloat sessions.json. */
 const MAX_COMMAND_OUTPUT = 4096;
 
@@ -279,6 +310,31 @@ function sanitizeItem(raw: unknown): AssistantItem | null {
   }
 }
 
+function sanitizeSubagent(raw: unknown): SubagentRun | null {
+  if (!raw || typeof raw !== "object") return null;
+  const w = raw as Record<string, unknown>;
+  const text = (v: unknown) => (typeof v === "string" && v ? v : undefined);
+  const runId = text(w.runId);
+  const parentRunId = text(w.parentRunId);
+  if (!runId || !parentRunId) return null;
+  const interrupted = w.status === "running";
+  return {
+    runId,
+    parentRunId,
+    title: text(w.title) ?? DEFAULT_WORKER_TITLE,
+    role: text(w.role),
+    provider: w.provider === "antigravity" || w.provider === "claude" ? w.provider : "codex",
+    model: text(w.model),
+    profileId: text(w.profileId),
+    status: w.status === "done" || w.status === "cancelled" ? w.status : "error",
+    items: Array.isArray(w.items) ? w.items.map(sanitizeItem).filter((x): x is AssistantItem => x !== null) : [],
+    committedArtifactIds: Array.isArray(w.committedArtifactIds) ? w.committedArtifactIds.filter((x): x is string => typeof x === "string") : [],
+    startedAt: text(w.startedAt) ?? "",
+    finishedAt: text(w.finishedAt),
+    error: interrupted ? INTERRUPTED : text(w.error),
+  };
+}
+
 function sanitizeTurn(raw: unknown): Turn | null {
   if (!raw || typeof raw !== "object") return null;
   const t = raw as Record<string, unknown>;
@@ -292,9 +348,13 @@ function sanitizeTurn(raw: unknown): Turn | null {
     let status: "running" | "done" | "error" = t.status === "error" ? "error" : t.status === "running" ? "running" : "done";
     if (status === "running") {
       status = "error";
-      if (items.at(-1)?.type !== "error") items.push({ type: "error", message: "앱 종료로 중단되었습니다" });
+      if (items.at(-1)?.type !== "error") items.push({ type: "error", message: INTERRUPTED });
     }
-    return { id, role: "assistant", runId: typeof t.runId === "string" ? t.runId : null, items, status };
+    const subagents = Array.isArray(t.subagents) ? t.subagents.map(sanitizeSubagent).filter((x): x is SubagentRun => x !== null) : [];
+    return {
+      id, role: "assistant", runId: typeof t.runId === "string" ? t.runId : null, items, status,
+      ...(subagents.length > 0 && { subagents }),
+    };
   }
   return null;
 }
@@ -403,13 +463,14 @@ function createSpaceSessions(dir: string, detached: boolean) {
   /** Payload with every command output stripped, used as a last-resort retry. */
   function trimmedPayload() {
     const payload = snapshotPayload();
+    const trim = (items: AssistantItem[]) => items.map((it) => (it.type === "command" ? { ...it, output: capOutput(it.output, 256) } : it));
     return {
       ...payload,
       sessions: payload.sessions.map((s) => ({
         ...s,
         turns: s.turns.map((t) =>
           t.role === "assistant"
-            ? { ...t, items: t.items.map((it) => (it.type === "command" ? { ...it, output: capOutput(it.output, 256) } : it)) }
+            ? { ...t, items: trim(t.items), subagents: t.subagents?.map((w) => ({ ...w, items: trim(w.items) })) }
             : t,
         ),
       })),
@@ -455,6 +516,38 @@ function createSpaceSessions(dir: string, detached: boolean) {
   function update(chat: Chat, saveMode: "none" | "debounce" | "immediate" = "none") {
     publish({ ...state, sessions: state.sessions.map((s) => (s.id === chat.id ? chat : s)) }, saveMode);
   }
+  /** Changes the subagents of the first reply that matches. Returns false when there is none. */
+  function patchWorkers(match: (turn: Assistant) => boolean, change: (workers: SubagentRun[], chat: Chat) => SubagentRun[], immediate = false) {
+    for (const chat of state.sessions) {
+      const turn = chat.turns.find((t): t is Assistant => t.role === "assistant" && match(t));
+      if (!turn) continue;
+      const before = turn.subagents ?? [];
+      const subagents = change(before, chat);
+      if (subagents.length !== before.length || subagents.some((w, i) => w !== before[i])) {
+        dirty = true;
+        update({ ...chat, turns: chat.turns.map((t) => (t === turn ? { ...turn, subagents } : t)) }, immediate ? "immediate" : "debounce");
+      }
+      return true;
+    }
+    return false;
+  }
+  /** Takes the events of subagents. False means the event belongs to nobody known here. */
+  function handleWorkerEvent(e: AgentEvent): boolean {
+    if (e.kind === "started" && e.parentRunId) {
+      const { runId, parentRunId, title, role, provider, model, profileId } = e;
+      return patchWorkers((t) => t.runId === parentRunId, (workers, chat) =>
+        workers.some((w) => w.runId === runId) ? workers : [...workers, {
+          runId, parentRunId, title: title || DEFAULT_WORKER_TITLE, role, provider: provider ?? chat.provider, model, profileId,
+          status: "running", items: [], committedArtifactIds: [], startedAt: new Date().toISOString(),
+        }], true);
+    }
+    const immediate = e.kind === "finished" || e.kind === "error" || e.kind === "artifact_committed";
+    return patchWorkers(
+      (t) => !!t.subagents?.some((w) => w.runId === e.runId),
+      (workers) => workers.map((w) => (w.runId === e.runId ? applyWorkerEvent(w, e) : w)),
+      immediate,
+    );
+  }
   function handleEvent(e: AgentEvent) {
     if (detached) return;
     const owner = state.sessions.find((s) => s.runId === e.runId);
@@ -465,7 +558,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       const immediate = e.kind === "finished" || e.kind === "error" || e.kind === "thread" || e.kind === "artifact_committed";
       update(chat, immediate ? "immediate" : "debounce");
       if (e.kind === "finished") settle(chat);
-    } else if (pending) {
+    } else if (!handleWorkerEvent(e) && pending) {
       // The IPC event can beat runAgent's response. Never guess which send owns it.
       const queue = early.get(e.runId) ?? [];
       queue.push(e);
@@ -639,6 +732,9 @@ function createSpaceSessions(dir: string, detached: boolean) {
           await api.cancelAgent(runId);
           window.setTimeout(() => {
             if (find(id)?.runId === runId) handleEvent({ kind: "error", runId, message: "중단했습니다" });
+            // Stopping the lead stops its subagents. Whatever did not say so by now is closed here.
+            patchWorkers((t) => t.runId === runId, (workers) =>
+              workers.map((w) => applyWorkerEvent(w, { kind: "error", runId: w.runId, message: "중단했습니다", errorKind: "cancelled" })), true);
           }, 4000);
         } catch (err) {
           const chat = find(id);
@@ -682,7 +778,13 @@ function createSpaceSessions(dir: string, detached: boolean) {
           for (const event of early.get(runId) ?? []) if (chat.running) applyEvent(chat, event);
           early.delete(runId);
           update(chat, "immediate");
-          if (!chat.running) settle(chat);
+          // Subagents may have started before this response too.
+          for (const [workerId, events] of early) {
+            if (!events.some((x) => x.kind === "started" && x.parentRunId === runId)) continue;
+            early.delete(workerId);
+            events.forEach(handleWorkerEvent);
+          }
+          if (!chat.running) settle(find(id)!);
         } catch (err) {
           if (find(id)?.turns.at(-1)?.id === reply.id)
             update(
@@ -757,7 +859,7 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
   const store = spaces.get(spaceDir)!;
   const [spaceOfRun] = useState(() => (runId: string) => {
     for (const [dir, s] of spaces)
-      if (s.read().sessions.some((c) => c.turns.some((t) => t.role === "assistant" && t.runId === runId))) return dir;
+      if (s.read().sessions.some((c) => c.turns.some((t) => t.role === "assistant" && (t.runId === runId || t.subagents?.some((w) => w.runId === runId))))) return dir;
   });
   const [handleEvent] = useState(() => (event: AgentEvent) => spaces.forEach((s) => s.handleEvent(event)));
   useEffect(store.connect, [store]);
@@ -768,7 +870,7 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     ...state,
     ...active,
     handleEvent,
-    /** The Space whose conversation started this run. */
+    /** The Space whose conversation started this run, or the lead of this subagent. */
     spaceOfRun,
     get: store.get,
     ensure: store.ensure,
@@ -787,6 +889,8 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     removeQueued: (id: string, queueId: string) => store.dispatch({ kind: "unqueue", id, queueId }),
     /** Resumes a queue that an error left waiting. */
     sendQueued: (id: string) => store.dispatch({ kind: "sendQueued", id }),
+    /** Stops one subagent. Its lead and the others go on. */
+    cancelSubagent: (subRunId: string): Promise<void> => api.cancelAgent(subRunId),
     cancelFor: (id: string) => store.dispatch({ kind: "cancel", id }),
     sendFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "send", id, prompt, selection, refs, options }),
