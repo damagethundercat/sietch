@@ -738,6 +738,41 @@ fn inline_image(path: &str) -> std::io::Result<bool> {
             | image::ImageFormat::Gif)
     ))
 }
+// The provider adapters call context on the same runner task.
+tokio::task_local! { static DELEGATED: bool; }
+const SUBAGENT: &str = "You are a delegated subagent. Complete the assigned task yourself, commit any visual outputs via sietch-bridge, do not spawn further subagents, and finish with a concise summary + verification.";
+
+fn selection_references(b: &SpaceBoard, s: &SelectionSnapshot) -> Vec<RunReference> {
+    let mut counts = [0; 3];
+    s.artifact_ids
+        .iter()
+        .filter_map(|id| {
+            let a = b.artifacts.iter().find(|a| a.id == *id)?;
+            let i = if a.media_kind == MediaKind::Video {
+                1
+            } else if a.media_kind == MediaKind::Mask || a.mask_for_id.is_some() {
+                2
+            } else {
+                0
+            };
+            let kind = ["image", "video", "mask"][i];
+            counts[i] += 1;
+            Some(RunReference {
+                alias: format!("@{kind}{}", counts[i]),
+                kind: kind.into(),
+                artifact_id: Some(id.clone()),
+                ..Default::default()
+            })
+        })
+        .chain(s.note_ids.iter().enumerate().map(|(i, id)| RunReference {
+            alias: format!("@note{}", i + 1),
+            kind: "note".into(),
+            note_id: Some(id.clone()),
+            ..Default::default()
+        }))
+        .collect::<Vec<_>>()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn context(
     b: &SpaceBoard,
@@ -754,35 +789,7 @@ pub(crate) fn context(
 ) -> (String, Vec<String>) {
     let fallback;
     let references = if references.is_empty() {
-        let mut counts = [0; 3];
-        fallback = s
-            .artifact_ids
-            .iter()
-            .filter_map(|id| {
-                let a = b.artifacts.iter().find(|a| a.id == *id)?;
-                let i = if a.media_kind == MediaKind::Video {
-                    1
-                } else if a.media_kind == MediaKind::Mask || a.mask_for_id.is_some() {
-                    2
-                } else {
-                    0
-                };
-                let kind = ["image", "video", "mask"][i];
-                counts[i] += 1;
-                Some(RunReference {
-                    alias: format!("@{kind}{}", counts[i]),
-                    kind: kind.into(),
-                    artifact_id: Some(id.clone()),
-                    ..Default::default()
-                })
-            })
-            .chain(s.note_ids.iter().enumerate().map(|(i, id)| RunReference {
-                alias: format!("@note{}", i + 1),
-                kind: "note".into(),
-                note_id: Some(id.clone()),
-                ..Default::default()
-            }))
-            .collect::<Vec<_>>();
+        fallback = selection_references(b, s);
         &fallback
     } else {
         references
@@ -881,6 +888,18 @@ POST /commit for scratch results with path, parentIds, stage, method (e.g. API �
     if let Some(summary) = summary {
         msg.push_str(summary);
         msg.push('\n');
+    }
+    if DELEGATED.try_with(|child| *child).unwrap_or(false) {
+        msg.insert_str(0, &format!("{SUBAGENT}\n"));
+    } else if settings
+        .config()
+        .ok()
+        .is_some_and(|c| !c.agent_profiles.is_empty())
+    {
+        msg.push_str(r#"
+Subagents (optional for parallel or specialized tasks):
+sietch-bridge swarm profiles | spawn --prompt "..." [--profile NAME_OR_ID] [--title "..."] [--artifact ID] | status | wait [--id ID] | stop <workerId>
+"#);
     }
     if let Some(role) = system_prompt.filter(|s| !s.trim().is_empty()) {
         msg.push_str("\nRole instructions:\n");
@@ -1048,7 +1067,9 @@ impl Backend {
             !b.local_only,
             "로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다"
         );
-        self.store.select(&dir, s.clone())?;
+        if options.parent_run_id.is_none() {
+            self.store.select(&dir, s.clone())?;
+        }
         let cfg = self.settings.config()?;
         let mut options = options;
         let profile = cfg
@@ -1071,6 +1092,10 @@ impl Backend {
             options.access_mode = Some(p.access_mode);
         }
         let system_prompt = profile.and_then(|p| p.system_prompt.clone());
+        let delegated = options.parent_run_id.is_some();
+        if delegated && options.references.is_empty() {
+            options.references = selection_references(&b, &s);
+        }
         let provider = options.provider.unwrap_or_default();
         let requested = options
             .account_id
@@ -1102,6 +1127,10 @@ impl Backend {
         let runner = self.runners.subscribe();
         self.begin_run(
             RunLogEntry {
+                parent_run_id: options.parent_run_id.clone(),
+                root_run_id: options.root_run_id.clone(),
+                title: options.title.clone(),
+                role: options.role.clone(),
                 run_id: run_id.clone(),
                 space_dir: b.space_dir.clone(),
                 provider,
@@ -1123,9 +1152,16 @@ impl Backend {
         )?;
         let app = self.clone();
         let result = run_id.clone();
-        tokio::spawn(async move {
+        let runner_task = async move {
             let _runner = runner;
             app.emit_event(Started {
+                provider: Some(provider),
+                parent_run_id: options.parent_run_id.clone(),
+                root_run_id: options.root_run_id.clone(),
+                title: options.title.clone(),
+                role: options.role.clone(),
+                profile_id: options.profile_id.clone(),
+                model: options.model.clone(),
                 account_id: Some(account.id.clone()),
                 run_id: run_id.clone(),
                 thread_id: thread_id.clone(),
@@ -1272,7 +1308,8 @@ impl Backend {
                     message: e.to_string().replace(&app.token, "[redacted]"),
                 },
             })
-        });
+        };
+        tokio::spawn(DELEGATED.scope(delegated, runner_task));
         Ok(result)
     }
     async fn execute(

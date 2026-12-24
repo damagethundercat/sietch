@@ -1333,6 +1333,7 @@ async fn run_agent(
         model,
         reasoning_effort,
         access_mode,
+        ..Default::default()
     };
     let id = app
         .inner()

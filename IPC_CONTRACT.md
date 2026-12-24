@@ -323,6 +323,10 @@ export interface UsageSnapshot {
 
 export interface RunLogEntry {
   runId: string;
+  parentRunId?: string;
+  rootRunId?: string;
+  title?: string;
+  role?: string;
   spaceDir: string;
   provider: AgentProvider;
   accountId?: string;
@@ -593,7 +597,19 @@ export interface TerminalExitEvent {
 }
 
 export type AgentEvent =
-  | { kind: "started"; runId: string; threadId?: string; accountId?: string }
+  | {
+      kind: "started";
+      runId: string;
+      threadId?: string;
+      accountId?: string;
+      parentRunId?: string;
+      rootRunId?: string;
+      title?: string;
+      role?: string;
+      provider?: AgentProvider;
+      profileId?: string;
+      model?: string;
+    }
   | { kind: "thread"; runId: string; threadId: string; accountId?: string }
   | { kind: "thinking"; runId: string; text: string; delta?: boolean }
   | { kind: "command_start"; runId: string; id: string; command: string }
@@ -765,7 +781,13 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /panels/open` (`{ runId?, spaceDir?, pluginId, panelId? }`) validates that `pluginId` is enabled and supported, resolves `panelId` (defaulting to the plugin's first panel when omitted), emits `sietch:open-panel-request`, and returns `{ ok: true, pluginId, panelId, title }`.
 - `POST /sections` (`{ runId?, spaceDir?, id?, title, x?, y?, w?, h?, artifactIds?, padding?, color? }`) -> `CanvasSection` (creates or updates a canvas section; when `artifactIds` is provided, computes a padded bounding box around those artifacts automatically).
 - `POST /canvas/move` (`{ runId?, spaceDir?, artifacts?: MoveSpec[], notes?: MoveSpec[], sections?: MoveSpec[] }`) -> `{ ok: true, seq }` (batch moves/resizes canvas cards, notes, and sections so agents can organize boards).
-- **Agent CLI helper (`sietch-bridge`)**: Sietch materializes a lightweight cross-platform helper in `~/.sietch/bin/` and prepends it to `PATH` for agent child processes, exposing `sietch-bridge context [--all] | tools [id] | guide <operationId> [--key K] | options <operationId> <fieldKey> [--q Q] [--limit N] | generate --prompt P ... | action <pluginId> <action> [--params-json JSON] | open-panel <pluginId> [panelId] | pending ... | progress <pendingId> ... | commit <path> ... | note <text>` using `$SIETCH_API_URL`, `$SIETCH_API_TOKEN`, and `$SIETCH_RUN_ID` without printing the token.
+- **Lightweight Swarm (Paseo-style subagents, max depth 1, max 4 concurrent per parent run)**:
+  - `GET /swarm/profiles` -> `{ profiles: { id, name, role?, provider, model, reasoningEffort, accessMode }[] }` (omits `systemPrompt` and private paths).
+  - `POST /swarm/spawn` (`{ runId, profileId?, profile?, title?, prompt, artifactIds?, noteIds? }`) -> `{ runId: string, parentRunId: string, title: string, role?: string, profileId?: string, provider: AgentProvider, model?: string, status: "running" }`. Rejects nested subagents (`parentRunId` already set) with `403`, and >4 concurrent active workers under the same parent with `429`. Cancelling a parent run automatically cascades cancellation to all active child workers.
+  - `GET /swarm/status?runId=<parentRunId>&ids=<comma-separated>` -> `{ workers: { runId, parentRunId, title, role?, provider, model?, status, responseText?, error?, committedArtifactIds, commandCount, startedAt, finishedAt? }[] }`.
+  - `POST /swarm/wait` (`{ runId, workerIds?: string[], timeoutSecs?: number }`) -> `{ timedOut: boolean, workers: [...] }` (waits until all targeted workers of `runId` reach a terminal status, the timeout expires — default 300s, clamped to 1..=600s — or the parent run is cancelled).
+  - `POST /swarm/stop` (`{ runId, workerId: string }`) -> `{ ok: true, workerId }` (verifies `workerId` belongs to `runId` before cancelling).
+- **Agent CLI helper (`sietch-bridge`)**: Sietch materializes a lightweight cross-platform helper in `~/.sietch/bin/` and prepends it to `PATH` for agent child processes, exposing `sietch-bridge context [--all] | tools [id] | guide <operationId> [--key K] | options <operationId> <fieldKey> [--q Q] [--limit N] | generate --prompt P ... | action <pluginId> <action> [--params-json JSON] | open-panel <pluginId> [panelId] | pending ... | progress <pendingId> ... | commit <path> ... | note <text> | section ... | layout ... | swarm profiles | swarm spawn --prompt P [--profile NAME_OR_ID] [--title T] [--artifact ID] | swarm status [--id ID] | swarm wait [--id ID] [--timeout SEC] | swarm stop <workerId>` using `$SIETCH_API_URL`, `$SIETCH_API_TOKEN`, and `$SIETCH_RUN_ID` without printing the token.
 - `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
 - `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas, options and doctor checks. Both views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`.
 - Successful actions and imported generations update `<settings_dir>/plugin_usage.json` atomically as `spaceDir -> operationId -> lastUsedUnixSecs`. Legacy plugin-only keys remain readable but do not rank individual operations. Prompts show up to three recent active operations or six cold-start IDs (generators first). Resumed Codex threads receive updates only on a new discovery revision.

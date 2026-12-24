@@ -342,6 +342,10 @@ export interface SpaceStorageSummary {
 
 export interface RunLogEntry {
   runId: string;
+  parentRunId?: string;
+  rootRunId?: string;
+  title?: string;
+  role?: string;
   spaceDir: string;
   provider: AgentProvider;
   accountId?: string;
@@ -593,7 +597,19 @@ export interface TerminalExitEvent {
 }
 
 export type AgentEvent =
-  | { kind: "started"; runId: string; threadId?: string; accountId?: string }
+  | {
+      kind: "started";
+      runId: string;
+      threadId?: string;
+      accountId?: string;
+      parentRunId?: string;
+      rootRunId?: string;
+      title?: string;
+      role?: string;
+      provider?: AgentProvider;
+      profileId?: string;
+      model?: string;
+    }
   | { kind: "thread"; runId: string; threadId: string; accountId?: string }
   | { kind: "thinking"; runId: string; text: string; delta?: boolean }
   | { kind: "command_start"; runId: string; id: string; command: string }

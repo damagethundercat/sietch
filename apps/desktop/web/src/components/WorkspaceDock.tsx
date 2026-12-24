@@ -1,10 +1,12 @@
 import { type CSSProperties, type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Bot, Images, LayoutGrid, Pencil, Plus, Puzzle, Terminal, Trash2, X } from "lucide-react";
+import { Bot, ChevronDown, Images, LayoutGrid, Pencil, Plus, Puzzle, Terminal, Trash2, X } from "lucide-react";
 import { api, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow } from "../api";
-import { agentTitle, byRecency, chatTitle, isAgentId, type AgentSession, type Chat } from "../agentSession";
+import { agentTitle, byRecency, chatSubagents, chatTitle, isAgentId, type AgentSession, type Chat } from "../agentSession";
 import type { PanelDockEvent, SpaceBoard, SpaceWorkspaceItem, SpaceWorkspacesState } from "../types";
 import { Menu } from "./AgentControls";
+import { QUIET_FOCUS, SubagentStatus, WORKER_PILL } from "./AgentPanel";
 import { InlineEditor } from "./Drawers";
+import { ProviderLogo } from "./ProviderLogo";
 import { overviewSlots, WorkspaceOverview } from "./WorkspaceOverview";
 import {
   panelSpecs,
@@ -783,6 +785,13 @@ type Props = {
 function SessionMenu({ id, session, dock }: { id: string; session: AgentSession; dock: Dock }) {
   const current = session.get(id);
   const [renaming, setRenaming] = useState<{ id: string; inList: boolean } | null>(null);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const toggle = (chatId: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(chatId)) next.add(chatId);
+      return next;
+    });
   const editor = (chat: Chat, className: string) => (
     <InlineEditor
       initial={chatTitle(chat)}
@@ -804,7 +813,7 @@ function SessionMenu({ id, session, dock }: { id: string; session: AgentSession;
       className="agent-picker min-w-0 max-w-full px-2! text-[12.5px]! font-medium"
       trigger={<span className="truncate" onDoubleClick={() => setRenaming({ id, inList: false })}>{current ? chatTitle(current) : agentTitle(id)}</span>}
     >
-      <button className="menu-item" onClick={() => void dock.newSession(id)}>
+      <button className={`menu-item focus-visible:ring-inset ${QUIET_FOCUS}`} onClick={() => void dock.newSession(id)}>
         <Plus size={14} className="shrink-0" />새 대화
       </button>
       <div className="menu-sep" />
@@ -817,15 +826,17 @@ function SessionMenu({ id, session, dock }: { id: string; session: AgentSession;
               {editor(chat, "h-[26px]!")}
             </div>
           );
-        return (
-          <div key={chat.id} data-session={chat.id} className="group relative">
-            <button className="menu-item group-focus-within:pr-[50px]! group-hover:pr-[50px]!" aria-pressed={chat.id === id} title={title} onClick={() => dock.switchSession(id, chat.id)}>
+        const workers = chatSubagents(chat);
+        const open = workers.length > 0 && expanded.has(chat.id);
+        const row = (
+          <div className="group relative min-w-0 flex-1">
+            <button className={`menu-item focus-visible:ring-inset group-focus-within:pr-[50px]! group-hover:pr-[50px]! ${QUIET_FOCUS}`} aria-pressed={chat.id === id} title={title} onClick={() => dock.switchSession(id, chat.id)}>
               {chat.running && <span className="pulse-dot size-1.5 shrink-0 rounded-full bg-fg" />}
               <span className="min-w-0 flex-1 truncate">{title}</span>
               {turns > 0 && <small className="shrink-0 text-fg-muted tabular-nums group-focus-within:opacity-0 group-hover:opacity-0">{turns}턴</small>}
             </button>
             <button
-              className="icon-btn absolute top-1/2 right-[25px] size-[22px]! -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              className={`icon-btn absolute top-1/2 right-[25px] size-[22px]! -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 ${QUIET_FOCUS}`}
               title="이름 변경"
               aria-label={`${title} 이름 변경`}
               onClick={(e) => {
@@ -836,7 +847,7 @@ function SessionMenu({ id, session, dock }: { id: string; session: AgentSession;
               <Pencil size={12} />
             </button>
             <button
-              className="icon-btn absolute top-1/2 right-1 size-[22px]! -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              className={`icon-btn absolute top-1/2 right-1 size-[22px]! -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 ${QUIET_FOCUS}`}
               title="대화 삭제"
               aria-label={`${title} 삭제`}
               onClick={(e) => {
@@ -846,6 +857,44 @@ function SessionMenu({ id, session, dock }: { id: string; session: AgentSession;
             >
               <Trash2 size={13} />
             </button>
+          </div>
+        );
+        return (
+          <div key={chat.id} data-session={chat.id}>
+            <div className="flex items-center gap-1">
+              {row}
+              {workers.length > 0 && (
+                <button
+                  className={`${WORKER_PILL} mr-1 hover:bg-hover hover:text-fg ${QUIET_FOCUS}`}
+                  title={`서브에이전트 ${workers.length}`}
+                  aria-label={`${title} 서브에이전트 ${workers.length}`}
+                  aria-expanded={open}
+                  onClick={(e) => {
+                    e.stopPropagation(); // Keeps the list open.
+                    toggle(chat.id);
+                  }}
+                >
+                  {workers.length}
+                  <ChevronDown size={11} className={`transition-transform ${open ? "" : "-rotate-90"}`} />
+                </button>
+              )}
+            </div>
+            {open && (
+              <div className="my-0.5 ml-[14px] border-l-[0.5px] border-line-2 pl-1.5">
+                {workers.map((w) => (
+                  <button
+                    key={w.runId}
+                    className={`flex h-[26px] w-full items-center gap-2 rounded-[4px] px-1.5 text-left text-[12.5px] text-fg-muted hover:bg-hover hover:text-fg focus-visible:ring-inset ${QUIET_FOCUS}`}
+                    title={w.title}
+                    onClick={() => dock.switchSession(id, chat.id)}
+                  >
+                    <ProviderLogo provider={w.provider} size={12} />
+                    <span className="min-w-0 flex-1 truncate">{w.title}</span>
+                    <SubagentStatus status={w.status} />
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         );
       })}
