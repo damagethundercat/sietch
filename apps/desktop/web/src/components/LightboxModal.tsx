@@ -1,5 +1,5 @@
 import { ModalSurface } from "./ModalSurface";
-import { Brush, Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, PanelsTopLeft, X } from "lucide-react";
+import { Brush, Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, FolderOpen, PanelsTopLeft, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact, PluginPanelSpec } from "../types";
@@ -50,11 +50,12 @@ interface Props {
   onSelect?: (id: string) => void;
   onClose: () => void;
   onOpenMask: (id: string) => void;
+  onToast: (msg: string, kind?: "info" | "error") => void;
   /** Present when the panel that produced this artifact can be opened. */
   onOpenPanel?: () => void;
 }
 
-export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect, onClose, onOpenMask, onOpenPanel }: Props) {
+export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect, onClose, onOpenMask, onToast, onOpenPanel }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | undefined>(undefined);
   // Measured natural size is keyed by artifact id so a stale measurement never leaks into the next item.
@@ -63,6 +64,8 @@ export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect,
   // Also keyed by artifact id: a video this webview cannot decode, and a failed hand-off to the OS.
   const [unplayable, setUnplayable] = useState<string | null>(null);
   const [openError, setOpenError] = useState<{ id: string; message: string } | null>(null);
+  const [fileCopied, setFileCopied] = useState<string | null>(null);
+  const fileTimer = useRef<number | undefined>(undefined);
   const src = mediaSrc(a.filePath); // always full resolution, never the canvas thumbnail
   const prompt = a.recipe?.prompt;
 
@@ -83,7 +86,10 @@ export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect,
     setOpenError(null);
     window.clearTimeout(copiedTimer.current);
   }, [a.id, a.width, a.height]);
-  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
+  useEffect(() => () => {
+    window.clearTimeout(copiedTimer.current);
+    window.clearTimeout(fileTimer.current);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -121,6 +127,21 @@ export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect,
   const openExternal = () => {
     setOpenError(null);
     api.openArtifactExternal(spaceDir, a.id).catch((err) => setOpenError({ id: a.id, message: errorText(err) }));
+  };
+
+  const reveal = () => {
+    api.revealArtifactInFolder(spaceDir, a.id).catch((err) => onToast(`폴더를 열지 못했습니다: ${errorText(err)}`, "error"));
+  };
+
+  const copyFile = async () => {
+    try {
+      await api.copyArtifactFileToClipboard(spaceDir, a.id);
+      setFileCopied(a.id);
+      window.clearTimeout(fileTimer.current);
+      fileTimer.current = window.setTimeout(() => setFileCopied(null), 1400);
+    } catch (err) {
+      onToast(`파일을 복사하지 못했습니다: ${errorText(err)}`, "error");
+    }
   };
 
   const navBtn = (dir: -1 | 1) => (
@@ -184,7 +205,7 @@ export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect,
             <div className="mt-1 text-[14px] font-medium text-fg">이 영상 코덱은 앱 내에서 재생할 수 없습니다</div>
             <div className="mt-1 text-[12px] text-fg-muted">ProRes 등 특수 코덱은 외부 플레이어에서 확인할 수 있습니다.</div>
             <button className="btn mt-4" onClick={openExternal}>
-              <ExternalLink size={16} /> 기본 앱으로 열기
+              <ExternalLink size={16} /> 외부 앱으로 열기
             </button>
           </div>
         ) : a.mediaKind === "video" ? (
@@ -228,18 +249,22 @@ export function LightboxModal({ artifact: a, spaceDir, artifacts = [], onSelect,
       <aside className="glass-panel flex w-[320px] shrink-0 flex-col border-l border-line bg-band">
         <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line pr-2 pl-4">
           <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{artifactCaption(a)}</span>
-          {a.mediaKind === "video" && (
-            <button className="icon-btn" onClick={openExternal} title="기본 앱으로 열기" aria-label="기본 앱으로 열기">
-              <ExternalLink size={15} />
-            </button>
-          )}
+          <button className="icon-btn" onClick={reveal} title="폴더에서 보기" aria-label="폴더에서 보기">
+            <FolderOpen size={15} />
+          </button>
+          <button className="icon-btn" onClick={() => void copyFile()} title={fileCopied === a.id ? "복사됨" : "파일 복사"} aria-label="파일 복사">
+            {fileCopied === a.id ? <Check size={15} /> : <Copy size={15} />}
+          </button>
+          <button className="icon-btn" onClick={openExternal} title="외부 앱으로 열기" aria-label="외부 앱으로 열기">
+            <ExternalLink size={15} />
+          </button>
           <button className="icon-btn" onClick={onClose} title="닫기 (Esc)">
             <X size={16} />
           </button>
         </div>
         {openError?.id === a.id && (
           <div role="alert" className="border-b border-line bg-danger-bg px-4 py-2 text-[12px] text-fg [overflow-wrap:anywhere]">
-            기본 앱으로 열지 못했습니다. {openError.message}
+            외부 앱으로 열지 못했습니다. {openError.message}
           </div>
         )}
         <div className="scroll-thin flex-1 space-y-5 overflow-y-auto p-4">

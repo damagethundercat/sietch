@@ -1,9 +1,24 @@
 import { Brush, Film, Maximize2, Play, Trash2 } from "lucide-react";
-import { memo, useState, type MouseEvent, type PointerEvent } from "react";
+import { memo, useRef, useState, type MouseEvent, type PointerEvent, type SyntheticEvent } from "react";
 import { artifactCaption, useArtifactSrc } from "../../lib/artifact";
 import type { CanvasArtifact } from "../../types";
 
-export type ResizeCorner = "nw" | "ne" | "sw" | "se";
+export type ResizeHandle = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
+
+/**
+ * Invisible grips on the card's border. Corners sit above the edges.
+ * `--canvas-chrome` keeps them, and the label, usable while the canvas is zoomed out.
+ */
+const HANDLES: [ResizeHandle, string][] = [
+  ["n", "inset-x-[7px] top-0 z-10 h-[calc(8px*var(--canvas-chrome,1))] -translate-y-1/2 cursor-ns-resize"],
+  ["s", "inset-x-[7px] bottom-0 z-10 h-[calc(8px*var(--canvas-chrome,1))] translate-y-1/2 cursor-ns-resize"],
+  ["w", "inset-y-[7px] left-0 z-10 w-[calc(8px*var(--canvas-chrome,1))] -translate-x-1/2 cursor-ew-resize"],
+  ["e", "inset-y-[7px] right-0 z-10 w-[calc(8px*var(--canvas-chrome,1))] translate-x-1/2 cursor-ew-resize"],
+  ["nw", "top-0 left-0 z-20 size-[calc(14px*var(--canvas-chrome,1))] -translate-1/2 cursor-nwse-resize"],
+  ["se", "right-0 bottom-0 z-20 size-[calc(14px*var(--canvas-chrome,1))] translate-1/2 cursor-nwse-resize"],
+  ["ne", "top-0 right-0 z-20 size-[calc(14px*var(--canvas-chrome,1))] translate-x-1/2 -translate-y-1/2 cursor-nesw-resize"],
+  ["sw", "bottom-0 left-0 z-20 size-[calc(14px*var(--canvas-chrome,1))] -translate-x-1/2 translate-y-1/2 cursor-nesw-resize"],
+];
 
 interface Props {
   w?: number;
@@ -11,7 +26,7 @@ interface Props {
   preferFullRes?: boolean;
   /** Enables background repair of corrupt cached thumbnails. */
   spaceDir?: string;
-  onResizeStart?: (e: PointerEvent<HTMLDivElement>, id: string, corner: ResizeCorner) => void;
+  onResizeStart?: (e: PointerEvent<HTMLDivElement>, id: string, handle: ResizeHandle) => void;
   artifact: CanvasArtifact;
   x: number;
   y: number;
@@ -23,6 +38,10 @@ interface Props {
   onOpenMask: (id: string) => void;
   onOpenLightbox: (id: string) => void;
   onDelete: (id: string) => void;
+  editingLabel: boolean;
+  onEditLabel: (id: string) => void;
+  /** `null` when editing was cancelled. */
+  onLabelDone: (id: string, value: string | null) => void;
 }
 
 export const ArtifactCard = memo(function ArtifactCard({
@@ -42,6 +61,9 @@ export const ArtifactCard = memo(function ArtifactCard({
   onOpenMask,
   onOpenLightbox,
   onDelete,
+  editingLabel,
+  onEditLabel,
+  onLabelDone,
 }: Props) {
   const selected = selectionIndex >= 0;
   const isMask = a.mediaKind === "mask";
@@ -163,32 +185,73 @@ export const ArtifactCard = memo(function ArtifactCard({
         </div>
       </div>
 
-      {onResizeStart && (["nw", "ne", "sw", "se"] as const).map((corner) => (
+      {onResizeStart && HANDLES.map(([handle, className]) => (
         <div
-          key={corner}
-          data-corner={corner}
-          className="absolute z-20 grid size-[14px] touch-none place-items-center"
-          style={{
-            [corner.includes("n") ? "top" : "bottom"]: -7,
-            [corner.includes("w") ? "left" : "right"]: -7,
-            cursor: corner === "nw" || corner === "se" ? "nwse-resize" : "nesw-resize",
-          }}
+          key={handle}
+          data-handle={handle}
+          className={`absolute touch-none ${className}`}
           onDoubleClick={stop}
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            onResizeStart(e, a.id, corner);
-          }}
-        >
-          <span className={`size-[7px] rounded-full border border-base bg-fg-soft shadow-sm ${selected ? "" : "opacity-0 group-hover:opacity-100"}`} />
-        </div>
+          onPointerDown={(e) => onResizeStart(e, a.id, handle)}
+        />
       ))}
 
-      {/* Ordered selection badge */}
-      {selected && (
-        <div className="pointer-events-none absolute -top-2 left-3 flex h-[20px] min-w-[20px] items-center justify-center rounded-full bg-accent px-1.5 text-[12px] font-semibold text-on-accent tabular-nums shadow-[0_2px_6px_rgba(0,0,0,0.4)]">
-          {selectionIndex + 1}
+      {/* Selection order and label share one row above the card, so they never overlap. */}
+      {(selected || editingLabel || a.label) && (
+        <div
+          className={`absolute bottom-full left-0 mb-[3px] flex h-[20px] max-w-[calc(100%/var(--canvas-chrome,1))] min-w-0 origin-bottom-left scale-(--canvas-chrome) items-center gap-1.5 ${editingLabel ? "w-full" : ""} ${a.label ? "" : "pointer-events-none"}`}
+          // On the whole row: the first click selects the card, which puts the badge under the pointer.
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            onEditLabel(a.id);
+          }}
+        >
+          {selected && (
+            <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-accent px-1 text-[11px] font-semibold text-on-accent tabular-nums [text-shadow:none]">
+              {selectionIndex + 1}
+            </span>
+          )}
+          {editingLabel ? (
+            <LabelInput initial={a.label ?? ""} onDone={(value) => onLabelDone(a.id, value)} />
+          ) : a.label ? (
+            <span title={a.label} className="min-w-0 truncate text-[11px] leading-[16px] text-fg-muted">{a.label}</span>
+          ) : null}
         </div>
       )}
     </div>
   );
 });
+
+function LabelInput({ initial, onDone }: { initial: string; onDone: (value: string | null) => void }) {
+  const [value, setValue] = useState(initial);
+  // Closing the input also blurs it, which must not save a second time or undo a cancel.
+  const done = useRef(false);
+  const finish = (next: string | null) => {
+    if (done.current) return;
+    done.current = true;
+    onDone(next);
+  };
+  const stop = (e: SyntheticEvent) => e.stopPropagation();
+  return (
+    <input
+      autoFocus
+      value={value}
+      aria-label="이름 / 각주"
+      placeholder="이름 / 각주"
+      spellCheck={false}
+      className="pointer-events-auto h-[20px] w-full max-w-[240px] min-w-0 rounded-[5px] border-[0.5px] border-accent/60 bg-base px-1.5 text-[11px] leading-[16px] text-fg outline-none placeholder:text-fg-faint"
+      onFocus={(e) => e.currentTarget.select()}
+      onChange={(e) => setValue(e.target.value)}
+      onBlur={() => finish(value)}
+      onPointerDown={stop}
+      onDoubleClick={stop}
+      onContextMenu={stop}
+      onKeyUp={stop}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") finish(value);
+        if (e.key === "Escape") finish(null);
+      }}
+    />
+  );
+}

@@ -11,6 +11,7 @@ pub(crate) struct Active {
     pub(crate) resume_thread: Option<String>,
     pending: HashSet<String>,
     thinking: bool,
+    last_was_message_delta: bool,
 }
 fn save(log: &RunLogEntry, token: &str) -> Result<()> {
     let dir = Path::new(&log.space_dir).join("runs");
@@ -157,6 +158,7 @@ impl Backend {
                 cancel,
                 pending: Default::default(),
                 thinking: false,
+                last_was_message_delta: false,
             },
         );
         Ok(())
@@ -177,6 +179,7 @@ impl Backend {
         };
         if active.pending.insert(pid.into()) {
             active.thinking = false;
+            active.last_was_message_delta = false;
             (self.emit)(AgentEvent::ArtifactPending {
                 run_id: run.into(),
                 pending_id: pid.into(),
@@ -199,13 +202,15 @@ impl Backend {
         message: Option<String>,
         preview_path: Option<String>,
     ) -> bool {
-        let runs = self.runs.lock().unwrap();
-        if !runs
-            .get(run)
-            .is_some_and(|active| active.log.space_dir == dir && active.pending.contains(pid))
-        {
+        let mut runs = self.runs.lock().unwrap();
+        let Some(active) = runs
+            .get_mut(run)
+            .filter(|a| a.log.space_dir == dir && a.pending.contains(pid))
+        else {
             return false;
-        }
+        };
+        active.thinking = false;
+        active.last_was_message_delta = false;
         (self.emit)(AgentEvent::ArtifactPendingProgress {
             run_id: run.into(),
             pending_id: pid.into(),
@@ -222,6 +227,7 @@ impl Backend {
         if let Some(active) = runs.get_mut(run) {
             if active.pending.remove(pid) {
                 active.thinking = false;
+                active.last_was_message_delta = false;
                 (self.emit)(AgentEvent::ArtifactPendingDone {
                     run_id: run.into(),
                     pending_id: pid.into(),
@@ -359,11 +365,15 @@ impl Backend {
         let log = &mut active.log;
         match &event {
             Thread { thread_id, .. } => log.thread_id = Some(thread_id.clone()),
-            Thinking { text, .. } => {
+            Thinking { text, delta, .. } => {
                 if !active.thinking {
                     log.thinking.push(String::new())
                 }
-                log.thinking.last_mut().unwrap().push_str(text);
+                let last = log.thinking.last_mut().unwrap();
+                if *delta != Some(true) && !last.is_empty() {
+                    last.push('\n');
+                }
+                last.push_str(text);
             }
             CommandStart { id, command, .. } | CommandEnd { id, command, .. } => {
                 let cmd = match log.commands.iter_mut().find(|c| c.id == *id) {
@@ -390,13 +400,22 @@ impl Backend {
                     })
                 }
             }
-            MessageDelta { text, .. } => log.response_text.push_str(text),
+            MessageDelta { text, .. } => {
+                if !active.last_was_message_delta
+                    && !log.response_text.is_empty()
+                    && !log.response_text.ends_with('\n')
+                {
+                    log.response_text.push_str("\n\n");
+                }
+                log.response_text.push_str(text);
+            }
             MessageDone { text, .. } => log.response_text = text.clone(),
             ArtifactCommitted { artifact, .. } => {
                 log.committed_artifact_ids.push(artifact.id.clone())
             }
             _ => {}
         }
+        active.last_was_message_delta = matches!(event, MessageDelta { .. });
         active.thinking = matches!(event, Thinking { .. });
         (self.emit)(event);
     }

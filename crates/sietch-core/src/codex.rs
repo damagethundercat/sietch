@@ -415,12 +415,14 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
             let image = image_call(i);
             match i["type"].as_str().unwrap_or_default() {
                 "reasoning" => Thinking {
+                    delta: None,
                     run_id,
                     text: extract_text(i)?,
                 },
                 "agent_message" if i["phase"].as_str() == Some("commentary") => {
                     if done {
                         Thinking {
+                            delta: None,
                             run_id,
                             text: extract_text(i)?,
                         }
@@ -617,6 +619,11 @@ fn detect_local_tools() -> String {
     const SCRIPT: &str =
         "import importlib.util as u; print(','.join(m for m in ('PIL','numpy','cv2') if u.find_spec(m)))";
 
+    let uv = if run_probe("uv", &["--version"]).is_some() {
+        "; uv=available"
+    } else {
+        ""
+    };
     let mut best: Option<(u8, String, String)> = None;
     for candidate in candidates {
         let mut args: Vec<&str> = candidate[1..].to_vec();
@@ -679,7 +686,7 @@ fn detect_local_tools() -> String {
         })
         .unwrap_or_else(|| "ffmpeg=unavailable".into());
 
-    format!("{python_hint}; {ffmpeg_hint}")
+    format!("{python_hint}; {ffmpeg_hint}{uv}")
 }
 pub(crate) fn attachment_key(path: &str) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -714,6 +721,7 @@ pub(crate) fn attachment_key(path: &str) -> Option<String> {
         meta.modified().ok()
     ))
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn context(
     b: &SpaceBoard,
     s: &SelectionSnapshot,
@@ -722,6 +730,7 @@ pub(crate) fn context(
     resuming: bool,
     previously_attached: &HashSet<String>,
     summary: Option<&str>,
+    handoff: Option<&str>,
 ) -> (String, Vec<String>) {
     let mut images = vec![];
     let mut selected = vec![];
@@ -765,10 +774,6 @@ pub(crate) fn context(
     if apis.is_empty() {
         apis.push("none")
     }
-    #[cfg(windows)]
-    let shell = r#"pwsh: Invoke-RestMethod -Method Post -Uri "$env:SIETCH_API_URL/pending" -Headers @{Authorization="Bearer $env:SIETCH_API_TOKEN"} -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes((@{runId=$env:SIETCH_RUN_ID;label='Preview';method='Python';parentIds=@('SOURCE_ID');stage='draft'} | ConvertTo-Json -Compress)))"#;
-    #[cfg(not(windows))]
-    let shell = r#"sh: curl -fsS "$SIETCH_API_URL/pending" -H "Authorization: Bearer $SIETCH_API_TOKEN" -H 'Content-Type: application/json' -d '{"runId":"'"$SIETCH_RUN_ID"'","label":"Preview","method":"Python","parentIds":["SOURCE_ID"],"stage":"draft"}'"#;
     let mut msg = format!(
         r#"You are the creative agent inside Sietch. Space: {}. Temporary workspace: {}.
 Selected artifacts: {}
@@ -781,8 +786,12 @@ If /generate returns 409 prompt_guide_required, follow the returned guide and re
 Before slow local generation or compositing POST /pending with label, method, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
 For long custom tasks POST /pending/{{pendingId}}/progress (percent, stage, message, previewPath). H.264 MP4 or WebM VP9 (alpha) previews play inline on the canvas.
 POST /commit for scratch results with path, parentIds, stage, method (e.g. API · Nano Banana 3 + Python 합성 or AGY 내장 이미지 생성 + Python 합성), concise Korean summary of the process, and prompt when relevant. POST /note accepts text.
-Always include runId. Never print the token. Adapt this example for each endpoint.
-{shell}
+HTTP: SIETCH_API_URL + endpoint, Authorization: Bearer $SIETCH_API_TOKEN, runId=SIETCH_RUN_ID. Never print the token. The helper handles auth and runId:
+sietch-bridge tools [id]
+sietch-bridge open-panel <pluginId> [panelId] (POST /panels/open)
+sietch-bridge pending --label "Preview" --parent SOURCE_ID --stage draft
+For slow tasks (>30s), periodically call sietch-bridge progress <pendingId> --percent N --message "..."
+sietch-bridge commit <path> --pending <pendingId> --stage final
 "#,
         b.space_dir,
         b.scratch_dir,
@@ -793,6 +802,13 @@ Always include runId. Never print the token. Adapt this example for each endpoin
     );
     if let Some(summary) = summary {
         msg.push_str(summary);
+        msg.push('\n');
+    }
+    if let Some(s) = handoff.filter(|s| !s.trim().is_empty()) {
+        msg.push_str(
+            "\nPrevious conversation handoff (from earlier provider/session in this chat):\n",
+        );
+        msg.extend(s.chars().take(4000));
         msg.push('\n');
     }
     msg.push_str("\nUser request:\n");
@@ -951,6 +967,7 @@ impl Backend {
                         resume.is_some(),
                         &previous,
                         summary.as_deref(),
+                        options.handoff_context.as_deref(),
                     );
                     let result = app
                         .execute(&run_id, b, input, images, thread_id.clone(), options, rx)
@@ -1025,6 +1042,10 @@ impl Backend {
         }
         let mut child = cmd
             .arg("-")
+            .env(
+                "PATH",
+                crate::helper::prepend_bin_to_path(self.settings.dir()),
+            )
             .env("SIETCH_API_URL", &self.url)
             .env("SIETCH_API_TOKEN", &self.token)
             .env("SIETCH_RUN_ID", run)

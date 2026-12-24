@@ -10,7 +10,7 @@ import { ProviderLogo } from "./ProviderLogo";
 import type { PluginInfo, AgentProvider, AppSettings, AppTheme, ProviderAuthSnapshot, ProviderAuthStatus, ProviderUsage, SettingsUpdate } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
 import { pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
-import { setQuotaPosition, useQuotaPosition } from "../lib/prefs";
+import { setQuotaPosition, setToggle, useQuotaPosition, useToggle, type TogglePref } from "../lib/prefs";
 import { ModalSurface } from "./ModalSurface";
 
 interface Props {
@@ -238,6 +238,12 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
               <Card><div className={row}>{locked ? "설정을 불러오는 중…" : "설정을 불러오지 못했습니다."}{retry}</div></Card>
             )}
             {category === "일반" && <Appearance onToast={onToast} />}
+            {category === "일반" && (
+              <Card title="알림">
+                <ToggleRow pref="notifyOnComplete" title="작업 완료 알림" description="앱이 백그라운드에 있을 때 OS 알림 표시" />
+                <ToggleRow pref="notifySound" title="완료 알림음" description="작업 완료 시 은은한 알림음 재생" />
+              </Card>
+            )}
             {settings && category === "일반" && (
               <>
                 <Card title="저장 공간">
@@ -465,6 +471,19 @@ function Slider({ title, description, value, min, max, step, format, onChange }:
         <span className="w-11 shrink-0 text-right text-[12px] text-fg-soft tabular-nums">{format(value)}</span>
       </span>
     </label>
+  );
+}
+
+function ToggleRow({ pref, title, description }: { pref: TogglePref; title: string; description: string }) {
+  const on = useToggle(pref);
+  return (
+    <button role="switch" aria-checked={on} className={row + " w-full rounded-[11px] text-left hover:bg-tint/[0.035]"} onClick={() => setToggle(pref, !on)}>
+      <span className="min-w-0">
+        <span className={label + " block"}>{title}</span>
+        <span className={muted + " block"}>{description}</span>
+      </span>
+      <span className="switch" />
+    </button>
   );
 }
 

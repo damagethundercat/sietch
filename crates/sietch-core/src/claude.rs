@@ -220,6 +220,8 @@ fn title(block: &Value) -> String {
 
 #[derive(Default)]
 struct Stream {
+    in_thinking: bool,
+    had_thinking: bool,
     thread: Option<String>,
     model: Option<String>,
     titles: HashMap<String, String>,
@@ -244,6 +246,21 @@ impl Stream {
         };
         let run_id = run.to_owned();
         let kind = v["type"].as_str().unwrap_or("");
+        let e = &v["event"];
+        let thinking_delta = kind == "stream_event"
+            && e["type"] == "content_block_delta"
+            && e["delta"]["type"] == "thinking_delta";
+        if !thinking_delta {
+            self.in_thinking = false;
+            if kind != "stream_event"
+                || !(e["type"] == "content_block_stop"
+                    || (e["type"] == "content_block_start"
+                        && e["content_block"]["type"] == "thinking")
+                    || e["delta"]["type"] == "signature_delta")
+            {
+                self.had_thinking = false;
+            }
+        }
         let init = kind == "system" && v["subtype"] == "init";
         if init || kind == "result" {
             if let Some(id) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
@@ -259,13 +276,16 @@ impl Stream {
         match kind {
             "system" if init => self.model = v["model"].as_str().map(String::from),
             "stream_event" => {
-                let e = &v["event"];
                 let d = &e["delta"];
                 match e["type"].as_str() {
                     Some("message_start") => self.streamed_text = false,
-                    Some("content_block_delta") if d["type"] == "thinking_delta" => {
-                        if let Some(s) = d["thinking"].as_str() {
+                    _ if thinking_delta => {
+                        if let Some(s) = d["thinking"].as_str().filter(|s| !s.is_empty()) {
+                            let delta = Some(self.in_thinking || !self.had_thinking);
+                            self.in_thinking = true;
+                            self.had_thinking = true;
                             emit(Thinking {
+                                delta,
                                 run_id,
                                 text: s.into(),
                             })
@@ -400,6 +420,7 @@ pub(crate) async fn execute(
         thread.is_some(),
         &previous,
         summary.as_deref(),
+        options.handoff_context.as_deref(),
     );
     let (content, keys) = blocks(codex::mode_prompt(mode, input), images).await?;
     let mut payload =
@@ -414,6 +435,10 @@ pub(crate) async fn execute(
     let mut child = settings::claude_command(&cfg.claude_path)
         .args(argv)
         .current_dir(&b.space_dir)
+        .env(
+            "PATH",
+            crate::helper::prepend_bin_to_path(app.settings.dir()),
+        )
         .env("SIETCH_API_URL", &app.url)
         .env("SIETCH_API_TOKEN", &app.token)
         .env("SIETCH_SPACE_DIR", &b.space_dir)
@@ -530,6 +555,34 @@ mod tests {
         ] {
             assert!(args(Auto, model, effort, id).is_err());
         }
+    }
+    #[test]
+    fn consecutive_thinking_blocks() {
+        let mut stream = Stream::default();
+        let mut deltas = vec![];
+        for _ in 0..2 {
+            let chunk = json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"abc"}});
+            for event in [
+                json!({"type":"content_block_start","content_block":{"type":"thinking"}}),
+                chunk.clone(),
+                chunk,
+                json!({"type":"content_block_stop"}),
+            ] {
+                stream
+                    .line(
+                        &json!({"type":"stream_event","event":event}).to_string(),
+                        "secret",
+                        "r",
+                        |e| {
+                            if let Thinking { delta, .. } = e {
+                                deltas.push(delta)
+                            }
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(deltas, [Some(true), Some(true), Some(false), Some(true)]);
     }
     #[test]
     fn stream_and_totals() {
