@@ -22,9 +22,10 @@ fn bridge_command(command: &str, plan: bool) -> bool {
     }
     match words.next() {
         Some("context" | "tools" | "guide" | "options") => true,
-        Some("generate" | "pending" | "progress" | "commit" | "action" | "open-panel" | "note") => {
-            !plan
-        }
+        Some(
+            "generate" | "pending" | "progress" | "commit" | "action" | "open-panel" | "note"
+            | "section" | "layout",
+        ) => !plan,
         _ => false,
     }
 }

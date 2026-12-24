@@ -354,7 +354,8 @@ export interface CanvasArtifact {
   h: number;                 // Canvas card height (clamped 140..480)
   parentIds: string[];       // Ordered lineage / reference IDs
   maskForId?: string;        // When mediaKind === "mask", which artifact it masks
-  label?: string;
+  label?: string;            // Agent/import caption (shown on hover and Lightbox)
+  annotation?: string;       // Explicit user annotation (shown above top-left of card)
   recipe?: ArtifactRecipe;
   createdAt: string;         // ISO-8601
 }
@@ -534,6 +535,22 @@ export interface FocusArtifactEvent {
   artifactId: string;
 }
 
+export interface TerminalInfo {
+  id: string;
+  shell: string;
+  cwd: string;
+}
+
+export interface TerminalDataEvent {
+  id: string;
+  data: string;
+}
+
+export interface TerminalExitEvent {
+  id: string;
+  exitCode?: number;
+}
+
 export type AgentEvent =
   | { kind: "started"; runId: string; threadId?: string }
   | { kind: "thread"; runId: string; threadId: string }
@@ -646,6 +663,11 @@ export type AgentEvent =
 68. **`get_space_storage_summary`** `({ spaceDir: string })` -> `SpaceStorageSummary` (computes disk usage for `assets/`, `scratch/`, `runs/`, and top-level `scratch/` entries sorted by size descending without following symlinks/junctions)
 69. **`delete_scratch_paths`** `({ spaceDir: string, relativePaths: string[] })` -> `SpaceStorageSummary` (validates strict containment inside `<spaceDir>/scratch/`, deletes selected scratch files/directories safely without following symlinks, and returns updated summary)
 70. **`generate_session_title`** `({ spaceDir: string, provider: AgentProvider, prompt: string, responseSnippet?: string })` -> `string` (runs a fast single-turn lightweight-model title request: Claude -> Haiku, Codex -> Luna, Antigravity -> Helium; blocked in `localOnly` Spaces)
+71. **`update_artifact_annotation`** `({ spaceDir: string, artifactId: string, annotation: string | null })` -> `SpaceBoard` (updates or clears the explicit user annotation shown above a canvas artifact card)
+72. **`spawn_terminal`** `({ id?: string, cwd: string, cols: number, rows: number, shell?: string })` -> `TerminalInfo` (spawns an interactive OS PTY shell rooted at `cwd`, streaming `sietch:terminal-data` and `sietch:terminal-exit`)
+73. **`write_terminal`** `({ id: string, data: string })` -> `void` (writes UTF-8 input bytes to a running PTY)
+74. **`resize_terminal`** `({ id: string, cols: number, rows: number })` -> `void` (resizes a running PTY)
+75. **`close_terminal`** `({ id: string })` -> `void` (terminates and cleans up a running PTY)
 
 ## Tauri Events (`listen`)
 
@@ -663,6 +685,8 @@ export type AgentEvent =
 - **`sietch:gpu-busy`**: payload `GpuBusyEvent` (emitted when a `gpu-vram` plugin operation acquires or releases GPU ownership)
 - **`sietch:panel-snapshot-request`**: payload `PanelSnapshotRequestEvent` (emitted when an agent requests a live frame snapshot from an open plugin panel)
 - **`sietch:open-panel-request`**: payload `PanelOpenRequestEvent` (emitted when an agent requests opening/focusing a plugin panel tile via `POST /panels/open`)
+- **`sietch:terminal-data`**: payload `TerminalDataEvent` (`{ id, data }` — streamed UTF-8 output chunks from an interactive terminal tile PTY)
+- **`sietch:terminal-exit`**: payload `TerminalExitEvent` (`{ id, exitCode? }` — emitted when a terminal tile PTY exits)
 - **`sietch:marketplace-progress`**: payload `MarketplaceProgressEvent` (`{ itemId, stage, message, percent? }` — emitted during `install_marketplace_plugin`)
 
 ## Pop-out Window URL Convention
@@ -689,6 +713,8 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `GET /panels/{pluginId}/{panelId}/diagnostics?spaceDir=...` returns the latest `PanelDiagnosticsReport` reported by that panel (or 404 if none).
 - `POST /panels/{pluginId}/{panelId}/snapshot` (`{ spaceDir? }`) requests a live frame snapshot from an open panel (up to 3s wait, falling back to last cached snapshot), writes `<spaceDir>/scratch/panel-<pluginId>-<panelId>.png`, and returns `{ path, docPath?, diagnostics? }`.
 - `POST /panels/open` (`{ runId?, spaceDir?, pluginId, panelId? }`) validates that `pluginId` is enabled and supported, resolves `panelId` (defaulting to the plugin's first panel when omitted), emits `sietch:open-panel-request`, and returns `{ ok: true, pluginId, panelId, title }`.
+- `POST /sections` (`{ runId?, spaceDir?, id?, title, x?, y?, w?, h?, artifactIds?, padding?, color? }`) -> `CanvasSection` (creates or updates a canvas section; when `artifactIds` is provided, computes a padded bounding box around those artifacts automatically).
+- `POST /canvas/move` (`{ runId?, spaceDir?, artifacts?: MoveSpec[], notes?: MoveSpec[], sections?: MoveSpec[] }`) -> `{ ok: true, seq }` (batch moves/resizes canvas cards, notes, and sections so agents can organize boards).
 - **Agent CLI helper (`sietch-bridge`)**: Sietch materializes a lightweight cross-platform helper in `~/.sietch/bin/` and prepends it to `PATH` for agent child processes, exposing `sietch-bridge context [--all] | tools [id] | guide <operationId> [--key K] | options <operationId> <fieldKey> [--q Q] [--limit N] | generate --prompt P ... | action <pluginId> <action> [--params-json JSON] | open-panel <pluginId> [panelId] | pending ... | progress <pendingId> ... | commit <path> ... | note <text>` using `$SIETCH_API_URL`, `$SIETCH_API_TOKEN`, and `$SIETCH_RUN_ID` without printing the token.
 - `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
 - `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas, options and doctor checks. Both views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`.

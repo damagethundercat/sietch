@@ -301,7 +301,10 @@ impl Stream {
                 match e["type"].as_str() {
                     Some("message_start") => self.streamed_text = false,
                     _ if thinking_delta => {
-                        if let Some(s) = d["thinking"].as_str().filter(|s| !s.is_empty()) {
+                        if let Some(s) = d["thinking"]
+                            .as_str()
+                            .filter(|s| !s.is_empty() && (self.in_thinking || !s.trim().is_empty()))
+                        {
                             let delta = Some(self.in_thinking || !self.had_thinking);
                             self.in_thinking = true;
                             self.had_thinking = true;
@@ -626,6 +629,22 @@ mod tests {
         ] {
             assert!(args(Auto, model, effort, id).is_err());
         }
+    }
+    #[test]
+    fn thinking_skips_leading_blanks() {
+        let mut stream = Stream::default();
+        let mut texts = vec![];
+        for s in ["", " \n", "abc", "", "\n", "def"] {
+            let event = json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":s}}});
+            stream
+                .line(&event.to_string(), "secret", "r", |e| {
+                    if let Thinking { text, .. } = e {
+                        texts.push(text)
+                    }
+                })
+                .unwrap();
+        }
+        assert_eq!(texts, ["abc", "\n", "def"]);
     }
     #[test]
     fn consecutive_thinking_blocks() {

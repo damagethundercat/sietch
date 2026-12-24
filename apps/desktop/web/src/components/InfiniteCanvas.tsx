@@ -69,7 +69,8 @@ type Drag =
   | { kind: "resize-artifact"; id: string; handle: ResizeHandle; sx: number; sy: number;
       x0: number; y0: number; w0: number; h0: number; aspect: number }
   | { kind: "resize"; id: string; sx: number; sy: number; w0: number; h0: number }
-  | { kind: "section"; sx: number; sy: number; moving: Moving; moved: boolean }
+  /** `solo`: Alt was held, so the frame leaves its contents behind. */
+  | { kind: "section"; id: string; sx: number; sy: number; contents: Moving; solo: boolean; moved: boolean }
   | { kind: "resize-section"; id: string; handle: ResizeHandle; sx: number; sy: number; from: Rect }
   | { kind: "draw-section"; sx: number; sy: number; wx: number; wy: number };
 
@@ -80,6 +81,15 @@ interface Moving {
   sIds: Set<string>;
 }
 const NONE: ReadonlySet<string> = new Set();
+const sectionMoving = (d: Extract<Drag, { kind: "section" }>): Moving =>
+  d.solo ? { aIds: new Set(), nIds: new Set(), sIds: new Set([d.id]) } : d.contents;
+/** Fully inside, give or take a few pixels. Neighbors that only overlap a section never move with it. */
+const INSIDE_SLACK = 4;
+const isInside = (item: Rect, frame: Rect) =>
+  item.x >= frame.x - INSIDE_SLACK && item.y >= frame.y - INSIDE_SLACK &&
+  item.x + item.w <= frame.x + frame.w + INSIDE_SLACK && item.y + item.h <= frame.y + frame.h + INSIDE_SLACK;
+/** Space between wrapped items and their section. */
+const WRAP_PADDING = 36;
 const NO_SECTIONS: CanvasSection[] = [];
 
 /** Free resize. The opposite side stays put. */
@@ -207,6 +217,11 @@ export function InfiniteCanvas({
   const [sectionResize, setSectionResize] = useState<(Rect & { id: string }) | null>(null);
   const [sectionDraft, setSectionDraft] = useState<Rect | null>(null);
   const [editingSection, setEditingSection] = useState<string | null>(null);
+  /** Either a section or cards and notes are selected, never both. */
+  const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
+  useEffect(() => {
+    if (selection.artifactIds.length || selection.noteIds.length) setSelectedSectionId(null);
+  }, [selection]);
   const [marquee, setMarquee] = useState<Rect | null>(null);
   const [artifactResize, setArtifactResize] = useState<ReturnType<typeof artifactRect> | null>(null);
   const [resize, setResize] = useState<{ id: string; w: number; h: number } | null>(null);
@@ -215,7 +230,7 @@ export function InfiniteCanvas({
   hoverRef.current = hoverId;
   const [editingNote, setEditingNote] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
-  const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+  const [editingAnnotationId, setEditingAnnotationId] = useState<string | null>(null);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const [placing, setPlacing] = useState<"note" | "section" | null>(null);
   const [pointer, setPointer] = useState({ x: 0, y: 0 });
@@ -402,7 +417,8 @@ export function InfiniteCanvas({
     setEditingSection(null);
     setPopover(null);
     setMenu(null);
-    setEditingLabelId(null);
+    setEditingAnnotationId(null);
+    setSelectedSectionId(null);
     // Before paint, so the new board never shows through the old viewport.
     fit();
   }, [spaceDir, fit]);
@@ -515,6 +531,11 @@ export function InfiniteCanvas({
     [spaceDir, setBoard, setSelection, onToast],
   );
 
+  const selectSection = useCallback((id: string) => {
+    setSelection(EMPTY_SEL);
+    setSelectedSectionId(id);
+  }, [setSelection]);
+
   const addSection = useCallback(
     async (rect: Rect) => {
       const count = boardRef.current.sections?.length ?? 0;
@@ -523,13 +544,26 @@ export function InfiniteCanvas({
           spaceDir, title: `섹션 ${count + 1}`, x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.w), h: Math.round(rect.h),
         });
         setBoard((b) => (b.spaceDir !== spaceDir || b.sections?.some((s) => s.id === section.id) ? b : { ...b, sections: [...(b.sections ?? []), section] }));
-        if (boardRef.current.spaceDir === spaceDir) setEditingSection(section.id);
+        if (boardRef.current.spaceDir !== spaceDir) return;
+        selectSection(section.id);
+        setEditingSection(section.id);
       } catch (err) {
         onToast(`섹션을 만들지 못했습니다: ${errorText(err)}`, "error");
       }
     },
-    [spaceDir, setBoard, onToast],
+    [spaceDir, setBoard, onToast, selectSection],
   );
+  /** Frames the selected cards and notes in a new section. */
+  const wrapSelection = () => {
+    const { artifacts, notes } = boardRef.current;
+    const { artifactIds, noteIds } = selRef.current;
+    const b = boundsOf([...artifacts.filter((a) => artifactIds.includes(a.id)), ...notes.filter((n) => noteIds.includes(n.id))]);
+    if (!b || dragRef.current) return;
+    closeOverlays();
+    // Cleared first, so a second press cannot wrap the same items again.
+    setSelection(EMPTY_SEL);
+    void addSection({ x: b.x - WRAP_PADDING, y: b.y - WRAP_PADDING, w: b.w + WRAP_PADDING * 2, h: b.h + WRAP_PADDING * 2 });
+  };
   const addSectionAt = (x: number, y: number) => addSection({ x: x - SECTION_SIZE.w / 2, y: y - SECTION_SIZE.h / 2, ...SECTION_SIZE });
 
   const onSectionTitleDone = useCallback(
@@ -581,20 +615,20 @@ export function InfiniteCanvas({
     setEditingNote(id);
   }, []);
 
-  const onLabelDone = useCallback(
+  const onAnnotationDone = useCallback(
     (id: string, value: string | null) => {
-      setEditingLabelId((cur) => (cur === id ? null : cur));
+      setEditingAnnotationId((cur) => (cur === id ? null : cur));
       const a = boardRef.current.artifacts.find((x) => x.id === id);
       if (value === null || !a) return;
-      const before = a.label;
-      const label = value.trim() || undefined;
-      if (label === before) return;
+      const before = a.annotation;
+      const annotation = value.trim() || undefined;
+      if (annotation === before) return;
       const put = (from: string | undefined, to: string | undefined) =>
-        setBoard((b) => (b.spaceDir !== spaceDir ? b : { ...b, artifacts: b.artifacts.map((x) => (x.id === id && x.label === from ? { ...x, label: to } : x)) }));
-      put(before, label);
-      api.updateArtifactLabel(spaceDir, id, label ?? null).catch((err) => {
-        put(label, before);
-        onToast(`이름을 저장하지 못했습니다: ${errorText(err)}`, "error");
+        setBoard((b) => (b.spaceDir !== spaceDir ? b : { ...b, artifacts: b.artifacts.map((x) => (x.id === id && x.annotation === from ? { ...x, annotation: to } : x)) }));
+      put(before, annotation);
+      api.updateArtifactAnnotation(spaceDir, id, annotation ?? null).catch((err) => {
+        put(annotation, before);
+        onToast(`주석을 저장하지 못했습니다: ${errorText(err)}`, "error");
       });
     },
     [setBoard, spaceDir, onToast],
@@ -752,8 +786,10 @@ export function InfiniteCanvas({
     } else if (d.kind === "section") {
       if (!d.moved && Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 3) return;
       d.moved = true;
+      // Kept once pressed: letting go of Alt just before the mouse must not pull the contents along.
+      d.solo ||= e.altKey;
       const z = viewRef.current.z;
-      setMoveDelta({ dx: (e.clientX - d.sx) / z, dy: (e.clientY - d.sy) / z, ...d.moving });
+      setMoveDelta({ dx: (e.clientX - d.sx) / z, dy: (e.clientY - d.sy) / z, ...sectionMoving(d) });
     } else if (d.kind === "resize-section") {
       setSectionResize({ id: d.id, ...sectionRect(d, e, viewRef.current.z) });
     } else if (d.kind === "draw-section") {
@@ -788,7 +824,10 @@ export function InfiniteCanvas({
     if (!d) return;
     if (d.kind === "pan") {
       setPanning(false);
-      if (!d.moved && d.clearOnClick) setSelection(EMPTY_SEL);
+      if (!d.moved && d.clearOnClick) {
+        setSelection(EMPTY_SEL);
+        setSelectedSectionId(null);
+      }
     } else if (d.kind === "move") {
       setMoveDelta(null);
       if (d.moved) {
@@ -810,9 +849,10 @@ export function InfiniteCanvas({
       const dx = Math.round((e.clientX - d.sx) / z);
       const dy = Math.round((e.clientY - d.sy) / z);
       const b = boardRef.current;
+      const moving = sectionMoving(d);
       const shift = (items: (Rect & { id: string })[], ids: Set<string>) =>
         items.filter((it) => ids.has(it.id)).map((it) => ({ id: it.id, x: it.x + dx, y: it.y + dy }));
-      void applyMoves(shift(b.artifacts, d.moving.aIds), shift(b.notes, d.moving.nIds), shift(b.sections ?? [], d.moving.sIds));
+      void applyMoves(shift(b.artifacts, moving.aIds), shift(b.notes, moving.nIds), shift(b.sections ?? [], moving.sIds));
     } else if (d.kind === "resize-section") {
       setSectionResize(null);
       if (e.type === "pointerup" && (e.clientX !== d.sx || e.clientY !== d.sy))
@@ -948,6 +988,7 @@ export function InfiniteCanvas({
     if (e.button !== 0 || !e.isPrimary || spaceRef.current.held) return undefined;
     e.stopPropagation();
     closeOverlays();
+    selectSection(id);
     return boardRef.current.sections?.find((s) => s.id === id);
   };
 
@@ -955,12 +996,10 @@ export function InfiniteCanvas({
     const section = sectionPress(e, id);
     if (!section) return;
     const { artifacts, notes, sections = [] } = boardRef.current;
-    const holds = (x: number, y: number) => x >= section.x && x <= section.x + section.w && y >= section.y && y <= section.y + section.h;
-    const centered = (items: (Rect & { id: string })[]) => new Set(items.filter((it) => holds(it.x + it.w / 2, it.y + it.h / 2)).map((it) => it.id));
-    // Smaller frames fully inside come along, or their cards would leave them behind.
-    const nested = sections.filter((s) => s.w * s.h < section.w * section.h && holds(s.x, s.y) && holds(s.x + s.w, s.y + s.h));
-    beginDrag({ kind: "section", sx: e.clientX, sy: e.clientY, moved: false,
-      moving: { aIds: centered(artifacts), nIds: centered(notes), sIds: new Set([id, ...nested.map((s) => s.id)]) } });
+    const inside = (items: (Rect & { id: string })[]) => items.filter((it) => isInside(it, section)).map((it) => it.id);
+    const smaller = sections.filter((s) => s.w * s.h < section.w * section.h);
+    beginDrag({ kind: "section", id, sx: e.clientX, sy: e.clientY, moved: false, solo: e.altKey,
+      contents: { aIds: new Set(inside(artifacts)), nIds: new Set(inside(notes)), sIds: new Set([id, ...inside(smaller)]) } });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1000,7 +1039,7 @@ export function InfiniteCanvas({
     e.stopPropagation();
     if (!selRef.current.artifactIds.includes(id)) setSelection({ artifactIds: [id], noteIds: [] });
     setPopover(null);
-    setMenu({ kind: "artifact", ...localPoint(e.clientX, e.clientY, 220, 262), id });
+    setMenu({ kind: "artifact", ...localPoint(e.clientX, e.clientY, 220, 292), id });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setSelection]);
 
@@ -1009,13 +1048,14 @@ export function InfiniteCanvas({
     e.stopPropagation();
     if (!selRef.current.noteIds.includes(id)) setSelection({ artifactIds: [], noteIds: [id] });
     setPopover(null);
-    setMenu({ kind: "note", ...localPoint(e.clientX, e.clientY, 220, 120), id });
+    setMenu({ kind: "note", ...localPoint(e.clientX, e.clientY, 220, 150), id });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setSelection]);
 
   const onSectionContextMenu = useCallback((e: RMouseEvent<HTMLElement>, id: string) => {
     e.preventDefault();
     e.stopPropagation();
+    selectSection(id);
     setPopover(null);
     setMenu({ kind: "section", ...localPoint(e.clientX, e.clientY, 220, 80), id });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1084,7 +1124,8 @@ export function InfiniteCanvas({
       case "f":
       case "F":
         e.preventDefault();
-        startPlacing("section");
+        if (!selRef.current.artifactIds.length && !selRef.current.noteIds.length) startPlacing("section");
+        else if (!e.repeat) wrapSelection();
         break;
       case "t":
       case "T":
@@ -1096,12 +1137,18 @@ export function InfiniteCanvas({
         if (selRef.current.artifactIds.length || selRef.current.noteIds.length) {
           e.preventDefault();
           deleteSelected();
+        } else if (selectedSectionId && !dragRef.current && sections.some((s) => s.id === selectedSectionId)) {
+          e.preventDefault();
+          deleteSection(selectedSectionId);
         }
         break;
       case "Escape":
         if (placing) setPlacing(null);
         else if (popover || menu) closeOverlays();
-        else setSelection(EMPTY_SEL);
+        else {
+          setSelection(EMPTY_SEL);
+          setSelectedSectionId(null);
+        }
         break;
     }
   };
@@ -1211,7 +1258,7 @@ export function InfiniteCanvas({
       onContextMenu={onCanvasContextMenu}
     >
       {/* World layer */}
-      <div className="absolute top-0 left-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--canvas-chrome": clamp(1 / view.z, 1, 2) } as CSSProperties}>
+      <div className="absolute top-0 left-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--canvas-chrome": clamp(1 / view.z, 1, 2), "--canvas-px": 1 / view.z } as CSSProperties}>
         {sections.map((s) => {
           const r = sectionResize?.id === s.id ? sectionResize : { ...pos("s", s), w: s.w, h: s.h };
           return (
@@ -1222,6 +1269,7 @@ export function InfiniteCanvas({
               y={r.y}
               w={r.w}
               h={r.h}
+              selected={selectedSectionId === s.id}
               editing={editingSection === s.id}
               onPointerDown={onSectionPointerDown}
               onResizeStart={onSectionResizeStart}
@@ -1303,9 +1351,9 @@ export function InfiniteCanvas({
               onOpenMask={onOpenMask}
               onOpenLightbox={onOpenLightbox}
               onDelete={onDeleteArtifact}
-              editingLabel={editingLabelId === a.id}
-              onEditLabel={setEditingLabelId}
-              onLabelDone={onLabelDone}
+              editingAnnotation={editingAnnotationId === a.id}
+              onEditAnnotation={setEditingAnnotationId}
+              onAnnotationDone={onAnnotationDone}
             />
           );
         })}
@@ -1488,7 +1536,8 @@ export function InfiniteCanvas({
               )}
               <MenuItem icon={<Maximize2 size={15} />} label="크게 보기" kbd="Space" onClick={() => (setMenu(null), onOpenLightbox(menu.id))} />
               <div className="menu-sep" />
-              <MenuItem icon={<Pencil size={15} />} label="이름 / 각주 편집" onClick={() => (setMenu(null), setEditingLabelId(menu.id))} />
+              <MenuItem icon={<Pencil size={15} />} label={artifactsById.get(menu.id)?.annotation ? "주석 편집" : "주석 추가"} onClick={() => (setMenu(null), setEditingAnnotationId(menu.id))} />
+              <MenuItem icon={<Frame size={15} />} label="섹션으로 묶기" kbd="F" onClick={wrapSelection} />
               <MenuItem icon={<FolderOpen size={15} />} label="폴더에서 보기"
                 onClick={() => fileAction(api.revealArtifactInFolder(spaceDir, menu.id), "폴더를 열지 못했습니다")} />
               <MenuItem icon={<Copy size={15} />} label="파일 복사"
@@ -1502,7 +1551,7 @@ export function InfiniteCanvas({
           {menu.kind === "section" && (
             <>
               <MenuItem icon={<Pencil size={15} />} label="섹션 이름 변경" onClick={() => (setMenu(null), setEditingSection(menu.id))} />
-              <MenuItem icon={<Trash2 size={15} />} label="섹션 삭제" danger onClick={() => (setMenu(null), deleteSection(menu.id))} />
+              <MenuItem icon={<Trash2 size={15} />} label="섹션 삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSection(menu.id))} />
             </>
           )}
           {menu.kind === "note" && (
@@ -1516,6 +1565,7 @@ export function InfiniteCanvas({
                 }}
               />
               <MenuItem icon={<StickyNote size={15} />} label="메모 편집" onClick={() => (setMenu(null), startEditNote(menu.id))} />
+              <MenuItem icon={<Frame size={15} />} label="섹션으로 묶기" kbd="F" onClick={wrapSelection} />
               <div className="menu-sep" />
               <MenuItem icon={<Trash2 size={15} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
             </>
@@ -1549,6 +1599,7 @@ export function InfiniteCanvas({
             </span>
             <BarButton icon={<MessageSquare size={14} />} label="에이전트에서 참조" short="참조" title="에이전트 입력창으로 이동" onClick={onFocusAgent} />
             {selCount >= 2 && <BarButton icon={<LayoutGrid size={14} />} label="그리드 정렬" short="정렬" onClick={arrangeGrid} />}
+            <BarButton icon={<Frame size={14} />} label="섹션으로 묶기" short="묶기" title="섹션으로 묶기 (F)" onClick={wrapSelection} />
             {singleImage && <BarButton icon={<Brush size={14} />} label="마스크" onClick={() => onOpenMask(singleImage.id)} />}
             <BarButton icon={<Trash2 size={14} />} label="삭제" className="hover:text-danger!" onClick={deleteSelected} />
           </div>

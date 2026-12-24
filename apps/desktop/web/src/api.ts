@@ -40,6 +40,9 @@ import type {
   SpaceStorageSummary,
   SpaceSummary,
   SpaceWorkspacesState,
+  TerminalDataEvent,
+  TerminalExitEvent,
+  TerminalInfo,
   UpsertNoteArgs,
   UpsertSectionArgs,
   UsageSnapshot,
@@ -147,11 +150,26 @@ export interface SietchApi {
   openArtifactExternal(spaceDir: string, artifactId: string): Promise<void>;
   /** A null or blank label clears it. */
   updateArtifactLabel(spaceDir: string, artifactId: string, label: string | null): Promise<SpaceBoard>;
+  /** The user's own text above a card. A null or blank annotation clears it. */
+  updateArtifactAnnotation(spaceDir: string, artifactId: string, annotation: string | null): Promise<SpaceBoard>;
   /** Shows the artifact's file selected in the OS file manager. */
   revealArtifactInFolder(spaceDir: string, artifactId: string): Promise<void>;
   /** Puts the file itself on the OS clipboard, ready to paste into other apps. */
   copyArtifactFileToClipboard(spaceDir: string, artifactId: string): Promise<void>;
   notifyCompletion(title: string, body: string): Promise<void>;
+  /** Starts an interactive shell. Subscribe to its events first, or its first output is lost. */
+  spawnTerminal(args: SpawnTerminalArgs): Promise<TerminalInfo>;
+  writeTerminal(id: string, data: string): Promise<void>;
+  resizeTerminal(id: string, cols: number, rows: number): Promise<void>;
+  closeTerminal(id: string): Promise<void>;
+}
+
+export interface SpawnTerminalArgs {
+  id?: string;
+  cwd: string;
+  cols: number;
+  rows: number;
+  shell?: string;
 }
 
 const tauriApi: SietchApi = {
@@ -228,9 +246,14 @@ const tauriApi: SietchApi = {
   openExternalUrl: (url) => invoke("open_external_url", { url }),
   openArtifactExternal: (spaceDir, artifactId) => invoke("open_artifact_external", { spaceDir, artifactId }),
   updateArtifactLabel: (spaceDir, artifactId, label) => invoke("update_artifact_label", { spaceDir, artifactId, label }),
+  updateArtifactAnnotation: (spaceDir, artifactId, annotation) => invoke("update_artifact_annotation", { spaceDir, artifactId, annotation }),
   revealArtifactInFolder: (spaceDir, artifactId) => invoke("reveal_artifact_in_folder", { spaceDir, artifactId }),
   copyArtifactFileToClipboard: (spaceDir, artifactId) => invoke("copy_artifact_file_to_clipboard", { spaceDir, artifactId }),
   notifyCompletion: (title, body) => invoke("notify_completion", { title, body }),
+  spawnTerminal: (args) => invoke("spawn_terminal", { ...args }),
+  writeTerminal: (id, data) => invoke("write_terminal", { id, data }),
+  resizeTerminal: (id, cols, rows) => invoke("resize_terminal", { id, cols, rows }),
+  closeTerminal: (id) => invoke("close_terminal", { id }),
 };
 
 function subscribe<T>(event: string) {
@@ -245,6 +268,9 @@ export const onGpuBusy = subscribe<GpuBusyEvent>("sietch:gpu-busy");
 export const onPanelSnapshotRequest = subscribe<PanelSnapshotRequestEvent>("sietch:panel-snapshot-request");
 /** An agent asked to open or focus a plugin panel tile. */
 export const onOpenPanelRequest = subscribe<PanelOpenRequestEvent>("sietch:open-panel-request");
+
+export const onTerminalData = subscribe<TerminalDataEvent>("sietch:terminal-data");
+export const onTerminalExit = subscribe<TerminalExitEvent>("sietch:terminal-exit");
 
 export async function pickFile(title = "파일 선택"): Promise<string | null> {
   if (!isTauri) return null;
@@ -457,6 +483,8 @@ function mockInstalledPlugin(item: MockMarketplaceItem, config: PluginInfo["conf
       .map(id => ({ id, label: id, description: "SD.cpp 미리보기" })) : [],
   };
 }
+
+const mockPrompt = (cwd: string) => `\x1b[36m${cwd.split(/[\\/]/).pop()}\x1b[0m \x1b[90m❯\x1b[0m `;
 
 class MockBackend {
   media = new Map<string, string>();
@@ -675,6 +703,46 @@ class MockBackend {
       scratchCount: files.length, assetsCount: b.artifacts.length,
       scratchEntries: [...entries.values()].sort((a, z) => z.sizeBytes - a.sizeBytes),
     };
+  }
+
+  private terminals = new Map<string, { cwd: string; line: string }>();
+  private print(id: string, data: string) {
+    this.emit("sietch:terminal-data", { id, data } satisfies TerminalDataEvent);
+  }
+  /** A line editor with a few commands, enough to try the terminal tile without a real shell. */
+  private typeInto(id: string, term: { cwd: string; line: string }, data: string) {
+    // Arrow and function keys have no meaning here.
+    for (const ch of data.replace(/\x1b(\[[0-9;?]*[ -/]*[@-~]|O.|.)?/g, "")) {
+      if (ch === "\r") {
+        const [name = "", ...args] = term.line.trim().split(/\s+/);
+        term.line = "";
+        this.print(id, "\r\n");
+        if (name === "exit") {
+          this.terminals.delete(id);
+          this.emit("sietch:terminal-exit", { id, exitCode: Number(args[0]) || 0 } satisfies TerminalExitEvent);
+          return;
+        }
+        const output: Record<string, string> = {
+          "": "", pwd: term.cwd, echo: args.join(" "), clear: "\x1b[2J\x1b[3J\x1b[H",
+          ls: "\x1b[34massets\x1b[0m  \x1b[34mruns\x1b[0m  \x1b[34mscratch\x1b[0m  board.json  sessions.json",
+        };
+        const text = Object.hasOwn(output, name) ? output[name] : `\x1b[31m${name}: 명령을 찾을 수 없습니다\x1b[0m`;
+        this.print(id, (text && name !== "clear" ? text + "\r\n" : text) + mockPrompt(term.cwd));
+      } else if (ch === "\x03") {
+        term.line = "";
+        this.print(id, "^C\r\n" + mockPrompt(term.cwd));
+      } else if (ch === "\x7f") {
+        const chars = [...term.line];
+        const last = chars.pop();
+        if (last === undefined) continue;
+        term.line = chars.join("");
+        // Hangul and other wide characters take two cells.
+        this.print(id, last.charCodeAt(0) > 0x10ff ? "\b\b  \b\b" : "\b \b");
+      } else if (ch >= " ") {
+        term.line += ch;
+        this.print(id, ch);
+      }
+    }
   }
 
   private savePlugin(plugin: PluginInfo) {
@@ -1120,6 +1188,22 @@ class MockBackend {
         const command = { id: "c1", command: cmd, exitCode: 0, output: JSON.stringify({ ...selection, references: options?.references }, null, 2) };
         log.commands.push(command);
         emit({ kind: "command_end", runId, ...command });
+        // One of each step kind, a failure and an empty thought, as real runs send them.
+        const steps: [string, number, string][] = [
+          ["Read D:\\Projects\\Spaces\\lookbook\\scratch\\palette.json", 0, '{ "tone": "warm" }'],
+          ["Edit scratch/compose.py", 0, "1 file changed"],
+          ["WebFetch", 0, "200 OK"],
+          ["python scratch/compose.py --preview", 1, "ModuleNotFoundError: No module named 'cv2'"],
+        ];
+        for (const [i, [text, exitCode, output]] of steps.entries()) {
+          const id = `s${i}`;
+          emit({ kind: "command_start", runId, id, command: text });
+          await sleep(120);
+          if (!live()) return;
+          log.commands.push({ id, command: text, exitCode, output });
+          emit({ kind: "command_end", runId, id, command: text, exitCode, output });
+          if (!i) emit({ kind: "thinking", runId, text: " \n" });
+        }
         let parentIds = selection.artifactIds;
         let path = "";
         for (const stage of ["draft", "final"] as const) {
@@ -1216,6 +1300,28 @@ class MockBackend {
       a.label = label?.trim() || undefined;
       this.touch(b);
       return this.snapshot(b);
+    },
+    updateArtifactAnnotation: async (spaceDir, artifactId, annotation) => {
+      const b = this.board(spaceDir);
+      const a = b.artifacts.find((x) => x.id === artifactId);
+      if (!a) throw new Error("항목을 찾을 수 없습니다");
+      a.annotation = annotation?.trim() || undefined;
+      this.touch(b);
+      return this.snapshot(b);
+    },
+    spawnTerminal: async ({ id = uid("terminal"), cwd }) => {
+      this.terminals.set(id, { cwd, line: "" });
+      this.print(id, `\x1b[1mSietch 터미널\x1b[0m \x1b[90m· 브라우저 미리보기\x1b[0m\r\n\x1b[90mls, pwd, echo, clear, exit\x1b[0m\r\n\r\n${mockPrompt(cwd)}`);
+      return { id, shell: "mock", cwd };
+    },
+    writeTerminal: async (id, data) => {
+      const term = this.terminals.get(id);
+      if (!term) throw new Error("실행 중인 터미널이 아닙니다");
+      this.typeInto(id, term, data);
+    },
+    resizeTerminal: async () => {},
+    closeTerminal: async (id) => {
+      this.terminals.delete(id);
     },
     revealArtifactInFolder: async () => {},
     copyArtifactFileToClipboard: async () => {},

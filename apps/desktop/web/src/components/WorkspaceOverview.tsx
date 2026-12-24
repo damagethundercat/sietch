@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Pencil, Plus, Puzzle, Trash2 } from "lucide-react";
+import { Pencil, Plus, Puzzle, Terminal, Trash2 } from "lucide-react";
 import { isAgentId, type AgentSession } from "../agentSession";
 import { useArtifactSrc } from "../lib/artifact";
 import { boundsOf } from "../lib/layout";
 import type { CanvasArtifact, SpaceBoard, SpaceWorkspaceItem } from "../types";
-import { computeLayout, full, pixels, type Box } from "../lib/tileTree";
+import { computeLayout, full, isTerminalId, pixels, type Box } from "../lib/tileTree";
 import { TILE_HEADER_H, zoomOf, type Dock } from "./WorkspaceDock";
 
 type Title = (tile: { id: string; panelId?: string }) => string;
@@ -197,6 +197,8 @@ function Preview({ dock, session, board, workspace, slot, title, live }: Omit<Pr
               <CanvasMini board={board} body={body} />
             ) : isAgentId(pane.id) ? (
               <AgentMini session={session} id={pane.id} />
+            ) : isTerminalId(pane.id) ? (
+              <span className="absolute inset-0 grid place-items-center text-fg-faint"><Terminal size={56} /></span>
             ) : (
               <span className="absolute inset-0 grid place-items-center text-fg-faint"><Puzzle size={56} /></span>
             )}

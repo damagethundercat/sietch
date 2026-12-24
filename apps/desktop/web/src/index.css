@@ -448,6 +448,11 @@
   border-radius: var(--mx-radius-lg);
   background: var(--mx-window-band);
 }
+/* xterm paints its own theme background. Everything around it takes the tile's. */
+.terminal-panel .xterm { height: 100%; }
+/* xterm draws its own thin overlay scrollbar. */
+.terminal-panel .xterm-viewport { scrollbar-width: none; }
+.terminal-panel :is(.xterm, .xterm-viewport, .xterm-scrollable-element) { background-color: transparent !important; }
 .user-bubble {
   max-width: 78%;
   padding: 8px 12px;
@@ -1084,8 +1089,8 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   box-shadow: var(--glass-specular), inset 0 0 0 0.5px var(--glass-rim), 0 12px 28px -6px rgb(0 0 0 / 40%);
 }
 /* Panels inside a glass tile do not stack a second translucent layer. */
-:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) [data-tile] .agent-panel { background: transparent; }
-:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) .app-main > .agent-panel {
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) [data-tile] :is(.agent-panel, .terminal-panel) { background: transparent; }
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) .app-main > :is(.agent-panel, .terminal-panel) {
   background: var(--glass-surface);
   -webkit-backdrop-filter: var(--glass-filter);
   backdrop-filter: var(--glass-filter);

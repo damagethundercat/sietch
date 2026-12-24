@@ -2,6 +2,7 @@ use sietch_core::{
     bridge::Backend,
     settings::Settings,
     store::{list_spaces as scan, Store},
+    terminal::TerminalManager,
     *,
 };
 use std::{
@@ -10,6 +11,58 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, State};
+#[tauri::command]
+async fn spawn_terminal(
+    app: tauri::AppHandle,
+    terminals: State<'_, Arc<TerminalManager>>,
+    id: Option<String>,
+    cwd: String,
+    cols: u16,
+    rows: u16,
+    shell: Option<String>,
+) -> Result<TerminalInfo, String> {
+    let output = app.clone();
+    terminals
+        .spawn(
+            id,
+            &cwd,
+            cols,
+            rows,
+            shell.as_deref(),
+            Arc::new(move |event| {
+                let _ = output.emit("sietch:terminal-data", event);
+            }),
+            Arc::new(move |event| {
+                let _ = app.emit("sietch:terminal-exit", event);
+            }),
+        )
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn write_terminal(
+    terminals: State<'_, Arc<TerminalManager>>,
+    id: String,
+    data: String,
+) -> Result<(), String> {
+    terminals.write(&id, &data).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn resize_terminal(
+    terminals: State<'_, Arc<TerminalManager>>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    terminals.resize(&id, cols, rows).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn close_terminal(
+    terminals: State<'_, Arc<TerminalManager>>,
+    id: String,
+) -> Result<(), String> {
+    terminals.close(&id);
+    Ok(())
+}
 #[tauri::command]
 fn get_plugin_panel_session(
     app: State<'_, Arc<Backend>>,
@@ -582,6 +635,18 @@ async fn update_artifact_label(
 ) -> Result<SpaceBoard, String> {
     app.store
         .update_artifact_label(&space_dir, &artifact_id, label)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_artifact_annotation(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    artifact_id: String,
+    annotation: Option<String>,
+) -> Result<SpaceBoard, String> {
+    app.store
+        .update_artifact_annotation(&space_dir, &artifact_id, annotation)
         .map_err(|e| e.to_string())
 }
 
@@ -1360,6 +1425,7 @@ pub fn run() {
                 plugins.start_all().await;
                 drop(starting);
             });
+            app.manage(Arc::new(TerminalManager::default()));
             app.manage(backend);
             let main = if let Some(win) = app.get_webview_window("main") {
                 Some(win)
@@ -1450,6 +1516,11 @@ pub fn run() {
             open_external_url,
             open_artifact_external,
             update_artifact_label,
+            update_artifact_annotation,
+            spawn_terminal,
+            write_terminal,
+            resize_terminal,
+            close_terminal,
             reveal_artifact_in_folder,
             copy_artifact_file_to_clipboard,
             notify_completion,
@@ -1466,6 +1537,7 @@ pub fn run() {
         .expect("Sietch startup failed")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<Arc<TerminalManager>>().close_all();
                 let backend = app.state::<Arc<Backend>>();
                 tauri::async_runtime::block_on(
                     backend.cancel_all_and_wait(std::time::Duration::from_secs(2)),
