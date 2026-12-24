@@ -158,7 +158,7 @@ export const isAgentId = (id: unknown): id is string =>
 const nid = () => crypto.randomUUID();
 
 const HANDOFF_TURNS = 6;
-const MAX_HANDOFF = 2800;
+const MAX_HANDOFF = 3200;
 const snippet = (text: string, max: number) => {
   const chars = [...text.replace(/\s+/g, " ").trim()];
   return chars.length > max ? chars.slice(0, max - 1).join("").trimEnd() + "…" : chars.join("");
@@ -167,11 +167,22 @@ const snippet = (text: string, max: number) => {
 function buildHandoff(turns: Turn[]): string | undefined {
   const blocks: string[] = [];
   let size = 0;
+  let logs = 0;
   for (const turn of turns.slice(-HANDOFF_TURNS).reverse()) {
     const lines: string[] = [];
     if (turn.role === "user") {
+      if (turn.refs.length) {
+        const refs = turn.refs.map(ref => ref.artifactId ? '@' + ref.index + '=' + ref.artifactId : 'note=' + ref.noteId);
+        lines.push('[refs: ' + snippet(refs.join(', '), 320) + ']');
+      }
       if (turn.text.trim()) lines.push(`User: ${snippet(turn.text, 320)}`);
     } else {
+      if (turn.runId && logs < 2) {
+        lines.push('RunLog: runs/' + turn.runId + '.json');
+        logs++;
+      }
+      const error = turn.items.filter(it => it.type === "error").at(-1);
+      if (error) lines.push('Error: ' + snippet(error.message, 320));
       const reply = turn.items.filter((it) => it.type === "text" && it.text.trim()).at(-1);
       if (reply?.type === "text") lines.push(`Assistant: ${snippet(reply.text, 480)}`);
       for (const it of turn.items.filter((it) => it.type === "artifact").slice(-4)) {
@@ -505,7 +516,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         update({ ...current, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
         try {
           // Without a thread (another provider, or an error before one started) the CLI knows nothing of this chat.
-          const handoffContext = options.handoffContext ?? (current.threadId ? undefined : buildHandoff(current.turns));
+          const handoffContext = options.handoffContext ?? buildHandoff(current.turns);
           const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, { ...options, provider: current.provider, handoffContext });
           if (find(id)?.turns.at(-1)?.id !== reply.id) {
             void api.cancelAgent(runId).catch(() => {});

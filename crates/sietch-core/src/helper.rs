@@ -12,8 +12,21 @@ pub fn prepend_bin_to_path(settings_dir: &Path) -> OsString {
 
 fn materialize(bin: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(bin)?;
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(bin.parent().unwrap().join("lib"))?;
+        if let Err(e) = fs::remove_file(bin.join("sietch-bridge.ps1")) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
+        }
+    }
     for &(name, body) in SCRIPTS {
-        let path = bin.join(name);
+        let path = if name.ends_with(".ps1") {
+            bin.parent().unwrap().join("lib").join(name)
+        } else {
+            bin.join(name)
+        };
         if fs::read(&path).as_deref().ok() != Some(body.as_bytes()) {
             crate::store::atomic(&path, body.as_bytes())?;
         }
@@ -34,14 +47,14 @@ const SCRIPTS: &[(&str, &str)] = &[
         "sietch-bridge.cmd",
         r#"@echo off
 rem sietch-bridge v1
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0sietch-bridge.ps1" %*
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0..\lib\sietch-bridge.ps1" %*
 "#,
     ),
     (
         "sietch-bridge",
         r#"#!/bin/sh
 # sietch-bridge v1
-exec powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$(dirname "$0")/sietch-bridge.ps1" 2>/dev/null || echo "$(dirname "$0")/sietch-bridge.ps1")" "$@"
+exec powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$(dirname "$0")/../lib/sietch-bridge.ps1" 2>/dev/null || echo "$(dirname "$0")/../lib/sietch-bridge.ps1")" "$@"
 "#,
     ),
     (
@@ -59,10 +72,27 @@ try {
     $method = 'POST'
     $i = 1
     $allowed = @()
+    $query = @()
     switch ($cmd) {
         'context' {
             $method = 'GET'
-            if ($data.runId) { $route += '?runId=' + [uri]::EscapeDataString($data.runId) }
+            if ($args[$i] -eq '--all') { $query += 'all=1'; $i++ }
+            if ($data.runId) { $query += 'runId=' + [uri]::EscapeDataString($data.runId) }
+        }
+        'guide' {
+            $method = 'GET'
+            $route = '/tools/' + [uri]::EscapeDataString($args[$i++]) + '/guide'
+            $allowed = @('key')
+        }
+        'options' {
+            $method = 'GET'
+            $route = '/tools/' + [uri]::EscapeDataString($args[$i++]) + '/options/' + [uri]::EscapeDataString($args[$i++])
+            $allowed = 'q','limit'
+        }
+        'generate' { $allowed = 'prompt','model','aspect','size','stage','summary','guide-rev','parent','params-json' }
+        'action' {
+            $route = '/plugins/' + [uri]::EscapeDataString($args[$i++]) + '/' + [uri]::EscapeDataString($args[$i++])
+            $allowed = @('params-json')
         }
         'tools' {
             $method = 'GET'
@@ -91,7 +121,13 @@ try {
         $key = $flag.Substring(2)
         if ($key -notin $allowed) { throw 'Unknown option' }
         $value = $args[$i++]
+        if ($method -eq 'GET') { $query += $key + '=' + [uri]::EscapeDataString($value); continue }
         switch ($key) {
+            'model' { $data.modelId = $value }
+            'aspect' { $data.aspectRatio = $value }
+            'size' { $data.imageSize = $value }
+            'guide-rev' { $data.guideRev = $value }
+            'params-json' { $data.params = ConvertFrom-Json -InputObject $value }
             'parent' { $data.parentIds = @($data.parentIds + @($value)) }
             'percent' { $data.percent = [double]$value }
             'pending' { $data.pendingId = $value }
@@ -100,23 +136,37 @@ try {
         }
     }
     if ($i -gt $args.Count -or ($cmd -eq 'pending' -and !$data.label)) { throw 'Missing argument' }
-    if ($cmd -in 'pending','commit' -and $data.stage -and $data.stage -notin 'draft','final') { throw 'Invalid stage' }
+    if ($query.Count) { $route += '?' + ($query -join '&') }
+    if ($cmd -eq 'generate' -and !$data.prompt) { throw 'Missing prompt' }
+    if ($cmd -in 'pending','commit','generate' -and $data.stage -and $data.stage -notin 'draft','final') { throw 'Invalid stage' }
     $request = @{
         Uri = $env:SIETCH_API_URL.TrimEnd('/') + $route
         Headers = @{Authorization="Bearer $token"}
         Method = $method
         MaximumRedirection = 0
-        TimeoutSec = 60
+        TimeoutSec = $(if ($cmd -in 'action','generate') { 600 } else { 60 })
     }
     if ($method -eq 'POST') {
         $request.ContentType = 'application/json; charset=utf-8'
-        $request.Body = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $data -Compress))
+        $request.Body = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $data -Compress -Depth 100))
     }
     $result = Invoke-RestMethod @request
     $json = ConvertTo-Json -InputObject $result -Compress -Depth 100
     [Console]::WriteLine($json.Replace($token,'[redacted]'))
 } catch {
-    [Console]::Error.WriteLine(($_.Exception.Message).Replace($token,'[redacted]'))
+    $message = $_.Exception.Message
+    $body = $_.ErrorDetails.Message
+    $response = $_.Exception.Response
+    if ($response) {
+        $message = 'HTTP ' + [int]$response.StatusCode + ' ' + $message
+        if (!$body) {
+            try {
+                $reader = [IO.StreamReader]::new($response.GetResponseStream(), [Text.Encoding]::UTF8)
+                try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            } catch {}
+        }
+    }
+    [Console]::Error.WriteLine(($message + [Environment]::NewLine + $body).Replace($token,'[redacted]'))
     exit 1
 }
 "#,
@@ -128,6 +178,7 @@ const SCRIPTS: &[(&str, &str)] = &[(
     "sietch-bridge",
     r#"#!/usr/bin/env python3
 # sietch-bridge v1
+import urllib.error
 import argparse, json, os, sys, urllib.parse as url, urllib.request as http
 
 def main(token):
@@ -137,7 +188,29 @@ def main(token):
 
     parser = SafeParser()
     commands = parser.add_subparsers(dest='command', required=True)
-    commands.add_parser('context')
+    commands.add_parser('context').add_argument('--all', action='store_const', const='1')
+    guide = commands.add_parser('guide')
+    guide.add_argument('id')
+    guide.add_argument('--key')
+    options = commands.add_parser('options')
+    options.add_argument('id')
+    options.add_argument('field')
+    options.add_argument('--q')
+    options.add_argument('--limit', type=int)
+    action = commands.add_parser('action')
+    action.add_argument('plugin')
+    action.add_argument('action')
+    generate = commands.add_parser('generate')
+    generate.add_argument('--prompt', required=True)
+    generate.add_argument('--model', dest='modelId')
+    generate.add_argument('--aspect', dest='aspectRatio')
+    generate.add_argument('--size', dest='imageSize')
+    generate.add_argument('--stage', choices=('draft','final'))
+    generate.add_argument('--summary')
+    generate.add_argument('--guide-rev', dest='guideRev')
+    generate.add_argument('--parent', dest='parentIds', action='append')
+    for p in (action, generate):
+        p.add_argument('--params-json', dest='params', type=json.loads)
     commands.add_parser('tools').add_argument('id', nargs='?')
     panel = commands.add_parser('open-panel')
     panel.add_argument('pluginId')
@@ -161,22 +234,31 @@ def main(token):
         p.add_argument('--stage', choices=('draft','final'))
     data = {k:v for k,v in vars(parser.parse_args()).items() if v is not None}
     command = data.pop('command')
-    if os.getenv('SIETCH_RUN_ID'):
+    if command not in ('guide','options','tools') and os.getenv('SIETCH_RUN_ID'):
         data['runId'] = os.environ['SIETCH_RUN_ID']
     route = '/' + command
     if command == 'context':
-        route += '?' + url.urlencode(data)
+        if data:
+            route += '?' + url.urlencode(data)
+    elif command in ('guide','options'):
+        route = '/tools/' + url.quote(data.pop('id'), safe='') + '/' + command
+        if command == 'options':
+            route += '/' + url.quote(data.pop('field'), safe='')
+        if data:
+            route += '?' + url.urlencode(data)
+    elif command == 'action':
+        route = '/plugins/' + url.quote(data.pop('plugin'), safe='') + '/' + url.quote(data.pop('action'), safe='')
     elif command == 'tools' and 'id' in data:
         route += '/' + url.quote(data['id'], safe='')
     elif command == 'open-panel':
         route = '/panels/open'
     elif command == 'progress':
         route = '/pending/' + url.quote(data.pop('id'), safe='') + '/progress'
-    body = None if command in ('tools','context') else json.dumps(data, ensure_ascii=False).encode()
+    body = None if command in ('tools','context','guide','options') else json.dumps(data, ensure_ascii=False).encode()
     req = http.Request(os.environ['SIETCH_API_URL'].rstrip('/') + route, body,
                        {'Content-Type':'application/json'})
     req.add_unredirected_header('Authorization','Bearer ' + token)
-    with http.build_opener(http.ProxyHandler({})).open(req, timeout=60) as response:
+    with http.build_opener(http.ProxyHandler({})).open(req, timeout=600 if command in ('generate','action') else 60) as response:
         sys.stdout.buffer.write(response.read().replace(token.encode(), b'[redacted]') + b'\n')
 
 token = os.getenv('SIETCH_API_TOKEN')
@@ -184,6 +266,10 @@ if not token:
     sys.exit('Missing bridge environment')
 try:
     main(token)
+except urllib.error.HTTPError as e:
+    body = e.read().decode('utf-8', 'replace')
+    print(f'HTTP {e.code} {e.reason}\n{body}'.replace(token, '[redacted]'), file=sys.stderr)
+    sys.exit(1)
 except Exception as exc:
     sys.exit(str(exc).replace(token, '[redacted]'))
 "#,

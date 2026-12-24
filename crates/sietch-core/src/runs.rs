@@ -256,6 +256,14 @@ impl Backend {
             true,
         );
     }
+    pub async fn cancel_all_and_wait(&self, timeout: std::time::Duration) {
+        self.cancel_all();
+        let _ = tokio::time::timeout(timeout, self.runners.closed()).await;
+    }
+    pub(crate) fn mark_compacted(&self, thread_id: &str) {
+        self.announced.lock().unwrap().remove(thread_id);
+        self.attached.lock().unwrap().remove(thread_id);
+    }
     pub fn cancel_all(&self) {
         let ids: Vec<_> = self.runs.lock().unwrap().keys().cloned().collect();
         for id in ids {
@@ -322,6 +330,19 @@ impl Backend {
                             .entry(id.clone())
                             .or_default()
                             .extend(active.pending_images);
+                    }
+                }
+                if let (Some(id), Some(now)) = (
+                    thread_id.as_ref().or(log.thread_id.as_ref()),
+                    usage.as_ref().and_then(|u| u.context_tokens),
+                ) {
+                    let previous = self
+                        .last_context_tokens
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), now);
+                    if previous.is_some_and(|prev| prev >= 40_000 && now.saturating_mul(2) < prev) {
+                        self.mark_compacted(id);
                     }
                 }
                 log.status = "done".into();

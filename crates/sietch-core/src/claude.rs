@@ -64,6 +64,19 @@ fn args(
     .into_iter()
     .map(String::from)
     .collect();
+    let verbs: &[&str] = match mode {
+        AgentAccessMode::Plan => &["context*", "tools*", "guide*", "options*"],
+        AgentAccessMode::Default | AgentAccessMode::AcceptEdits => &["*"],
+        _ => &[],
+    };
+    if !verbs.is_empty() {
+        args.push("--allowedTools".into());
+        for verb in verbs {
+            args.push(format!("Bash(sietch-bridge {verb})"));
+            #[cfg(windows)]
+            args.push(format!("PowerShell(sietch-bridge {verb})"));
+        }
+    }
     if mode == AgentAccessMode::FullAccess {
         args.push("--allow-dangerously-skip-permissions".into())
     }
@@ -220,6 +233,7 @@ fn title(block: &Value) -> String {
 
 #[derive(Default)]
 struct Stream {
+    compacted: bool,
     in_thinking: bool,
     had_thinking: bool,
     thread: Option<String>,
@@ -259,6 +273,13 @@ impl Stream {
                     || e["delta"]["type"] == "signature_delta")
             {
                 self.had_thinking = false;
+            }
+        }
+        if kind == "system" && v["subtype"] == "compact_boundary" {
+            self.compacted = true;
+            self.latest = None;
+            if let Some(id) = v["session_id"].as_str() {
+                self.thread = Some(id.into());
             }
         }
         let init = kind == "system" && v["subtype"] == "init";
@@ -421,6 +442,7 @@ pub(crate) async fn execute(
         &previous,
         summary.as_deref(),
         options.handoff_context.as_deref(),
+        AgentProvider::Claude,
     );
     let (content, keys) = blocks(codex::mode_prompt(mode, input), images).await?;
     let mut payload =
@@ -462,8 +484,21 @@ pub(crate) async fn execute(
     let stderr = child.stderr.take().unwrap();
     let reader = async {
         let mut stream = Stream::default();
-        while let Some(line) = lines.next_line().await? {
+        let mut grace = codex::Grace::default();
+        while let Some(line) = grace.next(&mut lines).await? {
+            let was_compacted = stream.compacted;
             stream.line(&line, &app.token, run, |event| app.emit_event(event))?;
+            if stream.finished {
+                grace.start();
+            }
+            if stream.compacted && !was_compacted {
+                if let Some(id) = stream.thread.as_ref().or(thread.as_ref()) {
+                    app.mark_compacted(id);
+                }
+                if let Some(active) = app.runs.lock().unwrap().get_mut(run) {
+                    active.pending_images.clear();
+                }
+            }
             if let Some(model) = stream.model.take() {
                 if let Some(active) = app.runs.lock().unwrap().get_mut(run) {
                     if active
@@ -485,24 +520,47 @@ pub(crate) async fn execute(
                 }
             }
         }
-        Ok::<_, anyhow::Error>(stream)
+        let status = grace.wait(&mut child).await?;
+        Ok::<_, anyhow::Error>((stream, status))
     };
     let collect = async {
-        let (_, stream, err, status) = tokio::try_join!(
-            writer,
-            reader,
-            async { Ok(settings::capture(stderr).await?) },
-            async { Ok(child.wait().await?) }
-        )?;
-        ensure!(
-            status.success() && stream.finished,
-            "{}",
-            settings::diagnostic(&err.replace(&app.token, "[redacted]"))
-                .unwrap_or_else(|| format!("Claude 결과를 받지 못했습니다 ({status})"))
-        );
-        let id = stream.thread.or(thread);
+        let stderr = settings::capture(stderr);
+        tokio::pin!(stderr);
+        let mut err = None;
+        let io = async {
+            let (_, out) = tokio::try_join!(writer, reader)?;
+            Ok::<_, anyhow::Error>(out)
+        };
+        tokio::pin!(io);
+        let (stream, status) = tokio::select! {
+            output = &mut io => output?,
+            captured = &mut stderr => {
+                err = Some(captured?);
+                io.await?
+            }
+        };
+        if !stream.finished || status.is_some_and(|s| !s.success()) {
+            let err = match err {
+                Some(s) => s,
+                None => tokio::time::timeout(std::time::Duration::from_secs(1), stderr)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default(),
+            };
+            anyhow::bail!(
+                "{}",
+                settings::diagnostic(&err.replace(&app.token, "[redacted]"))
+                    .unwrap_or_else(|| format!("Claude 결과를 받지 못했습니다 ({status:?})"))
+            );
+        }
+        let id = stream.thread.or_else(|| thread.clone());
         if let Some(id) = &id {
-            app.announced.lock().unwrap().insert(id.clone(), revision);
+            if stream.compacted {
+                app.mark_compacted(id);
+            } else {
+                app.announced.lock().unwrap().insert(id.clone(), revision);
+            }
         }
         Ok((id, stream.usage))
     };
@@ -530,6 +588,18 @@ mod tests {
             (FullAccess, "bypassPermissions"),
         ] {
             let a = args(mode, "opus", "medium", Some("sid")).unwrap();
+            assert_eq!(
+                a.iter().any(|s| s == "--allowedTools"),
+                matches!(mode, Plan | Default | AcceptEdits)
+            );
+            assert_eq!(
+                a.iter().any(|s| s == "Bash(sietch-bridge *)"),
+                matches!(mode, Default | AcceptEdits)
+            );
+            assert_eq!(
+                a.iter().any(|s| s == "Bash(sietch-bridge guide*)"),
+                mode == Plan
+            );
             for pair in [
                 ["--permission-mode", wire],
                 ["--model", "opus"],
@@ -619,6 +689,19 @@ mod tests {
         );
         assert_eq!(bounded(&"a".repeat(300)), "[redacted]");
         assert_eq!(bounded(&"가 ".repeat(5000)).chars().count(), 4096);
+    }
+    #[test]
+    fn compact_boundary() {
+        let mut s = Stream::default();
+        s.line(
+            r#"{"type":"system","subtype":"compact_boundary","session_id":"sid"}"#,
+            "secret",
+            "r",
+            |_| {},
+        )
+        .unwrap();
+        assert!(s.compacted);
+        assert_eq!(s.thread.as_deref(), Some("sid"));
     }
     #[test]
     fn result_without_deltas_and_errors() {

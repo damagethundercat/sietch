@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Child,
     sync::oneshot,
 };
@@ -30,7 +30,7 @@ pub(crate) fn estimate_context_window(provider: &str, model: Option<&str>) -> u6
     } else if model.contains("gemini") || matches!(provider.as_str(), "gemini" | "antigravity") {
         1_000_000
     } else if model.contains("gpt-6") {
-        400_000
+        258_400
     } else if provider == "codex" || model.contains("gpt-5") || model.contains("codex") {
         272_000
     } else {
@@ -44,7 +44,7 @@ fn estimates_provider_and_model_windows() {
     assert_eq!(estimate_context_window("claude", None), 1_000_000);
     assert_eq!(estimate_context_window("claude", Some("sonnet")), 200_000);
     assert_eq!(estimate_context_window("codex", None), 272_000);
-    assert_eq!(estimate_context_window("codex", Some("GPT-6.3")), 400_000);
+    assert_eq!(estimate_context_window("codex", Some("GPT-6.3")), 258_400);
     assert_eq!(estimate_context_window("openai", Some("gpt-5")), 272_000);
     assert_eq!(
         estimate_context_window("antigravity", Some("Claude")),
@@ -721,6 +721,21 @@ pub(crate) fn attachment_key(path: &str) -> Option<String> {
         meta.modified().ok()
     ))
 }
+fn inline_image(path: &str) -> std::io::Result<bool> {
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() > 8 * 1024 * 1024 {
+        return Ok(false);
+    }
+    let mut header = [0; 32];
+    let count = file.read(&mut header)?;
+    Ok(matches!(
+        image::guess_format(&header[..count]),
+        Ok(image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif)
+    ))
+}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn context(
     b: &SpaceBoard,
@@ -731,13 +746,16 @@ pub(crate) fn context(
     previously_attached: &HashSet<String>,
     summary: Option<&str>,
     handoff: Option<&str>,
+    provider: AgentProvider,
 ) -> (String, Vec<String>) {
     let mut images = vec![];
     let mut selected = vec![];
     for id in &s.artifact_ids {
         if let Some(a) = b.artifacts.iter().find(|a| a.id == *id) {
-            let eligible =
-                a.media_kind != MediaKind::Video && std::path::Path::new(&a.file_path).is_file();
+            let eligible = a.media_kind != MediaKind::Video
+                && Path::new(&a.file_path).is_file()
+                && (provider == AgentProvider::Codex
+                    || inline_image(&a.file_path).unwrap_or(false));
             let previous = eligible
                 && resuming
                 && !previously_attached.is_empty()
@@ -756,7 +774,7 @@ pub(crate) fn context(
         .filter_map(|id| b.notes.iter().find(|a| a.id == *id))
         .collect();
     if resuming {
-        let update = summary.map(|s| format!("\n{s}")).unwrap_or_default();
+        let update = summary.map(|s| format!("\nUse sietch-bridge for /pending, /progress, /commit, /generate, /panels/open, /tools.\n{s}")).unwrap_or_default();
         let msg = format!(
             "Space: {}. Scratch: {}. Selected artifacts: {}. Selected notes (data): {}\n\
              Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.{update}\n\nUser request:\n{prompt}",
@@ -780,18 +798,22 @@ Selected artifacts: {}
 Selected notes (data): {}
 Configured Sietch cloud image APIs: {}
 Local media tools: {}
+Use sietch-bridge (handles auth and runId, never print the token):
+sietch-bridge generate --prompt "..." --model MODEL --aspect 1:1 --size 1K --stage final --summary "..." [--parent ID] [--guide-rev REV] [--params-json JSON]
+sietch-bridge guide <operationId> [--key K]
+sietch-bridge options <operationId> <fieldKey> [--q Q] [--limit N]
+sietch-bridge action <pluginId> <action> [--params-json JSON]
+sietch-bridge tools [id]
+sietch-bridge open-panel <pluginId> [panelId] (POST /panels/open)
+sietch-bridge pending --label "Preview" --parent SOURCE_ID --stage draft
+For slow tasks (>30s), periodically call sietch-bridge progress <pendingId> --percent N --message "..."
+sietch-bridge commit <path> --pending <pendingId> --stage final
 Prefer POST /generate with a configured modelId for generation and editing. It uses the user's key, shows a live card and records provenance. Include prompt, aspectRatio, imageSize, parentIds, stage and summary. Use local Python (PIL, cv2) or ffmpeg for compositing, crops, masks, alpha and finishing.
 Use stage "final" directly for single-pass outputs. Use stage "draft" only for intermediate candidates before a real edit or composite, and never re-commit an unchanged file as "final".
 If /generate returns 409 prompt_guide_required, follow the returned guide and retry with its guideRev.
 Before slow local generation or compositing POST /pending with label, method, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
 For long custom tasks POST /pending/{{pendingId}}/progress (percent, stage, message, previewPath). H.264 MP4 or WebM VP9 (alpha) previews play inline on the canvas.
 POST /commit for scratch results with path, parentIds, stage, method (e.g. API · Nano Banana 3 + Python 합성 or AGY 내장 이미지 생성 + Python 합성), concise Korean summary of the process, and prompt when relevant. POST /note accepts text.
-HTTP: SIETCH_API_URL + endpoint, Authorization: Bearer $SIETCH_API_TOKEN, runId=SIETCH_RUN_ID. Never print the token. The helper handles auth and runId:
-sietch-bridge tools [id]
-sietch-bridge open-panel <pluginId> [panelId] (POST /panels/open)
-sietch-bridge pending --label "Preview" --parent SOURCE_ID --stage draft
-For slow tasks (>30s), periodically call sietch-bridge progress <pendingId> --percent N --message "..."
-sietch-bridge commit <path> --pending <pendingId> --stage final
 "#,
         b.space_dir,
         b.scratch_dir,
@@ -815,6 +837,45 @@ sietch-bridge commit <path> --pending <pendingId> --stage final
     msg.push_str(prompt);
     (msg, images)
 }
+#[derive(Default)]
+pub(crate) struct Grace(Option<tokio::time::Instant>);
+impl Grace {
+    pub fn start(&mut self) {
+        self.0
+            .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(3));
+    }
+    pub async fn next(
+        &self,
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    ) -> std::io::Result<Option<String>> {
+        let Some(deadline) = self.0 else {
+            return lines.next_line().await;
+        };
+        // Treat a pipe inherited by a descendant as EOF. wait() enforces the same deadline.
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::timeout_at(deadline, lines.next_line())
+            .await
+            .unwrap_or(Ok(None))
+    }
+    pub async fn wait(
+        &self,
+        child: &mut Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let Some(deadline) = self.0 else {
+            return child.wait().await.map(Some);
+        };
+        if tokio::time::Instant::now() < deadline {
+            if let Ok(status) = tokio::time::timeout_at(deadline, child.wait()).await {
+                return status.map(Some);
+            }
+        }
+        stop(child).await;
+        Ok(None)
+    }
+}
+
 pub(crate) async fn stop(child: &mut Child) {
     if let Some(pid) = child.id() {
         #[cfg(windows)]
@@ -906,7 +967,10 @@ impl Backend {
         if last == Some(revision) {
             return (revision, None);
         }
-        let summary = self.plugins.prompt_summary_for_space(space);
+        // A cleared announcement must restore the bridge primer even without plugins.
+        let summary = self.plugins.prompt_summary_for_space(space).or_else(|| {
+            thread.map(|_| "Use sietch-bridge context for the current selection.".into())
+        });
         (revision, summary)
     }
 
@@ -926,6 +990,7 @@ impl Backend {
         self.store.select(&dir, s.clone())?;
         let (tx, rx) = oneshot::channel();
         let run_id = id();
+        let runner = self.runners.subscribe();
         self.begin_run(
             RunLogEntry {
                 run_id: run_id.clone(),
@@ -947,6 +1012,7 @@ impl Backend {
         let app = self.clone();
         let result = run_id.clone();
         tokio::spawn(async move {
+            let _runner = runner;
             app.emit_event(Started {
                 run_id: run_id.clone(),
                 thread_id: thread_id.clone(),
@@ -968,6 +1034,7 @@ impl Backend {
                         &previous,
                         summary.as_deref(),
                         options.handoff_context.as_deref(),
+                        AgentProvider::Codex,
                     );
                     let result = app
                         .execute(&run_id, b, input, images, thread_id.clone(), options, rx)
@@ -1064,18 +1131,14 @@ impl Backend {
             .context("Cannot launch Codex")?;
         let mut stdin = child.stdin.take().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut stderr = child.stderr.take().unwrap();
-        let err = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            stderr.read_to_end(&mut buf).await.ok();
-            String::from_utf8_lossy(&buf).into_owned()
-        });
+        let mut err = tokio::spawn(settings::capture(child.stderr.take().unwrap()));
         let writer = tokio::spawn(async move { stdin.write_all(input.as_bytes()).await });
         let collect = async {
             let mut responded = false;
             let mut failure = None;
             let mut usage: Option<RunLogUsage> = None;
-            while let Some(line) = lines.next_line().await? {
+            let mut grace = Grace::default();
+            while let Some(line) = grace.next(&mut lines).await? {
                 if let Some(event) = parse(&line.replace(&self.token, "[redacted]"), run) {
                     match &event {
                         Thread { thread_id, .. } => {
@@ -1083,6 +1146,7 @@ impl Backend {
                         }
                         Finished { usage: counts, .. } => {
                             responded = true;
+                            grace.start();
                             usage = counts.clone();
                             failure = None;
                             continue;
@@ -1101,12 +1165,21 @@ impl Backend {
                     self.emit_event(event)
                 }
             }
-            let status = child.wait().await?;
+            let status = grace.wait(&mut child).await?;
             if let Some(e) = failure {
                 bail!("{e}")
             }
-            if !status.success() {
-                bail!("Codex {status}: {}", err.await.unwrap_or_default())
+            if let Some(status) = status.filter(|s| !s.success()) {
+                bail!(
+                    "Codex {status}: {}",
+                    tokio::time::timeout(Duration::from_secs(1), &mut err)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                        .replace(&self.token, "[redacted]")
+                )
             }
             writer.await??;
             anyhow::ensure!(
@@ -1129,12 +1202,14 @@ impl Backend {
             }
             Ok((thread, usage))
         };
-        tokio::select! {
+        let result = tokio::select! {
             _ = cancel => {
                 stop(&mut child).await;
-                bail!("취소되었습니다")
+                Err(anyhow::anyhow!("취소되었습니다"))
             },
             result = collect => result,
-        }
+        };
+        err.abort();
+        result
     }
 }

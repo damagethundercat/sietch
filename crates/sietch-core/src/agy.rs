@@ -9,11 +9,44 @@ use tokio::{
     sync::oneshot,
 };
 
+fn bridge_command(command: &str, plan: bool) -> bool {
+    if command
+        .chars()
+        .any(|c| c.is_control() || ";|&$<>%()^!`".contains(c))
+    {
+        return false;
+    }
+    let mut words = command.split_ascii_whitespace();
+    if words.next() != Some("sietch-bridge") {
+        return false;
+    }
+    match words.next() {
+        Some("context" | "tools" | "guide" | "options") => true,
+        Some("generate" | "pending" | "progress" | "commit" | "action" | "open-panel" | "note") => {
+            !plan
+        }
+        _ => false,
+    }
+}
 pub(crate) fn permission(mode: AgentAccessMode, p: &Value) -> Value {
     use AgentAccessMode::{AcceptEdits, Auto, FullAccess, Plan};
     let kind = p["toolCall"]["kind"].as_str().unwrap_or_default();
     let allow = match mode {
         Auto | FullAccess => true,
+        _ if kind == "execute" => {
+            let call = &p["toolCall"];
+            let raw = &call["rawInput"];
+            let decoded = raw
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let raw = decoded.as_ref().unwrap_or(raw);
+            let cmd = raw
+                .get("command")
+                .or_else(|| raw.get("CommandLine"))
+                .or_else(|| call.get("command"))
+                .and_then(Value::as_str);
+            cmd.is_some_and(|c| bridge_command(c, mode == Plan))
+        }
         AcceptEdits => matches!(kind, "edit" | "read" | "search"),
         AgentAccessMode::Default | Plan => matches!(kind, "read" | "search"),
     };
@@ -388,9 +421,26 @@ pub(crate) async fn execute(
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stderr(Stdio::piped())
         .spawn()
         .context("Cannot launch Antigravity CLI (agy)")?;
+    let mut stderr = child.stderr.take().unwrap();
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let output = tail.clone();
+    let mut drain = tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let mut bytes = output.lock().unwrap();
+            let excess = (bytes.len() + n).saturating_sub(4096);
+            bytes.drain(..excess);
+            bytes.extend_from_slice(&buf[..n]);
+        }
+    });
     let mut client = Client {
         usage: None,
         dir: &b.space_dir,
@@ -410,7 +460,11 @@ pub(crate) async fn execute(
         titles: HashMap::new(),
     };
     let exchange = async {
+        let resuming = thread.is_some();
         let (sid, resumed) = client.session(&b.space_dir, thread).await?;
+        if resuming && !resumed {
+            app.emit_event(AgentEvent::Thinking{run_id:run.into(),text:"이전 Antigravity 세션을 이어받지 못해 새 세션으로 전환하고 대화 요약을 전달했습니다.".into(),delta:None});
+        }
         let previous = if resumed {
             app.attached
                 .lock()
@@ -431,6 +485,7 @@ pub(crate) async fn execute(
             &previous,
             summary.as_deref(),
             options.handoff_context.as_deref(),
+            AgentProvider::Antigravity,
         );
         app.emit_event(AgentEvent::Thread {
             run_id: run.into(),
@@ -490,5 +545,17 @@ pub(crate) async fn execute(
         result = exchange => result,
     };
     codex::stop(&mut child).await;
-    result
+    if result.is_err() {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), &mut drain).await;
+    }
+    drain.abort();
+    result.map_err(|err| {
+        let detail =
+            String::from_utf8_lossy(&tail.lock().unwrap()).replace(&app.token, "[redacted]");
+        if detail.trim().is_empty() {
+            err
+        } else {
+            anyhow::anyhow!("{err}: {}", detail.trim())
+        }
+    })
 }
