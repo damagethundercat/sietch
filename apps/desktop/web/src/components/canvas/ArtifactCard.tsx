@@ -7,7 +7,7 @@ export type ResizeHandle = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
 
 /**
  * Invisible grips on the card's border. Corners sit above the edges.
- * `--canvas-chrome` keeps them, and the label, usable while the canvas is zoomed out.
+ * `--canvas-chrome` keeps them, and the annotation, usable while the canvas is zoomed out.
  */
 const HANDLES: [ResizeHandle, string][] = [
   ["n", "inset-x-[7px] top-0 z-10 h-[calc(8px*var(--canvas-chrome,1))] -translate-y-1/2 cursor-ns-resize"],
@@ -38,10 +38,10 @@ interface Props {
   onOpenMask: (id: string) => void;
   onOpenLightbox: (id: string) => void;
   onDelete: (id: string) => void;
-  editingLabel: boolean;
-  onEditLabel: (id: string) => void;
+  editingAnnotation: boolean;
+  onEditAnnotation: (id: string) => void;
   /** `null` when editing was cancelled. */
-  onLabelDone: (id: string, value: string | null) => void;
+  onAnnotationDone: (id: string, value: string | null) => void;
 }
 
 export const ArtifactCard = memo(function ArtifactCard({
@@ -61,9 +61,9 @@ export const ArtifactCard = memo(function ArtifactCard({
   onOpenMask,
   onOpenLightbox,
   onDelete,
-  editingLabel,
-  onEditLabel,
-  onLabelDone,
+  editingAnnotation,
+  onEditAnnotation,
+  onAnnotationDone,
 }: Props) {
   const selected = selectionIndex >= 0;
   const isMask = a.mediaKind === "mask";
@@ -195,14 +195,15 @@ export const ArtifactCard = memo(function ArtifactCard({
         />
       ))}
 
-      {/* Selection order and label share one row above the card, so they never overlap. */}
-      {(selected || editingLabel || a.label) && (
+      {/* Selection order and annotation share one row above the card, so they never overlap.
+          The label written by agents and imports only shows in the hover caption and the lightbox. */}
+      {(selected || editingAnnotation || a.annotation) && (
         <div
-          className={`absolute bottom-full left-0 mb-[3px] flex h-[20px] max-w-[calc(100%/var(--canvas-chrome,1))] min-w-0 origin-bottom-left scale-(--canvas-chrome) items-center gap-1.5 ${editingLabel ? "w-full" : ""} ${a.label ? "" : "pointer-events-none"}`}
+          className={`absolute bottom-full left-0 mb-[3px] flex h-[20px] max-w-[calc(100%/var(--canvas-chrome,1))] min-w-0 origin-bottom-left scale-(--canvas-chrome) items-center gap-1.5 ${editingAnnotation ? "w-full" : ""} ${a.annotation ? "" : "pointer-events-none"}`}
           // On the whole row: the first click selects the card, which puts the badge under the pointer.
           onDoubleClick={(e) => {
             e.stopPropagation();
-            onEditLabel(a.id);
+            onEditAnnotation(a.id);
           }}
         >
           {selected && (
@@ -210,10 +211,10 @@ export const ArtifactCard = memo(function ArtifactCard({
               {selectionIndex + 1}
             </span>
           )}
-          {editingLabel ? (
-            <LabelInput initial={a.label ?? ""} onDone={(value) => onLabelDone(a.id, value)} />
-          ) : a.label ? (
-            <span title={a.label} className="min-w-0 truncate text-[11px] leading-[16px] text-fg-muted">{a.label}</span>
+          {editingAnnotation ? (
+            <AnnotationInput initial={a.annotation ?? ""} onDone={(value) => onAnnotationDone(a.id, value)} />
+          ) : a.annotation ? (
+            <span data-annotation title={a.annotation} className="min-w-0 truncate text-[11px] leading-[16px] text-fg-muted">{a.annotation}</span>
           ) : null}
         </div>
       )}
@@ -221,7 +222,7 @@ export const ArtifactCard = memo(function ArtifactCard({
   );
 });
 
-function LabelInput({ initial, onDone }: { initial: string; onDone: (value: string | null) => void }) {
+function AnnotationInput({ initial, onDone }: { initial: string; onDone: (value: string | null) => void }) {
   const [value, setValue] = useState(initial);
   // Closing the input also blurs it, which must not save a second time or undo a cancel.
   const done = useRef(false);
@@ -235,8 +236,8 @@ function LabelInput({ initial, onDone }: { initial: string; onDone: (value: stri
     <input
       autoFocus
       value={value}
-      aria-label="이름 / 각주"
-      placeholder="이름 / 각주"
+      aria-label="주석"
+      placeholder="주석"
       spellCheck={false}
       className="pointer-events-auto h-[20px] w-full max-w-[240px] min-w-0 rounded-[5px] border-[0.5px] border-accent/60 bg-base px-1.5 text-[11px] leading-[16px] text-fg outline-none placeholder:text-fg-faint"
       onFocus={(e) => e.currentTarget.select()}

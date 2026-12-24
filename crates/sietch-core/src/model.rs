@@ -80,6 +80,8 @@ pub struct CanvasArtifact {
     pub mask_for_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipe: Option<ArtifactRecipe>,
     pub created_at: String,
@@ -899,4 +901,27 @@ pub struct SpaceStorageSummary {
     pub scratch_count: u64,
     pub runs_bytes: u64,
     pub scratch_entries: Vec<ScratchEntry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInfo {
+    pub id: String,
+    pub shell: String,
+    pub cwd: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalDataEvent {
+    pub id: String,
+    pub data: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalExitEvent {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
 }

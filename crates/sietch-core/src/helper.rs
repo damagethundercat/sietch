@@ -103,6 +103,11 @@ try {
             $data.pluginId = $args[$i++]
             if ($args[$i]) { $data.panelId = $args[$i++] }
         }
+        'section' {
+            $route = '/sections'
+            $allowed = 'title','artifact','id','x','y','w','h','padding','color'
+        }
+        'layout' { $route = '/canvas/move'; $allowed = @('moves-json') }
         'note' { $data.text = $args[$i++] }
         'progress' {
             $route = '/pending/' + [uri]::EscapeDataString($args[$i++]) + '/progress'
@@ -123,6 +128,15 @@ try {
         $value = $args[$i++]
         if ($method -eq 'GET') { $query += $key + '=' + [uri]::EscapeDataString($value); continue }
         switch ($key) {
+            'artifact' { $data.artifactIds = @($data.artifactIds + @($value)) }
+            { $_ -in 'x','y','w','h','padding' } { $data[$key] = [double]$value }
+            'moves-json' {
+                if (!$value.TrimStart().StartsWith('{')) { throw 'Expected moves object' }
+                $moves = ConvertFrom-Json -InputObject $value
+                foreach ($name in 'artifacts','notes','sections') {
+                    if ($moves.PSObject.Properties[$name]) { $data[$name] = $moves.$name }
+                }
+            }
             'model' { $data.modelId = $value }
             'aspect' { $data.aspectRatio = $value }
             'size' { $data.imageSize = $value }
@@ -136,6 +150,7 @@ try {
         }
     }
     if ($i -gt $args.Count -or ($cmd -eq 'pending' -and !$data.label)) { throw 'Missing argument' }
+    if ($cmd -eq 'layout' -and !$moves) { throw 'Missing moves object' }
     if ($query.Count) { $route += '?' + ($query -join '&') }
     if ($cmd -eq 'generate' -and !$data.prompt) { throw 'Missing prompt' }
     if ($cmd -in 'pending','commit','generate' -and $data.stage -and $data.stage -notin 'draft','final') { throw 'Invalid stage' }
@@ -216,6 +231,14 @@ def main(token):
     panel.add_argument('pluginId')
     panel.add_argument('panelId', nargs='?')
     commands.add_parser('note').add_argument('text')
+    section = commands.add_parser('section')
+    section.add_argument('--title', required=True)
+    section.add_argument('--artifact', dest='artifactIds', action='append')
+    section.add_argument('--id')
+    section.add_argument('--color')
+    for key in ('x','y','w','h','padding'):
+        section.add_argument('--' + key, type=float)
+    commands.add_parser('layout').add_argument('--moves-json', required=True, type=json.loads)
     progress = commands.add_parser('progress')
     progress.add_argument('id')
     progress.add_argument('--percent', type=float)
@@ -237,7 +260,15 @@ def main(token):
     if command not in ('guide','options','tools') and os.getenv('SIETCH_RUN_ID'):
         data['runId'] = os.environ['SIETCH_RUN_ID']
     route = '/' + command
-    if command == 'context':
+    if command == 'section':
+        route = '/sections'
+    elif command == 'layout':
+        route = '/canvas/move'
+        moves = data.pop('moves_json')
+        if not isinstance(moves, dict):
+            parser.error('Expected moves object')
+        data.update({k:moves[k] for k in ('artifacts','notes','sections') if k in moves})
+    elif command == 'context':
         if data:
             route += '?' + url.urlencode(data)
     elif command in ('guide','options'):

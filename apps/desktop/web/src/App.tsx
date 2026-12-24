@@ -8,7 +8,7 @@ import { isCancelError, isCancelling, trackGenerationEnd, trackGenerationStart, 
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
-import { panelSpecs } from "./lib/tileTree";
+import { isTerminalId, panelSpecs } from "./lib/tileTree";
 import { isAgentId, useAgentSession } from "./agentSession";
 import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onOpenPanelRequest, onPluginsChanged, pickFolder, pickMediaFiles } from "./api";
 import { AgentPanel, type AgentPanelHandle } from "./components/AgentPanel";
@@ -18,6 +18,7 @@ import { MaskEditorModal } from "./components/MaskEditorModal";
 import { QuotaRings } from "./components/QuotaRings";
 import { notifyTaskDone, type DoneKind } from "./lib/notify";
 import { readSpaceGroups, saveSpaceGroups, useQuotaPosition, useSpaceGroups, type SpaceGroup } from "./lib/prefs";
+import { TerminalPanel } from "./components/TerminalPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import type { PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
 
@@ -717,6 +718,10 @@ export default function App() {
       onAttach={() => void importViaPicker()}
     />
   );
+  const terminal = (id: string) => board && (
+    <TerminalPanel key={board.spaceDir} tileId={id} spaceDir={board.spaceDir} theme={theme} topInset={popout ? 0 : TILE_HEADER_H}
+      onClose={() => (popout ? returnPanel() : dock.hide(id))} />
+  );
   const groupOf = (dir: string) => groups.find((g) => g.spaceDirs.includes(dir));
   const patchGroup = (id: string, patch: Partial<SpaceGroup>) =>
     saveSpaceGroups({ groups: readSpaceGroups().groups.map((g) => (g.id === id ? { ...g, ...patch } : g)) });
@@ -1077,9 +1082,11 @@ export default function App() {
               agent(agentPopout)
             ) : popout === "canvas" ? (
               canvas
+            ) : popout && isTerminalId(popout) ? (
+              terminal(popout)
             ) : (
               popout ? pluginTile(popoutInstance ?? popout, true) :
-              <WorkspaceDock plugin={pluginTile} enabled={!modalOpen && !naming} dock={dock} board={board} canvas={canvas} agent={agent} session={session} />
+              <WorkspaceDock plugin={pluginTile} enabled={!modalOpen && !naming} dock={dock} board={board} canvas={canvas} agent={agent} terminal={terminal} session={session} />
             )
           ) : (
             <div className="flex h-full items-center justify-center text-[13px] text-fg-muted">

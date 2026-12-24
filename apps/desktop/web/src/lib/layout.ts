@@ -7,7 +7,7 @@ export interface Rect {
   h: number;
 }
 
-export const ZOOM_MIN = 0.2;
+export const ZOOM_MIN = 0.05;
 export const ZOOM_MAX = 3;
 
 export const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));

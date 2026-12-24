@@ -3,7 +3,7 @@ import { AgentControls, agentOptions, Menu, providerKey } from "./AgentControls"
 import { ArrowUp, Check, ChevronRight, Film, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert, X } from "lucide-react";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
-import { commandLabel } from "../lib/commandLabel";
+import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
 import { contextUsage } from "../lib/usage";
 import { Ring } from "./Ring";
 import {
@@ -505,12 +505,15 @@ function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBo
       </div>
     );
   }
+  // Some models send thinking blocks without any text.
+  const items = turn.items.filter((item) => item.type !== "thinking" || item.text.trim());
+  const groups = groupSteps(items);
   return (
     <div className="space-y-[10px]">
-      {groupSteps(turn.items).map((item, i) => Array.isArray(item)
-        ? <Steps key={i + turn.status} items={item} running={turn.status === "running"} board={board} onFocusArtifact={onFocusArtifact} />
+      {groups.map((item, i) => Array.isArray(item)
+        ? <Steps key={i + turn.status} items={item} running={turn.status === "running" && i === groups.length - 1} />
         : <AssistantItemView key={i} item={item} board={board} onFocusArtifact={onFocusArtifact} />)}
-      {turn.status === "running" && !turn.items.length && (
+      {turn.status === "running" && !items.length && (
         <div className="flex items-center gap-2 text-[13px] text-fg-muted">
           <Loader2 size={13} className="animate-spin" /> 생각 중…
         </div>
@@ -523,7 +526,7 @@ type ItemProps = Pick<Props, "board" | "onFocusArtifact">;
 type Step = Extract<AssistantItem, { type: "thinking" | "command" }>;
 
 function groupSteps(items: AssistantItem[]) {
-  const groups: (AssistantItem | Step[])[] = [];
+  const groups: (Exclude<AssistantItem, Step> | Step[])[] = [];
   for (const item of items) {
     const last = groups.at(-1);
     if (item.type !== "command" && item.type !== "thinking") groups.push(item);
@@ -533,26 +536,72 @@ function groupSteps(items: AssistantItem[]) {
   return groups;
 }
 
-function Steps({ items, running, ...props }: ItemProps & { items: Step[]; running: boolean }) {
+/** Replaces the global focus outline, which is blue on the light theme. */
+const QUIET_FOCUS = "outline-none! focus-visible:ring-1 focus-visible:ring-line-3";
+const stepFailed = (item: Step) => item.type === "command" && !item.running && !!item.exitCode;
+
+function Steps({ items, running }: { items: Step[]; running: boolean }) {
   const [open, setOpen] = useState(false);
-  const commands = items.filter(i => i.type === "command").length;
   const last = items[items.length - 1];
-  return <div className="space-y-2">
-    <button className="flex w-full items-center gap-1.5 rounded-md bg-band p-2 text-xs text-fg-muted hover:text-fg"
-      aria-expanded={open} onClick={() => setOpen(!open)}>
-      <ChevronRight size={14} className={open ? "rotate-90" : ""} />
-      {running ? <>
-        <Loader2 size={12} className="shrink-0 animate-spin" />
-        <span className="shrink-0">작업 중 · {items.length}단계</span>
-        <span className="truncate">{last.type === "thinking" ? last.text : commandLabel(last.command)}</span>
-      </> : <>작업 과정 · 명령 {commands}개 · 생각 {items.length - commands}개</>}
-    </button>
-    {open && items.map((item, i) => <AssistantItemView key={i} item={item} {...props} />)}
-  </div>;
+  const commands = items.flatMap((item) => (item.type === "command" ? { command: item.command, failed: stepFailed(item) } : []));
+  const summary = running
+    ? `작업 중 · ${last.type === "thinking" ? "생각 · " + last.text.trim().replace(/\s+/g, " ") : liveStep(last.command)}`
+    : summarizeSteps(commands, items.length - commands.length);
+  return (
+    <div data-steps>
+      <button
+        className={`flex max-w-full items-center gap-1.5 rounded-[4px] py-0.5 text-left text-[13px] text-fg-muted hover:text-fg ${QUIET_FOCUS}`}
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        {running && <Loader2 size={12} className="shrink-0 animate-spin" />}
+        <span className={running ? "truncate" : "min-w-0 break-keep"}>{summary}</span>
+        <ChevronRight size={14} className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} />
+      </button>
+      {open && (
+        <div className="mt-1.5 divide-y-[0.5px] divide-line overflow-hidden rounded-[10px] border-[0.5px] border-line bg-band/55">
+          {items.map((item, i) => <StepRow key={i} item={item} />)}
+        </div>
+      )}
+    </div>
+  );
 }
 
-function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item: AssistantItem }) {
+function StepRow({ item }: { item: Step }) {
   const [open, setOpen] = useState(false);
+  const failed = stepFailed(item);
+  const thinking = item.type === "thinking";
+  const { kind, verb, detail } = thinking
+    ? { kind: "thinking", verb: "생각", detail: item.text.trim().replace(/\s+/g, " ") }
+    : classifyStep(item.command);
+  return (
+    <div>
+      <button
+        className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] hover:bg-tint/[0.03] focus-visible:ring-inset ${QUIET_FOCUS}`}
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <span className={`shrink-0 font-medium ${failed ? "text-danger" : "text-fg-soft"}`}>{verb}</span>
+        <span className={`min-w-0 flex-1 truncate text-fg-muted ${kind === "command" ? "font-mono text-[12px]" : ""}`}>{detail}</span>
+        {!thinking && item.running && <Loader2 size={12} className="shrink-0 animate-spin text-fg-muted" />}
+        {!thinking && failed && <span className="shrink-0 text-[12px] text-danger tabular-nums">종료 코드 {item.exitCode}</span>}
+        <ChevronRight size={14} className={`shrink-0 text-fg-faint transition-transform ${open ? "rotate-90" : ""}`} />
+      </button>
+      {open && (thinking ? (
+        <div className="border-t-[0.5px] border-line/60 bg-sheet/60 px-3 py-2 text-[12.5px] leading-[20px] whitespace-pre-wrap text-fg-muted select-text">
+          {item.text.trim()}
+        </div>
+      ) : (
+        <pre className="scroll-thin max-h-60 overflow-auto border-t-[0.5px] border-line/60 bg-sheet/60 px-3 py-2 font-mono text-[12px] leading-[18px] break-all whitespace-pre-wrap text-fg-muted select-text">
+          <span className="text-fg-soft">{item.command}</span>{"\n"}
+          {item.output || (item.running ? "실행 중…" : "(출력 없음)")}
+        </pre>
+      ))}
+    </div>
+  );
+}
+
+function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item: Exclude<AssistantItem, Step> }) {
   switch (item.type) {
     case "text":
       return (
@@ -561,42 +610,6 @@ function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item:
           {item.streaming && <span className="pulse-dot ml-0.5 inline-block h-[15px] w-[2px] translate-y-[3px] bg-fg-muted" />}
         </div>
       );
-    case "thinking":
-      return (
-        <button className="block w-full text-left" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-          <div className="flex items-center gap-1 text-[13px] text-fg-muted hover:text-fg">
-            <ChevronRight size={14} className={`transition-transform ${open ? "rotate-90" : ""}`} /> 생각
-          </div>
-          {open && (
-            <div className="mt-1 border-l border-line-2 pl-3 text-[13px] leading-[20px] whitespace-pre-wrap text-fg-muted select-text">
-              {item.text}
-            </div>
-          )}
-        </button>
-      );
-    case "command": {
-      const ok = item.exitCode === undefined || item.exitCode === 0;
-      const dot = item.running ? "bg-fg-muted pulse-dot" : ok ? "bg-fg" : "bg-danger";
-      return (
-        <div className="shell-output">
-          <button
-            className="flex min-h-[32px] w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-tint/[0.03]"
-            aria-expanded={open}
-            onClick={() => setOpen((o) => !o)}
-          >
-            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
-            <span className={`min-w-0 flex-1 font-mono text-[12px] text-fg-soft ${open ? "whitespace-pre-wrap break-all" : "truncate"}`}>{item.command}</span>
-            {!item.running && !ok && <span className="shrink-0 font-mono text-[12px] text-danger">종료 코드 {item.exitCode}</span>}
-            <ChevronRight size={14} className={`shrink-0 text-fg-muted transition-transform ${open ? "rotate-90" : ""}`} />
-          </button>
-          {open && (
-            <pre className="scroll-thin max-h-60 overflow-auto border-t border-line px-3 py-2 font-mono text-[12px] leading-[18px] whitespace-pre-wrap break-all text-fg-muted select-text">
-              {item.output || (item.running ? "실행 중…" : "(출력 없음)")}
-            </pre>
-          )}
-        </div>
-      );
-    }
     case "artifact": {
       const a = item.artifact;
       return (

@@ -1,5 +1,5 @@
 import { type CSSProperties, type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Bot, Images, LayoutGrid, Pencil, Plus, Puzzle, Trash2, X } from "lucide-react";
+import { Bot, Images, LayoutGrid, Pencil, Plus, Puzzle, Terminal, Trash2, X } from "lucide-react";
 import { api, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow } from "../api";
 import { agentTitle, byRecency, chatTitle, isAgentId, type AgentSession, type Chat } from "../agentSession";
 import type { PanelDockEvent, SpaceBoard, SpaceWorkspaceItem, SpaceWorkspacesState } from "../types";
@@ -15,6 +15,7 @@ import {
   insertBeside,
   insertDwindle,
   isSpacer,
+  isTerminalId,
   leaf,
   leafPanelId,
   leaves,
@@ -26,6 +27,7 @@ import {
   removeTile,
   renameLeaf,
   resize,
+  terminalTitle,
   type Box,
   type Direction,
   type Leaf,
@@ -48,12 +50,12 @@ const TEAR_OFF_PX = 24;
 export const TILE_HEADER_H = 34;
 
 export const panelTitle = (id: string) =>
-  id.startsWith("plugin:") ? panelSpecs.get(id)?.title ?? id : id === "canvas" ? "캔버스" : agentTitle(id);
+  id.startsWith("plugin:") ? panelSpecs.get(id)?.title ?? id : id === "canvas" ? "캔버스" : isTerminalId(id) ? terminalTitle(id) : agentTitle(id);
 /** Extra plugin instances carry their number at the end of the tile id. */
 export const tileTitle = ({ id, panelId = id }: { id: string; panelId?: string }) =>
   panelTitle(panelId) + (id === panelId ? "" : ` (${/-(\d+)$/.exec(id)?.[1] ?? id})`);
 const isPluginPanel = (id: unknown): id is string => typeof id === "string" && /^plugin:[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$/.test(id);
-export const isPanel = (id: unknown): id is string => id === "canvas" || isAgentId(id) || isPluginPanel(id);
+export const isPanel = (id: unknown): id is string => id === "canvas" || isAgentId(id) || isTerminalId(id) || isPluginPanel(id);
 export const isInstanceId = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]+$/.test(id);
 
 // ------------------------------------------------------------------ stored layouts
@@ -364,7 +366,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       if (!data) return;
       const w = activeOf(data);
       const id = w.selectedTileId && has(w.tree, w.selectedTileId) ? w.selectedTileId : leaves(w.tree)[0]?.id;
-      const target = id && stage.current?.querySelector<HTMLElement>(`[data-tile="${id}"] > header`);
+      const target = id && stage.current?.querySelector<HTMLElement>(`[data-tile="${id}"] ${isTerminalId(id) ? "textarea" : "> header"}`);
       (target || stage.current)?.focus({ preventScroll: true });
     });
   }
@@ -563,6 +565,13 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     while (used.has(`${base}-${n}`)) n++;
     open(leaf(`${base}-${n}`, { panelId }), target);
   }
+  function addTerminal(target = focused) {
+    const used = usedIds();
+    let n = 1;
+    while (used.has(`terminal-${n}`)) n++;
+    open(`terminal-${n}`, target);
+    focusStage();
+  }
   // ---------------------------------------------------------------- workspaces
 
   function freeName(taken: string[]) {
@@ -609,6 +618,9 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
             <Images size={14} />캔버스
           </button>
         )}
+        <button className="menu-item" onClick={() => addTerminal()}>
+          <Terminal size={14} />터미널
+        </button>
         {[...panelSpecs.values()].map((p) => (
           <button key={p.id} className="menu-item" onClick={() => openPanel(p.id)}>
             <Puzzle size={14} />{p.title}
@@ -720,8 +732,9 @@ function reconcileTiles(data: Data, session: AgentSession, popped: Set<string>):
 
 // ------------------------------------------------------------------ stage
 
+/** xterm reads keys through a hidden textarea. The tiling shortcuts still apply there. */
 const isEditable = (t: EventTarget | null) =>
-  t instanceof HTMLElement && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName));
+  t instanceof HTMLElement && !t.closest(".xterm") && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName));
 
 const css = (v: Len) => `calc(${v.pct}% + ${v.px}px)`;
 const style = (r: Rect) => ({ left: css(r.left), top: css(r.top), width: css(r.width), height: css(r.height) });
@@ -761,6 +774,7 @@ type Props = {
   canvas: ReactNode;
   plugin: (id: string, visible: boolean) => ReactNode;
   agent: (id: string) => ReactNode;
+  terminal: (id: string) => ReactNode;
   session: AgentSession;
   dock: Dock;
   enabled: boolean;
@@ -841,7 +855,7 @@ function SessionMenu({ id, session, dock }: { id: string; session: AgentSession;
 
 type Tile = { pane: Pane; owner: SpaceWorkspaceItem; inActive: boolean; zoom: string | null };
 type Drag = { id: string; x: number; y: number; live: TileNode; moving: boolean; until: number };
-export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, enabled }: Props) {
+export function WorkspaceDock({ dock, session, board, canvas, agent, terminal, plugin, enabled }: Props) {
   const { tree, setTree, stage, focused, zoom, setZoom } = dock;
   const drag = useRef<Drag | null>(null);
   const gutter = useRef<{ start: number; length: number; live: TileNode } | null>(null);
@@ -1066,7 +1080,7 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, ena
             const active = drag.current?.moving && drag.current.id === id;
             const hidden = (!tile.inActive && !dock.overview) || (!!tile.zoom && tile.zoom !== id);
             const title = tileTitle({ id, panelId });
-            const floating = id === "canvas" || (panelId ?? id).startsWith("plugin:");
+            const floating = id === "canvas" || isTerminalId(id) || (panelId ?? id).startsWith("plugin:");
             return (
               <section
                 key={id}
@@ -1120,7 +1134,7 @@ export function WorkspaceDock({ dock, session, board, canvas, agent, plugin, ena
                     </button>
                   </div>
                 </header>
-                <div className="relative min-h-0 flex-1">{id === "canvas" ? canvas : isAgentId(id) ? agent(id) : dock.ready && plugin(id, dock.overview ? !hidden : dock.isTileVisible(id))}</div>
+                <div className="relative min-h-0 flex-1">{id === "canvas" ? canvas : isAgentId(id) ? agent(id) : isTerminalId(id) ? dock.ready && terminal(id) : dock.ready && plugin(id, dock.overview ? !hidden : dock.isTileVisible(id))}</div>
               </section>
             );
           })}

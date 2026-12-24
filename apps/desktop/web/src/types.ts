@@ -346,6 +346,7 @@ export interface CanvasArtifact {
   parentIds: string[];       // Ordered lineage / reference IDs
   maskForId?: string;        // When mediaKind === "mask", which artifact it masks
   label?: string;
+  annotation?: string;
   recipe?: ArtifactRecipe;
   createdAt: string;         // ISO-8601
 }
@@ -532,6 +533,22 @@ export interface SpaceChangedEvent {
 export interface FocusArtifactEvent {
   spaceDir: string;
   artifactId: string;
+}
+
+export interface TerminalInfo {
+  id: string;
+  shell: string;
+  cwd: string;
+}
+
+export interface TerminalDataEvent {
+  id: string;
+  data: string;
+}
+
+export interface TerminalExitEvent {
+  id: string;
+  exitCode?: number;
 }
 
 export type AgentEvent =

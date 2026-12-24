@@ -272,6 +272,27 @@ impl Store {
             Ok(b.clone())
         })
     }
+    pub fn update_artifact_annotation(
+        &self,
+        dir: &str,
+        artifact_id: &str,
+        annotation: Option<String>,
+    ) -> Result<SpaceBoard> {
+        ensure!(valid_artifact_id(artifact_id), "Invalid artifact id");
+        let annotation = annotation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect());
+        self.update(dir, |b| {
+            b.artifacts
+                .iter_mut()
+                .find(|a| a.id == artifact_id)
+                .context("Unknown artifact")?
+                .annotation = annotation;
+            Ok(b.clone())
+        })
+    }
     pub fn set_local_only(&self, dir: &str, local_only: bool) -> Result<SpaceBoard> {
         self.update(dir, |b| {
             b.local_only = local_only;
@@ -352,6 +373,64 @@ impl Store {
         }
         Ok(board)
     }
+
+    pub fn batch_move(
+        &self,
+        d: &str,
+        artifacts: Vec<Move>,
+        notes: Vec<Move>,
+        sections: Vec<Move>,
+    ) -> Result<SpaceBoard> {
+        self.update(d, |b| {
+            macro_rules! apply_moves {
+                ($items:expr,$moves:expr,$w:expr,$h:expr) => {
+                    for m in $moves {
+                        if let Some(a) = $items.iter_mut().find(|a| a.id == m.id) {
+                            a.x = m.x;
+                            a.y = m.y;
+                            a.w = m.w.unwrap_or(a.w).max($w);
+                            a.h = m.h.unwrap_or(a.h).max($h);
+                        }
+                    }
+                };
+            }
+            apply_moves!(b.artifacts, artifacts, 1., 1.);
+            apply_moves!(b.notes, notes, 1., 1.);
+            apply_moves!(b.sections, sections, 160., 120.);
+            Ok(b.clone())
+        })
+    }
+
+    pub fn section_around(
+        &self,
+        d: &str,
+        id: Option<String>,
+        title: String,
+        artifact_ids: &[String],
+        padding: f64,
+        color: Option<String>,
+    ) -> Result<CanvasSection> {
+        self.update(d, |b| {
+            let pad = padding.clamp(8., 200.);
+            let mut cards = b.artifacts.iter().filter(|a| artifact_ids.contains(&a.id));
+            let a = cards.next().context("No matching artifacts")?;
+            let (mut x, mut y, mut right, mut bottom) = (a.x, a.y, a.x + a.w, a.y + a.h);
+            for a in cards {
+                x = x.min(a.x);
+                y = y.min(a.y);
+                right = right.max(a.x + a.w);
+                bottom = bottom.max(a.y + a.h);
+            }
+            let m = Move {
+                id: id.unwrap_or_default(),
+                x: x - pad,
+                y: y - pad,
+                w: Some(right - x + 2. * pad),
+                h: Some(bottom - y + 2. * pad),
+            };
+            Ok(Self::put_section(b, m, title, color))
+        })
+    }
     pub fn section(
         &self,
         d: &str,
@@ -359,28 +438,34 @@ impl Store {
         title: String,
         color: Option<String>,
     ) -> Result<CanvasSection> {
-        self.update(d, |b| {
-            let title = title.trim();
-            let mut section = CanvasSection {
-                id: if m.id.is_empty() { id() } else { m.id },
-                title: if title.is_empty() { "섹션" } else { title }.into(),
-                color,
-                x: m.x,
-                y: m.y,
-                w: m.w.unwrap_or(640.).max(160.),
-                h: m.h.unwrap_or(420.).max(120.),
-                created_at: Utc::now().to_rfc3339(),
-            };
-            if let Some(old) = b.sections.iter_mut().find(|a| a.id == section.id) {
-                section.created_at = old.created_at.clone();
-                section.w = m.w.unwrap_or(old.w).max(160.);
-                section.h = m.h.unwrap_or(old.h).max(120.);
-                *old = section.clone();
-            } else {
-                b.sections.push(section.clone())
-            }
-            Ok(section)
-        })
+        self.update(d, |b| Ok(Self::put_section(b, m, title, color)))
+    }
+    fn put_section(
+        b: &mut SpaceBoard,
+        m: Move,
+        title: String,
+        color: Option<String>,
+    ) -> CanvasSection {
+        let title = title.trim();
+        let mut section = CanvasSection {
+            id: if m.id.is_empty() { id() } else { m.id },
+            title: if title.is_empty() { "섹션" } else { title }.into(),
+            color,
+            x: m.x,
+            y: m.y,
+            w: m.w.unwrap_or(640.).max(160.),
+            h: m.h.unwrap_or(420.).max(120.),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        if let Some(old) = b.sections.iter_mut().find(|a| a.id == section.id) {
+            section.created_at = old.created_at.clone();
+            section.w = m.w.unwrap_or(old.w).max(160.);
+            section.h = m.h.unwrap_or(old.h).max(120.);
+            *old = section.clone();
+        } else {
+            b.sections.push(section.clone())
+        }
+        section
     }
     pub fn edit_sections(&self, d: &str, moves: Vec<Move>, ids: Vec<String>) -> Result<SpaceBoard> {
         self.update(d, |b| {
@@ -603,6 +688,7 @@ impl Store {
                 parent_ids: parents,
                 mask_for_id: opt.mask_for_id,
                 label: opt.label,
+                annotation: None,
                 recipe: opt.recipe,
                 created_at: Utc::now().to_rfc3339(),
             };

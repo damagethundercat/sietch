@@ -3562,8 +3562,17 @@ async fn panel_plugins_are_discoverable() {
         cmd.env("PATH", &path)
             .env("SIETCH_API_URL", &app.url)
             .env("SIETCH_API_TOKEN", &app.token)
-            .env("SIETCH_RUN_ID", "test-run")
-            .args(args);
+            .env("SIETCH_RUN_ID", "test-run");
+        #[cfg(windows)]
+        if args[0] == "layout" {
+            // Preserve JSON quotes across cmd.exe and powershell.exe -File.
+            cmd.args(&args[..2])
+                .raw_arg(format!(r#""{}""#, args[2].replace('"', r#"\""#)));
+        } else {
+            cmd.args(args);
+        }
+        #[cfg(unix)]
+        cmd.args(args);
         let token = &app.token;
         async move {
             let out = cmd.output().await.unwrap();
@@ -3607,6 +3616,36 @@ async fn panel_plugins_are_discoverable() {
     ])
     .await;
     assert_eq!(committed["label"], "결과 A");
+    let card = committed["id"].as_str().unwrap();
+    let frame = cli(&["section", "--title", "Group", "--artifact", card]).await;
+    for (key, padding) in [("x", -36.), ("y", -36.), ("w", 72.), ("h", 72.)] {
+        assert!(
+            (frame[key].as_f64().unwrap() - committed[key].as_f64().unwrap() - padding).abs()
+                < 0.001
+        );
+    }
+    let explicit = cli(&[
+        "section", "--title", "Manual", "--id", "manual", "--x", "-5", "--y", "88", "--w", "500",
+        "--h", "360",
+    ])
+    .await;
+    assert_eq!(explicit["x"], -5.0);
+    assert_eq!(explicit["h"], 360.0);
+    let before = app.store.board(&b.space_dir).unwrap();
+    let moves = json!({
+        "artifacts": [{"id":card,"x":42,"y":34,"w":0}],
+        "notes": [{"id":before.notes[0].id,"x":1,"y":2,"h":0}],
+        "sections": [{"id":"manual","x":4,"y":3,"w":0,"h":0}]
+    })
+    .to_string();
+    let result = cli(&["layout", "--moves-json", &moves]).await;
+    assert_eq!(result, json!({"ok":true,"seq":before.seq+1}));
+    let after = app.store.board(&b.space_dir).unwrap();
+    let moved = after.artifacts.iter().find(|a| a.id == card).unwrap();
+    assert_eq!((moved.x, moved.w), (42., 1.));
+    assert_eq!((after.notes[0].y, after.notes[0].h), (2., 1.));
+    let manual = after.sections.iter().find(|s| s.id == "manual").unwrap();
+    assert_eq!((manual.x, manual.w, manual.h), (4., 160., 120.));
     let event = rx.try_recv().unwrap();
     assert_eq!(
         json!(event),
@@ -4283,6 +4322,40 @@ esac
             .logged_in
     );
     assert!(!cache.exists());
+}
+
+#[test]
+fn artifact_annotation_edit() {
+    let (_tmp, store, b, changes) = fixture();
+    let d = &b.space_dir;
+    let a = store
+        .file(
+            d,
+            &Path::new(&b.scratch_dir).join("sample.png"),
+            Import::default(),
+        )
+        .unwrap();
+    store
+        .update_artifact_label(d, &a.id, Some("agent".into()))
+        .unwrap();
+    for (annotation, expected) in [
+        (Some(" test ".to_owned()), Some("test".to_owned())),
+        (Some("한".repeat(300)), Some("한".repeat(240))),
+        (Some("  ".into()), None),
+        (None, None),
+    ] {
+        let board = store
+            .update_artifact_annotation(d, &a.id, annotation)
+            .unwrap();
+        assert_eq!(board.artifacts[0].label.as_deref(), Some("agent"));
+        assert_eq!(board.artifacts[0].annotation, expected);
+        assert_eq!(store.board(d).unwrap().artifacts[0].annotation, expected);
+        assert_eq!(changes.lock().unwrap().last(), Some(&board.seq));
+    }
+    assert!(store.update_artifact_annotation(d, "../bad", None).is_err());
+    assert!(store
+        .update_artifact_annotation(d, "missing", None)
+        .is_err());
 }
 
 #[test]

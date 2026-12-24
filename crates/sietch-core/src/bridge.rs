@@ -93,6 +93,8 @@ impl Backend {
             .route("/pending/{pending_id}/progress", post(pending_progress))
             .route("/commit", post(commit))
             .route("/note", post(note))
+            .route("/sections", post(section))
+            .route("/canvas/move", post(batch_move))
             .route("/generate", post(generate))
             .layer(middleware::from_fn(utf8_json))
             .layer(middleware::from_fn_with_state(app.clone(), auth))
@@ -487,6 +489,68 @@ async fn commit(State(app): State<App>, Json(mut c): Json<Commit>) -> Reply<Canv
         })?;
     app.notify(c.target.run_id, c.pending_id, &a);
     Ok(Json(a))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SectionRequest {
+    #[serde(flatten)]
+    target: Target,
+    id: Option<String>,
+    title: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    w: Option<f64>,
+    h: Option<f64>,
+    #[serde(default)]
+    artifact_ids: Vec<String>,
+    padding: Option<f64>,
+    color: Option<String>,
+}
+async fn section(State(app): State<App>, Json(s): Json<SectionRequest>) -> Reply<CanvasSection> {
+    let d = s.target.dir(&app);
+    if s.artifact_ids.is_empty() {
+        app.store.section(
+            &d,
+            Move {
+                id: s.id.unwrap_or_default(),
+                x: s.x.unwrap_or(80.),
+                y: s.y.unwrap_or(80.),
+                w: Some(s.w.unwrap_or(640.)),
+                h: Some(s.h.unwrap_or(420.)),
+            },
+            s.title,
+            s.color,
+        )
+    } else {
+        app.store.section_around(
+            &d,
+            s.id,
+            s.title,
+            &s.artifact_ids,
+            s.padding.unwrap_or(36.),
+            s.color,
+        )
+    }
+    .map(Json)
+    .map_err(bad)
+}
+#[derive(Deserialize)]
+struct LayoutRequest {
+    #[serde(flatten)]
+    target: Target,
+    #[serde(default)]
+    artifacts: Vec<Move>,
+    #[serde(default)]
+    notes: Vec<Move>,
+    #[serde(default)]
+    sections: Vec<Move>,
+}
+async fn batch_move(State(app): State<App>, Json(m): Json<LayoutRequest>) -> Reply<Value> {
+    let board = app
+        .store
+        .batch_move(&m.target.dir(&app), m.artifacts, m.notes, m.sections)
+        .map_err(bad)?;
+    Ok(Json(json!({"ok":true,"seq":board.seq})))
 }
 #[derive(Deserialize)]
 struct Note {

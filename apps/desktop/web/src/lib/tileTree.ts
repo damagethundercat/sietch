@@ -17,6 +17,9 @@ export type Pane = { id: TileId; panelId: string; rect: Rect };
 export type Divider = { path: string; axis: Axis; ratio: number; host: Rect; rect: Rect };
 export const GAP = 8;
 export const leaf = (id: string, opts?: Omit<Leaf, "type" | "id">): Leaf => ({ type: "leaf", id, ...opts });
+const TERMINAL_ID = /^terminal-[1-9]\d*$/;
+export const isTerminalId = (id: unknown): boolean => typeof id === "string" && TERMINAL_ID.test(id);
+export const terminalTitle = (id: string) => (id === "terminal-1" ? "터미널" : "터미널 " + id.slice("terminal-".length));
 /** Empty slots of older layouts. They are dropped when a stored layout is read. */
 export const isSpacer = (node: { id?: unknown; spacer?: unknown }) =>
   node.spacer === true || (typeof node.id === "string" && /^spacer:\d+$/.test(node.id));
@@ -36,6 +39,7 @@ export function pixels(rect: Rect, w: number, h: number) {
 export const MIN_AGENT_W = 320;
 export const MIN_CANVAS_W = 240;
 const MIN_AGENT_H = 200, MIN_CANVAS_H = 180;
+const MIN_TERMINAL = { x: 320, y: 200 };
 
 export function minExtent(node: TileNode, axis: Axis): number {
   if (node.type === "leaf") {
@@ -44,6 +48,7 @@ export function minExtent(node: TileNode, axis: Axis): number {
       const panel = panelSpecs.get(panelId);
       return axis === "x" ? panel?.minWidth ?? 340 : panel?.minHeight ?? 240;
     }
+    if (isTerminalId(panelId)) return MIN_TERMINAL[axis];
     const agent = panelId.startsWith("agent");
     return axis === "x" ? (agent ? MIN_AGENT_W : MIN_CANVAS_W) : (agent ? MIN_AGENT_H : MIN_CANVAS_H);
   }

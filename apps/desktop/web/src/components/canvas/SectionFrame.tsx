@@ -32,6 +32,7 @@ interface Props {
   y: number;
   w: number;
   h: number;
+  selected: boolean;
   editing: boolean;
   onPointerDown: (e: PointerEvent<HTMLElement>, id: string) => void;
   onResizeStart: (e: PointerEvent<HTMLElement>, id: string, handle: ResizeHandle) => void;
@@ -43,12 +44,14 @@ interface Props {
 
 /** A titled frame behind cards and notes. `isolate` keeps its grips below every card. */
 export const SectionFrame = memo(function SectionFrame({
-  section: s, x, y, w, h, editing, onPointerDown, onResizeStart, onContextMenu, onEditTitle, onTitleDone,
+  section: s, x, y, w, h, selected, editing, onPointerDown, onResizeStart, onContextMenu, onEditTitle, onTitleDone,
 }: Props) {
   return (
     <div
       data-section={s.id}
-      className="section-frame pointer-events-none absolute isolate rounded-[12px] border-[0.5px] border-line-3 bg-tint/[0.03]"
+      data-selected={selected || undefined}
+      // The ring keeps its screen width at any zoom.
+      className={`section-frame pointer-events-none absolute isolate rounded-[12px] border-[0.5px] bg-tint/[0.03] ${selected ? "border-accent shadow-[0_0_0_calc(1px*var(--canvas-px,1))_var(--color-accent)]" : "border-line-3"}`}
       style={{ left: x, top: y, width: w, height: h }}
       onContextMenu={(e) => onContextMenu(e, s.id)}
     >
@@ -71,8 +74,8 @@ export const SectionFrame = memo(function SectionFrame({
         ) : (
           <div
             data-section-title
-            title="드래그해서 이동 · 더블클릭해서 이름 변경"
-            className="flex h-full max-w-full cursor-grab touch-none items-center rounded-[6px] border-[0.5px] border-line-2 bg-base px-2 text-[12px] font-medium text-fg-soft hover:text-fg active:cursor-grabbing"
+            title="드래그해서 이동 · Alt+드래그로 틀만 이동 · 더블클릭해서 이름 변경"
+            className={`flex h-full max-w-full cursor-grab touch-none items-center rounded-[6px] border-[0.5px] bg-base px-2 text-[12px] font-medium hover:text-fg active:cursor-grabbing ${selected ? "border-accent text-fg" : "border-line-2 text-fg-soft"}`}
             onPointerDown={(e) => onPointerDown(e, s.id)}
             onDoubleClick={() => onEditTitle(s.id)}
           >
