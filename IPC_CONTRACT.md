@@ -734,6 +734,7 @@ export type AgentEvent =
 82. **`get_accounts_usage`** `()` -> `ProviderAccountUsage[]` (reads usage/rate-limit snapshots per configured account)
 83. **`upsert_agent_profile`** `({ profile: AgentProfile })` -> `AppSettings` (creates or updates a named Paseo-style agent profile)
 84. **`delete_agent_profile`** `({ id: string })` -> `AppSettings`
+85. **`open_space_folder`** `({ spaceDir: string })` -> `void` (validates that `spaceDir` is a Sietch Space directory and opens it in the OS file manager)
 
 ## Tauri Events (`listen`)
 

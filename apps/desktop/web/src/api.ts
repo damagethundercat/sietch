@@ -169,6 +169,8 @@ export interface SietchApi {
   updateArtifactAnnotation(spaceDir: string, artifactId: string, annotation: string | null): Promise<SpaceBoard>;
   /** Shows the artifact's file selected in the OS file manager. */
   revealArtifactInFolder(spaceDir: string, artifactId: string): Promise<void>;
+  /** Opens the Space's own folder in the OS file manager. */
+  openSpaceFolder(spaceDir: string): Promise<void>;
   /** Puts the file itself on the OS clipboard, ready to paste into other apps. */
   copyArtifactFileToClipboard(spaceDir: string, artifactId: string): Promise<void>;
   notifyCompletion(title: string, body: string): Promise<void>;
@@ -277,6 +279,7 @@ const tauriApi: SietchApi = {
   updateArtifactLabel: (spaceDir, artifactId, label) => invoke("update_artifact_label", { spaceDir, artifactId, label }),
   updateArtifactAnnotation: (spaceDir, artifactId, annotation) => invoke("update_artifact_annotation", { spaceDir, artifactId, annotation }),
   revealArtifactInFolder: (spaceDir, artifactId) => invoke("reveal_artifact_in_folder", { spaceDir, artifactId }),
+  openSpaceFolder: (spaceDir) => invoke("open_space_folder", { spaceDir }),
   copyArtifactFileToClipboard: (spaceDir, artifactId) => invoke("copy_artifact_file_to_clipboard", { spaceDir, artifactId }),
   notifyCompletion: (title, body) => invoke("notify_completion", { title, body }),
   spawnTerminal: (args) => invoke("spawn_terminal", { ...args }),
@@ -1551,6 +1554,7 @@ class MockBackend {
       this.terminals.delete(id);
     },
     revealArtifactInFolder: async () => {},
+    openSpaceFolder: async () => {},
     copyArtifactFileToClipboard: async () => {},
     notifyCompletion: async (title, body) => {
       if (typeof Notification !== "undefined" && Notification.permission === "granted") new Notification(title, { body });
