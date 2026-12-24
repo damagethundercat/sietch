@@ -688,6 +688,18 @@ async fn open_space_skills_folder(space_dir: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn open_space_folder(app: State<'_, Arc<Backend>>, space_dir: String) -> Result<(), String> {
+    let board = app.store.board(&space_dir).map_err(|e| e.to_string())?;
+    let canonical = std::fs::canonicalize(&board.space_dir).map_err(|e| e.to_string())?;
+    if !canonical.is_dir() {
+        return Err("Space directory not found".into());
+    }
+    let raw = canonical.to_string_lossy();
+    let target = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    open_default(target)
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let url = store::validated_external_url(&url).map_err(|e| e.to_string())?;
     open_default(url.as_str())
@@ -1637,6 +1649,7 @@ pub fn run() {
             save_workspaces,
             list_space_skills,
             open_space_skills_folder,
+            open_space_folder,
             open_external_url,
             open_artifact_external,
             update_artifact_label,

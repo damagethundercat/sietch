@@ -44,19 +44,28 @@ export interface SpaceGroup {
 }
 export interface SpaceGroups {
   groups: SpaceGroup[];
+  /** Shown above the groups, in this order. A pinned Space keeps its group for when it is unpinned. */
+  pinned?: string[];
+  /** Manual order of Spaces without a group. Spaces missing from it follow in their usual order. */
+  ungroupedOrder?: string[];
 }
 
 const GROUPS_KEY = "sietch.spaceGroups";
 let groupsCache: { raw: string | null; value: SpaceGroups } = { raw: null, value: { groups: [] } };
 
+const strings = (value: unknown): string[] | undefined =>
+  Array.isArray(value) ? value.filter((d): d is string => typeof d === "string") : undefined;
+
 function parseGroups(raw: string | null): SpaceGroups {
   try {
-    const list: unknown = JSON.parse(raw ?? "{}")?.groups;
-    if (!Array.isArray(list)) return { groups: [] };
+    const stored = JSON.parse(raw ?? "{}");
+    const list: unknown[] = Array.isArray(stored?.groups) ? stored.groups : [];
     return {
-      groups: list
+      groups: (list as SpaceGroup[])
         .filter((g) => g && typeof g.id === "string" && typeof g.name === "string" && Array.isArray(g.spaceDirs))
-        .map((g) => ({ id: g.id, name: g.name, collapsed: !!g.collapsed, spaceDirs: g.spaceDirs.filter((d: unknown) => typeof d === "string") })),
+        .map((g) => ({ id: g.id, name: g.name, collapsed: !!g.collapsed, spaceDirs: strings(g.spaceDirs)! })),
+      pinned: strings(stored?.pinned),
+      ungroupedOrder: strings(stored?.ungroupedOrder),
     };
   } catch {
     return { groups: [] };
@@ -77,4 +86,82 @@ export function saveSpaceGroups(value: SpaceGroups) {
 
 export function useSpaceGroups(): SpaceGroups {
   return useSyncExternalStore(subscribe, readSpaceGroups);
+}
+
+/** Every change starts from the stored value, so no writer drops another's fields. */
+export function updateSpaceGroups(change: (value: SpaceGroups) => SpaceGroups) {
+  saveSpaceGroups(change(readSpaceGroups()));
+}
+
+/** A sidebar section: these two, or a group id. */
+export const PINNED = "pinned";
+export const UNGROUPED = "ungrouped";
+
+/** Where a Space lands. Without `dir` it joins the end of the section. */
+export interface SpaceSlot {
+  section: string;
+  dir?: string;
+  after?: boolean;
+}
+
+const without = (list: string[], dir: string) => list.filter((d) => d !== dir);
+
+function insert(list: string[], dir: string, { dir: anchor, after }: SpaceSlot): string[] {
+  const next = without(list, dir);
+  const i = anchor === undefined ? -1 : next.indexOf(anchor);
+  next.splice(i < 0 ? next.length : i + (after ? 1 : 0), 0, dir);
+  return next;
+}
+
+/** `dirs` in manual order. Those without a place yet keep their own order at the end. */
+export function orderDirs(order: string[] | undefined, dirs: string[]): string[] {
+  const known = new Set(dirs);
+  const placed = new Set(order);
+  return [...[...placed].filter((d) => known.has(d)), ...dirs.filter((d) => !placed.has(d))];
+}
+
+export function setPinned(state: SpaceGroups, dir: string, on: boolean): SpaceGroups {
+  const pinned = without(state.pinned ?? [], dir);
+  return { ...state, pinned: on ? [...pinned, dir] : pinned };
+}
+
+/**
+ * Moves a Space to a slot. Pinning keeps its group; any other section replaces both pin and group.
+ * `ungrouped` lists the Spaces without a group as shown, so a first manual move keeps the rest in place.
+ */
+export function moveSpace(state: SpaceGroups, dir: string, slot: SpaceSlot, ungrouped: string[] = []): SpaceGroups {
+  if (slot.section === PINNED) return { ...state, pinned: insert(state.pinned ?? [], dir, slot) };
+  if (slot.section !== UNGROUPED && !state.groups.some((g) => g.id === slot.section)) return state;
+  const order = state.ungroupedOrder ?? [];
+  return {
+    pinned: without(state.pinned ?? [], dir),
+    groups: state.groups.map((g) => {
+      if (g.id !== slot.section) return g.spaceDirs.includes(dir) ? { ...g, spaceDirs: without(g.spaceDirs, dir) } : g;
+      // Dropped on its own group's header: keep its place.
+      const stays = slot.dir === undefined && g.spaceDirs.includes(dir);
+      return { ...g, collapsed: false, spaceDirs: stays ? g.spaceDirs : insert(g.spaceDirs, dir, slot) };
+    }),
+    ungroupedOrder:
+      slot.section === UNGROUPED
+        ? insert([...order, ...ungrouped.filter((d) => !order.includes(d))], dir, slot)
+        : state.ungroupedOrder && without(order, dir),
+  };
+}
+
+/** Drops a Space's group. A pin stays. */
+export function leaveGroup(state: SpaceGroups, dir: string): SpaceGroups {
+  return { ...state, groups: state.groups.map((g) => ({ ...g, spaceDirs: without(g.spaceDirs, dir) })) };
+}
+
+export function patchGroup(state: SpaceGroups, id: string, patch: Partial<SpaceGroup>): SpaceGroups {
+  return { ...state, groups: state.groups.map((g) => (g.id === id ? { ...g, ...patch } : g)) };
+}
+
+export function moveGroup(state: SpaceGroups, id: string, target: string, after: boolean): SpaceGroups {
+  const group = state.groups.find((g) => g.id === id);
+  const groups = state.groups.filter((g) => g.id !== id);
+  const i = groups.findIndex((g) => g.id === target);
+  if (!group || i < 0) return state;
+  groups.splice(i + (after ? 1 : 0), 0, group);
+  return { ...state, groups };
 }

@@ -3,14 +3,14 @@ import { WorkspaceDock, useDock, isInstanceId, isPanel, panelTitle, TILE_HEADER_
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Check, ChevronRight, FolderMinus, FolderPlus, Lock, FolderOpen, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Pencil, Plus, Settings, Moon, Sun, Sparkles, Droplets, X } from "lucide-react";
+import { Lock, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
 import { isCancelError, isCancelling, trackGenerationEnd, trackGenerationStart, useActivityRunning } from "./lib/activity";
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
 import { isTerminalId, panelSpecs } from "./lib/tileTree";
 import { isAgentId, useAgentSession } from "./agentSession";
-import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onOpenPanelRequest, onPluginsChanged, pickFolder, pickMediaFiles } from "./api";
+import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onOpenPanelRequest, onPluginsChanged, pickMediaFiles } from "./api";
 import { AgentPanel, type AgentPanelHandle } from "./components/AgentPanel";
 import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
 import { LightboxModal, recipePanel } from "./components/LightboxModal";
@@ -18,7 +18,8 @@ import { MaskEditorModal } from "./components/MaskEditorModal";
 import { QuotaRings } from "./components/QuotaRings";
 import { refreshUsage } from "./lib/usage";
 import { notifyTaskDone, type DoneKind } from "./lib/notify";
-import { readSpaceGroups, saveSpaceGroups, useQuotaPosition, useSpaceGroups, type SpaceGroup } from "./lib/prefs";
+import { moveSpace, updateSpaceGroups, useQuotaPosition } from "./lib/prefs";
+import { SpaceSidebar, type SidebarEdit } from "./components/SpaceSidebar";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import type { PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
@@ -70,14 +71,9 @@ export default function App() {
   const [maskFor, setMaskFor] = useState<string | null>(null);
   const [lightboxFor, setLightboxFor] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(() => localStorage.getItem(LS_SIDEBAR_OPEN) !== "0");
-  const [creatingSpace, setCreatingSpace] = useState(false);
-  const [renamingDir, setRenamingDir] = useState<string | null>(null);
+  /** The name being typed in the Space list. Canvas and tile shortcuts pause meanwhile. */
+  const [sidebarEdit, setSidebarEdit] = useState<SidebarEdit | null>(null);
   const [titleEditing, setTitleEditing] = useState(false);
-  const { groups } = useSpaceGroups();
-  /** Naming a new group. `dir` is the Space that moves into it. */
-  const [creatingGroup, setCreatingGroup] = useState<{ dir?: string } | null>(null);
-  const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
-  const [spaceMenu, setSpaceMenu] = useState<{ dir: string; x: number; y: number } | null>(null);
   const [dropActive, setDropActive] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -206,9 +202,11 @@ export default function App() {
   );
 
   const createSpace = useCallback(
-    async (title: string) => {
+    async (title: string, targetGroupId?: string) => {
       try {
-        activate(await api.createSpace(title));
+        const b = await api.createSpace(title);
+        if (targetGroupId) updateSpaceGroups((v) => moveSpace(v, b.spaceDir, { section: targetGroupId }));
+        activate(b);
       } catch (err) {
         toast(`Space를 만들지 못했습니다: ${errorText(err)}`, "error");
       }
@@ -632,7 +630,7 @@ export default function App() {
     ? [...board.artifacts].sort((p, q) => p.x - q.x || p.y - q.y || p.createdAt.localeCompare(q.createdAt) || p.id.localeCompare(q.id))
     : [];
   const modalOpen = settingsOpen || !!maskArtifact || !!lightboxArtifact;
-  const naming = creatingSpace || !!renamingDir || titleEditing || !!creatingGroup || !!renamingGroup;
+  const naming = !!sidebarEdit || titleEditing;
   const showCaption = isTauri && !IS_MAC;
   const { theme } = useTheme();
   const themeIndex = THEMES.findIndex((t) => t.id === theme);
@@ -730,72 +728,6 @@ export default function App() {
     <TerminalPanel key={board.spaceDir} tileId={id} spaceDir={board.spaceDir} theme={theme} topInset={popout ? 0 : TILE_HEADER_H}
       onClose={() => (popout ? returnPanel() : dock.hide(id))} />
   );
-  const groupOf = (dir: string) => groups.find((g) => g.spaceDirs.includes(dir));
-  const patchGroup = (id: string, patch: Partial<SpaceGroup>) =>
-    saveSpaceGroups({ groups: readSpaceGroups().groups.map((g) => (g.id === id ? { ...g, ...patch } : g)) });
-  /** Moves a Space between sidebar groups. Without a target it leaves its group. */
-  const assignGroup = (dir: string, target?: string) =>
-    saveSpaceGroups({
-      groups: readSpaceGroups().groups.map((g) => {
-        const spaceDirs = g.spaceDirs.filter((d) => d !== dir);
-        return { ...g, spaceDirs: g.id === target ? [...spaceDirs, dir] : spaceDirs };
-      }),
-    });
-  const addGroup = (name: string, dir?: string) => {
-    const id = crypto.randomUUID();
-    saveSpaceGroups({ groups: [...readSpaceGroups().groups, { id, name, spaceDirs: [] }] });
-    if (dir) assignGroup(dir, id);
-  };
-  const spaceRow = (s: SpaceSummary) => {
-    const active = s.spaceDir === board?.spaceDir;
-    if (renamingDir === s.spaceDir) {
-      return (
-        <div key={s.spaceDir} className="flex h-8 items-center px-1">
-          <InlineEditor
-            initial={s.title}
-            className="h-[26px] w-full text-[13.5px]"
-            onDone={(t) => {
-              setRenamingDir(null);
-              if (t !== null) void renameSpace(s.spaceDir, t);
-            }}
-          />
-        </div>
-      );
-    }
-    return (
-      <div
-        key={s.spaceDir}
-        className={`session-row relative group ${active ? "is-active" : ""}`}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          setSpaceMenu({ dir: s.spaceDir, x: e.clientX, y: e.clientY });
-        }}
-      >
-        <button
-          className="h-full min-w-0 flex-1 truncate text-left"
-          aria-current={active ? "page" : undefined}
-          title={s.spaceDir}
-          onClick={() => {
-            if (!active) void openSpace(s.spaceDir);
-          }}
-          onDoubleClick={() => setRenamingDir(s.spaceDir)}
-        >
-          {s.title}
-        </button>
-        <button
-          className="absolute right-1 flex size-[24px] items-center justify-center rounded-[4px] text-fg-muted opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-hover hover:text-fg"
-          title="이름 변경"
-          onClick={(e) => {
-            e.stopPropagation();
-            setRenamingDir(s.spaceDir);
-          }}
-        >
-          <Pencil size={12} />
-        </button>
-        <span className="min-w-[24px] shrink-0 text-center text-[12px] text-fg-muted tabular-nums group-hover:opacity-0 group-focus-within:opacity-0">{s.artifactCount}</span>
-      </div>
-    );
-  };
   const returnPanel = () => {
     if (!popout) return;
     if (!isTauri) {
@@ -978,105 +910,16 @@ export default function App() {
                   board && <ActivityDrawer board={board} plugins={plugins} onFocusArtifact={focusArtifact} onError={(msg) => toast(msg, "error")} />
                 ) : (
                   <>
-                    <div className="drawer-heading mx-2">
-                      <span className="text-[13px] font-medium">Space 목록</span>
-                      <div className="ml-auto flex items-center gap-0.5">
-                        <button className="icon-btn h-[26px]! w-[26px]!" title="새 그룹" onClick={() => setCreatingGroup({})}>
-                          <FolderPlus size={15} />
-                        </button>
-                        <button className="icon-btn h-[26px]! w-[26px]!" title="새 Space" onClick={() => setCreatingSpace(true)}>
-                          <Plus size={15} />
-                        </button>
-                        <button
-                          className="icon-btn h-[26px]! w-[26px]!"
-                          title={isTauri ? "폴더 열기" : "데스크톱 앱에서 사용 가능"}
-                          disabled={!isTauri}
-                          onClick={async () => {
-                            const dir = await pickFolder("Space 폴더 열기");
-                            if (dir) void openSpace(dir);
-                          }}
-                        >
-                          <FolderOpen size={15} />
-                        </button>
-                      </div>
-                    </div>
-                    <div className="scroll-thin min-h-0 flex-1 space-y-px overflow-y-auto px-2 pt-1.5 pb-2">
-                      {creatingGroup && (
-                        <div className="flex h-8 items-center px-1">
-                          <InlineEditor
-                            initial=""
-                            placeholder="새 그룹 이름"
-                            className="h-[26px]! text-[13px]!"
-                            onDone={(name) => {
-                              setCreatingGroup(null);
-                              if (name?.trim()) addGroup(name.trim(), creatingGroup.dir);
-                            }}
-                          />
-                        </div>
-                      )}
-                      {groups.map((group) => {
-                        const members = shownSpaces.filter((s) => group.spaceDirs.includes(s.spaceDir));
-                        const holdsActive = group.collapsed && members.some((s) => s.spaceDir === board?.spaceDir);
-                        return (
-                          <section key={group.id} data-group={group.name} aria-label={group.name}>
-                            {renamingGroup === group.id ? (
-                              <div className="flex h-8 items-center px-1">
-                                <InlineEditor
-                                  initial={group.name}
-                                  placeholder="그룹 이름"
-                                  className="h-[26px]! text-[13px]!"
-                                  onDone={(name) => {
-                                    setRenamingGroup(null);
-                                    if (name?.trim()) patchGroup(group.id, { name: name.trim() });
-                                  }}
-                                />
-                              </div>
-                            ) : (
-                              <div className="group relative">
-                                <button
-                                  className={`session-row h-[28px]! gap-1! pl-1! text-[12px]! ${holdsActive ? "text-fg!" : "text-fg-muted!"}`}
-                                  aria-expanded={!group.collapsed}
-                                  title="더블클릭해서 이름 변경"
-                                  onClick={() => patchGroup(group.id, { collapsed: !group.collapsed })}
-                                  onDoubleClick={() => setRenamingGroup(group.id)}
-                                >
-                                  <ChevronRight size={13} className={`shrink-0 transition-transform ${group.collapsed ? "" : "rotate-90"}`} />
-                                  <span className="min-w-0 flex-1 truncate">{group.name}</span>
-                                  <span className="min-w-[24px] shrink-0 text-center tabular-nums group-hover:opacity-0 group-focus-within:opacity-0">{members.length}</span>
-                                </button>
-                                <button
-                                  className="icon-btn absolute top-[3px] right-1 size-[22px]! opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                                  title="그룹 풀기 (Space는 유지)"
-                                  aria-label={`${group.name} 그룹 풀기`}
-                                  onClick={() => saveSpaceGroups({ groups: readSpaceGroups().groups.filter((g) => g.id !== group.id) })}
-                                >
-                                  <X size={13} />
-                                </button>
-                              </div>
-                            )}
-                            {!group.collapsed && members.length > 0 && <div className="space-y-px pb-1 pl-[12px]">{members.map(spaceRow)}</div>}
-                          </section>
-                        );
-                      })}
-                      {shownSpaces.filter((s) => !groupOf(s.spaceDir)).map(spaceRow)}
-                      {creatingSpace ? (
-                        <div className="flex h-8 items-center px-1">
-                          <InlineEditor
-                            initial=""
-                            placeholder="새 Space 이름"
-                            className="h-[26px] w-full text-[13.5px]"
-                            onDone={(t) => {
-                              setCreatingSpace(false);
-                              if (t?.trim()) void createSpace(t.trim());
-                            }}
-                          />
-                        </div>
-                      ) : (
-                        <button className="session-row text-fg-muted!" onClick={() => setCreatingSpace(true)}>
-                          <Plus size={15} className="shrink-0" /> 새 Space
-                        </button>
-                      )}
-                    </div>
+                    <SpaceSidebar
+                      spaces={shownSpaces}
+                      activeDir={board?.spaceDir}
+                      edit={sidebarEdit}
+                      setEdit={setSidebarEdit}
+                      onOpen={(dir) => void openSpace(dir)}
+                      onCreate={(title, groupId) => void createSpace(title, groupId)}
+                      onRename={(dir, title) => void renameSpace(dir, title)}
+                      onToast={toast}
+                    />
                     {board && <div className="px-2 pb-3"><LocalOnlyToggle on={!!board.localOnly} toggle={toggleLocalOnly} /></div>}
                   </>
                 )}
@@ -1110,7 +953,7 @@ export default function App() {
                     onClick={() => {
                       setDrawer(0);
                       setSidebarOpen(true);
-                      setCreatingSpace(true);
+                      setSidebarEdit({ kind: "new-space" });
                     }}
                   >
                     <Plus size={14} /> 새 Space 만들기
@@ -1141,17 +984,6 @@ export default function App() {
           </div>
         </main>
       </div>
-
-      {spaceMenu && (
-        <SpaceMenu
-          {...spaceMenu}
-          groups={groups}
-          onClose={() => setSpaceMenu(null)}
-          onRename={() => setRenamingDir(spaceMenu.dir)}
-          onAssign={(target) => assignGroup(spaceMenu.dir, target)}
-          onNewGroup={() => setCreatingGroup({ dir: spaceMenu.dir })}
-        />
-      )}
 
       {/* Hidden browser file input (preview mode) */}
       <input
@@ -1197,77 +1029,6 @@ export default function App() {
         />
       )}
       {settingsOpen && <SettingsModal plugins={plugins} settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(false)} onToast={toast} />}
-    </div>
-  );
-}
-
-/** Right-click menu of a Space row. It only changes the sidebar, never folders on disk. */
-function SpaceMenu({ dir, x, y, groups, onClose, onRename, onAssign, onNewGroup }: {
-  dir: string;
-  x: number;
-  y: number;
-  groups: SpaceGroup[];
-  onClose: () => void;
-  onRename: () => void;
-  /** Without a group the Space leaves its current one. */
-  onAssign: (groupId?: string) => void;
-  onNewGroup: () => void;
-}) {
-  const menu = useRef<HTMLDivElement>(null);
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
-  useLayoutEffect(() => {
-    const el = menu.current!;
-    el.style.left = Math.max(8, Math.min(x, innerWidth - el.offsetWidth - 8)) + "px";
-    el.style.top = Math.max(8, Math.min(y, innerHeight - el.offsetHeight - 8)) + "px";
-    el.querySelector("button")?.focus({ preventScroll: true });
-  }, [x, y]);
-  useEffect(() => {
-    const outside = (e: PointerEvent) => {
-      if (!menu.current?.contains(e.target as Node)) closeRef.current();
-    };
-    const close = () => closeRef.current();
-    document.addEventListener("pointerdown", outside, true);
-    window.addEventListener("blur", close);
-    return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      window.removeEventListener("blur", close);
-    };
-  }, []);
-  const current = groups.find((g) => g.spaceDirs.includes(dir));
-  return (
-    <div
-      ref={menu}
-      role="group"
-      aria-label="Space 메뉴"
-      className="menu pop-in scroll-thin fixed z-[60] max-h-[calc(100vh-16px)] w-[200px] overflow-y-auto"
-      onClick={onClose}
-      onContextMenu={(e) => e.preventDefault()}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") onClose();
-        if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-        e.preventDefault();
-        const items = [...e.currentTarget.querySelectorAll("button")];
-        const i = items.indexOf(document.activeElement as HTMLButtonElement);
-        items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
-      }}
-    >
-      <button className="menu-item" onClick={onRename}><Pencil size={14} className="shrink-0 text-fg-muted" />이름 변경</button>
-      <div className="menu-sep" />
-      <div className="px-2 pt-1 pb-1.5 text-[11.5px] text-fg-muted">그룹으로 이동</div>
-      {groups.map((g) => (
-        <button key={g.id} className="menu-item" onClick={() => onAssign(g.id)}>
-          <span className="min-w-0 flex-1 truncate">{g.name}</span>
-          {g === current && <Check size={14} className="shrink-0 text-fg-muted" />}
-        </button>
-      ))}
-      <button className="menu-item" onClick={onNewGroup}><FolderPlus size={14} className="shrink-0 text-fg-muted" />새 그룹</button>
-      {current && (
-        <>
-          <div className="menu-sep" />
-          <button className="menu-item" onClick={() => onAssign()}><FolderMinus size={14} className="shrink-0 text-fg-muted" />그룹 해제</button>
-        </>
-      )}
     </div>
   );
 }
