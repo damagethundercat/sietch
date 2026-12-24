@@ -1,5 +1,5 @@
 import { MarkdownView } from "./MarkdownView";
-import { AgentControls, agentOptions, Menu, providerKey } from "./AgentControls";
+import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
 import { ArrowUp, Check, ChevronRight, Film, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert, X } from "lucide-react";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
@@ -32,6 +32,7 @@ interface Props {
   update: (u: import("../types").SettingsUpdate) => void;
 }
 
+const QUEUE_BTN = "flex size-[20px] shrink-0 items-center justify-center rounded-[5px] text-fg-muted hover:bg-hover hover:text-fg";
 const missingCli: Record<AgentProvider, string> = {
   codex: "Codex를 찾지 못했습니다",
   antigravity: "Antigravity (agy)를 찾지 못했습니다",
@@ -57,7 +58,10 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
-  const { turns = [], running = false, provider = "codex", usage } = session.get(id) ?? {};
+  const { turns = [], running = false, provider = "codex", usage, accountId, profileId, queued = [] } = session.get(id) ?? {};
+  // A profile deleted in Settings simply stops applying.
+  const profile = settings?.agentProfiles.find((p) => p.id === profileId && p.provider === provider);
+  const chatSettings = settings && profileSettings(settings, profile);
   const draftKey = JSON.stringify([board?.spaceDir, id]);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const draft = drafts[draftKey] ?? savedDrafts.get(draftKey) ?? EMPTY_DRAFT;
@@ -189,7 +193,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
 
   const send = () => {
     const text = input.trim();
-    if (!text || !board || board.localOnly || running || loading) return;
+    if (!text || !board || board.localOnly || loading) return;
     // Only references in use are sent. The rest of the canvas selection stays a suggestion.
     const references = active.map(toRunReference);
     const sent: SelectionSnapshot = {
@@ -200,12 +204,26 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     setDraft("", []);
     setCaret(null);
     stickRef.current = true;
-    void session.sendFor(id, text, sent, turnRefs, { ...(settings ? agentOptions(settings, provider) : { provider }), references });
+    // An account removed in Settings takes its thread with it.
+    if (accountId && settings && !settings.accounts.some((a) => a.id === accountId)) void session.setAccount(id);
+    void (running ? session.enqueueFor : session.sendFor)(id, text, sent, turnRefs, {
+      ...(chatSettings ? agentOptions(chatSettings, provider) : { provider }),
+      references,
+      profileId: profile?.id,
+      // A profile bound to one account stays on it.
+      autoFailover: profile?.accountId && profile.accountId === accountId ? false : settings?.autoFailover,
+    });
+  };
+  /** Changing the model by hand leaves the profile, but keeps the rest of what it had set. */
+  const change: Props["update"] = (patch) => {
+    const own = profile && Object.keys(patch).some((k) => k.startsWith(providerKey(provider)));
+    if (own) void session.applyProfile(id, null);
+    update(own ? { ...profileUpdate(settings!, profile), ...patch } : patch);
   };
 
   const available = settings?.[`${providerKey(provider)}Available`];
 
-  const context = contextUsage(usage, provider, settings ? agentOptions(settings, provider).model : undefined);
+  const context = contextUsage(usage, provider, chatSettings ? agentOptions(chatSettings, provider).model : undefined);
   const composerRef = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(true);
   useLayoutEffect(() => {
@@ -290,6 +308,23 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               ))}
             </div>
           )}
+          {queued.length > 0 && (
+            <ul aria-label="대기 중인 메시지" className="scroll-thin mx-1 mb-1.5 max-h-[84px] divide-y-[0.5px] divide-line overflow-y-auto rounded-[8px] border-[0.5px] border-line bg-tint/[0.03]">
+              {queued.map((q, i) => (
+                <li key={q.id} className="flex h-[27px] items-center gap-1 pr-1 pl-2.5 text-[12px] text-fg-soft">
+                  <span className="min-w-0 flex-1 truncate" title={q.prompt}><span className="text-fg-muted">대기 중 · </span>{q.prompt}</span>
+                  {!running && i === 0 && (
+                    <button className={`${QUEUE_BTN} ${QUIET_FOCUS}`} title="지금 전송" aria-label="대기 중인 메시지 지금 전송" onClick={() => void session.sendQueued(id)}>
+                      <ArrowUp size={12} />
+                    </button>
+                  )}
+                  <button className={`${QUEUE_BTN} ${QUIET_FOCUS}`} title="대기 취소" aria-label="대기 취소" onClick={() => void session.removeQueued(id, q.id)}>
+                    <X size={12} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           {board?.localOnly && (
             <p className="px-3 py-2 text-xs leading-relaxed text-fg-soft" role="status">
               로컬 전용 모드 — 외부 프론티어 모델 전송이 차단되었습니다. 캔버스에서 로컬 엔진과 프로파일로 직접 생성하세요.
@@ -332,7 +367,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               }
             }}
             rows={1}
-            placeholder={loading ? "대화 기록을 불러오는 중…" : suggested.length ? `선택 ${suggested.length}개 · ${suggested[0].alias} 등으로 참조` : "무엇을 할까요?"}
+            placeholder={loading ? "대화 기록을 불러오는 중…" : running ? "다음 지시를 미리 남겨 두세요" : suggested.length ? `선택 ${suggested.length}개 · ${suggested[0].alias} 등으로 참조` : "무엇을 할까요?"}
             className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[8px] pt-[4px] pb-[6px] text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
           <div className="composer-footer flex min-w-0 items-center gap-[2px] pt-[6px]">
@@ -341,19 +376,23 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               if (used) detach(used);
               else setDraft(input, [...attached, artifactId]);
             }} />
-            {settings && <AgentControls compact={compact} settings={settings} update={update} provider={provider} locked={loading || running}
-              onProviderChange={(p) => void session.setProvider(id, p)} />}
+            {chatSettings && <AgentControls compact={compact} settings={chatSettings} update={change} provider={provider} locked={loading || running}
+              onProviderChange={(p) => void session.setProvider(id, p)}
+              profileId={profile?.id} onProfile={(p) => void session.applyProfile(id, p)}
+              accountId={accountId} onAccount={(a) => void session.setAccount(id, a)} />}
             <div className="ml-auto flex shrink-0 items-center gap-2 pl-1">
               <span role="meter" aria-label={context.label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(context.value * 100)}
                 title={context.label} className="context-ring">
                 <Ring value={context.value} size={18} />
               </span>
-              {running ? (
-                <button className="send-btn" onClick={() => void session.cancelFor(id)} title="중단">
+              {running && (
+                <button className="send-btn" onClick={() => void session.cancelFor(id)} title="중단" aria-label="중단">
                   <Square size={12} fill="currentColor" />
                 </button>
-              ) : (
-                <button className="send-btn" disabled={!canSend} onClick={send} title={loading ? "대화 기록을 불러오는 중…" : "전송 (Enter)"}>
+              )}
+              {(!running || canSend) && (
+                <button className="send-btn" disabled={!canSend} onClick={send}
+                  title={loading ? "대화 기록을 불러오는 중…" : running ? "끝나면 이어서 전송 (Enter)" : "전송 (Enter)"}>
                   <ArrowUp size={16} />
                 </button>
               )}
@@ -607,7 +646,6 @@ function AssistantItemView({ item, board, onFocusArtifact }: ItemProps & { item:
       return (
         <div className="max-w-[72ch] text-[14px] leading-[23px] text-fg select-text">
           <MarkdownView text={item.text} board={board} onFocusArtifact={onFocusArtifact} />
-          {item.streaming && <span className="pulse-dot ml-0.5 inline-block h-[15px] w-[2px] translate-y-[3px] bg-fg-muted" />}
         </div>
       );
     case "artifact": {

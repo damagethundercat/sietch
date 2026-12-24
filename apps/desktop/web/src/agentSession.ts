@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { api, errorText } from "./api";
-import type { AgentOptions, AgentProvider, AgentEvent, CanvasArtifact, RunLogUsage, SelectionSnapshot } from "./types";
+import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, CanvasArtifact, RunLogUsage, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
   index: number; // 1-based position among the references of this prompt
@@ -22,8 +22,20 @@ export type Turn =
   | { id: string; role: "user"; text: string; refs: TurnRef[] }
   | { id: string; role: "assistant"; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error" };
 
+/** A follow-up written while the agent was working. It lives in memory only. */
+export interface QueuedMessage {
+  id: string;
+  prompt: string;
+  selection: SelectionSnapshot;
+  refs: TurnRef[];
+  options: AgentOptions;
+}
+
 export interface Chat {
   provider: AgentProvider;
+  /** Account the thread belongs to. Missing means the default account. */
+  accountId?: string;
+  profileId?: string;
   id: string;
   title: string;
   /** The user named this conversation, so an automatic title never replaces it. */
@@ -36,6 +48,8 @@ export interface Chat {
   lastActiveAt?: string;
   /** Token usage of the latest finished run of this thread. Restored from the run logs, never saved. */
   usage?: RunLogUsage;
+  /** Sent one by one as runs finish. Never saved. */
+  queued?: QueuedMessage[];
 }
 /** `loading` until sessions.json is read; `error` if it could not be read (never overwrite it then). */
 export type Hydration = "loading" | "ready" | "error";
@@ -46,7 +60,11 @@ type Action =
   | { kind: "request" }
   | { kind: "rename"; id: string; title: string; customized?: boolean }
   | { kind: "select" | "remove" | "cancel"; id: string }
-  | { kind: "send"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
+  | { kind: "account"; id: string; accountId?: string }
+  | { kind: "profile"; id: string; profile: Pick<AgentProfile, "id" | "provider" | "accountId"> | null }
+  | { kind: "unqueue"; id: string; queueId: string }
+  | { kind: "sendQueued"; id: string }
+  | { kind: "send" | "enqueue"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
 
 type Assistant = Extract<Turn, { role: "assistant" }>;
 function applyEvent(chat: Chat, e: AgentEvent) {
@@ -56,16 +74,30 @@ function applyEvent(chat: Chat, e: AgentEvent) {
     const items = turn.items.slice();
     chat.turns = [...chat.turns.slice(0, -1), { ...turn, items, ...fn(items) }];
   };
+  /** Anything after a reply closes it, so it never looks unfinished. */
+  const closeText = (items: AssistantItem[]) => {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.type === "text" && it.streaming) items[i] = { ...it, streaming: false };
+    }
+  };
   switch (e.kind) {
     case "started":
+      if (e.accountId) {
+        // Another account cannot resume the old thread.
+        if (chat.accountId && chat.accountId !== e.accountId) chat.threadId = undefined;
+        chat.accountId = e.accountId;
+      }
       if (e.threadId) chat.threadId = e.threadId;
       patch(() => ({}));
       break;
     case "thread":
       chat.threadId = e.threadId;
+      if (e.accountId) chat.accountId = e.accountId;
       break;
     case "thinking":
       patch((items) => {
+        closeText(items);
         const last = items[items.length - 1];
         if (last?.type === "thinking") items[items.length - 1] = { ...last, text: `${last.text}${last.text && !e.delta ? "\n" : ""}${e.text}` };
         else items.push({ type: "thinking", text: e.text });
@@ -74,6 +106,7 @@ function applyEvent(chat: Chat, e: AgentEvent) {
       break;
     case "command_start":
       patch((items) => {
+        closeText(items);
         items.push({ type: "command", id: e.id, command: e.command, running: true });
         return {};
       });
@@ -119,6 +152,7 @@ function applyEvent(chat: Chat, e: AgentEvent) {
       break;
     case "finished":
       if (e.threadId) chat.threadId = e.threadId;
+      if (e.accountId) chat.accountId = e.accountId;
       if (e.usage) chat.usage = e.usage;
       patch((items) => {
         for (let i = 0; i < items.length; i++) {
@@ -282,7 +316,9 @@ function sanitizeLoaded(raw: unknown): State | null {
     const turns = Array.isArray(s.turns) ? s.turns.map(sanitizeTurn).filter((x): x is Turn => x !== null) : [];
     const lastActiveAt = typeof s.lastActiveAt === "string" ? s.lastActiveAt : undefined;
     const titleCustomized = s.titleCustomized === true || undefined;
-    sessions.push({ id: s.id, provider, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
+    const accountId = typeof s.accountId === "string" && s.accountId ? s.accountId : undefined;
+    const profileId = typeof s.profileId === "string" && s.profileId ? s.profileId : undefined;
+    sessions.push({ id: s.id, provider, accountId, profileId, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
   }
   if (!sessions.length) return null;
   const activeSessionId =
@@ -315,13 +351,37 @@ function createSpaceSessions(dir: string, detached: boolean) {
   const ready = () => state.hydration === "ready";
   let saveTimer: number | undefined;
   const find = (id: string) => state.sessions.find((s) => s.id === id);
+  let defaultProfile: AgentProfile | undefined;
+  /** Sessions born here whose provider, account and profile nobody has chosen yet. They follow the default profile. */
+  const untouched = new Set([first.id]);
+
+  function withProfile(chat: Chat, profile: Pick<AgentProfile, "id" | "provider" | "accountId">): Chat {
+    const sameProvider = chat.provider === profile.provider;
+    // An automatic profile has no opinion on the account, so the conversation stays on its own.
+    const accountId = profile.accountId || (sameProvider ? chat.accountId : undefined);
+    const sameThread = sameProvider && accountId === chat.accountId;
+    return {
+      ...chat, provider: profile.provider, profileId: profile.id, accountId,
+      threadId: sameThread ? chat.threadId : undefined, usage: sameThread ? chat.usage : undefined,
+    };
+  }
+  function followDefault() {
+    if (detached || !ready() || !defaultProfile) return;
+    const profile = defaultProfile;
+    const sessions = state.sessions.map((s) =>
+      untouched.has(s.id) && !s.turns.length && !s.running && (s.profileId !== profile.id || s.provider !== profile.provider || (s.accountId ?? "") !== (profile.accountId ?? ""))
+        ? withProfile({ ...s, accountId: undefined }, profile) : s);
+    if (sessions.some((s, i) => s !== state.sessions[i])) publish({ ...state, sessions }, "debounce");
+  }
 
   function snapshotPayload() {
     return {
       activeSessionId: state.activeSessionId,
-      sessions: state.sessions.map(({ id, provider, title, titleCustomized, threadId, turns, lastActiveAt }) => ({
+      sessions: state.sessions.map(({ id, provider, accountId, profileId, title, titleCustomized, threadId, turns, lastActiveAt }) => ({
         id,
         provider,
+        accountId,
+        profileId,
         title,
         titleCustomized,
         threadId,
@@ -404,13 +464,21 @@ function createSpaceSessions(dir: string, detached: boolean) {
       dirty = true;
       const immediate = e.kind === "finished" || e.kind === "error" || e.kind === "thread" || e.kind === "artifact_committed";
       update(chat, immediate ? "immediate" : "debounce");
-      if (e.kind === "finished") void autoTitle(chat);
+      if (e.kind === "finished") settle(chat);
     } else if (pending) {
       // The IPC event can beat runAgent's response. Never guess which send owns it.
       const queue = early.get(e.runId) ?? [];
       queue.push(e);
       early.set(e.runId, queue);
     }
+  }
+
+  /** After a run that went well: name the conversation, then send the next message waiting in line. */
+  function settle(chat: Chat) {
+    const last = chat.turns.at(-1);
+    if (last?.role !== "assistant" || last.status !== "done") return;
+    void autoTitle(chat);
+    void dispatch({ kind: "sendQueued", id: chat.id });
   }
 
   /** Names a conversation after its first finished reply. Best effort: a failure keeps the default title. */
@@ -459,6 +527,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       // A missing file (`null`) is a fresh Space: ready, and new sessions may save.
       if (!loaded) return publish({ ...state, hydration: "ready" });
       for (const chat of loaded.sessions) count = Math.max(count, Number(chat.id.slice(6)));
+      for (const chat of loaded.sessions) untouched.delete(chat.id);
       if (!dirty) return publish(loaded, "none");
       // Merge persisted sessions with anything live, by turn id, so saved turns are never dropped.
       const byId = new Map(state.sessions.map((s) => [s.id, s]));
@@ -466,7 +535,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
       for (const saved of loaded.sessions) {
         const live = byId.get(saved.id);
         const { title, titleCustomized } = live?.titleCustomized ? live : saved;
-        merged.push(live ? { ...live, title, titleCustomized, threadId: live.threadId ?? saved.threadId, turns: mergeTurns(saved.turns, live.turns) } : saved);
+        merged.push(live ? { ...live, title, titleCustomized, threadId: live.threadId ?? saved.threadId,
+          accountId: live.threadId ? live.accountId : saved.accountId, profileId: live.profileId ?? saved.profileId, turns: mergeTurns(saved.turns, live.turns) } : saved);
         byId.delete(saved.id);
       }
       for (const rest of byId.values()) merged.push(rest);
@@ -477,7 +547,10 @@ function createSpaceSessions(dir: string, detached: boolean) {
       publish({ ...state, hydration: "error" });
     } finally {
       hydrating = false;
-      if (ready()) void hydrateUsage();
+      if (ready()) {
+        followDefault();
+        void hydrateUsage();
+      }
     }
   }
   async function dispatch(action: Action) {
@@ -493,10 +566,12 @@ function createSpaceSessions(dir: string, detached: boolean) {
       const chat = create(action.id, action.provider);
       if (action.kind === "create") chat.lastActiveAt = new Date().toISOString();
       dirty = true;
-      return publish(
+      untouched.add(chat.id);
+      publish(
         { ...state, sessions: [...state.sessions, chat], activeSessionId: action.kind === "create" ? chat.id : state.activeSessionId },
         action.kind === "create" ? "immediate" : "debounce",
       );
+      return followDefault();
     }
     if (!current) return;
     const { id, runId } = current;
@@ -510,22 +585,55 @@ function createSpaceSessions(dir: string, detached: boolean) {
       case "provider":
         if (current.running || current.provider === action.provider) return;
         dirty = true;
-        return update({ ...current, provider: action.provider, threadId: undefined, usage: undefined }, "immediate");
+        untouched.delete(id);
+        return update(
+          { ...current, provider: action.provider, accountId: undefined, profileId: undefined, threadId: undefined, usage: undefined },
+          "immediate",
+        );
+      case "account":
+        if (current.running || current.accountId === action.accountId) return;
+        dirty = true;
+        untouched.delete(id);
+        return update({ ...current, accountId: action.accountId, threadId: undefined, usage: undefined }, "immediate");
+      case "profile":
+        // Letting go of a profile leaves the thread alone, so that is fine at any time.
+        if (current.running && action.profile) return;
+        dirty = true;
+        untouched.delete(id);
+        return update(action.profile ? withProfile(current, action.profile) : { ...current, profileId: undefined }, "immediate");
+      case "unqueue":
+        return update({ ...current, queued: current.queued?.filter((q) => q.id !== action.queueId) });
+      case "sendQueued": {
+        const [next, ...queued] = current.queued ?? [];
+        if (!next || current.running) return;
+        update({ ...current, queued });
+        const { prompt, selection, refs } = next;
+        // After an error the conversation may have moved to another provider, where the old model means nothing.
+        const options = next.options.provider === current.provider ? next.options : { references: next.options.references };
+        return dispatch({ kind: "send", id, prompt, selection, refs, options });
+      }
       case "select":
         return publish({ ...state, activeSessionId: id }, "debounce");
       case "remove": {
         const index = state.sessions.indexOf(current);
         const sessions = state.sessions.filter((s) => s.id !== id);
-        if (!sessions.length) sessions.push(create("agent-1"));
+        untouched.delete(id);
+        if (!sessions.length) {
+          sessions.push(create("agent-1"));
+          untouched.add("agent-1");
+        }
         dirty = true;
         publish(
           { ...state, sessions, activeSessionId: state.activeSessionId === id ? sessions[Math.max(0, index - 1)].id : state.activeSessionId },
           "immediate",
         );
+        followDefault();
         if (runId) void api.cancelAgent(runId).catch(() => {});
         return;
       }
       case "cancel":
+        // Stopping by hand means stopping: nothing in line may start right after.
+        if (current.queued?.length) update({ ...current, queued: undefined });
         if (!runId) return;
         try {
           await api.cancelAgent(runId);
@@ -542,8 +650,14 @@ function createSpaceSessions(dir: string, detached: boolean) {
             });
         }
         return;
-      case "send": {
-        if (current.running || (action.options.provider && action.options.provider !== current.provider)) return;
+      case "send":
+      case "enqueue": {
+        if (action.options.provider && action.options.provider !== current.provider) return;
+        // A pop-out can be a moment behind, so whether to send or wait is decided here.
+        if (current.running) {
+          const { prompt, selection, refs, options } = action;
+          return update({ ...current, queued: [...(current.queued ?? []), { id: nid(), prompt, selection, refs, options }] });
+        }
         const { prompt, selection, refs, options } = action;
         const user = { id: nid(), role: "user" as const, text: prompt, refs };
         const reply: Assistant = { id: nid(), role: "assistant", items: [], status: "running", runId: null };
@@ -551,11 +665,14 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const lastActiveAt = new Date().toISOString();
         pending++;
         dirty = true;
+        untouched.delete(id);
         update({ ...current, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
         try {
           // Without a thread (another provider, or an error before one started) the CLI knows nothing of this chat.
           const handoffContext = options.handoffContext ?? buildHandoff(current.turns);
-          const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, { ...options, provider: current.provider, handoffContext });
+          const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, {
+            ...options, provider: current.provider, accountId: current.accountId, handoffContext,
+          });
           if (find(id)?.turns.at(-1)?.id !== reply.id) {
             void api.cancelAgent(runId).catch(() => {});
             return;
@@ -565,7 +682,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
           for (const event of early.get(runId) ?? []) if (chat.running) applyEvent(chat, event);
           early.delete(runId);
           update(chat, "immediate");
-          if (!chat.running) void autoTitle(chat);
+          if (!chat.running) settle(chat);
         } catch (err) {
           if (find(id)?.turns.at(-1)?.id === reply.id)
             update(
@@ -585,6 +702,10 @@ function createSpaceSessions(dir: string, detached: boolean) {
     dispatch,
     read: () => state,
     get: find,
+    setDefaultProfile(profile: AgentProfile | undefined) {
+      defaultProfile = profile;
+      followDefault();
+    },
     ensure(id: string) {
       if (!find(id)) void dispatch({ kind: "ensure", id });
     },
@@ -629,7 +750,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
   };
 }
 
-export function useAgentSession(spaceDir = "", detached = false) {
+/** New conversations start with `defaultProfile`. */
+export function useAgentSession(spaceDir = "", detached = false, defaultProfile?: AgentProfile) {
   const [spaces] = useState(() => new Map<string, ReturnType<typeof createSpaceSessions>>());
   if (!spaces.has(spaceDir)) spaces.set(spaceDir, createSpaceSessions(spaceDir, detached));
   const store = spaces.get(spaceDir)!;
@@ -639,6 +761,7 @@ export function useAgentSession(spaceDir = "", detached = false) {
   });
   const [handleEvent] = useState(() => (event: AgentEvent) => spaces.forEach((s) => s.handleEvent(event)));
   useEffect(store.connect, [store]);
+  useEffect(() => store.setDefaultProfile(defaultProfile), [store, defaultProfile]);
   const state = useSyncExternalStore(store.subscribe, store.read);
   const active = state.sessions.find((s) => s.id === state.activeSessionId)!;
   return {
@@ -653,6 +776,17 @@ export function useAgentSession(spaceDir = "", detached = false) {
     /** False while persisted sessions.json is still loading (mutations are blocked). */
     hydrated: state.hydration !== "loading",
     setProvider: (id: string, provider: AgentProvider) => store.dispatch({ kind: "provider", id, provider }),
+    /** No account means the default one. A thread never moves to another account. */
+    setAccount: (id: string, accountId?: string) => store.dispatch({ kind: "account", id, accountId }),
+    /** `null` lets go of the current profile. */
+    applyProfile: (id: string, profile: AgentProfile | null) =>
+      store.dispatch({ kind: "profile", id, profile: profile && { id: profile.id, provider: profile.provider, accountId: profile.accountId } }),
+    /** Sends once the current run is done, or right away when nothing is running. */
+    enqueueFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
+      store.dispatch({ kind: "enqueue", id, prompt, selection, refs, options }),
+    removeQueued: (id: string, queueId: string) => store.dispatch({ kind: "unqueue", id, queueId }),
+    /** Resumes a queue that an error left waiting. */
+    sendQueued: (id: string) => store.dispatch({ kind: "sendQueued", id }),
     cancelFor: (id: string) => store.dispatch({ kind: "cancel", id }),
     sendFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "send", id, prompt, selection, refs, options }),

@@ -1,12 +1,12 @@
-import { useEffect, useRef } from "react";
-import type { AgentProvider, AppSettings, ProviderUsage } from "../types";
+import { useEffect } from "react";
+import type { AgentProvider, AppSettings, ProviderAccountUsage } from "../types";
 import type { QuotaPosition } from "../lib/prefs";
 import { providerKey } from "./AgentControls";
 import { fiveHourWindow, pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 import { Ring } from "./Ring";
 
-function details(name: string, usage: ProviderUsage | undefined) {
+function details(name: string, usage: ProviderAccountUsage | undefined) {
   const windows = usage?.status === "available" ? usage.windows : [];
   if (!windows.length) return `${name} · ${usage?.note || "한도 정보를 확인할 수 없습니다"}`;
   return [
@@ -15,20 +15,19 @@ function details(name: string, usage: ProviderUsage | undefined) {
   ].join("\n");
 }
 
-/** Remaining quota of every connected provider. `running` is the number of agent runs in progress. */
-export function QuotaRings({ settings, position, running }: { settings: AppSettings | null; position: QuotaPosition; running: number }) {
-  const { snapshot } = useUsage();
-  const before = useRef(running);
+/** Remaining quota of every connected provider, one ring each: its default account. The others are in the tooltip. */
+export function QuotaRings({ settings, position }: { settings: AppSettings | null; position: QuotaPosition }) {
+  const { accounts } = useUsage();
   useEffect(() => {
     void refreshUsage(5 * 60_000);
   }, []);
-  useEffect(() => {
-    if (running < before.current) void refreshUsage(15_000);
-    before.current = running;
-  }, [running]);
-
+  /** Usage of a provider's accounts, the default one first. */
+  const usageOf = (p: AgentProvider) => {
+    const main = settings?.accounts.find((a) => a.provider === p && a.isDefault)?.id;
+    return (accounts ?? []).filter((u) => u.provider === p).sort((a, b) => Number(b.accountId === main) - Number(a.accountId === main));
+  };
   const providers = (["codex", "antigravity", "claude"] as AgentProvider[]).filter(
-    (p) => settings?.[`${providerKey(p)}Available`] || snapshot?.[p].status === "available",
+    (p) => settings?.[`${providerKey(p)}Available`] || usageOf(p).some((u) => u.status === "available"),
   );
   if (!providers.length) return null;
   const rail = position === "rail";
@@ -40,10 +39,12 @@ export function QuotaRings({ settings, position, running }: { settings: AppSetti
       className={rail ? "flex flex-col items-center gap-1.5 pb-1" : "quota-center flex items-center gap-1"}
     >
       {providers.map((provider) => {
-        const usage = snapshot?.[provider];
+        const all = usageOf(provider);
+        const usage = all.at(0);
         const quota = fiveHourWindow(usage) ?? (usage?.status === "available" ? usage.windows[0] : undefined);
         const left = quota ? Math.round(Math.max(0, Math.min(100, quota.remainingPct))) : null;
-        const title = details(providerNames[provider], usage);
+        const name = providerNames[provider];
+        const title = all.length > 1 ? all.map((u) => details(`${name} · ${u.label}`, u)).join("\n\n") : details(name, usage);
         return (
           <button
             key={provider}

@@ -11,6 +11,7 @@ import type {
   PluginDocSnapshot,
   PluginPanelSessionInfo,
   AgentOptions,
+  AgentProfile,
   AgentProvider,
   PanelWindowArgs,
   WorkspaceFileEntry,
@@ -30,6 +31,9 @@ import type {
   MarketplaceProgressEvent,
   MediaKind,
   MoveSpec,
+  ProviderAccount,
+  ProviderAccountAuthStatus,
+  ProviderAccountUsage,
   ProviderAuthSnapshot,
   ProviderAuthStatus,
   ProviderUsage,
@@ -142,6 +146,17 @@ export interface SietchApi {
   /** Runs the official CLI's browser login. Resolves when that flow ends, which can take minutes. */
   loginProviderOAuth(provider: AgentProvider): Promise<ProviderAuthStatus>;
   logoutProviderOAuth(provider: AgentProvider): Promise<ProviderAuthStatus>;
+  addProviderAccount(provider: AgentProvider, label: string): Promise<AppSettings>;
+  updateProviderAccount(id: string, patch: Partial<Pick<ProviderAccount, "label" | "enabled" | "isDefault">>): Promise<AppSettings>;
+  removeProviderAccount(id: string): Promise<AppSettings>;
+  getAccountsAuth(): Promise<ProviderAccountAuthStatus[]>;
+  /** Like `loginProviderOAuth`, inside the isolated environment of one account. */
+  loginAccountOAuth(accountId: string): Promise<ProviderAccountAuthStatus>;
+  logoutAccountOAuth(accountId: string): Promise<ProviderAccountAuthStatus>;
+  getAccountsUsage(): Promise<ProviderAccountUsage[]>;
+  /** A blank id creates a profile. */
+  upsertAgentProfile(profile: AgentProfile): Promise<AppSettings>;
+  deleteAgentProfile(id: string): Promise<AppSettings>;
   /** Regenerate a corrupt cached thumbnail; returns the fresh thumb path or null. */
   repairThumbnail(spaceDir: string, artifactId: string): Promise<string | null>;
   /** Opens an http(s) URL in the default browser. */
@@ -226,7 +241,12 @@ const tauriApi: SietchApi = {
   cancelPluginJob: (pluginId, jobId) => invoke("cancel_plugin_job", { pluginId, jobId }),
   generateImage: (args) => invoke("generate_image", { ...args }),
   runAgent: (spaceDir, prompt, threadId, selection, options) =>
-    invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options, provider: options?.provider, handoffContext: options?.handoffContext, references: options?.references }),
+    invoke("run_agent", {
+      spaceDir, prompt, threadId, selection,
+      provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode,
+      handoffContext: options?.handoffContext, references: options?.references,
+      accountId: options?.accountId, profileId: options?.profileId, autoFailover: options?.autoFailover,
+    }),
   listRunLogs: (spaceDir) => invoke("list_run_logs", { spaceDir }),
   getRunLog: (spaceDir, runId) => invoke("get_run_log", { spaceDir, runId }),
   getSessions: (spaceDir) => invoke("get_sessions", { spaceDir }),
@@ -242,6 +262,15 @@ const tauriApi: SietchApi = {
   getProviderAuth: () => invoke("get_provider_auth"),
   loginProviderOAuth: (provider) => invoke("login_provider_oauth", { provider }),
   logoutProviderOAuth: (provider) => invoke("logout_provider_oauth", { provider }),
+  addProviderAccount: (provider, label) => invoke("add_provider_account", { provider, label }),
+  updateProviderAccount: (id, patch) => invoke("update_provider_account", { id, ...patch }),
+  removeProviderAccount: (id) => invoke("remove_provider_account", { id }),
+  getAccountsAuth: () => invoke("get_accounts_auth"),
+  loginAccountOAuth: (accountId) => invoke("login_account_oauth", { accountId }),
+  logoutAccountOAuth: (accountId) => invoke("logout_account_oauth", { accountId }),
+  getAccountsUsage: () => invoke("get_accounts_usage"),
+  upsertAgentProfile: (profile) => invoke("upsert_agent_profile", { profile }),
+  deleteAgentProfile: (id) => invoke("delete_agent_profile", { id }),
   repairThumbnail: (spaceDir, artifactId) => invoke("repair_thumbnail", { spaceDir, artifactId }),
   openExternalUrl: (url) => invoke("open_external_url", { url }),
   openArtifactExternal: (spaceDir, artifactId) => invoke("open_artifact_external", { spaceDir, artifactId }),
@@ -535,7 +564,40 @@ class MockBackend {
     ],
     claudeAvailable: true,
     claudeVersion: "2.1.355 (Claude Code)",
+    accounts: [
+      { id: "codex-default", provider: "codex", label: "기본 계정", isDefault: true, enabled: true },
+      { id: "codex-a1b2c3d4", provider: "codex", label: "팀 계정", configDir: "C:\\Users\\preview\\.sietch\\accounts\\codex-a1b2c3d4", isDefault: false, enabled: true },
+      { id: "claude-default", provider: "claude", label: "기본 계정", isDefault: true, enabled: true },
+      { id: "antigravity-default", provider: "antigravity", label: "기본 계정", isDefault: true, enabled: true },
+    ],
+    agentProfiles: [],
+    autoFailover: true,
   };
+  /** Accounts other than the default ones, whose state lives in `auth`. */
+  private extraAuth = new Map<string, ProviderAuthStatus>([
+    ["codex-a1b2c3d4", { provider: "codex", loggedIn: true, method: "chatgpt", account: "team@example.com", plan: "team" }],
+  ]);
+  private account(id: string) {
+    const account = this.settings.accounts.find((a) => a.id === id);
+    if (!account) throw new Error("계정을 찾을 수 없습니다");
+    return account;
+  }
+  private accountAuth({ id, provider, label }: ProviderAccount): ProviderAccountAuthStatus {
+    const status = id === `${provider}-default` ? this.auth[provider] : this.extraAuth.get(id) ?? { provider, loggedIn: false };
+    return { ...status, accountId: id, label };
+  }
+  private setAccountAuth(id: string, loggedIn: boolean) {
+    const account = this.account(id);
+    const { provider } = account;
+    const status = loggedIn ? this.accounts[provider] : { provider, loggedIn };
+    if (id === `${provider}-default`) this.auth[provider] = status;
+    else this.extraAuth.set(id, status);
+    return this.accountAuth(account);
+  }
+  private patchSettings(patch: Partial<AppSettings>) {
+    Object.assign(this.settings, patch);
+    return structuredClone(this.settings);
+  }
   private readonly accounts: ProviderAuthSnapshot = {
     codex: { provider: "codex", loggedIn: true, method: "chatgpt", account: "you@example.com", plan: "plus" },
     antigravity: { provider: "antigravity", loggedIn: true, method: "google", account: "you@example.com" },
@@ -877,7 +939,7 @@ class MockBackend {
     cancelPluginJob: async (id, jobId) => {
       if (this.pluginJobs.get(jobId) === id) this.pluginJobs.delete(jobId);
     },
-    getSettings: async () => ({ ...this.settings }),
+    getSettings: async () => structuredClone(this.settings),
     updateSettings: async (u) => {
       const s = this.settings;
       s.agyPath = u.agyPath ?? s.agyPath;
@@ -890,6 +952,8 @@ class MockBackend {
       s.claudeAccessMode = u.claudeAccessMode ?? s.claudeAccessMode;
       s.codexReasoningEffort = u.codexReasoningEffort ?? s.codexReasoningEffort;
       s.codexAccessMode = u.codexAccessMode ?? s.codexAccessMode;
+      s.autoFailover = u.autoFailover ?? s.autoFailover;
+      if (u.defaultProfileId !== undefined) s.defaultProfileId = u.defaultProfileId || undefined;
       if (u.spacesRoot !== undefined) s.spacesRoot = u.spacesRoot;
       if (u.codexPath !== undefined) s.codexPath = u.codexPath;
       if (u.codexModel !== undefined) s.codexModel = u.codexModel;
@@ -901,7 +965,7 @@ class MockBackend {
         s.openaiApiKeyConfigured = u.openaiApiKey !== "";
         s.openaiApiKeyHint = u.openaiApiKey ? `sk-…${u.openaiApiKey.slice(-4)}` : null;
       }
-      return { ...s };
+      return structuredClone(s);
     },
     listSpaces: async () =>
       [...this.boards.values()]
@@ -1159,9 +1223,12 @@ class MockBackend {
     runAgent: async (spaceDir, prompt, threadId, selection, options) => {
       if (this.board(spaceDir).localOnly) throw new Error("로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다");
       const runId = uid("run");
-      const thread = threadId ?? uid("thread");
+      const provider = options?.provider ?? "codex";
+      const accounts = this.settings.accounts.filter((a) => a.provider === provider);
+      let accountId = options?.accountId ?? accounts.find((a) => a.isDefault)?.id;
+      let thread = threadId ?? uid("thread");
       const log: RunLogEntry = {
-        ...options, provider: options?.provider ?? "codex", runId, spaceDir, prompt, threadId: thread,
+        ...options, provider, accountId, runId, spaceDir, prompt, threadId: thread,
         selectedArtifactIds: selection.artifactIds, selectedNoteIds: selection.noteIds,
         startedAt: new Date().toISOString(), status: "running", thinking: [], commands: [],
         committedArtifactIds: [], responseText: "",
@@ -1171,9 +1238,22 @@ class MockBackend {
       const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
       void (async () => {
         const live = () => !this.cancelled.has(runId);
-        this.emit(AGENT_EVENT, { kind: "started", runId, threadId: thread } satisfies AgentEvent);
+        this.emit(AGENT_EVENT, { kind: "started", runId, threadId: thread, accountId } satisfies AgentEvent);
         await sleep(300);
         if (!live()) return;
+        // `한도` in a prompt plays a run that hits the quota of its account.
+        if (prompt.includes("한도")) {
+          const next = (options?.autoFailover ?? this.settings.autoFailover) && accounts.find((a) => a.enabled && a.id !== accountId);
+          if (!next) {
+            log.status = "error";
+            emit({ kind: "error", runId, message: "사용 한도에 도달했습니다", errorKind: "quota" });
+            return;
+          }
+          emit({ kind: "message_done", runId, text: `사용 한도에 도달해 **${next.label}** 계정으로 이어서 진행합니다.` });
+          log.accountId = accountId = next.id;
+          log.threadId = thread = uid("thread");
+          emit({ kind: "thread", runId, threadId: thread, accountId });
+        }
         log.thinking.push("선택한 자료와 캔버스 구성을 확인합니다.");
         if (log.provider === "claude") {
           // Claude streams its thinking in small pieces, the other CLIs send whole blocks.
@@ -1246,7 +1326,7 @@ class MockBackend {
         log.finishedAt = new Date().toISOString();
         this.emit(AGENT_EVENT, { kind: "message_done", runId, text: acc } satisfies AgentEvent);
         log.usage = { inputTokens: 83512, cachedInputTokens: 77660, outputTokens: 695, reasoningOutputTokens: 212, totalTokens: 84207, contextTokens: 114200, contextWindow: 272000 };
-        this.emit(AGENT_EVENT, { kind: "finished", runId, threadId: thread, usage: log.usage } satisfies AgentEvent);
+        this.emit(AGENT_EVENT, { kind: "finished", runId, threadId: thread, accountId, usage: log.usage } satisfies AgentEvent);
       })();
       return { runId };
     },
@@ -1288,6 +1368,62 @@ class MockBackend {
       await new Promise((r) => setTimeout(r, 250));
       return (this.auth[provider] = { provider, loggedIn: false });
     },
+    addProviderAccount: async (provider, label) =>
+      this.patchSettings({ accounts: [...this.settings.accounts, { id: `${provider}-${uid("a").slice(2, 10)}`, provider, label, isDefault: false, enabled: true }] }),
+    updateProviderAccount: async (id, patch) => {
+      const { provider } = this.account(id);
+      return this.patchSettings({
+        accounts: this.settings.accounts.map((a) => {
+          if (a.id === id) return { ...a, ...patch, enabled: patch.isDefault || (patch.enabled ?? a.enabled) };
+          return patch.isDefault && a.provider === provider ? { ...a, isDefault: false } : a;
+        }),
+      });
+    },
+    removeProviderAccount: async (id) => {
+      if (this.account(id).isDefault) throw new Error("기본 계정은 삭제할 수 없습니다");
+      this.extraAuth.delete(id);
+      return this.patchSettings({
+        accounts: this.settings.accounts.filter((a) => a.id !== id),
+        agentProfiles: this.settings.agentProfiles.map((p) => (p.accountId === id ? { ...p, accountId: undefined } : p)),
+      });
+    },
+    getAccountsAuth: async () => this.settings.accounts.map((a) => this.accountAuth(a)),
+    loginAccountOAuth: async (id) => {
+      await new Promise((r) => setTimeout(r, 1800));
+      return this.setAccountAuth(id, true);
+    },
+    logoutAccountOAuth: async (id) => {
+      await new Promise((r) => setTimeout(r, 250));
+      return this.setAccountAuth(id, false);
+    },
+    getAccountsUsage: async () => {
+      const usage = await this.api.getProviderUsage();
+      return this.settings.accounts.map((a): ProviderAccountUsage => {
+        const owner = { accountId: a.id, label: a.label, provider: a.provider };
+        const { loggedIn, plan } = this.accountAuth(a);
+        if (!loggedIn) return { ...owner, status: "unavailable", windows: [], note: "로그인이 필요합니다" };
+        if (a.id === `${a.provider}-default`) return { ...usage[a.provider], ...owner };
+        return {
+          ...owner, plan, status: "available", updatedAt: new Date().toISOString(),
+          windows: [["primary", "5시간 한도", 300, 100, 5], ["secondary", "주간 한도", 10080, 52, 90]].map(([id, label, windowMinutes, left, hours]) => ({
+            id: String(id), label: String(label), windowMinutes: Number(windowMinutes), remainingPct: Number(left), usedPct: 100 - Number(left),
+            resetsAt: new Date(Date.now() + Number(hours) * 3600_000).toISOString(),
+          })),
+        };
+      });
+    },
+    upsertAgentProfile: async (profile) => {
+      const saved = { ...profile, id: profile.id || uid("profile") };
+      const profiles = this.settings.agentProfiles;
+      return this.patchSettings({
+        agentProfiles: profiles.some((p) => p.id === saved.id) ? profiles.map((p) => (p.id === saved.id ? saved : p)) : [...profiles, saved],
+      });
+    },
+    deleteAgentProfile: async (id) =>
+      this.patchSettings({
+        agentProfiles: this.settings.agentProfiles.filter((p) => p.id !== id),
+        defaultProfileId: this.settings.defaultProfileId === id ? undefined : this.settings.defaultProfileId,
+      }),
     repairThumbnail: async () => null,
     openExternalUrl: async (url) => {
       window.open(url, "_blank", "noopener,noreferrer");
@@ -1334,7 +1470,7 @@ class MockBackend {
       log.status = "cancelled";
       log.finishedAt = new Date().toISOString();
       this.cancelled.add(runId);
-      this.emit(AGENT_EVENT, { kind: "error", runId, message: "사용자가 중단했습니다" } satisfies AgentEvent);
+      this.emit(AGENT_EVENT, { kind: "error", runId, message: "사용자가 중단했습니다", errorKind: "cancelled" } satisfies AgentEvent);
     },
   };
 }

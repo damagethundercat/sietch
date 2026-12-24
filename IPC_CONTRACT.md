@@ -282,6 +282,39 @@ export interface ProviderAuthSnapshot {
   claude: ProviderAuthStatus;
 }
 
+export interface ProviderAccount {
+  id: string;                // e.g. "codex-default", "codex-a1b2c3d4"
+  provider: AgentProvider;
+  label: string;             // User-facing label, e.g. "기본 계정", "계정 2"
+  configDir?: string;        // Empty/omitted = CLI default home; set = isolated dir under ~/.sietch/accounts/<id>/
+  isDefault?: boolean;
+  enabled: boolean;          // Participates in automatic quota failover when true
+}
+
+export interface ProviderAccountAuthStatus extends ProviderAuthStatus {
+  accountId: string;
+  label: string;
+}
+
+export interface ProviderAccountUsage extends ProviderUsage {
+  accountId: string;
+  label: string;
+}
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  role?: string;
+  provider: AgentProvider;
+  model: string;             // "" = provider default
+  reasoningEffort: string;
+  accessMode: AgentAccessMode;
+  accountId?: string;        // Empty/omitted = automatic (default account + failover)
+  systemPrompt?: string;     // Optional role/style instruction prepended to agent prompt
+}
+
+export type AgentErrorKind = "quota" | "auth" | "resume_missing" | "cancelled" | "other";
+
 export interface UsageSnapshot {
   codex: ProviderUsage;
   antigravity: ProviderUsage;
@@ -292,6 +325,8 @@ export interface RunLogEntry {
   runId: string;
   spaceDir: string;
   provider: AgentProvider;
+  accountId?: string;
+  profileId?: string;
   model?: string;
   reasoningEffort?: string;
   accessMode?: AgentAccessMode;
@@ -429,6 +464,10 @@ export interface AppSettings {
   openaiApiKeyHint: string | null;
   codexAvailable: boolean;
   codexVersion: string | null;
+  accounts: ProviderAccount[];
+  agentProfiles: AgentProfile[];
+  defaultProfileId?: string;
+  autoFailover: boolean;
 }
 
 export interface SettingsUpdate {
@@ -447,6 +486,8 @@ export interface SettingsUpdate {
   codexAccessMode?: AgentAccessMode;
   geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
+  defaultProfileId?: string;
+  autoFailover?: boolean;
 }
 
 export interface SelectionSnapshot {
@@ -552,8 +593,8 @@ export interface TerminalExitEvent {
 }
 
 export type AgentEvent =
-  | { kind: "started"; runId: string; threadId?: string }
-  | { kind: "thread"; runId: string; threadId: string }
+  | { kind: "started"; runId: string; threadId?: string; accountId?: string }
+  | { kind: "thread"; runId: string; threadId: string; accountId?: string }
   | { kind: "thinking"; runId: string; text: string; delta?: boolean }
   | { kind: "command_start"; runId: string; id: string; command: string }
   | { kind: "command_end"; runId: string; id: string; command: string; exitCode?: number; output?: string }
@@ -581,8 +622,8 @@ export type AgentEvent =
     }
   | { kind: "artifact_pending_done"; runId: string; pendingId: string; artifactId?: string }
   | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact; pendingId?: string }
-  | { kind: "finished"; runId: string; threadId?: string; usage?: RunLogUsage }
-  | { kind: "error"; runId: string; message: string };
+  | { kind: "finished"; runId: string; threadId?: string; accountId?: string; usage?: RunLogUsage }
+  | { kind: "error"; runId: string; message: string; errorKind?: AgentErrorKind };
 ```
 
 ## Tauri Commands (`invoke`)
@@ -608,8 +649,8 @@ export type AgentEvent =
 18. **`generate_image`** `({ spaceDir: string, modelId: string, prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number, params?: Record<string, unknown>, jobId?: string })` -> `CanvasArtifact`
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
     - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
-19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, handoffContext?: string, references?: RunReference[] })` -> `{ runId: string }`
-    - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied (e.g. after switching providers in the same chat), the host injects a bounded prior-conversation handoff block into the initial prompt. When `references` is provided, the host uses its exact ordered aliases (`@image1`, `@video1`, etc.), prioritizes explicit references for image attachment slots, persists them in `RunLogEntry`, and exposes them in `GET /context`.
+19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
+    - Keep thread IDs scoped to their provider and account. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and per-account `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied, the host injects a bounded prior-conversation handoff block into the initial prompt. When `references` is provided, the host uses its exact ordered aliases (`@image1`, `@video1`, etc.), prioritizes explicit references for image attachment slots, persists them in `RunLogEntry`, and exposes them in `GET /context`. When `autoFailover` is enabled (defaults to `Config.autoFailover`, `true`) and a run fails with `errorKind === "quota"`, the runner automatically switches to the next enabled account of the same provider, emits a visible failover notice, starts a fresh thread with handoff context, and reports the new `accountId`/`threadId`.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
 21. **`open_panel_window`** `({ panelId: string, instanceId?: string, title: string, spaceDir: string, width?: number, height?: number, x?: number, y?: number })` -> `{ windowLabel: string }`
 22. **`close_panel_window`** `({ panelId: string, instanceId?: string })` -> `void`
@@ -668,6 +709,15 @@ export type AgentEvent =
 73. **`write_terminal`** `({ id: string, data: string })` -> `void` (writes UTF-8 input bytes to a running PTY)
 74. **`resize_terminal`** `({ id: string, cols: number, rows: number })` -> `void` (resizes a running PTY)
 75. **`close_terminal`** `({ id: string })` -> `void` (terminates and cleans up a running PTY)
+76. **`add_provider_account`** `({ provider: AgentProvider, label: string })` -> `AppSettings` (creates an isolated config directory under `~/.sietch/accounts/<id>/`, appends account, persists atomically)
+77. **`update_provider_account`** `({ id: string, label?: string, enabled?: boolean, isDefault?: boolean })` -> `AppSettings`
+78. **`remove_provider_account`** `({ id: string })` -> `AppSettings` (removes a non-default account and cleans up its isolated usage cache; never removes the last account for a provider)
+79. **`get_accounts_auth`** `()` -> `ProviderAccountAuthStatus[]` (probes official CLI OAuth status for all configured accounts in parallel using each account's isolated environment)
+80. **`login_account_oauth`** `({ accountId: string })` -> `ProviderAccountAuthStatus` (runs official CLI browser OAuth flow inside that account's isolated environment)
+81. **`logout_account_oauth`** `({ accountId: string })` -> `ProviderAccountAuthStatus`
+82. **`get_accounts_usage`** `()` -> `ProviderAccountUsage[]` (reads usage/rate-limit snapshots per configured account)
+83. **`upsert_agent_profile`** `({ profile: AgentProfile })` -> `AppSettings` (creates or updates a named Paseo-style agent profile)
+84. **`delete_agent_profile`** `({ id: string })` -> `AppSettings`
 
 ## Tauri Events (`listen`)
 

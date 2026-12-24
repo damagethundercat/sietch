@@ -1,6 +1,6 @@
-import { Brain, Check, ChevronDown, Shield } from "lucide-react";
+import { Brain, Check, ChevronDown, CircleUser, Shield, UserCog } from "lucide-react";
 import { useId, useRef, useState, type ReactNode } from "react";
-import type { AgentAccessMode, AgentOptions, AgentProvider, AppSettings, SettingsUpdate } from "../types";
+import type { AgentAccessMode, AgentOptions, AgentProfile, AgentProvider, AppSettings, SettingsUpdate } from "../types";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 
 /** Prefix of a provider's fields in `AppSettings` and `SettingsUpdate`. */
@@ -8,7 +8,7 @@ export function providerKey(provider: AgentProvider): "codex" | "agy" | "claude"
   return provider === "antigravity" ? "agy" : provider;
 }
 
-const effortLabels: Record<string, string> = {
+export const effortLabels: Record<string, string> = {
   minimal: "최소",
   none: "없음",
   low: "낮음",
@@ -55,6 +55,19 @@ export function agentOptions(s: AppSettings, provider: AgentProvider = "codex"):
   return { provider, model: current?.slug || saved || undefined, reasoningEffort, accessMode: s[`${key}AccessMode`] };
 }
 
+/** Settings as a chat with this profile sees them. Whatever the profile leaves open keeps the saved default. */
+export function profileSettings(settings: AppSettings, profile?: AgentProfile): AppSettings {
+  return profile ? { ...settings, ...profileUpdate(settings, profile) } : settings;
+}
+export function profileUpdate(settings: AppSettings, profile: AgentProfile): SettingsUpdate {
+  const key = providerKey(profile.provider);
+  return {
+    [`${key}Model`]: profile.model || settings[`${key}Model`],
+    [`${key}ReasoningEffort`]: profile.reasoningEffort,
+    [`${key}AccessMode`]: profile.accessMode,
+  };
+}
+
 export function modelUpdate(settings: AppSettings, provider: AgentProvider, slug: string): SettingsUpdate {
   const key = providerKey(provider);
   const patch = { [`${key}Model`]: slug };
@@ -71,7 +84,7 @@ export function Menu({ title, trigger, children, below = false, chevron = !below
   const button = useRef<HTMLButtonElement>(null);
   return (
     <>
-      <button ref={button} title={title} aria-label={title} popoverTarget={id} className={className ?? (below ? "icon-btn" : "agent-picker")}>
+      <button ref={button} type="button" title={title} aria-label={title} popoverTarget={id} className={className ?? (below ? "icon-btn" : "agent-picker")}>
         {trigger}
         {chevron && <ChevronDown size={11} />}
       </button>
@@ -82,7 +95,8 @@ export function Menu({ title, trigger, children, below = false, chevron = !below
         onToggle={(e) => {
           if (e.newState === "open") {
             const el = e.currentTarget;
-            const current = el.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+            const current = el.querySelector<HTMLButtonElement>('.menu-item[aria-pressed="true"]')
+              ?? el.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
             (el.querySelector("input") ?? current ?? el.querySelector("button"))?.focus();
             current?.scrollIntoView({ block: "nearest" });
           } else onClose?.();
@@ -152,10 +166,11 @@ export function Picker({
       <div className="px-2 py-1 text-[12px] text-fg-muted">{title}</div>
       {search && <input aria-label={title + " 검색"} placeholder="검색" value={query}
         onClick={e => e.stopPropagation()} onChange={e => setQuery(e.target.value)}
+        onKeyDown={e => { if (e.key === "Enter") e.preventDefault(); /* Never submits a surrounding form. */ }}
         className="sticky top-0 z-10 w-full rounded-md bg-sheet px-2 py-1.5 text-xs text-fg outline-none focus:outline-none" />}
       {!filtered.length && <div className="p-2 text-xs text-fg-muted">검색 결과 없음</div>}
       {filtered.map((o) => (
-        <button key={o.value} aria-pressed={value === o.value} className="menu-item" onClick={() => { setQuery(""); change(o.value); }}>
+        <button key={o.value} type="button" aria-pressed={value === o.value} className="menu-item" onClick={() => { setQuery(""); change(o.value); }}>
           <span>
             {o.label}
             {o.desc && <small className="block text-fg-muted">{o.desc}</small>}
@@ -174,6 +189,33 @@ interface ControlProps {
   /** Running or loading chats keep their provider. */
   locked: boolean;
   onProviderChange: (p: AgentProvider) => void;
+  profileId?: string;
+  onProfile: (profile: AgentProfile | null) => void;
+  accountId?: string;
+  onAccount: (accountId?: string) => void;
+}
+
+/** Profile and account of this chat. Each row shows up only when there is something to choose. */
+function ChatIdentity({ settings, provider, locked, profileId, onProfile, accountId, onAccount }: ControlProps) {
+  const { agentProfiles: profiles } = settings;
+  const accounts = settings.accounts.filter((a) => a.provider === provider);
+  return (
+    <>
+      {profiles.length > 0 && (
+        <Segments lead title="프로필" icon={<UserCog size={12} />} value={profileId} disabled={locked}
+          options={profiles.map((p) => ({ value: p.id, label: p.name, desc: [p.role, providerNames[p.provider]].filter(Boolean).join(" · ") }))}
+          change={(id) => onProfile(id === profileId ? null : profiles.find((p) => p.id === id)!)} />
+      )}
+      {accounts.length > 1 && (
+        <Segments lead title="계정" icon={<CircleUser size={12} />} value={accountId ?? ""} disabled={locked}
+          options={[
+            { value: "", label: "자동", desc: "기본 계정으로 시작" },
+            ...accounts.filter((a) => a.enabled || a.id === accountId).map((a) => ({ value: a.id, label: a.label })),
+          ]}
+          change={(id) => onAccount(id || undefined)} />
+      )}
+    </>
+  );
 }
 
 /** Models of every provider in one list. Picking one switches the provider with it. */
@@ -242,6 +284,7 @@ export function AgentControls({ compact, ...props }: ControlProps & { compact: b
     return (
       <>
         <Menu title={`모델 · ${name}`} trigger={<><ProviderLogo provider={provider} /><span className="ml-0.5">{name}</span></>}>
+          <ChatIdentity {...props} />
           <ModelList {...props} />
         </Menu>
         {efforts.length > 0 && <Picker title="추론 강도" icon={<Brain size={14} />} value={reasoningEffort} options={efforts} change={setEffort} />}
@@ -253,6 +296,7 @@ export function AgentControls({ compact, ...props }: ControlProps & { compact: b
       trigger={<><ProviderLogo provider={provider} /><span className="ml-0.5">{name}</span>{effort && <span className="shrink-0 text-fg-muted">{effort}</span>}</>}>
       {/* Several settings are adjusted in one visit, so picking one keeps the menu open. */}
       <div className="contents" onClick={(e) => e.stopPropagation()}>
+        <ChatIdentity {...props} />
         {/* Only the models scroll. Effort and access stay in view below them. */}
         <ModelList {...props} className="scroll-thin max-h-[220px] min-h-[64px] overflow-y-auto" />
         {efforts.length > 0 && (
@@ -264,18 +308,23 @@ export function AgentControls({ compact, ...props }: ControlProps & { compact: b
   );
 }
 
-function Segments({ title, icon, value, options, change }: {
+function Segments({ title, icon, value, options, change, disabled, lead }: {
   title: string; icon: ReactNode; value?: string; options: { value: string; label: string; desc?: string }[]; change: (value: string) => void;
+  disabled?: boolean;
+  /** Sits above the list, so its divider goes below. */
+  lead?: boolean;
 }) {
   return (
     <div role="group" aria-label={title} className="shrink-0">
-      <div className="menu-sep" />
+      {!lead && <div className="menu-sep" />}
       <div className="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5 text-[11.5px] text-fg-muted">{icon}{title}</div>
       <div className="flex flex-wrap gap-1 px-2 pb-1.5">
         {options.map((o) => (
-          <button key={o.value} aria-pressed={value === o.value} title={o.desc} className="segment" onClick={() => change(o.value)}>{o.label}</button>
+          <button key={o.value} aria-pressed={value === o.value} title={o.desc} disabled={disabled} className="segment max-w-full truncate disabled:opacity-50"
+            onClick={() => change(o.value)}>{o.label}</button>
         ))}
       </div>
+      {lead && <div className="menu-sep" />}
     </div>
   );
 }

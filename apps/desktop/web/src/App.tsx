@@ -16,6 +16,7 @@ import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
 import { LightboxModal, recipePanel } from "./components/LightboxModal";
 import { MaskEditorModal } from "./components/MaskEditorModal";
 import { QuotaRings } from "./components/QuotaRings";
+import { refreshUsage } from "./lib/usage";
 import { notifyTaskDone, type DoneKind } from "./lib/notify";
 import { readSpaceGroups, saveSpaceGroups, useQuotaPosition, useSpaceGroups, type SpaceGroup } from "./lib/prefs";
 import { TerminalPanel } from "./components/TerminalPanel";
@@ -84,7 +85,8 @@ export default function App() {
   const agentRefs = useRef(new Map<string, AgentPanelHandle>());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const importAtRef = useRef<{ x: number; y: number } | undefined>(undefined);
-  const session = useAgentSession(popout && !agentPopout ? undefined : board?.spaceDir, !!agentPopout);
+  const session = useAgentSession(popout && !agentPopout ? undefined : board?.spaceDir, !!agentPopout,
+    settings?.agentProfiles.find((p) => p.id === settings.defaultProfileId));
 
   // ------------------------------------------------------------------ helpers
 
@@ -315,8 +317,9 @@ export default function App() {
       session.handleEvent(e);
       // Pop-outs receive the same events, so only the main window reports them.
       if (popout) return;
+      if (e.kind === "finished" || e.kind === "error") void refreshUsage(15_000);
       if (e.kind === "finished") notifyDone(session.spaceOfRun(e.runId), "에이전트 작업 완료", "done");
-      else if (e.kind === "error" && !isCancelError(e.message) && !/중단했습니다\.?$/.test(e.message.trim()))
+      else if (e.kind === "error" && e.errorKind !== "cancelled" && !isCancelError(e.message) && !/중단했습니다\.?$/.test(e.message.trim()))
         notifyDone(session.spaceOfRun(e.runId), "에이전트 오류", "error");
     }).then((u) => (disposed ? u() : (un2 = u)));
     return () => {
@@ -632,7 +635,7 @@ export default function App() {
   const ThemeIcon = THEME_ICONS[theme];
   const quotaPosition = useQuotaPosition();
   const generating = useActivityRunning();
-  const quota = <QuotaRings settings={settings} position={quotaPosition} running={session.sessions.filter((s) => s.running).length} />;
+  const quota = <QuotaRings settings={settings} position={quotaPosition} />;
   const toggleLocalOnly = () => {
     if (!board) return;
     void api.setSpaceLocalOnly(board.spaceDir, !board.localOnly)

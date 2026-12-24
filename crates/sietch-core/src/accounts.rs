@@ -1,0 +1,427 @@
+use super::*;
+use anyhow::ensure;
+use uuid::Uuid;
+use AgentProvider::*;
+
+fn prefix(provider: AgentProvider) -> &'static str {
+    match provider {
+        Codex => "codex",
+        Claude => "claude",
+        Antigravity => "antigravity",
+    }
+}
+pub(super) fn seed() -> Vec<ProviderAccount> {
+    [Codex, Claude, Antigravity]
+        .into_iter()
+        .map(|provider| ProviderAccount {
+            id: format!("{}-default", prefix(provider)),
+            provider,
+            label: "기본 계정".into(),
+            config_dir: None,
+            is_default: Some(true),
+            enabled: true,
+        })
+        .collect()
+}
+impl Config {
+    pub(super) fn normalize(&mut self) -> Result<()> {
+        let mut ids = std::collections::HashSet::new();
+        for a in &mut self.accounts {
+            ensure!(
+                !a.id.is_empty()
+                    && a.id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    && ids.insert(a.id.to_ascii_lowercase()),
+                "Invalid account ID"
+            );
+            if a.config_dir.as_deref().is_some_and(|d| d.trim().is_empty()) {
+                a.config_dir = None;
+            }
+        }
+        for seed in seed() {
+            let p = seed.provider;
+            let mut group = self
+                .accounts
+                .iter_mut()
+                .filter(|a| a.provider == p)
+                .collect::<Vec<_>>();
+            if group.is_empty() {
+                ensure!(!ids.contains(&seed.id), "Duplicate account ID");
+                self.accounts.push(seed);
+                continue;
+            }
+            let idx = group
+                .iter()
+                .position(|a| a.is_default == Some(true))
+                .unwrap_or(0);
+            for (i, a) in group.iter_mut().enumerate() {
+                a.is_default = Some(i == idx);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn default_account(&self, p: AgentProvider) -> &ProviderAccount {
+        self.accounts
+            .iter()
+            .find(|a| a.provider == p && a.is_default == Some(true))
+            .expect("normalized provider")
+    }
+    fn account(&self, id: &str) -> Result<&ProviderAccount> {
+        self.accounts
+            .iter()
+            .find(|a| a.id == id)
+            .context("Unknown account")
+    }
+}
+impl ProviderAccount {
+    pub(crate) fn codex_home(&self) -> Option<PathBuf> {
+        self.config_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(codex_home)
+    }
+    pub(crate) fn apply(&self, cmd: &mut Command) -> Result<()> {
+        scrub(cmd);
+        if let Some(d) = &self.config_dir {
+            let key = match self.provider {
+                Codex => "CODEX_HOME",
+                Claude => "CLAUDE_CONFIG_DIR",
+                Antigravity => return Ok(()),
+            };
+            fs::create_dir_all(d)?;
+            cmd.env(key, d);
+        }
+        Ok(())
+    }
+    pub(crate) fn apply_agy_acp(&self, cmd: &mut Command) -> Result<()> {
+        if let (Antigravity, Some(d)) = (self.provider, &self.config_dir) {
+            for (flag, name) in [("--gemini-dir", "gemini"), ("--app-data-dir", "app")] {
+                let dir = Path::new(d).join(name);
+                fs::create_dir_all(&dir)?;
+                cmd.arg(flag).arg(dir);
+            }
+        }
+        Ok(())
+    }
+    fn cache(&self) -> String {
+        format!("claude_usage_{}.json", self.id)
+    }
+}
+fn remove_file(path: PathBuf) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+impl Settings {
+    fn edit(&self, f: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let mut c = self.config()?;
+        let old = c.default_account(Claude).clone();
+        f(&mut c)?;
+        c.normalize()?;
+        if old.id != c.default_account(Claude).id {
+            let legacy = self.dir.join(CLAUDE_USAGE);
+            if legacy.try_exists()? && !self.dir.join(old.cache()).try_exists()? {
+                fs::rename(legacy, self.dir.join(old.cache()))?;
+            } else {
+                remove_file(legacy)?;
+            }
+        }
+        self.save(self.config_name()?, &c)
+    }
+    pub fn add_account(&self, provider: AgentProvider, label: String) -> Result<()> {
+        let label = clean(label).context("Missing account label")?;
+        self.edit(|c| {
+            let id = format!(
+                "{}-{}",
+                prefix(provider),
+                &Uuid::new_v4().simple().to_string()[..8]
+            );
+            let root = self.dir.join("accounts");
+            fs::create_dir_all(&root)?;
+            ensure!(
+                root.canonicalize()? == self.dir.canonicalize()?.join("accounts"),
+                "Unsafe account directory"
+            );
+            let dir = root.join(&id);
+            fs::create_dir(&dir)?;
+            c.accounts.push(ProviderAccount {
+                id,
+                provider,
+                label,
+                config_dir: Some(dir.to_string_lossy().into_owned()),
+                enabled: true,
+                is_default: Some(false),
+            });
+            Ok(())
+        })
+    }
+    pub fn update_account(
+        &self,
+        id: &str,
+        label: Option<String>,
+        enabled: Option<bool>,
+        is_default: Option<bool>,
+    ) -> Result<()> {
+        self.edit(|c| {
+            let p = c.account(id)?.provider;
+            let promote = match is_default {
+                Some(true) => Some(id.to_owned()),
+                Some(false) if c.default_account(p).id == id => c
+                    .accounts
+                    .iter()
+                    .find(|a| a.provider == p && a.id != id)
+                    .map(|a| a.id.clone()),
+                _ => None,
+            };
+            for a in c.accounts.iter_mut().filter(|a| a.provider == p) {
+                if a.id == id {
+                    if let Some(l) = label.clone() {
+                        a.label = clean(l).context("Missing account label")?;
+                    }
+                    if let Some(v) = enabled {
+                        a.enabled = v;
+                    }
+                }
+                if let Some(target) = &promote {
+                    a.is_default = Some(&a.id == target);
+                    if &a.id == target {
+                        a.enabled = true;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+    pub fn remove_account(&self, id: &str) -> Result<()> {
+        let mut removed = None;
+        self.edit(|c| {
+            let a = c.account(id)?.clone();
+            c.accounts.retain(|x| x.id != id);
+            let first = c
+                .accounts
+                .iter_mut()
+                .find(|x| x.provider == a.provider)
+                .context("Cannot remove last provider account")?;
+            if a.is_default == Some(true) {
+                first.is_default = Some(true);
+                first.enabled = true;
+            }
+            for p in &mut c.agent_profiles {
+                if p.account_id.as_deref() == Some(id) {
+                    p.account_id = None;
+                }
+            }
+            removed = Some(a);
+            Ok(())
+        })?;
+        let a = removed.unwrap();
+        remove_file(self.dir.join(a.cache()))?;
+        let dir = self.dir.join("accounts").join(id);
+        if a.config_dir.as_deref().map(Path::new) == Some(dir.as_path())
+            && dir.try_exists()?
+            && dir.canonicalize()? == self.dir.canonicalize()?.join("accounts").join(id)
+            && !dir.is_symlink()
+        {
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+    pub fn upsert_profile(&self, mut profile: AgentProfile) -> Result<()> {
+        profile.name = clean(profile.name).context("Missing profile name")?;
+        profile.reasoning_effort = profile.reasoning_effort.trim().into();
+        ensure!(
+            valid_effort(&profile.reasoning_effort),
+            "Invalid reasoning effort"
+        );
+        if profile.id.trim().is_empty() {
+            profile.id = Uuid::new_v4().to_string();
+        }
+        profile.system_prompt = profile
+            .system_prompt
+            .and_then(clean)
+            .map(|s| s.chars().take(4000).collect());
+        profile.account_id = profile.account_id.and_then(clean);
+        self.edit(|c| {
+            if let Some(id) = &profile.account_id {
+                ensure!(
+                    c.account(id)?.provider == profile.provider,
+                    "Account provider mismatch"
+                );
+            }
+            if let Some(p) = c.agent_profiles.iter_mut().find(|p| p.id == profile.id) {
+                *p = profile;
+            } else {
+                c.agent_profiles.push(profile);
+            }
+            Ok(())
+        })
+    }
+    pub fn delete_profile(&self, id: &str) -> Result<()> {
+        self.edit(|c| {
+            c.agent_profiles.retain(|p| p.id != id);
+            if c.default_profile_id.as_deref() == Some(id) {
+                c.default_profile_id = None;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Settings {
+    pub(crate) fn record_usage(&self, a: &ProviderAccount, u: &ProviderUsage) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let cfg = self.config()?;
+        let current = cfg.account(&a.id)?;
+        self.save(&current.cache(), u)?;
+        if current.is_default == Some(true) {
+            self.save(CLAUDE_USAGE, u)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn account_usage(&self, c: &Config, a: &ProviderAccount) -> ProviderUsage {
+        let note = match a.provider {
+            Codex => "최근 Codex 세션에서 한도 정보를 찾지 못했습니다. Codex로 작업한 뒤 다시 확인하세요.",
+            Claude => "최근 Claude 실행에서 한도 정보를 찾지 못했습니다. Claude로 한 번 작업한 뒤 다시 확인하세요.",
+            Antigravity => "AGY 사용량을 확인할 수 없습니다. CLI 설치, 로그인 및 네트워크 상태를 확인하세요.",
+        };
+        let value = match a.provider {
+            Codex => a
+                .codex_home()
+                .and_then(|d| codex_usage(&d.join("sessions"))),
+            Claude => {
+                let mut file = a.cache();
+                if a.is_default == Some(true) && !self.dir.join(&file).exists() {
+                    file = CLAUDE_USAGE.into();
+                }
+                self.load::<ProviderUsage>(&file)
+                    .ok()
+                    .filter(|u| u.provider == Claude && !u.windows.is_empty())
+            }
+            Antigravity => {
+                if a.config_dir.is_some() {
+                    return unavailable(
+                        Antigravity,
+                        "Antigravity 보조 계정은 CLI 개별 사용량 조회를 지원하지 않습니다.",
+                    );
+                }
+                let mut cmd = cli_command(resolve_agy(&c.agy_path));
+                let out = a.apply(&mut cmd).ok().and_then(|_| {
+                    crate::codex::probe_command(
+                        cmd.into_std(),
+                        &["usage", "--json"],
+                        Duration::from_secs(4),
+                    )
+                });
+                out.as_deref().and_then(parse_agy_usage)
+            }
+        };
+        value.unwrap_or_else(|| unavailable(a.provider, note))
+    }
+    pub fn usage(&self) -> UsageSnapshot {
+        let c = self.config().unwrap_or_default();
+        let get = |p| self.account_usage(&c, c.default_account(p));
+        std::thread::scope(|scope| {
+            let scan = scope.spawn(|| get(Codex));
+            UsageSnapshot {
+                antigravity: get(Antigravity),
+                claude: get(Claude),
+                codex: scan.join().unwrap(),
+            }
+        })
+    }
+    pub fn get_accounts_usage(&self) -> Vec<ProviderAccountUsage> {
+        let c = self.config().unwrap_or_default();
+        c.accounts
+            .iter()
+            .map(|a| ProviderAccountUsage {
+                account_id: a.id.clone(),
+                label: a.label.clone(),
+                usage: self.account_usage(&c, a),
+            })
+            .collect()
+    }
+    pub async fn get_accounts_auth(&self) -> Vec<ProviderAccountAuthStatus> {
+        let c = std::sync::Arc::new(self.config().unwrap_or_default());
+        let handles: Vec<_> = c
+            .accounts
+            .iter()
+            .cloned()
+            .map(|a| {
+                let cfg = c.clone();
+                tokio::spawn(async move {
+                    ProviderAccountAuthStatus {
+                        auth: cfg.auth_status(&a).await,
+                        account_id: a.id,
+                        label: a.label,
+                    }
+                })
+            })
+            .collect();
+        let mut result = vec![];
+        for h in handles {
+            if let Ok(v) = h.await {
+                result.push(v);
+            }
+        }
+        result
+    }
+    pub async fn provider_auth(&self) -> ProviderAuthSnapshot {
+        let cfg = self.config().unwrap_or_default();
+        let (codex, antigravity, claude) = tokio::join!(
+            cfg.auth_status(cfg.default_account(AgentProvider::Codex)),
+            cfg.auth_status(cfg.default_account(AgentProvider::Antigravity)),
+            cfg.auth_status(cfg.default_account(AgentProvider::Claude))
+        );
+        ProviderAuthSnapshot {
+            codex,
+            antigravity,
+            claude,
+        }
+    }
+    pub async fn login_provider_oauth(&self, p: AgentProvider) -> Result<ProviderAuthStatus> {
+        let id = self.config()?.default_account(p).id.clone();
+        Ok(self.login_account_oauth(&id).await?.auth)
+    }
+    pub async fn login_account_oauth(&self, id: &str) -> Result<ProviderAccountAuthStatus> {
+        self.change_auth(id, AuthAction::Login).await
+    }
+    pub async fn logout_provider_oauth(&self, p: AgentProvider) -> Result<ProviderAuthStatus> {
+        let id = self.config()?.default_account(p).id.clone();
+        Ok(self.logout_account_oauth(&id).await?.auth)
+    }
+    pub async fn logout_account_oauth(&self, id: &str) -> Result<ProviderAccountAuthStatus> {
+        self.change_auth(id, AuthAction::Logout).await
+    }
+    async fn change_auth(&self, id: &str, action: AuthAction) -> Result<ProviderAccountAuthStatus> {
+        let cfg = self.config()?;
+        let a = cfg.account(id)?;
+        let (success, out, err) = cfg.auth_command(a, action).await?;
+        if !success {
+            let label = if matches!(action, AuthAction::Login) {
+                "로그인"
+            } else {
+                "로그아웃"
+            };
+            let detail = diagnostic(&err)
+                .or_else(|| diagnostic(&out))
+                .unwrap_or_else(|| "CLI 인증 설정을 확인하세요.".into());
+            anyhow::bail!("{label} 실패: {detail}")
+        }
+
+        if a.provider == Claude && matches!(action, AuthAction::Logout) {
+            let _guard = self.lock.lock().unwrap();
+            remove_file(self.dir.join(a.cache()))?;
+            if self.config()?.default_account(Claude).id == id {
+                remove_file(self.dir.join(CLAUDE_USAGE))?;
+            }
+        }
+        Ok(ProviderAccountAuthStatus {
+            auth: cfg.auth_status(a).await,
+            account_id: id.into(),
+            label: a.label.clone(),
+        })
+    }
+}

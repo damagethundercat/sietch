@@ -273,6 +273,39 @@ export interface ProviderAuthSnapshot {
   claude: ProviderAuthStatus;
 }
 
+export interface ProviderAccount {
+  id: string;
+  provider: AgentProvider;
+  label: string;
+  configDir?: string;
+  isDefault?: boolean;
+  enabled: boolean;
+}
+
+export interface ProviderAccountAuthStatus extends ProviderAuthStatus {
+  accountId: string;
+  label: string;
+}
+
+export interface ProviderAccountUsage extends ProviderUsage {
+  accountId: string;
+  label: string;
+}
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  role?: string;
+  provider: AgentProvider;
+  model: string;
+  reasoningEffort: string;
+  accessMode: AgentAccessMode;
+  accountId?: string;
+  systemPrompt?: string;
+}
+
+export type AgentErrorKind = "quota" | "auth" | "resume_missing" | "cancelled" | "other";
+
 export interface UsageSnapshot {
   codex: ProviderUsage;
   antigravity: ProviderUsage;
@@ -311,6 +344,8 @@ export interface RunLogEntry {
   runId: string;
   spaceDir: string;
   provider: AgentProvider;
+  accountId?: string;
+  profileId?: string;
   model?: string;
   reasoningEffort?: string;
   accessMode?: AgentAccessMode;
@@ -420,6 +455,10 @@ export interface AppSettings {
   claudeModels: CodexModelOption[];
   claudeAvailable: boolean;
   claudeVersion: string | null;
+  accounts: ProviderAccount[];
+  agentProfiles: AgentProfile[];
+  defaultProfileId?: string;
+  autoFailover: boolean;
 }
 
 export interface SettingsUpdate {
@@ -438,6 +477,8 @@ export interface SettingsUpdate {
   claudeAccessMode?: AgentAccessMode;
   geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
+  defaultProfileId?: string;
+  autoFailover?: boolean;
 }
 
 export interface SelectionSnapshot {
@@ -552,8 +593,8 @@ export interface TerminalExitEvent {
 }
 
 export type AgentEvent =
-  | { kind: "started"; runId: string; threadId?: string }
-  | { kind: "thread"; runId: string; threadId: string }
+  | { kind: "started"; runId: string; threadId?: string; accountId?: string }
+  | { kind: "thread"; runId: string; threadId: string; accountId?: string }
   | { kind: "thinking"; runId: string; text: string; delta?: boolean }
   | { kind: "command_start"; runId: string; id: string; command: string }
   | { kind: "command_end"; runId: string; id: string; command: string; exitCode?: number; output?: string }
@@ -581,8 +622,8 @@ export type AgentEvent =
     }
   | { kind: "artifact_pending_done"; runId: string; pendingId: string; artifactId?: string }
   | { kind: "artifact_committed"; runId: string; artifact: CanvasArtifact; pendingId?: string }
-  | { kind: "finished"; runId: string; threadId?: string; usage?: RunLogUsage }
-  | { kind: "error"; runId: string; message: string };
+  | { kind: "finished"; runId: string; threadId?: string; accountId?: string; usage?: RunLogUsage }
+  | { kind: "error"; runId: string; message: string; errorKind?: AgentErrorKind };
 
 export interface AgentOptions {
   provider?: AgentProvider;
@@ -591,6 +632,9 @@ export interface AgentOptions {
   accessMode?: AgentAccessMode;
   handoffContext?: string;
   references?: RunReference[];
+  accountId?: string;
+  profileId?: string;
+  autoFailover?: boolean;
 }
 
 export interface UpsertSectionArgs {

@@ -55,13 +55,6 @@ fn estimates_provider_and_model_windows() {
     assert_eq!(estimate_context_window("other", None), 256_000);
 }
 
-fn sessions_dir() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|p| p.join(".codex")))
-        .map(|p| p.join("sessions"))
-}
 /// Finds `sessions/YYYY/MM/DD/rollout-<time>-<thread>.jsonl` by name, newest day first.
 /// Resumed threads keep the file from the day they started.
 fn rollout_file(sessions: &Path, thread: &str) -> Option<PathBuf> {
@@ -378,10 +371,12 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
     let ty = v["type"].as_str()?;
     Some(match ty {
         "thread.started" => Thread {
+            account_id: None,
             run_id,
             thread_id: v["thread_id"].as_str().or(v["threadId"].as_str())?.into(),
         },
         "error" | "turn.failed" => Error {
+            error_kind: None,
             run_id,
             message: v["message"]
                 .as_str()
@@ -391,6 +386,7 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
                 .into(),
         },
         "turn.completed" => Finished {
+            account_id: None,
             run_id,
             thread_id: None,
             usage: v["usage"].as_object().map(|u| {
@@ -522,6 +518,7 @@ pub fn parse(line: &str, run: &str) -> Option<AgentEvent> {
                     }
                 }
                 "error" => Error {
+                    error_kind: None,
                     run_id,
                     message: i["message"].as_str()?.into(),
                 },
@@ -550,10 +547,15 @@ pub(crate) fn run_probe_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<String> {
+    probe_command(std::process::Command::new(program), args, timeout)
+}
+pub(crate) fn probe_command(
+    mut cmd: std::process::Command,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
     use std::io::Read;
     let start = Instant::now();
-
-    let mut cmd = std::process::Command::new(program);
     cmd.args(args)
         .stdout(Stdio::piped())
         .stdin(Stdio::null())
@@ -747,6 +749,7 @@ pub(crate) fn context(
     previously_attached: &HashSet<String>,
     summary: Option<&str>,
     handoff: Option<&str>,
+    system_prompt: Option<&str>,
     provider: AgentProvider,
 ) -> (String, Vec<String>) {
     let fallback;
@@ -877,6 +880,11 @@ POST /commit for scratch results with path, parentIds, stage, method (e.g. API �
     );
     if let Some(summary) = summary {
         msg.push_str(summary);
+        msg.push('\n');
+    }
+    if let Some(role) = system_prompt.filter(|s| !s.trim().is_empty()) {
+        msg.push_str("\nRole instructions:\n");
+        msg.extend(role.chars().take(4000));
         msg.push('\n');
     }
     if let Some(s) = handoff.filter(|s| !s.trim().is_empty()) {
@@ -1041,14 +1049,64 @@ impl Backend {
             "로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다"
         );
         self.store.select(&dir, s.clone())?;
-        let (tx, rx) = oneshot::channel();
+        let cfg = self.settings.config()?;
+        let mut options = options;
+        let profile = cfg
+            .agent_profiles
+            .iter()
+            .find(|p| Some(&p.id) == options.profile_id.as_ref());
+        if let Some(p) = profile {
+            options.provider = Some(p.provider);
+            if options
+                .model
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+                && !p.model.trim().is_empty()
+            {
+                options.model = Some(p.model.clone());
+            }
+            options.reasoning_effort = Some(p.reasoning_effort.clone());
+            options.access_mode = Some(p.access_mode);
+        }
+        let system_prompt = profile.and_then(|p| p.system_prompt.clone());
+        let provider = options.provider.unwrap_or_default();
+        let requested = options
+            .account_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| profile.and_then(|p| p.account_id.as_deref()));
+        let mut account = requested
+            .and_then(|id| {
+                cfg.accounts
+                    .iter()
+                    .find(|a| a.provider == provider && a.id == id && a.enabled)
+            })
+            .or_else(|| {
+                cfg.accounts
+                    .iter()
+                    .find(|a| a.provider == provider && a.enabled && a.is_default == Some(true))
+            })
+            .or_else(|| {
+                cfg.accounts
+                    .iter()
+                    .find(|a| a.provider == provider && a.enabled)
+            })
+            .context("No enabled provider account")?
+            .clone();
+        let mut thread_id = thread_id.filter(|_| requested.is_none_or(|id| id == account.id));
+        let failover = options.auto_failover.unwrap_or(cfg.auto_failover);
+        let (tx, mut rx) = oneshot::channel();
         let run_id = id();
         let runner = self.runners.subscribe();
         self.begin_run(
             RunLogEntry {
                 run_id: run_id.clone(),
                 space_dir: b.space_dir.clone(),
-                provider: options.provider.unwrap_or_default(),
+                provider,
+                account_id: Some(account.id.clone()),
+                profile_id: options.profile_id.clone(),
                 model: options.model.clone(),
                 reasoning_effort: options.reasoning_effort.clone(),
                 access_mode: options.access_mode,
@@ -1068,54 +1126,148 @@ impl Backend {
         tokio::spawn(async move {
             let _runner = runner;
             app.emit_event(Started {
+                account_id: Some(account.id.clone()),
                 run_id: run_id.clone(),
                 thread_id: thread_id.clone(),
             });
-            let outcome = match options.provider.unwrap_or_default() {
-                AgentProvider::Codex => {
-                    let resume = thread_id.as_ref();
-                    let previous = resume
-                        .and_then(|id| app.attached.lock().unwrap().get(id).cloned())
-                        .unwrap_or_default();
-                    let (revision, summary) =
-                        app.tool_context(&b.space_dir, resume.map(String::as_str));
-                    let (input, images) = context(
-                        &b,
-                        &s,
-                        &options.references,
-                        &prompt,
-                        &app.settings,
-                        resume.is_some(),
-                        &previous,
-                        summary.as_deref(),
-                        options.handoff_context.as_deref(),
-                        AgentProvider::Codex,
-                    );
-                    let result = app
-                        .execute(&run_id, b, input, images, thread_id.clone(), options, rx)
-                        .await;
-                    if let Ok((id, _)) = &result {
-                        if let Some(id) = id.as_ref().or(thread_id.as_ref()) {
-                            app.announced.lock().unwrap().insert(id.clone(), revision);
+            let original = options.handoff_context.clone();
+            let mut tried = Vec::new();
+            let outcome = loop {
+                if !app.runs.lock().unwrap().contains_key(&run_id) {
+                    return;
+                }
+                tried.push(account.id.clone());
+                let outcome = match provider {
+                    AgentProvider::Codex => {
+                        let resume = thread_id.as_ref();
+                        let previous = resume
+                            .and_then(|id| app.attached.lock().unwrap().get(id).cloned())
+                            .unwrap_or_default();
+                        let (revision, summary) =
+                            app.tool_context(&b.space_dir, resume.map(String::as_str));
+                        let (input, images) = context(
+                            &b,
+                            &s,
+                            &options.references,
+                            &prompt,
+                            &app.settings,
+                            resume.is_some(),
+                            &previous,
+                            summary.as_deref(),
+                            options.handoff_context.as_deref(),
+                            system_prompt.as_deref(),
+                            AgentProvider::Codex,
+                        );
+                        let result = app
+                            .execute(
+                                &run_id,
+                                &b,
+                                input,
+                                images,
+                                thread_id.clone(),
+                                &options,
+                                &account,
+                                &mut rx,
+                            )
+                            .await;
+                        if let Ok((id, _)) = &result {
+                            if let Some(id) = id.as_ref().or(thread_id.as_ref()) {
+                                app.announced.lock().unwrap().insert(id.clone(), revision);
+                            }
                         }
+                        result
                     }
-                    result
-                }
-                AgentProvider::Claude => {
-                    claude::execute(&app, &run_id, b, prompt, s, thread_id, options, rx).await
-                }
-                AgentProvider::Antigravity => {
-                    agy::execute(&app, &run_id, b, prompt, s, thread_id, options, rx).await
-                }
-            };
+                    AgentProvider::Claude => {
+                        claude::execute(
+                            &app,
+                            &run_id,
+                            b.clone(),
+                            prompt.clone(),
+                            s.clone(),
+                            thread_id.clone(),
+                            options.clone(),
+                            &account,
+                            system_prompt.as_deref(),
+                            &mut rx,
+                        )
+                        .await
+                    }
+                    AgentProvider::Antigravity => {
+                        agy::execute(
+                            &app,
+                            &run_id,
+                            b.clone(),
+                            prompt.clone(),
+                            s.clone(),
+                            thread_id.clone(),
+                            options.clone(),
+                            &account,
+                            system_prompt.as_deref(),
+                            &mut rx,
+                        )
+                        .await
+                    }
+                };
 
+                let Err(e) = &outcome else {
+                    break outcome;
+                };
+                if !failover
+                    || crate::runs::classify_error(&e.to_string(), false) != AgentErrorKind::Quota
+                {
+                    break outcome;
+                }
+                let Some(next) = cfg
+                    .accounts
+                    .iter()
+                    .find(|a| a.provider == provider && a.enabled && !tried.contains(&a.id))
+                else {
+                    break outcome;
+                };
+                {
+                    let mut runs = app.runs.lock().unwrap();
+                    let Some(active) = runs.get_mut(&run_id) else {
+                        return;
+                    };
+                    active.log.account_id = Some(next.id.clone());
+                    active.log.thread_id = None;
+                    active.resume_thread = None;
+                    active.pending_images.clear();
+                    let n = active.log.commands.len();
+                    if n > 0 || !active.log.committed_artifact_ids.is_empty() {
+                        if let Err(e) = crate::runs::save(&active.log, &app.token) {
+                            eprintln!("Cannot checkpoint run: {e}");
+                        }
+                        let note=format!("Previous attempt on another account hit quota after executing {n} commands (log: runs/{run_id}.json). Continue from where it stopped without duplicating finished work.");
+                        let prior: String = original
+                            .as_deref()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(4000usize.saturating_sub(note.len() + 1))
+                            .collect();
+                        options.handoff_context = Some(format!("{prior}\n{note}"));
+                    }
+                }
+                thread_id = None;
+                app.emit_event(Thinking {
+                    run_id: run_id.clone(),
+                    text: format!(
+                        "계정 '{}' 한도 도달 · '{}' 계정으로 자동 전환해 이어서 진행합니다.",
+                        account.label, next.label
+                    ),
+                    delta: None,
+                });
+                account = next.clone();
+            };
             app.emit_event(match outcome {
                 Ok((thread_id, usage)) => Finished {
+                    account_id: Some(account.id.clone()),
                     run_id,
                     thread_id,
                     usage,
                 },
                 Err(e) => Error {
+                    error_kind: None,
                     run_id,
                     message: e.to_string().replace(&app.token, "[redacted]"),
                 },
@@ -1126,19 +1278,21 @@ impl Backend {
     async fn execute(
         &self,
         run: &str,
-        b: SpaceBoard,
+        b: &SpaceBoard,
         input: String,
         images: Vec<String>,
         mut thread: Option<String>,
-        options: AgentRunOptions,
-        cancel: oneshot::Receiver<()>,
+        options: &AgentRunOptions,
+        account: &ProviderAccount,
+        cancel: &mut oneshot::Receiver<()>,
     ) -> Result<(Option<String>, Option<RunLogUsage>)> {
         let cfg = self.settings.config()?;
         let input = mode_prompt(options.access_mode.unwrap_or(cfg.codex_access_mode), input);
         let mut cmd = settings::command(&cfg.codex_path);
+        account.apply(&mut cmd)?;
         cmd.current_dir(&b.space_dir).args(exec_args(
             &cfg,
-            &options,
+            options,
             thread.as_deref(),
             &b.space_dir,
         )?);
@@ -1244,11 +1398,13 @@ impl Backend {
             if let (Some(id), Some(counts)) = (thread.clone(), usage.as_mut()) {
                 if counts.context_tokens.is_none() {
                     // turn.completed only has totals. The session log has each call.
-                    let last =
-                        tokio::task::spawn_blocking(move || rollout_context(&sessions_dir()?, &id))
-                            .await
-                            .ok()
-                            .flatten();
+                    let home = account.codex_home();
+                    let last = tokio::task::spawn_blocking(move || {
+                        rollout_context(&home?.join("sessions"), &id)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                     if let Some((used, window)) = last {
                         counts.context_tokens = Some(used);
                         counts.context_window = counts.context_window.or(window);
