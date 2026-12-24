@@ -11,6 +11,7 @@ pub mod plugins;
 pub mod runs;
 pub mod settings;
 pub mod store;
+pub mod title;
 pub use model::*;
 #[cfg(test)]
 mod tests;

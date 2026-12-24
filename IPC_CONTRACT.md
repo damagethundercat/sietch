@@ -299,6 +299,7 @@ export interface RunLogEntry {
   prompt: string;
   selectedArtifactIds: string[];
   selectedNoteIds: string[];
+  references?: RunReference[];
   status: "running" | "done" | "error" | "cancelled";
   startedAt: string;
   finishedAt?: string;
@@ -308,6 +309,34 @@ export interface RunLogEntry {
   responseText: string;
   usage?: RunLogUsage;
   error?: string;
+}
+
+export interface RunReference {
+  alias: string;             // e.g. "@image1", "@video1", "@mask1", "@note1"
+  kind: "image" | "video" | "mask" | "note";
+  artifactId?: string;
+  noteId?: string;
+  explicit?: boolean;
+}
+
+export interface ScratchEntry {
+  name: string;
+  relativePath: string;
+  isDir: boolean;
+  sizeBytes: number;
+  fileCount: number;
+  modifiedAt: string;
+}
+
+export interface SpaceStorageSummary {
+  spaceDir: string;
+  totalBytes: number;
+  assetsBytes: number;
+  assetsCount: number;
+  scratchBytes: number;
+  scratchCount: number;
+  runsBytes: number;
+  scratchEntries: ScratchEntry[];
 }
 
 export interface CanvasArtifact {
@@ -340,6 +369,17 @@ export interface CanvasNote {
   createdAt: string;
 }
 
+export interface CanvasSection {
+  id: string;
+  title: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color?: string;
+  createdAt: string;
+}
+
 export interface SpaceBoard {
   localOnly?: boolean;
   id: string;
@@ -350,6 +390,7 @@ export interface SpaceBoard {
   seq: number;
   artifacts: CanvasArtifact[];
   notes: CanvasNote[];
+  sections?: CanvasSection[];
 }
 
 export interface SpaceSummary {
@@ -550,8 +591,8 @@ export type AgentEvent =
 18. **`generate_image`** `({ spaceDir: string, modelId: string, prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number, params?: Record<string, unknown>, jobId?: string })` -> `CanvasArtifact`
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
     - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
-19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, handoffContext?: string })` -> `{ runId: string }`
-    - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied (e.g. after switching providers in the same chat), the host injects a bounded prior-conversation handoff block into the initial prompt.
+19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, handoffContext?: string, references?: RunReference[] })` -> `{ runId: string }`
+    - Keep thread IDs scoped to their provider. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied (e.g. after switching providers in the same chat), the host injects a bounded prior-conversation handoff block into the initial prompt. When `references` is provided, the host uses its exact ordered aliases (`@image1`, `@video1`, etc.), prioritizes explicit references for image attachment slots, persists them in `RunLogEntry`, and exposes them in `GET /context`.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
 21. **`open_panel_window`** `({ panelId: string, instanceId?: string, title: string, spaceDir: string, width?: number, height?: number, x?: number, y?: number })` -> `{ windowLabel: string }`
 22. **`close_panel_window`** `({ panelId: string, instanceId?: string })` -> `void`
@@ -599,6 +640,12 @@ export type AgentEvent =
 62. **`reveal_artifact_in_folder`** `({ spaceDir: string, artifactId: string })` -> `void` (verifies canonical path under `<spaceDir>/assets/` and opens the OS file manager with the file selected)
 63. **`copy_artifact_file_to_clipboard`** `({ spaceDir: string, artifactId: string })` -> `void` (verifies canonical path under `<spaceDir>/assets/` and places the file object on the OS clipboard for direct paste into Explorer/Finder/chat/NLE apps)
 64. **`notify_completion`** `({ title: string, body: string })` -> `void` (dispatches a non-blocking OS desktop notification)
+65. **`upsert_section`** `({ spaceDir: string, id?: string, title: string, x: number, y: number, w: number, h: number, color?: string })` -> `CanvasSection` (creates or updates a Figma-style canvas section frame and emits `sietch:board-changed`)
+66. **`move_sections`** `({ spaceDir: string, moves: MoveSpec[] })` -> `SpaceBoard`
+67. **`delete_sections`** `({ spaceDir: string, ids: string[] })` -> `SpaceBoard`
+68. **`get_space_storage_summary`** `({ spaceDir: string })` -> `SpaceStorageSummary` (computes disk usage for `assets/`, `scratch/`, `runs/`, and top-level `scratch/` entries sorted by size descending without following symlinks/junctions)
+69. **`delete_scratch_paths`** `({ spaceDir: string, relativePaths: string[] })` -> `SpaceStorageSummary` (validates strict containment inside `<spaceDir>/scratch/`, deletes selected scratch files/directories safely without following symlinks, and returns updated summary)
+70. **`generate_session_title`** `({ spaceDir: string, provider: AgentProvider, prompt: string, responseSnippet?: string })` -> `string` (runs a fast single-turn lightweight-model title request: Claude -> Haiku, Codex -> Luna, Antigravity -> Helium; blocked in `localOnly` Spaces)
 
 ## Tauri Events (`listen`)
 

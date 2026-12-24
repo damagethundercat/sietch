@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { FolderOpen, Lock, RefreshCw, Square } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Check, File, Film, Folder, FolderOpen, Lock, Plus, RefreshCw, Square } from "lucide-react";
 import { api, errorText, mediaSrc } from "../api";
-import type { CanvasArtifact, PluginInfo, SpaceBoard, SpaceSkillEntry, WorkspaceFileEntry } from "../types";
+import type { CanvasArtifact, PluginInfo, SpaceBoard, SpaceSkillEntry, SpaceStorageSummary, WorkspaceFileEntry } from "../types";
 import {
   canCancel,
   cancelActivity,
@@ -19,7 +19,49 @@ import {
 import { useArtifactSrc } from "../lib/artifact";
 
 function size(n: number) {
-  return n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
+  if (n < 1024) return n + " B";
+  if (n < 1024 ** 2) return (n / 1024).toFixed(1) + " KB";
+  if (n < 1024 ** 3) return (n / 1024 ** 2).toFixed(n < 100 * 1024 ** 2 ? 1 : 0) + " MB";
+  return (n / 1024 ** 3).toFixed(2) + " GB";
+}
+
+/** Renames something in place. `onDone(null)` means nothing changed. */
+export function InlineEditor({ initial, placeholder, className = "", onDone }: {
+  initial: string;
+  placeholder?: string;
+  className?: string;
+  onDone: (value: string | null) => void;
+}) {
+  const [value, setValue] = useState(initial);
+  // Closing the input also blurs it, which must not save twice or undo a cancel.
+  const done = useRef(false);
+  const finish = (next: string | null) => {
+    if (done.current) return;
+    done.current = true;
+    onDone(next);
+  };
+  return (
+    <input
+      autoFocus
+      value={value}
+      placeholder={placeholder}
+      aria-label={placeholder ?? "이름"}
+      spellCheck={false}
+      onFocus={(e) => e.currentTarget.select()}
+      onChange={(e) => setValue(e.target.value)}
+      onBlur={() => finish(value === initial ? null : value)}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") finish(value);
+        if (e.key === "Escape") {
+          e.preventDefault(); // Keeps a surrounding popover open.
+          finish(null);
+        }
+      }}
+      className={`field px-2! ${className}`}
+    />
+  );
 }
 
 /** Blocks external agents and cloud image generation for this Space. */
@@ -98,71 +140,215 @@ function Skills({ spaceDir }: { spaceDir: string }) {
   );
 }
 
+const PAGE = 60;
+const TILE = "size-[36px] shrink-0 rounded-[6px] bg-sheet outline-[0.5px] -outline-offset-1 outline-line-2";
+
+/** A static tile. A <video> per row would start one decoder each and stall the webview. */
+function IconTile({ icon: Icon }: { icon: typeof Film }) {
+  return <span className={`flex items-center justify-center text-fg-muted ${TILE}`}><Icon size={15} /></span>;
+}
+
+const FileRow = memo(function FileRow({ file, selected, onSelect, onAdd }: {
+  file: WorkspaceFileEntry;
+  selected: boolean;
+  onSelect: (path: string) => void;
+  onAdd?: (path: string) => void;
+}) {
+  const video = file.mimeType.startsWith("video/");
+  return (
+    <div data-file={file.relativePath} className={`group relative rounded-[6px] ${selected ? "bg-pressed" : "hover:bg-hover"}`}>
+      <button
+        aria-pressed={selected}
+        title={file.relativePath}
+        onClick={() => onSelect(file.filePath)}
+        className="flex w-full items-center gap-2 rounded-[6px] px-1 py-1.5 text-left"
+      >
+        {file.isMedia && !video
+          ? <img loading="lazy" decoding="async" draggable={false} alt="" className={`object-cover ${TILE}`} src={mediaSrc(file.filePath)} />
+          : <IconTile icon={video ? Film : File} />}
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-fg-soft">{file.name}</span>
+          {selected && (
+            <span className="block text-[11px] leading-[15px] text-fg-muted select-text [overflow-wrap:anywhere]">
+              {file.relativePath}
+              <span className="block text-fg-faint">{new Date(file.modifiedAt).toLocaleString("ko-KR", { dateStyle: "medium", timeStyle: "short" })}</span>
+            </span>
+          )}
+        </span>
+        <span className={onAdd ? `group-focus-within:opacity-0 group-hover:opacity-0 ${selected ? "opacity-0" : ""}` : ""}>{size(file.sizeBytes)}</span>
+      </button>
+      {onAdd && (
+        <button
+          title="캔버스에 추가"
+          aria-label={`${file.name} 캔버스에 추가`}
+          onClick={() => onAdd(file.filePath)}
+          className={`icon-btn absolute top-[11px] right-1 size-[26px]! border-[0.5px] border-line-2 bg-base group-focus-within:opacity-100 group-hover:opacity-100 ${selected ? "" : "opacity-0"}`}
+        >
+          <Plus size={14} />
+        </button>
+      )}
+    </div>
+  );
+});
+
+function MoreButton({ left, onClick }: { left: number; onClick: () => void }) {
+  return left > 0 ? <button className="session-row justify-center text-[12px]! text-fg-muted!" onClick={onClick}>{left}개 더 보기</button> : null;
+}
+
+/** What takes up space in `scratch/`, largest first, with a confirmed delete. */
+function ScratchCleaner({ summary, onDelete }: { summary: SpaceStorageSummary; onDelete: (paths: string[]) => Promise<void> }) {
+  const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [limit, setLimit] = useState(PAGE);
+  const entries = summary.scratchEntries;
+  const chosen = entries.filter((e) => checked.has(e.relativePath));
+  const toggle = (path: string) => {
+    setConfirming(false);
+    setChecked((old) => {
+      const next = new Set(old);
+      if (!next.delete(path)) next.add(path);
+      return next;
+    });
+  };
+  const remove = async () => {
+    setBusy(true);
+    await onDelete(chosen.map((e) => e.relativePath));
+    setChecked(new Set());
+    setConfirming(false);
+    setBusy(false);
+  };
+  if (!entries.length) return <p className="px-1 pt-1 pb-2">정리할 파일이 없습니다</p>;
+  return (
+    <div role="group" aria-label="작업실 정리" className="mb-2 rounded-[8px] border-[0.5px] border-line p-1">
+      <div className="scroll-thin max-h-[264px] overflow-y-auto">
+        {entries.slice(0, limit).map((e) => {
+          const on = checked.has(e.relativePath);
+          return (
+            <button key={e.relativePath} role="checkbox" aria-checked={on} disabled={busy} title={e.relativePath}
+              className="flex h-[30px] w-full items-center gap-2 rounded-[6px] px-1 text-left hover:bg-hover" onClick={() => toggle(e.relativePath)}>
+              <span className={`flex size-[14px] shrink-0 items-center justify-center rounded-[4px] border-[0.5px] ${on ? "border-transparent bg-fg text-(--mx-on-primary)" : "border-line-3"}`}>
+                {on && <Check size={11} />}
+              </span>
+              {e.isDir ? <Folder size={13} className="shrink-0" /> : <File size={13} className="shrink-0" />}
+              <span className="min-w-0 flex-1 truncate text-fg-soft">{e.name}</span>
+              {e.isDir && <span className="shrink-0 text-[11px] text-fg-faint">{e.fileCount}개</span>}
+              <span className="shrink-0">{size(e.sizeBytes)}</span>
+            </button>
+          );
+        })}
+        <MoreButton left={entries.length - limit} onClick={() => setLimit(limit + PAGE)} />
+      </div>
+      {chosen.length > 0 && (
+        <div className="mt-1 flex items-center justify-end gap-1 border-t border-line pt-1">
+          {confirming ? (
+            <>
+              <span className="mr-auto min-w-0 truncate pl-1">{size(chosen.reduce((sum, e) => sum + e.sizeBytes, 0))} 영구 삭제</span>
+              <button className="btn btn-ghost h-[24px]! px-2! text-[12px]!" disabled={busy} onClick={() => setConfirming(false)}>취소</button>
+              <button className="btn h-[24px]! px-2! text-[12px]! text-danger!" disabled={busy} onClick={() => void remove()}>{busy ? "삭제 중…" : "삭제"}</button>
+            </>
+          ) : (
+            <button className="btn btn-ghost h-[24px]! px-2! text-[12px]!" onClick={() => setConfirming(true)}>선택 삭제 ({chosen.length})</button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function Files({ board, promote }: { board: SpaceBoard; promote: (paths: string[]) => void }) {
-  const [files, setFiles] = useState<WorkspaceFileEntry[]>([]);
+  const { spaceDir } = board;
+  const [files, setFiles] = useState<WorkspaceFileEntry[] | null>(null);
+  const [summary, setSummary] = useState<SpaceStorageSummary | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [error, setError] = useState("");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [mediaOnly, setMediaOnly] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
+  const [limits, setLimits] = useState({ scratch: PAGE, assets: PAGE });
+  // Moving a card changes the board but no file.
+  const assetKey = board.artifacts.map((a) => a.id).join();
   useEffect(() => {
     let live = true;
-    setError("");
-    api.listWorkspaceFiles(board.spaceDir).then(
+    api.listWorkspaceFiles(spaceDir).then(
       (f) => live && setFiles(f),
       (e) => live && setError(errorText(e)),
     );
     return () => {
       live = false;
     };
-  }, [board.spaceDir, board.seq, refresh]);
+  }, [spaceDir, assetKey, refresh]);
+  // Measuring walks the whole folder, so it runs on open, on refresh and after a cleanup only.
+  useEffect(() => {
+    let live = true;
+    api.getSpaceStorageSummary(spaceDir).then(
+      (s) => live && setSummary(s),
+      (e) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [spaceDir, refresh]);
+  const reload = () => {
+    setError("");
+    setRefresh((x) => x + 1);
+  };
+  const clean = async (paths: string[]) => {
+    let failure = "";
+    try {
+      setSummary(await api.deleteScratchPaths(spaceDir, paths));
+    } catch (e) {
+      failure = errorText(e);
+    }
+    // Also after a failure: some of the paths may be gone.
+    reload();
+    setError(failure);
+  };
+  const promoteRef = useRef(promote);
+  promoteRef.current = promote;
+  const [select] = useState(() => (path: string) => setSelected((cur) => (cur === path ? null : path)));
+  const [add] = useState(() => (path: string) => promoteRef.current([path]));
   return (
     <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
-      <Skills spaceDir={board.spaceDir} />
-      {error}
+      <Skills spaceDir={spaceDir} />
+      {error && <p role="alert" className="px-1 pb-2 text-danger [overflow-wrap:anywhere]">{error}</p>}
       {(["scratch", "assets"] as const).map((scope) => {
-        const rows = files.filter((f) => f.scope === scope);
+        const scratch = scope === "scratch";
+        const all = files?.filter((f) => f.scope === scope) ?? [];
+        const mixed = scratch && all.some((f) => f.isMedia) && all.some((f) => !f.isMedia);
+        const rows = mixed && mediaOnly ? all.filter((f) => f.isMedia) : all;
         return (
-          <section key={scope}>
+          <section key={scope} data-scope={scope}>
             <div className="drawer-heading">
-              {scope === "scratch" ? "작업실" : "캔버스 에셋"}
+              {scratch ? "작업실" : "캔버스 에셋"}
               <span className="ml-2 text-[12px] text-fg-faint">{scope}/</span>
-              {scope === "scratch" && (
-                <button className="icon-btn ml-auto" title="새로고침" onClick={() => setRefresh((x) => x + 1)}>
-                  <RefreshCw size={14} />
-                </button>
+              {scratch && (
+                <span className="ml-auto flex items-center gap-1">
+                  {mixed && (
+                    <button aria-pressed={mediaOnly} className={`pill-btn h-[22px]! text-[11.5px]! ${mediaOnly ? "bg-pressed text-fg!" : ""}`}
+                      onClick={() => setMediaOnly(!mediaOnly)}>미디어만</button>
+                  )}
+                  <button className="icon-btn" title="새로고침" aria-label="파일 새로고침" onClick={reload}>
+                    <RefreshCw size={14} />
+                  </button>
+                </span>
               )}
             </div>
-            {!rows.length && <p className="px-1 pb-3">파일이 없습니다</p>}
-            {rows.map((f) => {
-              const canAdd = f.isMedia && scope === "scratch";
-              return (
-                <button
-                  disabled={!canAdd}
-                  key={f.filePath}
-                  title={f.relativePath}
-                  onClick={() => promote([f.filePath])}
-                  className="group flex w-full items-center gap-2 rounded-[6px] px-1 py-1.5 text-left enabled:hover:bg-hover"
-                >
-                  {f.isMedia &&
-                    (f.mimeType.startsWith("video/") ? (
-                      <video
-                        muted
-                        preload="metadata"
-                        className="size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2"
-                        src={mediaSrc(f.filePath)}
-                      />
-                    ) : (
-                      <img
-                        loading="lazy"
-                        alt=""
-                        className="size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2"
-                        src={mediaSrc(f.filePath)}
-                      />
-                    ))}
-                  <span className="flex-1 truncate text-fg-soft">{f.name}</span>
-                  <span className={canAdd ? "w-[54px] text-right group-hover:hidden group-focus:hidden" : ""}>{size(f.sizeBytes)}</span>
-                  {canAdd && <span className="hidden w-[54px] text-right text-fg group-hover:block group-focus:block">+ 캔버스</span>}
-                </button>
-              );
-            })}
+            {scratch && summary && (
+              <div className="flex h-[26px] items-center gap-1 pl-1">
+                <span data-storage className="min-w-0 flex-1 truncate text-[11.5px]" title={`전체 ${size(summary.totalBytes)}`}>
+                  작업실 {size(summary.scratchBytes)} · 에셋 {size(summary.assetsBytes)}
+                </span>
+                <button aria-expanded={cleaning} className={`pill-btn h-[22px]! text-[11.5px]! ${cleaning ? "bg-pressed text-fg!" : ""}`}
+                  onClick={() => setCleaning(!cleaning)}>정리</button>
+              </div>
+            )}
+            {scratch && cleaning && summary && <ScratchCleaner summary={summary} onDelete={clean} />}
+            {files && !rows.length && <p className="px-1 pb-3">파일이 없습니다</p>}
+            {rows.slice(0, limits[scope]).map((f) => (
+              <FileRow key={f.filePath} file={f} selected={selected === f.filePath} onSelect={select} onAdd={scratch && f.isMedia ? add : undefined} />
+            ))}
+            <MoreButton left={rows.length - limits[scope]} onClick={() => setLimits({ ...limits, [scope]: limits[scope] + PAGE })} />
           </section>
         );
       })}
@@ -232,10 +418,9 @@ function JobCard({ job, plugins, elsewhere, onError }: { job: ActivityJob; plugi
 
 function GenerationThumb({ a, spaceDir }: { a: CanvasArtifact; spaceDir: string }) {
   const { src, onError } = useArtifactSrc(a, false, spaceDir);
-  const className = "size-[36px] shrink-0 rounded-[6px] bg-sheet object-cover outline-[0.5px] -outline-offset-1 outline-line-2";
   return a.mediaKind === "video"
-    ? <video muted preload="metadata" className={className} src={src} />
-    : <img loading="lazy" alt="" draggable={false} className={className} src={src} onError={onError} />;
+    ? <IconTile icon={Film} />
+    : <img loading="lazy" alt="" draggable={false} className={`object-cover ${TILE}`} src={src} onError={onError} />;
 }
 
 function GenerationRow({ item, spaceDir, now, onFocus }: { item: Generation; spaceDir: string; now: number; onFocus: (id: string) => void }) {

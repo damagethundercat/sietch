@@ -22,6 +22,7 @@ import type {
   AppSettings,
   CanvasArtifact,
   CanvasNote,
+  CanvasSection,
   GenerateImageArgs,
   ImportBytesArgs,
   MarketplaceCatalog,
@@ -36,9 +37,11 @@ import type {
   SettingsUpdate,
   SpaceBoard,
   SpaceSkillEntry,
+  SpaceStorageSummary,
   SpaceSummary,
   SpaceWorkspacesState,
   UpsertNoteArgs,
+  UpsertSectionArgs,
   UsageSnapshot,
 } from "./types";
 
@@ -70,9 +73,17 @@ export interface SietchApi {
   upsertNote(args: UpsertNoteArgs): Promise<CanvasNote>;
   moveNotes(spaceDir: string, moves: MoveSpec[]): Promise<SpaceBoard>;
   deleteNotes(spaceDir: string, ids: string[]): Promise<SpaceBoard>;
+  /** Creates or updates a section frame. The cards inside are never touched. */
+  upsertSection(args: UpsertSectionArgs): Promise<CanvasSection>;
+  moveSections(spaceDir: string, moves: MoveSpec[]): Promise<SpaceBoard>;
+  deleteSections(spaceDir: string, ids: string[]): Promise<SpaceBoard>;
   syncSelection(spaceDir: string, selection: SelectionSnapshot): Promise<void>;
   getSelection(spaceDir: string): Promise<SelectionSnapshot>;
   listWorkspaceFiles(spaceDir: string): Promise<WorkspaceFileEntry[]>;
+  /** Walks the Space folder on disk, so call it on demand rather than on every board change. */
+  getSpaceStorageSummary(spaceDir: string): Promise<SpaceStorageSummary>;
+  /** Permanently deletes paths inside `scratch/` and returns the new summary. */
+  deleteScratchPaths(spaceDir: string, relativePaths: string[]): Promise<SpaceStorageSummary>;
   openPanelWindow(args: PanelWindowArgs): Promise<{ windowLabel: string }>;
   closePanelWindow(panelId: string, instanceId?: string): Promise<void>;
   broadcastActiveSpace(spaceDir: string): Promise<void>;
@@ -114,6 +125,8 @@ export interface SietchApi {
   getRunLog(spaceDir: string, runId: string): Promise<RunLogEntry>;
   getSessions(spaceDir: string): Promise<unknown | null>;
   saveSessions(spaceDir: string, data: unknown): Promise<void>;
+  /** A short title written by a lightweight model of the provider. */
+  generateSessionTitle(spaceDir: string, provider: AgentProvider, prompt: string, responseSnippet?: string): Promise<string>;
   /** Null when the Space has no workspaces.json yet. */
   getWorkspaces(spaceDir: string): Promise<SpaceWorkspacesState | null>;
   saveWorkspaces(spaceDir: string, data: SpaceWorkspacesState): Promise<void>;
@@ -157,9 +170,14 @@ const tauriApi: SietchApi = {
   upsertNote: (args) => invoke("upsert_note", { ...args }),
   moveNotes: (spaceDir, moves) => invoke("move_notes", { spaceDir, moves }),
   deleteNotes: (spaceDir, ids) => invoke("delete_notes", { spaceDir, ids }),
+  upsertSection: (args) => invoke("upsert_section", { ...args }),
+  moveSections: (spaceDir, moves) => invoke("move_sections", { spaceDir, moves }),
+  deleteSections: (spaceDir, ids) => invoke("delete_sections", { spaceDir, ids }),
   syncSelection: (spaceDir, selection) => invoke("sync_selection", { spaceDir, selection }),
   getSelection: (spaceDir) => invoke("get_selection", { spaceDir }),
   listWorkspaceFiles: (spaceDir) => invoke("list_workspace_files", { spaceDir }),
+  getSpaceStorageSummary: (spaceDir) => invoke("get_space_storage_summary", { spaceDir }),
+  deleteScratchPaths: (spaceDir, relativePaths) => invoke("delete_scratch_paths", { spaceDir, relativePaths }),
   openPanelWindow: ({ x, y, instanceId, ...args }) => invoke("open_panel_window", { ...args, instanceId, x, y }),
   closePanelWindow: (panelId, instanceId) => invoke("close_panel_window", { panelId, instanceId }),
   broadcastActiveSpace: (spaceDir) => invoke("broadcast_active_space", { spaceDir }),
@@ -190,11 +208,13 @@ const tauriApi: SietchApi = {
   cancelPluginJob: (pluginId, jobId) => invoke("cancel_plugin_job", { pluginId, jobId }),
   generateImage: (args) => invoke("generate_image", { ...args }),
   runAgent: (spaceDir, prompt, threadId, selection, options) =>
-    invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options, provider: options?.provider, handoffContext: options?.handoffContext }),
+    invoke("run_agent", { spaceDir, prompt, threadId, selection, ...options, provider: options?.provider, handoffContext: options?.handoffContext, references: options?.references }),
   listRunLogs: (spaceDir) => invoke("list_run_logs", { spaceDir }),
   getRunLog: (spaceDir, runId) => invoke("get_run_log", { spaceDir, runId }),
   getSessions: (spaceDir) => invoke("get_sessions", { spaceDir }),
   saveSessions: (spaceDir, data) => invoke("save_sessions", { spaceDir, data }),
+  generateSessionTitle: (spaceDir, provider, prompt, responseSnippet) =>
+    invoke("generate_session_title", { spaceDir, provider, prompt, responseSnippet }),
   getWorkspaces: (spaceDir) => invoke("get_workspaces", { spaceDir }),
   saveWorkspaces: (spaceDir, data) => invoke("save_workspaces", { spaceDir, data }),
   listSpaceSkills: (spaceDir) => invoke("list_space_skills", { spaceDir }),
@@ -612,6 +632,51 @@ class MockBackend {
     return docs;
   }
 
+  private scratch = new Map<string, WorkspaceFileEntry[]>();
+  /** Enough generated frames and clips to exercise paging, filtering and cleanup. */
+  private scratchFiles(b: SpaceBoard): WorkspaceFileEntry[] {
+    let files = this.scratch.get(b.spaceDir);
+    if (files) return files;
+    const image = placeholderSvg("미리보기", "1:1").url;
+    const modifiedAt = new Date().toISOString();
+    const add = (relativePath: string, mimeType: string, sizeBytes: number): WorkspaceFileEntry => {
+      const filePath = `${b.scratchDir}/${relativePath}`;
+      const isMedia = /^(image|video)\//.test(mimeType);
+      if (isMedia) this.media.set(filePath, mimeType.startsWith("video/") ? "data:video/mp4;base64," : image);
+      return { scope: "scratch", filePath, name: relativePath.split("/").pop()!, relativePath, modifiedAt, isMedia, mimeType, sizeBytes };
+    };
+    const number = (i: number) => String(i + 1).padStart(3, "0");
+    files = [
+      add("sample.svg", "image/svg+xml", 1024),
+      add("run.json", "application/json", 240),
+      ...Array.from({ length: 24 }, (_, i) => add(`clips/take-${number(i)}.mp4`, "video/mp4", 148_000_000 + i * 1_000_000)),
+      ...Array.from({ length: 120 }, (_, i) => add(`frames/frame-${number(i)}.svg`, "image/svg+xml", 1_400_000)),
+      ...Array.from({ length: 6 }, (_, i) => add(`logs/render-${number(i)}.txt`, "text/plain", 18_000)),
+    ];
+    this.scratch.set(b.spaceDir, files);
+    return files;
+  }
+  private storageSummary(b: SpaceBoard): SpaceStorageSummary {
+    const files = this.scratchFiles(b);
+    const entries = new Map<string, SpaceStorageSummary["scratchEntries"][number]>();
+    for (const f of files) {
+      const name = f.relativePath.split("/")[0];
+      const entry = entries.get(name)
+        ?? { name, relativePath: name, isDir: name !== f.relativePath, sizeBytes: 0, fileCount: 0, modifiedAt: f.modifiedAt };
+      entry.sizeBytes += f.sizeBytes;
+      entry.fileCount++;
+      entries.set(name, entry);
+    }
+    const scratchBytes = files.reduce((sum, f) => sum + f.sizeBytes, 0);
+    const assetsBytes = b.artifacts.reduce((sum, a) => sum + (this.media.get(a.filePath)?.length ?? 0), 0);
+    const runsBytes = 48_000;
+    return {
+      spaceDir: b.spaceDir, totalBytes: scratchBytes + assetsBytes + runsBytes, scratchBytes, assetsBytes, runsBytes,
+      scratchCount: files.length, assetsCount: b.artifacts.length,
+      scratchEntries: [...entries.values()].sort((a, z) => z.sizeBytes - a.sizeBytes),
+    };
+  }
+
   private savePlugin(plugin: PluginInfo) {
     this.plugins.set(plugin.id, plugin);
     this.emit("sietch:plugins-changed", structuredClone([...this.plugins.values()]));
@@ -816,30 +881,8 @@ class MockBackend {
     getBoard: async (spaceDir) => this.snapshot(this.board(spaceDir)),
     listWorkspaceFiles: async (dir) => {
       const b = this.board(dir);
-      const modifiedAt = new Date().toISOString();
-      const sample = b.scratchDir + "/sample.svg";
-      this.media.set(sample, placeholderSvg("미리보기", "1:1").url);
       return [
-        {
-          scope: "scratch",
-          filePath: sample,
-          name: "sample.svg",
-          relativePath: "sample.svg",
-          modifiedAt,
-          isMedia: true,
-          mimeType: "image/svg+xml",
-          sizeBytes: 1024,
-        },
-        {
-          scope: "scratch",
-          filePath: b.scratchDir + "/run.json",
-          name: "run.json",
-          relativePath: "run.json",
-          modifiedAt,
-          isMedia: false,
-          mimeType: "application/json",
-          sizeBytes: 240,
-        },
+        ...this.scratchFiles(b),
         ...b.artifacts.map((a) => ({
           scope: "assets" as const,
           filePath: a.filePath,
@@ -852,12 +895,21 @@ class MockBackend {
         })),
       ];
     },
+    getSpaceStorageSummary: async (dir) => this.storageSummary(this.board(dir)),
+    deleteScratchPaths: async (dir, relativePaths) => {
+      const b = this.board(dir);
+      const kept = this.scratchFiles(b).filter((f) => !relativePaths.some((p) => f.relativePath === p || f.relativePath.startsWith(p + "/")));
+      this.scratch.set(dir, kept);
+      return this.storageSummary(b);
+    },
     importFiles: async (dir, paths, x, y) =>
       Promise.all(
         paths.map((path) => {
+          const b = this.board(dir);
           const url = this.media.get(path);
-          if (!url) throw new Error("파일을 찾을 수 없습니다");
-          return this.addArtifact(this.board(dir), url, "sample.svg", "image/svg+xml", "image", { x, y });
+          const file = this.scratchFiles(b).find((f) => f.filePath === path);
+          if (!url || !file) throw new Error("파일을 찾을 수 없습니다");
+          return this.addArtifact(b, url, file.name, file.mimeType, mediaKindForMime(file.mimeType), { x, y });
         }),
       ),
     importBytes: async (a) => {
@@ -921,6 +973,33 @@ class MockBackend {
       const b = this.board(spaceDir);
       const set = new Set(ids);
       b.notes = b.notes.filter((n) => !set.has(n.id));
+      this.touch(b);
+      return this.snapshot(b);
+    },
+    upsertSection: async ({ spaceDir, id, ...fields }) => {
+      const b = this.board(spaceDir);
+      const sections = (b.sections ??= []);
+      let section = sections.find((s) => s.id === id);
+      if (section) Object.assign(section, fields);
+      else {
+        section = { ...fields, id: id ?? uid("section"), createdAt: new Date().toISOString() };
+        sections.push(section);
+      }
+      this.touch(b);
+      return { ...section };
+    },
+    moveSections: async (spaceDir, moves) => {
+      const b = this.board(spaceDir);
+      for (const { id, x, y, w, h } of moves) {
+        const s = b.sections?.find((item) => item.id === id);
+        if (s) Object.assign(s, { x, y, w: w ?? s.w, h: h ?? s.h });
+      }
+      this.touch(b);
+      return this.snapshot(b);
+    },
+    deleteSections: async (spaceDir, ids) => {
+      const b = this.board(spaceDir);
+      b.sections = b.sections?.filter((s) => !ids.includes(s.id));
       this.touch(b);
       return this.snapshot(b);
     },
@@ -994,6 +1073,12 @@ class MockBackend {
         /* ignore quota errors in preview */
       }
     },
+    generateSessionTitle: async (dir, _provider, prompt) => {
+      if (this.board(dir).localOnly) throw new Error("로컬 전용 Space에서는 제목을 생성할 수 없습니다");
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const words = prompt.replace(/@\w+\S*/g, "").trim().split(/\s+/).filter(Boolean).slice(0, 3).join(" ");
+      return `${words || "캔버스"} 작업`;
+    },
     getWorkspaces: async (dir) => structuredClone(this.workspaces.get(dir) ?? null),
     saveWorkspaces: async (dir, data) => {
       this.workspaces.set(dir, structuredClone(data));
@@ -1032,7 +1117,7 @@ class MockBackend {
         await sleep(700);
         if (!live()) return;
         const b = this.board(spaceDir);
-        const command = { id: "c1", command: cmd, exitCode: 0, output: JSON.stringify(selection, null, 2) };
+        const command = { id: "c1", command: cmd, exitCode: 0, output: JSON.stringify({ ...selection, references: options?.references }, null, 2) };
         log.commands.push(command);
         emit({ kind: "command_end", runId, ...command });
         let parentIds = selection.artifactIds;

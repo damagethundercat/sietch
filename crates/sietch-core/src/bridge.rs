@@ -270,32 +270,48 @@ async fn context(State(app): State<App>, Query(q): Query<ContextQuery>) -> Reply
         let log = &runs.get(id)?.log;
         Some((
             log.space_dir.clone(),
+            log.references.clone(),
             SelectionSnapshot {
                 artifact_ids: log.selected_artifact_ids.clone(),
                 note_ids: log.selected_note_ids.clone(),
             },
         ))
     });
-    let (dir, s) = match snapshot {
+    let (dir, references, s) = match snapshot {
         Some(pair) => pair,
         None => {
             let dir = q.target.dir(&app);
             let selection = app.store.selection(&dir).map_err(bad)?;
-            (dir, selection)
+            (dir, vec![], selection)
         }
     };
     let b = app.store.board(&dir).map_err(bad)?;
     let arts: Vec<_> = s
         .artifact_ids
         .iter()
+        .chain(
+            references
+                .iter()
+                .filter_map(|r| r.artifact_id.as_ref())
+                .filter(|id| !s.artifact_ids.contains(id)),
+        )
         .filter_map(|id| b.artifacts.iter().find(|a| a.id == *id))
         .collect();
     let notes: Vec<_> = s
         .note_ids
         .iter()
+        .chain(
+            references
+                .iter()
+                .filter_map(|r| r.note_id.as_ref())
+                .filter(|id| !s.note_ids.contains(id)),
+        )
         .filter_map(|id| b.notes.iter().find(|a| a.id == *id))
         .collect();
     let mut payload = json!({"title":b.title,"spaceDir":b.space_dir,"scratchDir":b.scratch_dir,"assetsDir":b.assets_dir,"selection":s,"selectedArtifacts":arts,"selectedNotes":notes,"artifactCount":b.artifacts.len(),"noteCount":b.notes.len(),"allAvailable":true});
+    if !references.is_empty() {
+        payload["references"] = json!(references);
+    }
     if matches!(q.all.as_deref(), Some("1" | "true")) {
         payload["board"] = json!(b);
     }

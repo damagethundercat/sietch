@@ -1,13 +1,17 @@
 import { MarkdownView } from "./MarkdownView";
 import { AgentControls, agentOptions, Menu, providerKey } from "./AgentControls";
-import { ArrowUp, ChevronRight, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert } from "lucide-react";
-import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { ArrowUp, Check, ChevronRight, Film, ImageUp, Loader2, Play, Plus, Square, StickyNote, TriangleAlert, X } from "lucide-react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
 import { commandLabel } from "../lib/commandLabel";
 import { contextUsage } from "../lib/usage";
 import { Ring } from "./Ring";
-import type { AgentSession, AssistantItem, Turn, TurnRef } from "../agentSession";
-import type { AgentProvider, AppSettings, CanvasArtifact, CanvasNote, SelectionSnapshot, SpaceBoard } from "../types";
+import {
+  activeReferences, aliasQuery, canvasReferences, matchReferences, mentionedAliases, removeMention, toRunReference,
+  type AliasPins, type CanvasReference,
+} from "../lib/references";
+import { refLabel, type AgentSession, type AssistantItem, type Turn, type TurnRef } from "../agentSession";
+import type { AgentProvider, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard } from "../types";
 
 export interface AgentPanelHandle {
   focus(insert?: string): void;
@@ -23,9 +27,8 @@ interface Props {
   selection: SelectionSnapshot;
   onOpenSettings: () => void;
   onFocusArtifact: (id: string) => void;
-  /** Opens the file picker. Imported files land on the canvas and are attached. */
+  /** Opens the file picker. Imported files land on the canvas, selected. */
   onAttach: () => void;
-  onSelect: (selection: SelectionSnapshot) => void;
   update: (u: import("../types").SettingsUpdate) => void;
 }
 
@@ -38,70 +41,94 @@ const missingCli: Record<AgentProvider, string> = {
 /** Below this composer width the toolbar collapses into one button. */
 const COMPACT_W = 430;
 
-/** Unsent messages by Space and session. They outlive the tile, which remounts when it switches sessions. */
-const savedDrafts = new Map<string, string>();
-
-interface Chip {
-  key: string;
-  index: number;
-  kind: TurnRef["kind"];
-  artifact?: CanvasArtifact;
-  note?: CanvasNote;
+/** An unsent message with the references it uses. */
+interface Draft {
+  text: string;
+  /** Ids attached from the `+` menu without a mention. */
+  attached: string[];
+  pins: AliasPins;
 }
+const EMPTY_DRAFT: Draft = { text: "", attached: [], pins: {} };
+/** Unsent messages by Space and session. They outlive the tile, which remounts when it switches sessions. */
+const savedDrafts = new Map<string, Draft>();
+const MAX_SUGGESTIONS = 40;
 
-export function AgentPanel({ panelButtons, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, onAttach, onSelect, update }: Props) {
+export function AgentPanel({ panelButtons, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, onAttach, update }: Props) {
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
   const { turns = [], running = false, provider = "codex", usage } = session.get(id) ?? {};
   const draftKey = JSON.stringify([board?.spaceDir, id]);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const input = drafts[draftKey] ?? savedDrafts.get(draftKey) ?? "";
-  const setInput = (text: string) => {
-    savedDrafts.set(draftKey, text);
-    setDrafts(prev => ({ ...prev, [draftKey]: text }));
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const draft = drafts[draftKey] ?? savedDrafts.get(draftKey) ?? EMPTY_DRAFT;
+  const { text: input, attached, pins } = draft;
+  const refs = useMemo(() => (board ? canvasReferences(board, selection, pins) : []), [board, selection, pins]);
+  const active = useMemo(() => activeReferences(refs, input, attached), [refs, input, attached]);
+  const mentioned = useMemo(() => new Set(mentionedAliases(input)), [input]);
+  const setDraft = (text: string, nextAttached = attached) => {
+    // Aliases in use stay bound to their items, whatever is selected next, even if the item is deleted.
+    const nextPins: AliasPins = {};
+    for (const alias of mentionedAliases(text)) {
+      const target = pins[alias] ?? refs.find((r) => r.alias === alias)?.id;
+      if (target) nextPins[alias] = target;
+    }
+    for (const r of refs) if (nextAttached.includes(r.id)) nextPins[r.alias] = r.id;
+    const next = { text, attached: nextAttached, pins: nextPins };
+    savedDrafts.set(draftKey, next);
+    setDrafts((prev) => ({ ...prev, [draftKey]: next }));
   };
   useEffect(() => { stickRef.current = true; }, [id]);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
 
-  const chips: Chip[] = useMemo(() => {
-    if (!board) return [];
-    const out: Chip[] = [];
-    selection.artifactIds.forEach((id, i) => {
-      const a = board.artifacts.find((x) => x.id === id);
-      if (a) out.push({ key: id, index: i + 1, kind: a.mediaKind, artifact: a });
-    });
-    selection.noteIds.forEach((id) => {
-      const n = board.notes.find((x) => x.id === id);
-      if (n) out.push({ key: id, index: 0, kind: "note", note: n });
-    });
-    return out;
-  }, [board, selection]);
+  // Suggestions keep the selection order. References from elsewhere on the canvas follow.
+  const suggested = refs.filter((r) => r.selected);
+  const chips = [...suggested, ...active.filter((r) => !r.selected)];
 
-  const insertAtCursor = (text: string) => {
-    const ta = taRef.current;
-    if (!ta) {
-      setInput(input + text);
-      return;
-    }
-    const start = ta.selectionStart ?? input.length;
-    const end = ta.selectionEnd ?? input.length;
+  /** Replaces a range of the message, the current selection by default, with one word. */
+  const insertWord = (word: string, start = taRef.current?.selectionStart ?? input.length, end = taRef.current?.selectionEnd ?? input.length) => {
     const before = input.slice(0, start);
-    const pad = before && !/\s$/.test(before) ? " " : "";
-    const next = `${before}${pad}${text} ${input.slice(end)}`;
-    setInput(next);
-    const caret = before.length + pad.length + text.length + 1;
-    requestAnimationFrame(() => {
-      ta.focus();
-      ta.setSelectionRange(caret, caret);
-    });
+    const after = input.slice(end);
+    const head = before + (before && !/\s$/.test(before) ? " " : "") + word;
+    setDraft(head + (after.startsWith(" ") ? after : " " + after));
+    const at = head.length + 1;
+    setCaret(at);
+    restoreCaret.current = at;
   };
+  // In the same commit as the text: a frame later, a fast next key would land at the wrong place.
+  const restoreCaret = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const at = restoreCaret.current;
+    if (at === null) return;
+    restoreCaret.current = null;
+    taRef.current?.focus();
+    taRef.current?.setSelectionRange(at, at);
+  }, [draft]);
+  const detach = (r: CanvasReference) => {
+    setDraft(removeMention(input, r.alias), attached.filter((x) => x !== r.id));
+    setCaret(null);
+    taRef.current?.focus();
+  };
+
+  // `@` suggestions for the token at the caret. `caret` is null while the message is not being edited.
+  const [caret, setCaret] = useState<number | null>(null);
+  const [dismissed, setDismissed] = useState<number | null>(null);
+  const [cursor, setCursor] = useState(0);
+  const token = caret === null ? null : aliasQuery(input, caret);
+  const query = token?.text;
+  const suggestions = useMemo(() => (query === undefined ? [] : matchReferences(refs, query).slice(0, MAX_SUGGESTIONS)), [refs, query]);
+  const suggesting = !!token && token.start !== dismissed && suggestions.length > 0;
+  const tokenStart = token?.start;
+  useEffect(() => setCursor(0), [tokenStart, query]);
+  useEffect(() => setDismissed(null), [tokenStart]);
+  const choice = Math.min(cursor, suggestions.length - 1);
+  const pick = (r: CanvasReference) => token && insertWord(r.alias, token.start, caret!);
+  const listId = useId();
 
   useImperativeHandle(ref, () => ({
     focus(insert?: string) {
-      if (insert) insertAtCursor(insert);
+      if (insert) insertWord(insert);
       else requestAnimationFrame(() => taRef.current?.focus());
     },
   }));
@@ -163,10 +190,17 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   const send = () => {
     const text = input.trim();
     if (!text || !board || board.localOnly || running || loading) return;
-    const refs: TurnRef[] = chips.map((c) => ({ index: c.index, kind: c.kind, artifactId: c.artifact?.id, noteId: c.note?.id }));
-    setInput("");
+    // Only references in use are sent. The rest of the canvas selection stays a suggestion.
+    const references = active.map(toRunReference);
+    const sent: SelectionSnapshot = {
+      artifactIds: references.flatMap((r) => r.artifactId ?? []),
+      noteIds: references.flatMap((r) => r.noteId ?? []),
+    };
+    const turnRefs: TurnRef[] = references.map(({ alias, kind, artifactId, noteId }, i) => ({ index: i + 1, alias, kind, artifactId, noteId }));
+    setDraft("", []);
+    setCaret(null);
     stickRef.current = true;
-    void session.sendFor(id, text, selection, refs, settings ? agentOptions(settings, provider) : { provider });
+    void session.sendFor(id, text, sent, turnRefs, { ...(settings ? agentOptions(settings, provider) : { provider }), references });
   };
 
   const available = settings?.[`${providerKey(provider)}Available`];
@@ -215,28 +249,44 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
         </div>
       </div>
       {/* Floating composer */}
-      <div className="shrink-0 px-[12px] pb-[12px]">
+      <div className="relative shrink-0 px-[12px] pb-[12px]">
+        {suggesting && (
+          <div className="pointer-events-none absolute inset-x-[12px] bottom-full z-30 mb-1.5">
+            <div id={listId} role="listbox" aria-label="캔버스 참조" className="menu pop-in scroll-thin pointer-events-auto mx-auto max-h-[min(264px,40vh)] w-full max-w-[760px] overflow-y-auto">
+              {suggestions.map((r, i) => (
+                <div
+                  key={r.id}
+                  id={`${listId}-${i}`}
+                  role="option"
+                  aria-selected={i === choice}
+                  ref={i === choice ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined}
+                  className={`flex h-[36px] items-center gap-2 rounded-[6px] px-1 text-[12.5px] ${i === choice ? "bg-hover" : ""}`}
+                  onPointerMove={() => i !== choice && setCursor(i)}
+                  onMouseDown={(e) => {
+                    e.preventDefault(); // Keeps the caret in the message.
+                    if (e.button === 0) pick(r);
+                  }}
+                >
+                  <RefThumb r={r} size={28} spaceDir={board?.spaceDir} />
+                  <span className="shrink-0 rounded-[4px] bg-tint/[0.08] px-1.5 text-[12px] leading-[18px] font-medium text-fg tabular-nums">{r.alias}</span>
+                  <span className="min-w-0 flex-1 truncate text-fg-muted">{r.label}</span>
+                  {r.selected && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">선택됨</span>}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         <div ref={composerRef} className="composer mx-auto w-full max-w-[760px] p-[10px]">
           {chips.length > 0 && (
             <div className="scroll-thin flex gap-1.5 overflow-x-auto px-2 pb-1">
-              {chips.map((c) => (
-                <button
-                  key={c.key}
-                  className="flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] bg-tint/[0.06] pr-2 pl-1 text-[12px] text-fg-soft transition-colors hover:bg-tint/[0.1]"
-                  onClick={() => (c.index ? insertAtCursor(`@${c.index}`) : c.artifact ? onFocusArtifact(c.artifact.id) : undefined)}
-                  title={c.index ? `@${c.index} 입력` : "메모"}
-                >
-                  {c.artifact && <Thumb a={c.artifact} size={20} spaceDir={board?.spaceDir} />}
-                  {c.index > 0 && <span className="font-medium tabular-nums">{c.index}</span>}
-                  {c.kind === "mask" && <span className="text-fg-muted">마스크</span>}
-                  {c.kind === "video" && <span className="text-fg-muted">영상</span>}
-                  {c.note && (
-                    <span className="flex max-w-[120px] items-center gap-1">
-                      <StickyNote size={13} className="shrink-0 text-fg-muted" />
-                      <span className="truncate">{c.note.text.trim() || "메모"}</span>
-                    </span>
-                  )}
-                </button>
+              {chips.map((r) => (
+                <RefChip key={r.id} r={r} active={active.includes(r)} spaceDir={board?.spaceDir}
+                  onClick={() => {
+                    if (!active.includes(r)) insertWord(r.alias);
+                    else if (mentioned.has(r.alias)) taRef.current?.focus();
+                    else detach(r);
+                  }}
+                  onRemove={() => detach(r)} />
               ))}
             </div>
           )}
@@ -251,20 +301,46 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
             ref={taRef}
             aria-label="에이전트 메시지"
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            role="combobox"
+            aria-expanded={suggesting}
+            aria-controls={suggesting ? listId : undefined}
+            aria-activedescendant={suggesting ? `${listId}-${choice}` : undefined}
+            aria-autocomplete="list"
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setCaret(e.target.selectionStart);
+            }}
+            onSelect={(e) => setCaret(e.currentTarget.selectionStart === e.currentTarget.selectionEnd ? e.currentTarget.selectionStart : null)}
+            onBlur={() => setCaret(null)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (suggesting && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+                const insert = e.key === "Enter" || e.key === "Tab";
+                if (step || insert || e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (step) setCursor((choice + step + suggestions.length) % suggestions.length);
+                  else if (insert) pick(suggestions[choice]);
+                  else setDismissed(token.start);
+                  return;
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 send();
               }
             }}
             rows={1}
-            placeholder={loading ? "대화 기록을 불러오는 중…" : chips.length ? `선택 ${chips.length}개 · 무엇을 할까요? (@1, @2)` : "무엇을 만들어 볼까요?"}
+            placeholder={loading ? "대화 기록을 불러오는 중…" : suggested.length ? `선택 ${suggested.length}개 · ${suggested[0].alias} 등으로 참조` : "무엇을 할까요?"}
             className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[8px] pt-[4px] pb-[6px] text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
           <div className="composer-footer flex min-w-0 items-center gap-[2px] pt-[6px]">
-            <AttachMenu board={board} selection={selection} onAttach={onAttach} onSelect={onSelect} />
+            <AttachMenu board={board} active={active} onAttach={onAttach} onToggle={(artifactId) => {
+              const used = active.find((r) => r.id === artifactId);
+              if (used) detach(used);
+              else setDraft(input, [...attached, artifactId]);
+            }} />
             {settings && <AgentControls compact={compact} settings={settings} update={update} provider={provider} locked={loading || running}
               onProviderChange={(p) => void session.setProvider(id, p)} />}
             <div className="ml-auto flex shrink-0 items-center gap-2 pl-1">
@@ -304,7 +380,9 @@ function readingAnchor(scroller: Element): { el: Element; ratio: number } | null
 }
 
 /** `+` menu: attach a local file, or pick recent canvas items without leaving the composer. */
-function AttachMenu({ board, selection, onAttach, onSelect }: Pick<Props, "board" | "selection" | "onAttach" | "onSelect">) {
+function AttachMenu({ board, active, onAttach, onToggle }: Pick<Props, "board" | "onAttach"> & {
+  active: CanvasReference[]; onToggle: (artifactId: string) => void;
+}) {
   // Thumbnails load only while the menu is open.
   const [open, setOpen] = useState(false);
   const recent = open && board ? board.artifacts.slice(-12).reverse() : [];
@@ -314,17 +392,17 @@ function AttachMenu({ board, selection, onAttach, onSelect }: Pick<Props, "board
         <ImageUp size={14} />이미지·영상 첨부
       </button>
       {recent.length > 0 && (
-        <div role="group" aria-label="캔버스에서 선택" onClick={(e) => e.stopPropagation()}>
+        <div role="group" aria-label="캔버스에서 첨부" onClick={(e) => e.stopPropagation()}>
           <div className="menu-sep" />
-          <div className="px-2.5 pt-1 pb-1.5 text-[11.5px] text-fg-muted">캔버스에서 선택</div>
+          <div className="px-2.5 pt-1 pb-1.5 text-[11.5px] text-fg-muted">캔버스에서 첨부</div>
           <div className="grid grid-cols-4 gap-1.5 px-2 pb-2">
             {recent.map((a) => {
-              const at = selection.artifactIds.indexOf(a.id);
+              const on = active.some((r) => r.id === a.id);
               return (
-                <button key={a.id} title={artifactCaption(a)} aria-label={artifactCaption(a)} aria-pressed={at >= 0} className="attach-thumb"
-                  onClick={() => onSelect({ ...selection, artifactIds: at >= 0 ? selection.artifactIds.filter((x) => x !== a.id) : [...selection.artifactIds, a.id] })}>
+                <button key={a.id} title={artifactCaption(a)} aria-label={artifactCaption(a)} aria-pressed={on} className="attach-thumb"
+                  onClick={() => onToggle(a.id)}>
                   <Thumb a={a} size={50} spaceDir={board?.spaceDir} />
-                  {at >= 0 && <span className="absolute top-0.5 right-0.5 rounded-[4px] bg-scrim px-1 text-[11px] text-white tabular-nums">{at + 1}</span>}
+                  {on && <Check size={14} className="absolute top-0.5 right-0.5 rounded-[4px] bg-black/60 p-0.5 text-white" />}
                 </button>
               );
             })}
@@ -332,6 +410,47 @@ function AttachMenu({ board, selection, onAttach, onSelect }: Pick<Props, "board
         </div>
       )}
     </Menu>
+  );
+}
+
+/** Dashed while only suggested by the canvas selection. Solid with a check once it will be sent. */
+function RefChip({ r, active, spaceDir, onClick, onRemove }: {
+  r: CanvasReference; active: boolean; spaceDir?: string; onClick: () => void; onRemove: () => void;
+}) {
+  return (
+    <span
+      data-ref={r.alias}
+      data-active={active}
+      className={`flex h-[24px] shrink-0 items-center rounded-[6px] border text-[12px] transition-colors ${
+        active ? "border-line-3 bg-pressed text-fg" : "border-dashed border-line-2 text-fg-muted hover:bg-hover hover:text-fg-soft"
+      }`}
+      // Keeps the caret, so the alias lands where the user was typing.
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      <button className={`flex h-full items-center gap-1.5 pl-[3px] ${active ? "pr-1" : "pr-2"}`} aria-pressed={active}
+        title={active ? `${r.alias} · 전송에 포함됨` : `${r.alias} 참조하기 · ${r.label}`} onClick={onClick}>
+        <span className={active ? "" : "opacity-60"}><RefThumb r={r} size={18} spaceDir={spaceDir} /></span>
+        <span className="font-medium tabular-nums">{r.alias}</span>
+        {active && <Check size={11} className="shrink-0" />}
+      </button>
+      {active && (
+        <button className="mr-0.5 flex size-[18px] items-center justify-center rounded-[4px] text-fg-muted hover:bg-hover hover:text-fg"
+          title="참조 해제" aria-label={`${r.alias} 참조 해제`} onClick={onRemove}>
+          <X size={11} />
+        </button>
+      )}
+    </span>
+  );
+}
+
+/** Videos show an icon: a decoder per listed video would stall the webview. */
+function RefThumb({ r, size, spaceDir }: { r: CanvasReference; size: number; spaceDir?: string }) {
+  if (r.artifact && r.kind !== "video") return <Thumb a={r.artifact} size={size} spaceDir={spaceDir} />;
+  const Icon = r.kind === "note" ? StickyNote : Film;
+  return (
+    <span className="flex shrink-0 items-center justify-center rounded-[4px] bg-tint/[0.08] text-fg-muted" style={{ width: size, height: size }}>
+      <Icon size={Math.round(size * 0.55)} />
+    </span>
   );
 }
 
@@ -374,8 +493,8 @@ function TurnView({ turn, board, onFocusArtifact }: { turn: Turn; board: SpaceBo
                     onClick={() => r.artifactId && onFocusArtifact(r.artifactId)}
                   >
                     {a ? <Thumb a={a} size={16} spaceDir={board?.spaceDir} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
-                    {r.kind === "note" ? "메모" : `@${r.index}`}
-                    {r.kind === "mask" && <span className="text-fg-muted">마스크</span>}
+                    {refLabel(r)}
+                    {r.kind === "mask" && !r.alias && <span className="text-fg-muted">마스크</span>}
                   </button>
                 );
               })}

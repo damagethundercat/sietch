@@ -352,6 +352,50 @@ impl Store {
         }
         Ok(board)
     }
+    pub fn section(
+        &self,
+        d: &str,
+        m: Move,
+        title: String,
+        color: Option<String>,
+    ) -> Result<CanvasSection> {
+        self.update(d, |b| {
+            let title = title.trim();
+            let mut section = CanvasSection {
+                id: if m.id.is_empty() { id() } else { m.id },
+                title: if title.is_empty() { "섹션" } else { title }.into(),
+                color,
+                x: m.x,
+                y: m.y,
+                w: m.w.unwrap_or(640.).max(160.),
+                h: m.h.unwrap_or(420.).max(120.),
+                created_at: Utc::now().to_rfc3339(),
+            };
+            if let Some(old) = b.sections.iter_mut().find(|a| a.id == section.id) {
+                section.created_at = old.created_at.clone();
+                section.w = m.w.unwrap_or(old.w).max(160.);
+                section.h = m.h.unwrap_or(old.h).max(120.);
+                *old = section.clone();
+            } else {
+                b.sections.push(section.clone())
+            }
+            Ok(section)
+        })
+    }
+    pub fn edit_sections(&self, d: &str, moves: Vec<Move>, ids: Vec<String>) -> Result<SpaceBoard> {
+        self.update(d, |b| {
+            b.sections.retain(|a| !ids.contains(&a.id));
+            for m in moves {
+                if let Some(a) = b.sections.iter_mut().find(|a| a.id == m.id) {
+                    a.x = m.x;
+                    a.y = m.y;
+                    a.w = m.w.unwrap_or(a.w).max(160.);
+                    a.h = m.h.unwrap_or(a.h).max(120.);
+                }
+            }
+            Ok(b.clone())
+        })
+    }
     pub fn note(&self, d: &str, m: Move, text: String) -> Result<CanvasNote> {
         self.update(d, |b| {
             let mut n = CanvasNote {
@@ -744,14 +788,17 @@ const MAX_SOURCE: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn is_linked_dir(path: &Path) -> Result<bool> {
     let meta = fs::symlink_metadata(path)?;
+    Ok(!meta.is_dir() || linked(&meta))
+}
+fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if meta.file_attributes() & 0x400 != 0 {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(!meta.is_dir() || meta.is_symlink())
+    meta.is_symlink()
 }
 
 // Always derive the path from the board filename, never a persisted absolute path.
@@ -1053,8 +1100,23 @@ fn place(
         let avg_y = parents.iter().map(|a| a.y).sum::<f64>() / parents.len() as f64;
         Some((right, avg_y))
     };
-    let px = x.unwrap_or_else(|| anchor.map_or(80., |(r, _)| r + 64.));
+    let mut px = x.unwrap_or_else(|| anchor.map_or(80., |(r, _)| r + 64.));
     let mut py = y.unwrap_or_else(|| anchor.map_or(80., |(_, ay)| ay));
+    let min_x = b
+        .artifacts
+        .iter()
+        .map(|a| a.x)
+        .reduce(f64::min)
+        .unwrap_or(80.);
+    if !parents.is_empty() && x.is_none() && px > min_x + 2200. {
+        px = min_x;
+        py = cards
+            .iter()
+            .map(|(_, y, _, h)| y + h)
+            .reduce(f64::max)
+            .unwrap_or(24.)
+            + 56.;
+    }
     for _ in 0..=cards.len() {
         if let Some((_, cy, _, ch)) = cards
             .iter()
@@ -1290,4 +1352,169 @@ pub fn list_space_skills(space_dir: &str) -> Result<Vec<SpaceSkillEntry>> {
     }
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(skills)
+}
+
+fn storage_root(dir: &str) -> Result<PathBuf> {
+    let root = PathBuf::from(absolute(Path::new(dir))?);
+    let board = root.join("board.json");
+    let meta = fs::symlink_metadata(&board)?;
+    ensure!(meta.is_file() && !linked(&meta), "Invalid board");
+    serde_json::from_slice::<SpaceBoard>(&fs::read(board)?)?;
+    Ok(root)
+}
+
+fn disk_usage(path: &Path, entries: Option<&mut Vec<ScratchEntry>>) -> Result<(u64, u64)> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        other => other?,
+    };
+    if linked(&meta) {
+        return Ok((0, 0));
+    }
+    if meta.is_file() {
+        return Ok((meta.len(), 1));
+    }
+    let mut entries = entries;
+    let (mut bytes, mut count) = (0, 0);
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if linked(&meta) || !(meta.is_file() || meta.is_dir()) {
+                continue;
+            }
+            let (size_bytes, file_count) = if meta.is_file() {
+                (meta.len(), 1)
+            } else {
+                disk_usage(&path, None)?
+            };
+            bytes += size_bytes;
+            count += file_count;
+            if let Some(list) = entries.as_mut() {
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Invalid scratch filename"))?;
+                list.push(ScratchEntry {
+                    relative_path: name.clone(),
+                    name,
+                    is_dir: meta.is_dir(),
+                    size_bytes,
+                    file_count,
+                    modified_at: chrono::DateTime::<Utc>::from(meta.modified()?).to_rfc3339(),
+                });
+            }
+        }
+    }
+    Ok((bytes, count))
+}
+
+// Validate the entire batch before removing anything. remove_dir never traverses children.
+fn plan_cleanup(path: &Path, plan: &mut Vec<(PathBuf, bool)>) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        !linked(&meta) && (meta.is_dir() || meta.is_file()),
+        "Unsafe scratch entry"
+    );
+    ensure!(
+        !path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".plugin-jobs"),
+        "Protected scratch entry"
+    );
+    if meta.is_dir() {
+        for child in fs::read_dir(path)? {
+            plan_cleanup(&child?.path(), plan)?;
+        }
+    }
+    plan.push((path.into(), meta.is_dir()));
+    Ok(())
+}
+
+impl Store {
+    pub fn storage_summary(&self, dir: &str) -> Result<SpaceStorageSummary> {
+        let root = storage_root(dir)?;
+        let mut scratch_entries = vec![];
+        let (assets_bytes, assets_count) = disk_usage(&root.join("assets"), None)?;
+        let (scratch_bytes, scratch_count) =
+            disk_usage(&root.join("scratch"), Some(&mut scratch_entries))?;
+        let (runs_bytes, _) = disk_usage(&root.join("runs"), None)?;
+        scratch_entries.sort_by_key(|e| std::cmp::Reverse(e.size_bytes));
+        Ok(SpaceStorageSummary {
+            space_dir: root.to_string_lossy().into(),
+            assets_bytes,
+            assets_count,
+            scratch_bytes,
+            scratch_count,
+            runs_bytes,
+            total_bytes: assets_bytes + scratch_bytes + runs_bytes,
+            scratch_entries,
+        })
+    }
+
+    pub fn delete_scratch_paths(
+        &self,
+        dir: &str,
+        relative_paths: Vec<String>,
+    ) -> Result<SpaceStorageSummary> {
+        let scratch = storage_root(dir)?.join("scratch");
+        ensure!(!is_linked_dir(&scratch)?, "Unsafe scratch directory");
+        let root = scratch.canonicalize()?;
+        let mut plan = vec![];
+        let mut names = HashMap::new();
+        for relative in relative_paths {
+            ensure!(
+                !relative.contains("..") && !relative.contains(':'),
+                "Invalid scratch path"
+            );
+            let mut path = scratch.clone();
+            for part in relative.split(['/', '\\']) {
+                ensure!(
+                    !part.trim().is_empty()
+                        && !part.ends_with(['.', ' '])
+                        && !part.eq_ignore_ascii_case(".plugin-jobs"),
+                    "Invalid scratch component"
+                );
+                // Require an actual directory entry, excluding Windows short-name aliases.
+                let entries = match names.entry(path.clone()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                        fs::read_dir(&path)?
+                            .map(|e| e.map(|e| e.file_name()))
+                            .collect::<std::io::Result<std::collections::HashSet<_>>>()?,
+                    ),
+                };
+                ensure!(
+                    entries.contains(std::ffi::OsStr::new(part)),
+                    "Unknown scratch entry"
+                );
+                path.push(part);
+                ensure!(
+                    !linked(&fs::symlink_metadata(&path)?),
+                    "Linked scratch entry"
+                );
+            }
+            ensure!(path.canonicalize()?.starts_with(&root), "Outside scratch");
+            plan_cleanup(&path, &mut plan)?;
+        }
+        let mut removed = std::collections::HashSet::new();
+        for (path, is_dir) in plan {
+            if !removed.insert(path.clone()) {
+                continue;
+            }
+            ensure!(
+                !linked(&fs::symlink_metadata(&path)?) && path.canonicalize()?.starts_with(&root),
+                "Unsafe scratch path"
+            );
+            if is_dir {
+                fs::remove_dir(path)?
+            } else {
+                fs::remove_file(path)?
+            }
+        }
+        self.storage_summary(dir)
+    }
 }

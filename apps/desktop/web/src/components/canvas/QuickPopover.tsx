@@ -1,4 +1,4 @@
-import { FileUp, MessageSquare, StickyNote } from "lucide-react";
+import { FileUp, Frame, MessageSquare, StickyNote } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import type { ImageModelId, ImageSize } from "../../types";
 
@@ -21,11 +21,12 @@ interface Props {
   localOnly?: boolean;
   onAskAgent: () => void;
   onAddNote: () => void;
+  onAddSection: () => void;
   onImport: () => void;
   onClose: () => void;
 }
 
-export function QuickPopover({ localOnly, left, top, topInset = 0, onAskAgent, onAddNote, onImport, onClose }: Props) {
+export function QuickPopover({ localOnly, left, top, topInset = 0, onAskAgent, onAddNote, onAddSection, onImport, onClose }: Props) {
   const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -65,7 +66,12 @@ export function QuickPopover({ localOnly, left, top, topInset = 0, onAskAgent, o
       onKeyDown={e => {
         e.stopPropagation();
         if (e.key === "Escape") onClose();
-        if (e.key.toLowerCase() === "t" && !e.altKey && !e.metaKey && !e.ctrlKey) onAddNote();
+        if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+        if (e.key.toLowerCase() === "t") onAddNote();
+        if (e.key.toLowerCase() === "f") {
+          e.preventDefault(); // The new title input takes focus and would receive this key.
+          onAddSection();
+        }
       }}
     >
       {!localOnly && <button className="menu-item" onClick={onAskAgent}>
@@ -73,6 +79,9 @@ export function QuickPopover({ localOnly, left, top, topInset = 0, onAskAgent, o
       </button>}
       <button className="menu-item" onClick={onAddNote}>
         <StickyNote size={15} className="text-fg-muted" /> 메모 추가 <span className="kbd">T</span>
+      </button>
+      <button className="menu-item" onClick={onAddSection}>
+        <Frame size={15} className="text-fg-muted" /> 섹션 추가 <span className="kbd">F</span>
       </button>
       <button className="menu-item" onClick={onImport}>
         <FileUp size={15} className="text-fg-muted" /> 파일 가져오기
