@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from "react";
 import { api, errorText } from "../api";
-import type { AgentProvider, ProviderUsage, RunLogUsage, UsageSnapshot, UsageWindow } from "../types";
+import type { AgentProvider, ProviderAccountUsage, ProviderUsage, RunLogUsage, UsageWindow } from "../types";
 
 interface UsageState {
-  snapshot: UsageSnapshot | null;
+  /** Usage of every configured account. Null until the first answer. */
+  accounts: ProviderAccountUsage[] | null;
   loading: boolean;
   error: string | null;
   fetchedAt: number;
@@ -11,7 +12,7 @@ interface UsageState {
 
 // One shared store: Settings and every agent tile read the same snapshot, so N tiles
 // finishing at once still cost a single backend call.
-let state: UsageState = { snapshot: null, loading: false, error: null, fetchedAt: 0 };
+let state: UsageState = { accounts: null, loading: false, error: null, fetchedAt: 0 };
 let inflight: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 
@@ -20,13 +21,11 @@ function set(patch: Partial<UsageState>) {
   listeners.forEach((fn) => fn());
 }
 
-function windowsOf(snapshot: UsageSnapshot | null): UsageWindow[] {
-  return snapshot ? [...snapshot.codex.windows, ...snapshot.antigravity.windows, ...snapshot.claude.windows] : [];
-}
+const allWindows = () => state.accounts?.flatMap((a) => a.windows) ?? [];
 
 /** A cached window whose reset time passed after the fetch shows stale numbers. */
 function resetElapsed(now = Date.now()) {
-  return windowsOf(state.snapshot).some((w) => {
+  return allWindows().some((w) => {
     const t = w.resetsAt ? new Date(w.resetsAt).getTime() : NaN;
     return Number.isFinite(t) && t > state.fetchedAt && t <= now;
   });
@@ -40,7 +39,7 @@ function scheduleResetRefresh() {
   if (!listeners.size || typeof window === "undefined") return;
   const now = Date.now();
   const next = Math.min(
-    ...windowsOf(state.snapshot)
+    ...allWindows()
       .map((w) => (w.resetsAt ? new Date(w.resetsAt).getTime() : NaN))
       .filter((t) => Number.isFinite(t) && t > now),
   );
@@ -51,12 +50,12 @@ function scheduleResetRefresh() {
 /** Fetch provider usage unless a fresh snapshot (younger than `maxAgeMs`) already exists. */
 export function refreshUsage(maxAgeMs = 60_000): Promise<void> {
   if (inflight) return inflight;
-  if (state.snapshot && Date.now() - state.fetchedAt < maxAgeMs && !resetElapsed()) return Promise.resolve();
+  if (state.accounts && Date.now() - state.fetchedAt < maxAgeMs && !resetElapsed()) return Promise.resolve();
   set({ loading: true });
   inflight = api
-    .getProviderUsage()
+    .getAccountsUsage()
     .then(
-      (snapshot) => set({ snapshot, error: null, fetchedAt: Date.now() }),
+      (accounts) => set({ accounts, error: null, fetchedAt: Date.now() }),
       (err) => set({ error: errorText(err), fetchedAt: Date.now() }),
     )
     .finally(() => {

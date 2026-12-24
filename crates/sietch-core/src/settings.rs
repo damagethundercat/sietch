@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 use tokio::process::Command;
+#[path = "accounts.rs"]
+mod accounts;
 fn root() -> String {
     #[cfg(windows)]
     if Path::new(r"D:\Projects").is_dir() {
@@ -24,6 +26,11 @@ fn root() -> String {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
+    pub accounts: Vec<ProviderAccount>,
+    pub agent_profiles: Vec<AgentProfile>,
+    pub auto_failover: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile_id: Option<String>,
     pub spaces_root: String,
     pub codex_path: String,
     pub codex_model: String,
@@ -42,6 +49,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            accounts: accounts::seed(),
+            agent_profiles: vec![],
+            default_profile_id: None,
+            auto_failover: true,
             spaces_root: root(),
             codex_path: String::new(),
             codex_model: String::new(),
@@ -105,7 +116,9 @@ impl Settings {
         }
     }
     pub fn config(&self) -> Result<Config> {
-        self.load(self.config_name()?)
+        let mut c: Config = self.load(self.config_name()?)?;
+        c.normalize()?;
+        Ok(c)
     }
     pub fn remember(&self, d: &str) -> Result<()> {
         let _guard = self.lock.lock().unwrap();
@@ -122,6 +135,12 @@ impl Settings {
     pub fn update(&self, u: SettingsUpdate) -> Result<()> {
         let _guard = self.lock.lock().unwrap();
         let mut c = self.config()?;
+        if let Some(id) = u.default_profile_id {
+            c.default_profile_id = clean(id);
+        }
+        if let Some(v) = u.auto_failover {
+            c.auto_failover = v;
+        }
         if let Some(p) = u.spaces_root {
             c.spaces_root = if p.trim().is_empty() {
                 root()
@@ -207,12 +226,20 @@ impl Settings {
         let c = self.config()?;
         let g = self.key(true)?;
         let o = self.key(false)?;
+        let codex = c.default_account(AgentProvider::Codex);
+        let home = codex.codex_home();
+        let mut cmd = command(&c.codex_path);
+        codex.apply(&mut cmd)?;
         let (version, (agy_version, agy_models), (claude_version, claude_models)) = tokio::join!(
-            probe(command(&c.codex_path)),
-            self.discover_agy(&c.agy_path),
-            self.discover_claude(&c.claude_path)
+            probe(cmd),
+            self.discover_agy(&c.agy_path, c.default_account(AgentProvider::Antigravity)),
+            self.discover_claude(&c.claude_path, c.default_account(AgentProvider::Claude))
         );
         Ok(AppSettings {
+            accounts: c.accounts,
+            agent_profiles: c.agent_profiles,
+            default_profile_id: c.default_profile_id,
+            auto_failover: c.auto_failover,
             claude_path: c.claude_path,
             claude_model: c.claude_model,
             claude_reasoning_effort: c.claude_reasoning_effort,
@@ -232,7 +259,7 @@ impl Settings {
             codex_model: c.codex_model,
             codex_reasoning_effort: c.codex_reasoning_effort,
             codex_access_mode: c.codex_access_mode,
-            codex_models: model_options(codex_home().as_deref()),
+            codex_models: model_options(home.as_deref()),
             gemini_api_key_configured: g.is_some(),
             gemini_api_key_hint: g.map(hint),
             openai_api_key_configured: o.is_some(),
@@ -315,12 +342,14 @@ fn cli_command(p: PathBuf) -> Command {
         } else {
             Command::new(p)
         };
+        scrub(&mut c);
         c.creation_flags(0x08000000);
         c
     }
     #[cfg(unix)]
     {
         let mut c = Command::new(p);
+        scrub(&mut c);
         c.process_group(0);
         c
     }
@@ -420,6 +449,7 @@ pub(crate) fn model_options(home: Option<&Path>) -> Vec<CodexModelOption> {
 }
 
 struct CliCache {
+    account_id: String,
     path: PathBuf,
     version: String,
     models: Vec<CodexModelOption>,
@@ -455,8 +485,14 @@ pub(crate) fn resolve_agy(custom: &str) -> PathBuf {
     name.into()
 }
 
-async fn agy_output(path: &Path, arg: &str, seconds: u64) -> Option<String> {
+async fn agy_output(
+    account: &ProviderAccount,
+    path: &Path,
+    arg: &str,
+    seconds: u64,
+) -> Option<String> {
     let mut cmd = Command::new(path);
+    account.apply(&mut cmd).ok()?;
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     let out = tokio::time::timeout(
@@ -476,18 +512,28 @@ async fn agy_output(path: &Path, arg: &str, seconds: u64) -> Option<String> {
 }
 
 impl Settings {
-    async fn discover_agy(&self, custom: &str) -> (Option<String>, Vec<CodexModelOption>) {
+    async fn discover_agy(
+        &self,
+        custom: &str,
+        account: &ProviderAccount,
+    ) -> (Option<String>, Vec<CodexModelOption>) {
         let path = resolve_agy(custom);
         let mut cache = self.agy_cache.lock().await;
-        if let Some(c) = cache.as_ref().filter(|c| c.valid_for(&path)) {
+        if let Some(c) = cache
+            .as_ref()
+            .filter(|c| c.account_id == account.id && c.valid_for(&path))
+        {
             return (Some(c.version.clone()), c.models.clone());
         }
         *cache = None;
-        let Some(version) = agy_output(&path, "--version", 4).await else {
+        let Some(version) = agy_output(account, &path, "--version", 4).await else {
             return (None, vec![]);
         };
-        let mut models =
-            parse_agy_models(&agy_output(&path, "models", 6).await.unwrap_or_default());
+        let mut models = parse_agy_models(
+            &agy_output(account, &path, "models", 6)
+                .await
+                .unwrap_or_default(),
+        );
         if models.is_empty() {
             for (slug, name) in [
                 ("gemini-4-neon", "Gemini Neon"),
@@ -507,6 +553,7 @@ impl Settings {
             }
         }
         *cache = Some(CliCache {
+            account_id: account.id.clone(),
             path,
             version: version.clone(),
             models: models.clone(),
@@ -581,39 +628,6 @@ fn unavailable(provider: AgentProvider, note: &str) -> ProviderUsage {
         status: "unavailable".into(),
         note: Some(note.into()),
         ..Default::default()
-    }
-}
-impl Settings {
-    pub fn usage(&self) -> UsageSnapshot {
-        std::thread::scope(|scope| {
-            let scan =
-                scope.spawn(|| codex_home().and_then(|home| codex_usage(&home.join("sessions"))));
-            let agy = self.config().ok().and_then(|cfg| {
-                let path = resolve_agy(&cfg.agy_path);
-                crate::codex::run_probe_with_timeout(
-                    path.to_str()?,
-                    &["usage", "--json"],
-                    Duration::from_secs(4),
-                )
-            });
-            let agy_note =
-                "AGY 사용량을 확인할 수 없습니다. CLI 설치, 로그인 및 네트워크 상태를 확인하세요.";
-            let codex_note = "최근 Codex 세션에서 한도 정보를 찾지 못했습니다. Codex로 작업한 뒤 다시 확인하세요.";
-            let antigravity = agy
-                .as_deref()
-                .and_then(parse_agy_usage)
-                .unwrap_or_else(|| unavailable(AgentProvider::Antigravity, agy_note));
-            let codex = scan
-                .join()
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| unavailable(AgentProvider::Codex, codex_note));
-            UsageSnapshot {
-                codex,
-                antigravity,
-                claude: self.claude_usage(),
-            }
-        })
     }
 }
 pub(crate) fn parse_agy_usage(text: &str) -> Option<ProviderUsage> {
@@ -768,21 +782,35 @@ pub(crate) fn codex_usage(root: &Path) -> Option<ProviderUsage> {
 }
 
 impl Settings {
-    async fn discover_claude(&self, custom: &str) -> (Option<String>, Vec<CodexModelOption>) {
+    async fn discover_claude(
+        &self,
+        custom: &str,
+        account: &ProviderAccount,
+    ) -> (Option<String>, Vec<CodexModelOption>) {
         let path = resolve_claude(custom);
         let mut cache = self.claude_cache.lock().await;
-        if let Some(c) = cache.as_ref().filter(|c| c.valid_for(&path)) {
+        if let Some(c) = cache
+            .as_ref()
+            .filter(|c| c.account_id == account.id && c.valid_for(&path))
+        {
             return (Some(c.version.clone()), c.models.clone());
         }
         *cache = None;
-        let Some(version) = probe(claude_command(custom)).await else {
+        let mut cmd = claude_command(custom);
+        if account.apply(&mut cmd).is_err() {
+            return (None, claude_models());
+        }
+        let Some(version) = probe(cmd).await else {
             return (None, claude_models());
         };
-        let mut models = probe_claude_models(custom).await.unwrap_or_default();
+        let mut models = probe_claude_models(custom, account)
+            .await
+            .unwrap_or_default();
         if models.is_empty() {
             models = claude_models();
         }
         *cache = Some(CliCache {
+            account_id: account.id.clone(),
             path,
             version: version.clone(),
             models: models.clone(),
@@ -792,11 +820,16 @@ impl Settings {
     }
 }
 
-async fn probe_claude_models(custom: &str) -> Option<Vec<CodexModelOption>> {
+async fn probe_claude_models(
+    custom: &str,
+    account: &ProviderAccount,
+) -> Option<Vec<CodexModelOption>> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let mut child = claude_command(custom)
+    let mut cmd = claude_command(custom);
+    account.apply(&mut cmd).ok()?;
+    let mut child = cmd
         .args([
             "-p",
             "--input-format",
@@ -911,7 +944,9 @@ fn claude_models() -> Vec<CodexModelOption> {
 }
 
 pub(crate) fn claude_command(custom: &str) -> Command {
-    let mut cmd = cli_command(resolve_claude(custom));
+    cli_command(resolve_claude(custom))
+}
+fn scrub(cmd: &mut Command) {
     for key in [
         "OPENAI_API_KEY",
         "GOOGLE_API_KEY",
@@ -922,7 +957,6 @@ pub(crate) fn claude_command(custom: &str) -> Command {
     ] {
         cmd.env_remove(key);
     }
-    cmd
 }
 
 pub(crate) fn diagnostic(text: &str) -> Option<String> {
@@ -1040,28 +1074,42 @@ pub(crate) async fn capture(
 impl Config {
     async fn auth_command(
         &self,
-        provider: AgentProvider,
+        account: &ProviderAccount,
         action: AuthAction,
     ) -> Result<(bool, String, String)> {
         use std::process::Stdio;
         use AgentProvider::*;
         use AuthAction::*;
+        let provider = account.provider;
+        let isolated_agy = provider == Antigravity && account.config_dir.is_some();
+        if isolated_agy {
+            match action {
+                Status => anyhow::bail!("보조 계정은 CLI 상태 조회를 지원하지 않습니다. 로그인 후 실행 시 격리 디렉토리를 사용합니다."),
+                Logout => anyhow::bail!("Antigravity 보조 계정은 CLI 로그아웃을 지원하지 않습니다. 계정을 삭제해 격리 폴더를 제거하세요."),
+                Login => {}
+            }
+        }
         let (mut cmd, name) = match provider {
             Claude => (claude_command(&self.claude_path), "Claude"),
             Codex => (command(&self.codex_path), "Codex"),
             Antigravity => (cli_command(resolve_agy(&self.agy_path)), "Antigravity"),
         };
+        account.apply(&mut cmd)?;
         let args: &[&str] = match (provider, action) {
             (Claude, Status) => &["auth", "status", "--json"],
             (Codex, Status) => &["login", "status"],
             (Antigravity, Status) => &["login", "--status"],
             (Claude, Login) => &["auth", "login", "--claudeai"],
+            (Antigravity, Login) if isolated_agy => &["acp", "--login"],
             (_, Login) => &["login"],
             (Claude, Logout) => &["auth", "logout"],
             (_, Logout) => &["logout"],
         };
+        cmd.args(args);
+        if isolated_agy {
+            account.apply_agy_acp(&mut cmd)?;
+        }
         let mut child = cmd
-            .args(args)
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1099,8 +1147,9 @@ impl Config {
             }
         }
     }
-    async fn auth_status(&self, provider: AgentProvider) -> ProviderAuthStatus {
-        match self.auth_command(provider, AuthAction::Status).await {
+    async fn auth_status(&self, account: &ProviderAccount) -> ProviderAuthStatus {
+        let provider = account.provider;
+        match self.auth_command(account, AuthAction::Status).await {
             Ok((success, out, err)) => parse_auth(provider, success, &out, &err),
             Err(e) => ProviderAuthStatus {
                 provider,
@@ -1111,63 +1160,3 @@ impl Config {
     }
 }
 const CLAUDE_USAGE: &str = "claude_usage.json";
-impl Settings {
-    pub(crate) fn save_claude_usage(&self, usage: &ProviderUsage) -> Result<()> {
-        self.save(CLAUDE_USAGE, usage)
-    }
-    pub(crate) fn claude_usage(&self) -> ProviderUsage {
-        self.load::<ProviderUsage>(CLAUDE_USAGE).ok().filter(|u|u.provider==AgentProvider::Claude && !u.windows.is_empty()).unwrap_or_else(||unavailable(AgentProvider::Claude,"최근 Claude 실행에서 한도 정보를 찾지 못했습니다. Claude로 한 번 작업한 뒤 다시 확인하세요."))
-    }
-    pub async fn provider_auth(&self) -> ProviderAuthSnapshot {
-        let cfg = self.config().unwrap_or_default();
-        let (codex, antigravity, claude) = tokio::join!(
-            cfg.auth_status(AgentProvider::Codex),
-            cfg.auth_status(AgentProvider::Antigravity),
-            cfg.auth_status(AgentProvider::Claude)
-        );
-        ProviderAuthSnapshot {
-            codex,
-            antigravity,
-            claude,
-        }
-    }
-    pub async fn login_provider_oauth(
-        &self,
-        provider: AgentProvider,
-    ) -> Result<ProviderAuthStatus> {
-        self.change_auth(provider, AuthAction::Login).await
-    }
-    pub async fn logout_provider_oauth(
-        &self,
-        provider: AgentProvider,
-    ) -> Result<ProviderAuthStatus> {
-        self.change_auth(provider, AuthAction::Logout).await
-    }
-    async fn change_auth(
-        &self,
-        provider: AgentProvider,
-        action: AuthAction,
-    ) -> Result<ProviderAuthStatus> {
-        let cfg = self.config()?;
-        let (success, out, err) = cfg.auth_command(provider, action).await?;
-        if !success {
-            let label = if matches!(action, AuthAction::Login) {
-                "로그인"
-            } else {
-                "로그아웃"
-            };
-            let detail = diagnostic(&err)
-                .or_else(|| diagnostic(&out))
-                .unwrap_or_else(|| "CLI 인증 설정을 확인하세요.".into());
-            anyhow::bail!("{label} 실패: {detail}")
-        }
-        if provider == AgentProvider::Claude && matches!(action, AuthAction::Logout) {
-            if let Err(e) = fs::remove_file(self.dir.join(CLAUDE_USAGE)) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(e.into());
-                }
-            }
-        }
-        Ok(cfg.auth_status(provider).await)
-    }
-}

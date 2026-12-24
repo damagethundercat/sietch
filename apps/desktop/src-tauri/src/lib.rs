@@ -162,6 +162,95 @@ fn report_panel_diagnostics(
     Ok(())
 }
 #[tauri::command]
+async fn add_provider_account(
+    app: State<'_, Arc<Backend>>,
+    provider: AgentProvider,
+    label: String,
+) -> Result<AppSettings, String> {
+    app.settings
+        .add_account(provider, label)
+        .map_err(|e| e.to_string())?;
+    get_settings(app).await
+}
+#[tauri::command]
+async fn update_provider_account(
+    app: State<'_, Arc<Backend>>,
+    id: String,
+    label: Option<String>,
+    enabled: Option<bool>,
+    is_default: Option<bool>,
+) -> Result<AppSettings, String> {
+    app.settings
+        .update_account(&id, label, enabled, is_default)
+        .map_err(|e| e.to_string())?;
+    get_settings(app).await
+}
+#[tauri::command]
+async fn remove_provider_account(
+    app: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<AppSettings, String> {
+    app.settings
+        .remove_account(&id)
+        .map_err(|e| e.to_string())?;
+    get_settings(app).await
+}
+#[tauri::command]
+async fn upsert_agent_profile(
+    app: State<'_, Arc<Backend>>,
+    profile: AgentProfile,
+) -> Result<AppSettings, String> {
+    app.settings
+        .upsert_profile(profile)
+        .map_err(|e| e.to_string())?;
+    get_settings(app).await
+}
+#[tauri::command]
+async fn delete_agent_profile(
+    app: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<AppSettings, String> {
+    app.settings
+        .delete_profile(&id)
+        .map_err(|e| e.to_string())?;
+    get_settings(app).await
+}
+#[tauri::command]
+async fn login_account_oauth(
+    app: State<'_, Arc<Backend>>,
+    account_id: String,
+) -> Result<ProviderAccountAuthStatus, String> {
+    app.settings
+        .login_account_oauth(&account_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn logout_account_oauth(
+    app: State<'_, Arc<Backend>>,
+    account_id: String,
+) -> Result<ProviderAccountAuthStatus, String> {
+    app.settings
+        .logout_account_oauth(&account_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn get_accounts_auth(
+    app: State<'_, Arc<Backend>>,
+) -> Result<Vec<ProviderAccountAuthStatus>, String> {
+    Ok(app.settings.get_accounts_auth().await)
+}
+#[tauri::command]
+async fn get_accounts_usage(
+    app: State<'_, Arc<Backend>>,
+) -> Result<Vec<ProviderAccountUsage>, String> {
+    let backend = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.settings.get_accounts_usage())
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn get_provider_auth(app: State<'_, Arc<Backend>>) -> Result<ProviderAuthSnapshot, String> {
     Ok(app.settings.provider_auth().await)
 }
@@ -758,6 +847,9 @@ fn copy_file(path: &std::path::Path) -> Result<(), String> {
     Err("Clipboard copy failed with wl-copy and xclip".into())
 }
 
+#[cfg(windows)]
+const SIETCH_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+
 #[tauri::command]
 fn notify_completion(title: String, body: String) -> Result<(), String> {
     let clean = |s: String, n| {
@@ -771,9 +863,25 @@ fn notify_completion(title: String, body: String) -> Result<(), String> {
     if title.trim().is_empty() && body.trim().is_empty() {
         return Ok(());
     }
+    #[cfg(windows)]
+    let icon = {
+        let settings = Settings::home().map_err(|e| e.to_string())?;
+        let path = settings.dir().join("sietch-icon.png");
+        if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(SIETCH_ICON_PNG.len() as u64) {
+            std::fs::create_dir_all(settings.dir()).map_err(|e| e.to_string())?;
+            store::atomic(&path, SIETCH_ICON_PNG).map_err(|e| e.to_string())?;
+        }
+        path
+    };
     std::thread::spawn(move || {
         #[cfg(windows)]
         let _=powershell(r#"
+$key = 'HKCU:\Software\Classes\AppUserModelId\com.sietch.desktop'
+New-Item -Path $key -Force | Out-Null
+Set-ItemProperty -Path $key -Name DisplayName -Value 'Sietch'
+Set-ItemProperty -Path $key -Name IconUri -Value $env:SIETCH_ICON
+Set-ItemProperty -Path $key -Name IconBackgroundColor -Value 'FF18181B'
+
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null
 $title = [Security.SecurityElement]::Escape($env:SIETCH_NOTIF_TITLE)
@@ -781,8 +889,8 @@ $body = [Security.SecurityElement]::Escape($env:SIETCH_NOTIF_BODY)
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$title</text><text>$body</text></binding></visual></toast>")
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($toast)
-"#).env("SIETCH_NOTIF_TITLE",title).env("SIETCH_NOTIF_BODY",body).status();
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.sietch.desktop').Show($toast)
+"#).env("SIETCH_ICON",icon).env("SIETCH_NOTIF_TITLE",title).env("SIETCH_NOTIF_BODY",body).status();
         #[cfg(target_os="macos")]
         let _=std::process::Command::new("osascript").args(["-e","on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run","--",&title,&body]).status();
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -1211,8 +1319,14 @@ async fn run_agent(
     access_mode: Option<AgentAccessMode>,
     handoff_context: Option<String>,
     references: Option<Vec<RunReference>>,
+    account_id: Option<String>,
+    profile_id: Option<String>,
+    auto_failover: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let options = AgentRunOptions {
+        account_id,
+        profile_id,
+        auto_failover,
         references: references.unwrap_or_default(),
         handoff_context,
         provider,
@@ -1477,6 +1591,15 @@ pub fn run() {
             get_plugin_logs,
             run_plugin_action,
             cancel_plugin_job,
+            add_provider_account,
+            update_provider_account,
+            remove_provider_account,
+            upsert_agent_profile,
+            delete_agent_profile,
+            login_account_oauth,
+            logout_account_oauth,
+            get_accounts_auth,
+            get_accounts_usage,
             get_provider_auth,
             login_provider_oauth,
             logout_provider_oauth,

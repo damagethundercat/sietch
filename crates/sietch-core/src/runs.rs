@@ -13,7 +13,7 @@ pub(crate) struct Active {
     thinking: bool,
     last_was_message_delta: bool,
 }
-fn save(log: &RunLogEntry, token: &str) -> Result<()> {
+pub(crate) fn save(log: &RunLogEntry, token: &str) -> Result<()> {
     let dir = Path::new(&log.space_dir).join("runs");
     fs::create_dir_all(&dir)?;
     let data = serde_json::to_string_pretty(log)?.replace(token, "[redacted]");
@@ -250,6 +250,7 @@ impl Backend {
         self.end_run(
             id,
             AgentEvent::Error {
+                error_kind: Some(AgentErrorKind::Cancelled),
                 run_id: id.into(),
                 message: "취소되었습니다".into(),
             },
@@ -350,7 +351,12 @@ impl Backend {
                     log.thread_id = thread_id.clone()
                 }
             }
-            AgentEvent::Error { message, .. } => {
+            AgentEvent::Error {
+                message,
+                error_kind,
+                ..
+            } => {
+                error_kind.get_or_insert_with(|| classify_error(message, cancelled));
                 log.status = if cancelled { "cancelled" } else { "error" }.into();
                 log.error = Some(message.clone())
             }
@@ -361,7 +367,7 @@ impl Backend {
         }
         (self.emit)(event)
     }
-    pub(crate) fn emit_event(&self, event: AgentEvent) {
+    pub(crate) fn emit_event(&self, mut event: AgentEvent) {
         use AgentEvent::*;
         let id = match &event {
             Started { run_id, .. }
@@ -384,8 +390,15 @@ impl Backend {
             return;
         };
         let log = &mut active.log;
-        match &event {
-            Thread { thread_id, .. } => log.thread_id = Some(thread_id.clone()),
+        match &mut event {
+            Thread {
+                thread_id,
+                account_id,
+                ..
+            } => {
+                *account_id = log.account_id.clone();
+                log.thread_id = Some(thread_id.clone());
+            }
             Thinking { text, delta, .. } => {
                 if !active.thinking {
                     log.thinking.push(String::new())
@@ -439,5 +452,49 @@ impl Backend {
         active.last_was_message_delta = matches!(event, MessageDelta { .. });
         active.thinking = matches!(event, Thinking { .. });
         (self.emit)(event);
+    }
+}
+
+pub fn classify_error(message: &str, cancelled: bool) -> AgentErrorKind {
+    use AgentErrorKind::*;
+    if cancelled {
+        return Cancelled;
+    }
+    let lower = message.to_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|term| lower.contains(term));
+    if has(&[
+        "out of credits",
+        "rate limit",
+        "rate_limit",
+        "usage limit",
+        "quota",
+        "429",
+        "too many requests",
+        "credit balance",
+        "limit reached",
+        "overloaded",
+        "한도",
+    ]) {
+        Quota
+    } else if has(&[
+        "unauthorized",
+        "not logged in",
+        "authentication",
+        "401",
+        "login required",
+        "invalid_api_key",
+        "invalid api key",
+    ]) {
+        Auth
+    } else if has(&[
+        "session not found",
+        "thread not found",
+        "no conversation found",
+        "cannot resume",
+        "invalid session",
+    ]) {
+        ResumeMissing
+    } else {
+        Other
     }
 }

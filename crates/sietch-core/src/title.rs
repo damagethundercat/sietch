@@ -89,6 +89,11 @@ pub async fn generate(
             cmd
         }
     };
+    cfg.accounts
+        .iter()
+        .find(|a| a.provider == provider && a.is_default == Some(true))
+        .context("Missing default account")?
+        .apply(&mut cmd)?;
     match provider {
         Claude => cmd
             .args([

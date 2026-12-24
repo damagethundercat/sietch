@@ -125,6 +125,11 @@ pub struct SpaceSummary {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    pub accounts: Vec<ProviderAccount>,
+    pub agent_profiles: Vec<AgentProfile>,
+    pub auto_failover: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile_id: Option<String>,
     #[serde(default)]
     pub claude_path: String,
     #[serde(default)]
@@ -172,6 +177,10 @@ pub struct AppSettings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_failover: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,11 +283,15 @@ pub struct Import {
 pub enum AgentEvent {
     Started {
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         thread_id: Option<String>,
     },
     Thread {
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
         thread_id: String,
     },
     Thinking {
@@ -347,6 +360,8 @@ pub enum AgentEvent {
     },
     Finished {
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         thread_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +369,8 @@ pub enum AgentEvent {
     },
     Error {
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<AgentErrorKind>,
         message: String,
     },
 }
@@ -395,9 +412,15 @@ pub struct PanelOpenRequestEvent {
     pub run_id: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_failover: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<RunReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,6 +588,10 @@ pub struct UsageSnapshot {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<RunReference>,
     pub run_id: String,
@@ -924,4 +951,61 @@ pub struct TerminalExitEvent {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccount {
+    pub id: String,
+    pub provider: AgentProvider,
+    pub label: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProfile {
+    pub id: String,
+    pub name: String,
+    pub provider: AgentProvider,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub access_mode: AgentAccessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountAuthStatus {
+    pub account_id: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub auth: ProviderAuthStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountUsage {
+    pub account_id: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub usage: ProviderUsage,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentErrorKind {
+    Quota,
+    Auth,
+    ResumeMissing,
+    Cancelled,
+    Other,
 }

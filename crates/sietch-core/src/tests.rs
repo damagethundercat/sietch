@@ -428,6 +428,7 @@ async fn bridge_roundtrip() {
         panic!()
     };
     app.emit_event(AgentEvent::Finished {
+        account_id: None,
         usage,
         run_id: "run".into(),
         thread_id: Some("thread".into()),
@@ -685,6 +686,9 @@ fn codex_exec_and_resume() {
         (AgentAccessMode::FullAccess, "danger-full-access"),
     ] {
         let opts = AgentRunOptions {
+            account_id: None,
+            profile_id: None,
+            auto_failover: None,
             references: vec![],
             handoff_context: None,
             provider: None,
@@ -716,6 +720,9 @@ fn codex_exec_and_resume() {
         }
     }
     let mut opts = AgentRunOptions {
+        account_id: None,
+        profile_id: None,
+        auto_failover: None,
         references: vec![],
         handoff_context: None,
         provider: None,
@@ -949,6 +956,7 @@ async fn logs_and_pending_cleanup() {
             app.cancel(id)
         } else {
             app.emit_event(Error {
+                error_kind: None,
                 run_id,
                 message: app.token.clone(),
             })
@@ -1205,6 +1213,7 @@ fn codex_reasoning_view_image_and_tools_hint() {
         &Settings::new(tmp.path().into()),
         false,
         &Default::default(),
+        None,
         None,
         None,
         AgentProvider::Codex,
@@ -1636,6 +1645,7 @@ fn resume_context_and_image_calls() {
             &keys,
             None,
             None,
+            None,
             AgentProvider::Codex,
         )
     };
@@ -1654,6 +1664,7 @@ fn resume_context_and_image_calls() {
             &keys,
             None,
             Some(&handoff),
+            None,
             AgentProvider::Codex,
         )
         .0
@@ -1699,6 +1710,7 @@ fn resume_context_and_image_calls() {
             true,
             &Default::default(),
             Some("tools"),
+            None,
             None,
             provider,
         );
@@ -1876,6 +1888,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
             &keys,
             None,
             None,
+            None,
             AgentProvider::Codex,
         )
         .1
@@ -1900,12 +1913,14 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
         app.runs.lock().unwrap().get_mut(id).unwrap().pending_images =
             vec![codex::attachment_key(&a.file_path).unwrap()];
         app.emit_event(AgentEvent::Thread {
+            account_id: None,
             run_id: id.into(),
             thread_id: thread.into(),
         });
         assert_eq!(retry(thread).len(), 1);
         let finish = || {
             app.emit_event(AgentEvent::Finished {
+                account_id: None,
                 run_id: id.into(),
                 thread_id: Some(thread.into()),
                 usage: None,
@@ -1913,6 +1928,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
         };
         match id {
             "failed" => app.emit_event(AgentEvent::Error {
+                error_kind: None,
                 run_id: id.into(),
                 message: "failed".into(),
             }),
@@ -2213,6 +2229,7 @@ async fn plugin_bridge_generation_and_prompt() {
                 .1
                 .as_deref(),
             None,
+            None,
             AgentProvider::Codex,
         )
         .0
@@ -2227,6 +2244,7 @@ async fn plugin_bridge_generation_and_prompt() {
             &app.settings,
             false,
             &keys,
+            None,
             None,
             None,
             AgentProvider::Codex
@@ -3687,6 +3705,7 @@ async fn multi_command_usage_keeps_totals_and_bounds_context() {
             });
         }
         app.emit_event(AgentEvent::Finished {
+            account_id: None,
             run_id: run.into(),
             thread_id: Some(run.into()),
             usage: Some(RunLogUsage {
@@ -4216,7 +4235,11 @@ fn claude_settings_and_persisted_usage() {
     assert_eq!(cfg.claude_model, "sonnet");
     assert_eq!(cfg.claude_access_mode, AgentAccessMode::Plan);
     assert_eq!(cfg.claude_reasoning_effort, "");
-    assert_eq!(s.claude_usage().status, "unavailable");
+    assert_eq!(
+        s.account_usage(&cfg, cfg.default_account(AgentProvider::Claude))
+            .status,
+        "unavailable"
+    );
     let usage = ProviderUsage {
         provider: AgentProvider::Claude,
         status: "available".into(),
@@ -4228,16 +4251,21 @@ fn claude_settings_and_persisted_usage() {
         }],
         ..Default::default()
     };
-    s.save_claude_usage(&usage).unwrap();
+    s.record_usage(cfg.default_account(AgentProvider::Claude), &usage)
+        .unwrap();
     let snapshot = json!(UsageSnapshot {
-        claude: s.claude_usage(),
+        claude: s.account_usage(&cfg, cfg.default_account(AgentProvider::Claude)),
         ..Default::default()
     });
     assert_eq!(snapshot["claude"], json!(usage));
     assert_eq!(snapshot["claude"]["windows"][0]["remainingPct"], 80.);
     assert!(snapshot.get("codex").is_some() && snapshot.get("antigravity").is_some());
-    std::fs::write(temp.path().join("claude_usage.json"), "bad").unwrap();
-    assert_eq!(s.claude_usage().status, "unavailable");
+    std::fs::write(temp.path().join("claude_usage_claude-default.json"), "bad").unwrap();
+    assert_eq!(
+        s.account_usage(&cfg, cfg.default_account(AgentProvider::Claude))
+            .status,
+        "unavailable"
+    );
 }
 
 #[tokio::test]
@@ -4407,6 +4435,7 @@ async fn sharp_drop_clears_thread_state() {
         )
         .unwrap();
         app.emit_event(AgentEvent::Finished {
+            account_id: None,
             run_id: run.into(),
             thread_id: Some("sid".into()),
             usage: Some(RunLogUsage {
@@ -4701,6 +4730,7 @@ fn manifest_prioritizes_explicit_images() {
         &Default::default(),
         None,
         None,
+        None,
         AgentProvider::Claude,
     );
     assert_eq!(
@@ -4762,4 +4792,272 @@ fn lightweight_title_models_and_cleanup() {
         "봄".repeat(28)
     );
     assert!(title::clean_title("### **").is_none());
+}
+
+#[test]
+fn account_migration_and_crud() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("settings.json"),
+        r#"{"codexModel":"legacy"}"#,
+    )
+    .unwrap();
+    let s = Settings::new(temp.path().into());
+    let cfg = s.config().unwrap();
+    assert!(cfg.auto_failover && cfg.agent_profiles.is_empty());
+    assert_eq!(cfg.codex_model, "legacy");
+    assert_eq!(cfg.accounts.len(), 3);
+    assert!(cfg
+        .accounts
+        .iter()
+        .all(|a| a.enabled && a.is_default == Some(true) && a.config_dir.is_none()));
+    let p = AgentProvider::Codex;
+    assert!(s.remove_account("codex-default").is_err());
+    s.add_account(p, " Second ".into()).unwrap();
+    let a = s.config().unwrap().accounts.pop().unwrap();
+    let dir = Path::new(a.config_dir.as_ref().unwrap());
+    assert!(dir.is_dir());
+    s.update_account(&a.id, Some("New".into()), Some(false), Some(true))
+        .unwrap();
+    let c = s.config().unwrap();
+    assert_eq!(c.default_account(p).label, "New");
+    assert!(c.default_account(p).enabled);
+    assert_eq!(
+        c.accounts
+            .iter()
+            .filter(|a| a.is_default == Some(true))
+            .count(),
+        3
+    );
+    s.remove_account(&a.id).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(s.config().unwrap().default_account(p).id, "codex-default");
+}
+#[test]
+fn profiles_and_role_context() {
+    let (tmp, _, b, _) = fixture();
+    let s = Settings::new(tmp.path().into());
+    let mut p:AgentProfile=serde_json::from_value(json!({"id":"","name":" Writer ","provider":"codex","model":"","accessMode":"plan","reasoningEffort":"high","systemPrompt":"가".repeat(4001)})).unwrap();
+    s.upsert_profile(p.clone()).unwrap();
+    p = s.config().unwrap().agent_profiles.pop().unwrap();
+    assert_eq!(p.name, "Writer");
+    assert_eq!(p.system_prompt.as_ref().unwrap().chars().count(), 4000);
+    p.system_prompt = Some("Write clearly".into());
+    s.upsert_profile(p.clone()).unwrap();
+    assert_eq!(s.config().unwrap().agent_profiles.len(), 1);
+    for resume in [false, true] {
+        let (msg, _) = codex::context(
+            &b,
+            &Default::default(),
+            &[],
+            "go",
+            &s,
+            resume,
+            &Default::default(),
+            None,
+            None,
+            p.system_prompt.as_deref(),
+            p.provider,
+        );
+        assert_eq!(msg.contains("Role instructions:\nWrite clearly\n"), !resume);
+    }
+    s.update(SettingsUpdate {
+        default_profile_id: Some(p.id.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    s.delete_profile(&p.id).unwrap();
+    let c = s.config().unwrap();
+    assert!(c.agent_profiles.is_empty() && c.default_profile_id.is_none());
+}
+#[test]
+fn typed_agent_errors() {
+    use AgentErrorKind::*;
+    for (msg, kind) in [
+        ("Your workspace is out of credits", Quota),
+        ("429", Quota),
+        ("RATE LIMIT", Quota),
+        ("401", Auth),
+        ("cannot resume", ResumeMissing),
+        ("connection reset", Other),
+    ] {
+        assert_eq!(runs::classify_error(msg, false), kind);
+        assert_eq!(runs::classify_error(msg, true), Cancelled);
+    }
+}
+#[tokio::test]
+async fn quota_failover_uses_isolated_codex_home() {
+    let (tmp, store, b, _) = fixture();
+    let settings = Settings::new(tmp.path().into());
+    settings
+        .add_account(AgentProvider::Codex, "Backup".into())
+        .unwrap();
+    let backup = settings.config().unwrap().accounts.pop().unwrap();
+    let home = backup.config_dir.unwrap();
+    #[cfg(windows)]
+    let (name, script) = (
+        "fake.cmd",
+        r#"@echo off
+more >nul
+if exist "%~dp0attempt" goto second
+echo first>"%~dp0attempt"
+echo {"type":"thread.started","thread_id":"first"}
+echo {"type":"turn.failed","error":{"message":"Your workspace is out of credits"}}
+exit /b 1
+:second
+if "%2"=="resume" exit /b 2
+powershell.exe -NoProfile -NonInteractive -Command "[IO.File]::WriteAllText((Join-Path $env:CODEX_HOME 'home'),$env:CODEX_HOME)"
+echo {"type":"thread.started","thread_id":"second"}
+echo {"type":"turn.completed"}
+exit /b 0
+"#,
+    );
+    #[cfg(unix)]
+    let (name, script) = (
+        "fake",
+        r#"#!/bin/sh
+cat >/dev/null
+root=$(dirname "$0")
+if [ ! -e "$root/attempt" ]; then
+ touch "$root/attempt"
+ echo '{"type":"thread.started","thread_id":"first"}'
+ echo '{"type":"turn.failed","error":{"message":"Your workspace is out of credits"}}'
+ exit 1
+fi
+case "$*" in *resume*) exit 2;; esac
+printf %s "$CODEX_HOME" > "$CODEX_HOME/home"
+echo '{"type":"thread.started","thread_id":"second"}'
+echo '{"type":"turn.completed"}'
+"#,
+    );
+    let path = tmp.path().join(name);
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    settings
+        .update(SettingsUpdate {
+            codex_path: Some(path.to_string_lossy().into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let app = Backend::start(
+        store,
+        settings,
+        Arc::new(move |e| tx.send(json!(e)).unwrap()),
+    )
+    .await
+    .unwrap();
+    let id = app
+        .run(
+            b.space_dir.clone(),
+            "test".into(),
+            Some("old".into()),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let mut switched = false;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event["kind"].as_str().unwrap() {
+            "started" => assert_eq!(event["accountId"], "codex-default"),
+            "thinking" => switched = true,
+            "error" => panic!("{event}"),
+            "finished" => {
+                assert!(switched);
+                assert_eq!(event["threadId"], "second");
+                assert_eq!(event["accountId"], backup.id);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&home).join("home")).unwrap(),
+        home
+    );
+    assert_eq!(
+        runs::get(&b.space_dir, &id).unwrap().account_id,
+        Some(backup.id)
+    );
+}
+
+#[test]
+fn account_usage_and_external_directory_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Settings::new(tmp.path().into());
+    let p = AgentProvider::Claude;
+    let usage = json!({"provider":"claude","status":"available","windows":[{"id":"five_hour","label":"5h","usedPct":20.0,"remainingPct":80.0}]});
+    std::fs::write(tmp.path().join("claude_usage.json"), usage.to_string()).unwrap();
+    s.add_account(p, "Backup".into()).unwrap();
+    let c = s.config().unwrap();
+    let a = c.accounts.last().unwrap();
+    assert_eq!(
+        s.account_usage(&c, c.default_account(p)).status,
+        "available"
+    );
+    assert_eq!(s.account_usage(&c, a).status, "unavailable");
+    s.update_account(&a.id, None, None, Some(true)).unwrap();
+    let mut c = s.config().unwrap();
+    assert_eq!(
+        s.account_usage(&c, c.default_account(p)).status,
+        "unavailable"
+    );
+    s.record_usage(a, &serde_json::from_value(usage).unwrap())
+        .unwrap();
+    let file = tmp.path().join(format!("claude_usage_{}.json", a.id));
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        std::fs::read(tmp.path().join("claude_usage.json")).unwrap()
+    );
+    let external = tempfile::tempdir().unwrap();
+    c.accounts.last_mut().unwrap().config_dir = Some(external.path().to_string_lossy().into());
+    std::fs::write(
+        tmp.path().join("settings.json"),
+        serde_json::to_vec(&c).unwrap(),
+    )
+    .unwrap();
+    s.remove_account(&a.id).unwrap();
+    assert!(!file.exists() && external.path().is_dir());
+}
+#[test]
+fn agy_account_acp_flags_follow_subcommand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Settings::new(tmp.path().into());
+    s.add_account(AgentProvider::Antigravity, "Backup".into())
+        .unwrap();
+    let cfg = s.config().unwrap();
+    let a = cfg.accounts.last().unwrap();
+    let dir = Path::new(a.config_dir.as_ref().unwrap());
+    let mut cmd = tokio::process::Command::new("agy");
+    a.apply(&mut cmd).unwrap();
+    assert_eq!(cmd.as_std().get_args().count(), 0);
+    assert_eq!(
+        cmd.as_std().get_envs().filter(|(_, v)| v.is_none()).count(),
+        6
+    );
+    cmd.args(["acp", "--stdio"]);
+    a.apply_agy_acp(&mut cmd).unwrap();
+    let args: Vec<_> = cmd.as_std().get_args().collect();
+    assert_eq!(args.len(), 6);
+    assert_eq!(args[0], "acp");
+    assert_eq!(args[1], "--stdio");
+    assert_eq!(args[2], "--gemini-dir");
+    assert_eq!(args[3], dir.join("gemini"));
+    assert_eq!(args[4], "--app-data-dir");
+    assert_eq!(args[5], dir.join("app"));
+    assert!(dir.join("gemini").is_dir() && dir.join("app").is_dir());
+    let usage = s.account_usage(&cfg, a);
+    assert_eq!(usage.status, "unavailable");
+    assert_eq!(
+        usage.note.as_deref(),
+        Some("Antigravity 보조 계정은 CLI 개별 사용량 조회를 지원하지 않습니다.")
+    );
 }

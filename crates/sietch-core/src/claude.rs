@@ -288,6 +288,7 @@ impl Stream {
                 if self.thread.as_deref() != Some(id) {
                     self.thread = Some(id.into());
                     emit(Thread {
+                        account_id: None,
                         run_id: run_id.clone(),
                         thread_id: id.into(),
                     });
@@ -413,7 +414,9 @@ pub(crate) async fn execute(
     selection: crate::SelectionSnapshot,
     thread: Option<String>,
     options: AgentRunOptions,
-    rx: oneshot::Receiver<()>,
+    account: &crate::ProviderAccount,
+    system_prompt: Option<&str>,
+    rx: &mut oneshot::Receiver<()>,
 ) -> Result<(Option<String>, Option<RunLogUsage>)> {
     let cfg = app.settings.config()?;
     let mode = options.access_mode.unwrap_or(cfg.claude_access_mode);
@@ -446,6 +449,7 @@ pub(crate) async fn execute(
         &previous,
         summary.as_deref(),
         options.handoff_context.as_deref(),
+        system_prompt,
         AgentProvider::Claude,
     );
     let (content, keys) = blocks(codex::mode_prompt(mode, input), images).await?;
@@ -458,7 +462,9 @@ pub(crate) async fn execute(
         let active = runs.get_mut(run).context("Run cancelled")?;
         active.pending_images = keys;
     }
-    let mut child = settings::claude_command(&cfg.claude_path)
+    let mut cmd = settings::claude_command(&cfg.claude_path);
+    account.apply(&mut cmd)?;
+    let mut child = cmd
         .args(argv)
         .current_dir(&b.space_dir)
         .env(
@@ -519,7 +525,7 @@ pub(crate) async fn execute(
             }
             if let Some(limits) = stream.limits.take() {
                 // A cache write failure must not interrupt a running agent.
-                if let Err(e) = app.settings.save_claude_usage(&limits) {
+                if let Err(e) = app.settings.record_usage(account, &limits) {
                     eprintln!("Cannot save Claude usage: {e}");
                 }
             }

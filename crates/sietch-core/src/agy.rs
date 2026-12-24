@@ -374,7 +374,9 @@ pub(crate) async fn execute(
     selection: crate::SelectionSnapshot,
     thread: Option<String>,
     options: AgentRunOptions,
-    rx: oneshot::Receiver<()>,
+    account: &crate::ProviderAccount,
+    system_prompt: Option<&str>,
+    rx: &mut oneshot::Receiver<()>,
 ) -> Result<(Option<String>, Option<RunLogUsage>)> {
     use AgentAccessMode::{AcceptEdits, Auto, FullAccess, Plan};
     let cfg = app.settings.config()?;
@@ -397,7 +399,9 @@ pub(crate) async fn execute(
         Auto | FullAccess => "auto",
     };
     let mut cmd = Command::new(settings::resolve_agy(&cfg.agy_path));
+    account.apply(&mut cmd)?;
     cmd.args(["acp", "--stdio"]);
+    account.apply_agy_acp(&mut cmd)?;
     if mode == FullAccess {
         cmd.arg("--dangerously-skip-permissions");
     }
@@ -487,9 +491,11 @@ pub(crate) async fn execute(
             &previous,
             summary.as_deref(),
             options.handoff_context.as_deref(),
+            system_prompt,
             AgentProvider::Antigravity,
         );
         app.emit_event(AgentEvent::Thread {
+            account_id: None,
             run_id: run.into(),
             thread_id: sid.clone(),
         });
