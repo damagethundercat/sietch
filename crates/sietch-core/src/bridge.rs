@@ -29,6 +29,8 @@ pub struct Backend {
     pub token: String,
     pub(crate) ui_nonce: String,
     pub(crate) emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+    pub(crate) runners: tokio::sync::watch::Sender<()>,
+    pub(crate) last_context_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) announced: Mutex<HashMap<String, u64>>,
     pub(crate) attached: Mutex<HashMap<String, HashSet<String>>>,
     pub(crate) runs: Mutex<HashMap<String, runs::Active>>,
@@ -70,6 +72,8 @@ impl Backend {
             url: format!("http://{}", listener.local_addr()?),
             token: id(),
             ui_nonce: id(),
+            runners: tokio::sync::watch::channel(()).0,
+            last_context_tokens: Default::default(),
             announced: Default::default(),
             attached: Default::default(),
             runs: Default::default(),
@@ -254,9 +258,33 @@ async fn open_panel(
         json!({"ok":true,"pluginId":plugin.id,"panelId":panel.panel_id,"title":panel.title}),
     ))
 }
-async fn context(State(app): State<App>, Query(t): Query<Target>) -> Reply<Value> {
-    let b = app.store.board(&t.dir(&app)).map_err(bad)?;
-    let s = app.store.selection(&b.space_dir).map_err(bad)?;
+#[derive(Deserialize)]
+struct ContextQuery {
+    #[serde(flatten)]
+    target: Target,
+    all: Option<String>,
+}
+async fn context(State(app): State<App>, Query(q): Query<ContextQuery>) -> Reply<Value> {
+    let snapshot = q.target.run_id.as_ref().and_then(|id| {
+        let runs = app.runs.lock().unwrap();
+        let log = &runs.get(id)?.log;
+        Some((
+            log.space_dir.clone(),
+            SelectionSnapshot {
+                artifact_ids: log.selected_artifact_ids.clone(),
+                note_ids: log.selected_note_ids.clone(),
+            },
+        ))
+    });
+    let (dir, s) = match snapshot {
+        Some(pair) => pair,
+        None => {
+            let dir = q.target.dir(&app);
+            let selection = app.store.selection(&dir).map_err(bad)?;
+            (dir, selection)
+        }
+    };
+    let b = app.store.board(&dir).map_err(bad)?;
     let arts: Vec<_> = s
         .artifact_ids
         .iter()
@@ -267,9 +295,11 @@ async fn context(State(app): State<App>, Query(t): Query<Target>) -> Reply<Value
         .iter()
         .filter_map(|id| b.notes.iter().find(|a| a.id == *id))
         .collect();
-    Ok(Json(
-        json!({"boardTitle":b.title,"spaceDir":b.space_dir,"scratchDir":b.scratch_dir,"selectedArtifacts":arts,"selectedNotes":notes,"allArtifacts":b.artifacts,"allNotes":b.notes}),
-    ))
+    let mut payload = json!({"title":b.title,"spaceDir":b.space_dir,"scratchDir":b.scratch_dir,"assetsDir":b.assets_dir,"selection":s,"selectedArtifacts":arts,"selectedNotes":notes,"artifactCount":b.artifacts.len(),"noteCount":b.notes.len(),"allAvailable":true});
+    if matches!(q.all.as_deref(), Some("1" | "true")) {
+        payload["board"] = json!(b);
+    }
+    Ok(Json(payload))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

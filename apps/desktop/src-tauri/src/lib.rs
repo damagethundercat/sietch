@@ -1367,7 +1367,9 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 let backend = app.state::<Arc<Backend>>();
-                backend.cancel_all();
+                tauri::async_runtime::block_on(
+                    backend.cancel_all_and_wait(std::time::Duration::from_secs(2)),
+                );
                 tauri::async_runtime::block_on(backend.plugins.stop_all());
             }
         });

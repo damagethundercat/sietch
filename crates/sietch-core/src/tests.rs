@@ -336,6 +336,20 @@ async fn bridge_roundtrip() {
         .json::<Value>()
         .await
         .unwrap();
+    assert!(ctx.get("board").is_none() && ctx.get("allArtifacts").is_none());
+    assert_eq!(ctx["allAvailable"], true);
+    let full = context()
+        .bearer_auth(&app.token)
+        .query(&[("runId", "run"), ("all", "1")])
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(full["board"]["artifacts"].is_array());
+    assert_eq!(full["selection"]["artifactIds"], json!([]));
+    assert_eq!(full["selectedNotes"], json!([]));
     assert_eq!(ctx["selectedArtifacts"][0]["id"], a.id);
     assert_eq!(ctx["selectedNotes"][0]["text"], "안녕");
     assert_eq!(*changes.lock().unwrap(), vec![0, 1, 0, 2]);
@@ -744,6 +758,21 @@ fn agy_permission_matrix() {
             );
         }
     }
+    let allowed = |mode, cmd: &str| {
+        let p = json!({"toolCall":{"kind":"execute","rawInput":{"command":cmd}},"options":[{"optionId":"allow"}]});
+        agy::permission(mode, &p)["outcome"]["optionId"] == "allow"
+    };
+    assert!(allowed(Plan, "sietch-bridge guide x"));
+    assert!(!allowed(Plan, "sietch-bridge generate --prompt x"));
+    assert!(allowed(Default, "sietch-bridge generate --prompt x"));
+    for suffix in [
+        "; ls", "| cat", "&& echo", "$(ls)", "`ls`", "> out", "< in", "\nls", "\rwhoami",
+    ] {
+        assert!(!allowed(
+            AcceptEdits,
+            &format!("sietch-bridge context{suffix}")
+        ));
+    }
     let p = json!({"options":[{"optionId":"allow"}]});
     assert_eq!(agy::permission(Auto, &p)["outcome"]["optionId"], "allow");
     assert_eq!(agy::permission(Plan, &p)["outcome"]["outcome"], "cancelled");
@@ -1047,8 +1076,8 @@ async fn bridge_utf8_charset_and_summary_label() {
     {
         let script = format!(
             "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
-             $r=Invoke-RestMethod -Uri '{}/context' -Headers @{{Authorization='Bearer {}'}}; \
-             Write-Output ($r.spaceDir + '|' + $r.allArtifacts[0].label)",
+             $r=Invoke-RestMethod -Uri '{}/context?all=1' -Headers @{{Authorization='Bearer {}'}}; \
+             Write-Output ($r.spaceDir + '|' + $r.board.artifacts[0].label)",
             app.url, app.token
         );
         let out = tokio::process::Command::new("powershell.exe")
@@ -1133,6 +1162,7 @@ fn codex_reasoning_view_image_and_tools_hint() {
         &Default::default(),
         None,
         None,
+        AgentProvider::Codex,
     );
     assert!(msg.contains("Local media tools: python="));
     assert!(msg.contains("ffmpeg="));
@@ -1550,13 +1580,37 @@ fn resume_context_and_image_calls() {
     let keys = [codex::attachment_key(&a.file_path).unwrap()]
         .into_iter()
         .collect();
-    let ctx = |resume| codex::context(&b, &s, "go", &settings, resume, &keys, None, None);
+    let ctx = |resume| {
+        codex::context(
+            &b,
+            &s,
+            "go",
+            &settings,
+            resume,
+            &keys,
+            None,
+            None,
+            AgentProvider::Codex,
+        )
+    };
     let (full, images) = ctx(false);
     assert_eq!(images.len(), 1);
     assert!(full.contains("sietch-bridge progress") && full.contains("sietch-bridge open-panel"));
     let handoff = "한".repeat(4001);
-    let with_handoff =
-        |resume| codex::context(&b, &s, "go", &settings, resume, &keys, None, Some(&handoff)).0;
+    let with_handoff = |resume| {
+        codex::context(
+            &b,
+            &s,
+            "go",
+            &settings,
+            resume,
+            &keys,
+            None,
+            Some(&handoff),
+            AgentProvider::Codex,
+        )
+        .0
+    };
     assert!(with_handoff(false).ends_with(&format!("Previous conversation handoff (from earlier provider/session in this chat):\n{}\n\nUser request:\ngo","한".repeat(4000))));
     assert_eq!(with_handoff(true), ctx(true).0);
     let (short, images) = ctx(true);
@@ -1582,6 +1636,30 @@ fn resume_context_and_image_calls() {
         modified
     );
     assert_eq!(ctx(true).1.len(), 1);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&a.file_path)
+        .unwrap()
+        .set_len(8 * 1024 * 1024 + 1)
+        .unwrap();
+    for provider in [AgentProvider::Claude, AgentProvider::Antigravity] {
+        let (msg, images) = codex::context(
+            &b,
+            &s,
+            "go",
+            &settings,
+            true,
+            &Default::default(),
+            Some("tools"),
+            None,
+            provider,
+        );
+        assert!(
+            images.is_empty()
+                && msg.contains(r#""attached":false"#)
+                && msg.contains("Use sietch-bridge for")
+        );
+    }
     for phase in ["item.started", "item.updated", "item.completed"] {
         for call in [
             json!({"type":"custom_tool_call","name":"view_image","input":{"path":"a.png"}}),
@@ -1740,7 +1818,18 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
             .get(thread)
             .cloned()
             .unwrap_or_default();
-        codex::context(&b, &s, "retry", &app.settings, true, &keys, None, None).1
+        codex::context(
+            &b,
+            &s,
+            "retry",
+            &app.settings,
+            true,
+            &keys,
+            None,
+            None,
+            AgentProvider::Codex,
+        )
+        .1
     };
     for id in ["failed", "cancelled", "success", "changed"] {
         let thread = if id == "changed" {
@@ -2074,12 +2163,24 @@ async fn plugin_bridge_generation_and_prompt() {
                 .1
                 .as_deref(),
             None,
+            AgentProvider::Codex,
         )
         .0
     };
     assert_eq!(
         prompt(false),
-        codex::context(&b, &s, "go", &app.settings, false, &keys, None, None).0
+        codex::context(
+            &b,
+            &s,
+            "go",
+            &app.settings,
+            false,
+            &keys,
+            None,
+            None,
+            AgentProvider::Codex
+        )
+        .0
     );
     app.plugins.install(tmp.path()).await.unwrap();
     assert_eq!(changed.try_recv().unwrap()[0].status, PluginStatus::Running);
@@ -3390,7 +3491,11 @@ async fn panel_plugins_are_discoverable() {
     assert_eq!(std::env::split_paths(&path).next().unwrap(), bin);
     assert!(bin.join("sietch-bridge").is_file());
     #[cfg(windows)]
-    assert!(bin.join("sietch-bridge.ps1").is_file() && bin.join("sietch-bridge.cmd").is_file());
+    assert!(
+        !bin.join("sietch-bridge.ps1").exists()
+            && tmp.path().join("lib/sietch-bridge.ps1").is_file()
+            && bin.join("sietch-bridge.cmd").is_file()
+    );
     let cli = |args: &[&str]| {
         #[cfg(windows)]
         let mut cmd = tokio::process::Command::new(bin.join("sietch-bridge.cmd"));
@@ -3499,7 +3604,7 @@ async fn multi_command_usage_keeps_totals_and_bounds_context() {
         assert_eq!(usage.input_tokens, 859_299);
         assert_eq!(usage.total_tokens, 862_974);
         assert_eq!(usage.context_tokens, Some(expected));
-        assert_eq!(usage.context_window, Some(400_000));
+        assert_eq!(usage.context_window, Some(258_400));
     }
 }
 #[test]
@@ -4145,4 +4250,140 @@ fn artifact_label_edit() {
         assert_eq!(changes.lock().unwrap().last(), Some(&board.seq));
     }
     assert!(store.update_artifact_label(d, "missing", None).is_err());
+}
+
+#[tokio::test]
+async fn sharp_drop_clears_thread_state() {
+    let (tmp, store, b, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    for (run, count) in [("before", 40000), ("after", 19999)] {
+        app.announced.lock().unwrap().insert("sid".into(), 1);
+        app.attached
+            .lock()
+            .unwrap()
+            .insert("sid".into(), Default::default());
+        let (tx, _) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: run.into(),
+                space_dir: b.space_dir.clone(),
+                provider: AgentProvider::Antigravity,
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+        app.emit_event(AgentEvent::Finished {
+            run_id: run.into(),
+            thread_id: Some("sid".into()),
+            usage: Some(RunLogUsage {
+                context_tokens: Some(count),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(
+            app.announced.lock().unwrap().contains_key("sid"),
+            run == "before"
+        );
+        assert_eq!(
+            app.attached.lock().unwrap().contains_key("sid"),
+            run == "before"
+        );
+    }
+}
+#[tokio::test]
+async fn helper_routes_and_error_bodies() {
+    use axum::{
+        http::{Method, StatusCode, Uri},
+        Json, Router,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    #[cfg(windows)]
+    std::fs::write(bin.join("sietch-bridge.ps1"), "stale").unwrap();
+    helper::prepend_bin_to_path(tmp.path());
+    assert!(!bin.join("sietch-bridge.ps1").exists());
+    let router=Router::new().fallback(|uri:Uri,method:Method,body:String|async move{
+ let status=match uri.path(){"/generate"=>StatusCode::CONFLICT,"/plugins/foo/test"=>StatusCode::BAD_REQUEST,_=>StatusCode::OK};
+ (status,Json(json!({"uri":uri.to_string(),"method":method.to_string(),"body":serde_json::from_str::<Value>(&body).ok(),"error":"prompt_guide_required","token":"hidden-token","guideRev":"rev42"})))
+ });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    for (args, route, status) in [
+        (vec!["context", "--all"], "/context?all=1&runId=run", 200),
+        (
+            vec!["guide", "foo", "--key", "k"],
+            "/tools/foo/guide?key=k",
+            200,
+        ),
+        (
+            vec!["options", "foo", "field", "--q", "q", "--limit", "3"],
+            "/tools/foo/options/field?q=q&limit=3",
+            200,
+        ),
+        (
+            vec![
+                "generate",
+                "--prompt",
+                "p",
+                "--model",
+                "m",
+                "--guide-rev",
+                "r",
+                "--parent",
+                "a",
+                "--parent",
+                "b",
+            ],
+            "/generate",
+            409,
+        ),
+        (
+            vec!["action", "foo", "test", "--params-json", "{}"],
+            "/plugins/foo/test",
+            400,
+        ),
+    ] {
+        let exe = if cfg!(windows) {
+            "sietch-bridge.cmd"
+        } else {
+            "sietch-bridge"
+        };
+        let out = tokio::process::Command::new(bin.join(exe))
+            .args(args)
+            .env("SIETCH_API_URL", &url)
+            .env("SIETCH_API_TOKEN", "hidden-token")
+            .env("SIETCH_RUN_ID", "run")
+            .output()
+            .await
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), status == 200, "{err}");
+        let text = if status == 200 {
+            String::from_utf8_lossy(&out.stdout)
+        } else {
+            assert!(err.contains(&status.to_string()), "{err}");
+            err
+        };
+        assert!(
+            !text.contains("hidden-token") && text.contains("[redacted]"),
+            "{text}"
+        );
+        let data: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+        assert_eq!(data["uri"], route);
+        assert_eq!(data["guideRev"], "rev42");
+        assert_eq!(data["method"], if status == 200 { "GET" } else { "POST" });
+        if status == 409 {
+            assert_eq!(data["body"]["parentIds"], json!(["a", "b"]));
+            assert_eq!(data["body"]["guideRev"], "r");
+        }
+        if status == 400 {
+            assert_eq!(data["body"]["params"], json!({}));
+        }
+    }
+    server.abort();
 }
