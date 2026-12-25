@@ -1,11 +1,24 @@
-use crate::{bridge::Backend, AgentEvent::*, *};
+use crate::{
+    bridge::Backend,
+    pool::{Acquired, ResidentSlot, SlotFuture, SlotKey},
+    AgentEvent::*,
+    *,
+};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::{collections::HashMap, process::Stdio};
+use std::{
+    collections::{HashMap, VecDeque},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::oneshot,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout},
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
 };
 
 async fn blocks(input: String, images: Vec<String>) -> Result<(Vec<Value>, Vec<String>)> {
@@ -415,6 +428,129 @@ impl Stream {
     }
 }
 
+struct StderrDrain {
+    tail: Arc<Mutex<VecDeque<u8>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for StderrDrain {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct ClaudeSlot {
+    id: String,
+    account: String,
+    thread: Option<String>,
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    stderr: StderrDrain,
+    broken: bool,
+}
+
+impl ResidentSlot for ClaudeSlot {
+    fn slot_id(&self) -> &str {
+        &self.id
+    }
+    fn account_id(&self) -> &str {
+        &self.account
+    }
+    fn provider(&self) -> AgentProvider {
+        AgentProvider::Claude
+    }
+    fn loaded_thread_id(&self) -> Option<&str> {
+        self.thread.as_deref()
+    }
+    fn is_alive(&mut self) -> bool {
+        !self.broken && matches!(self.child.try_wait(), Ok(None))
+    }
+    fn shutdown(mut self: Box<Self>) -> SlotFuture<'static> {
+        Box::pin(async move {
+            drop(self.stdin);
+            if !matches!(
+                timeout(Duration::from_millis(1500), self.child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                codex::stop(&mut self.child).await;
+            }
+        })
+    }
+}
+
+impl ClaudeSlot {
+    fn spawn(
+        app: &Backend,
+        account: &ProviderAccount,
+        path: &str,
+        space: &str,
+        argv: Vec<String>,
+    ) -> Result<Self> {
+        let id = store::id();
+        let mut cmd = settings::claude_command(path);
+        account.apply(&mut cmd)?;
+        let mut child = cmd
+            .args(argv)
+            .current_dir(space)
+            .env(
+                "PATH",
+                crate::helper::prepend_bin_to_path(app.settings.dir()),
+            )
+            .env("SIETCH_API_URL", &app.url)
+            .env("SIETCH_API_TOKEN", &app.token)
+            .env("SIETCH_SESSION_SLOT", &id)
+            .env_remove("SIETCH_RUN_ID")
+            .env_remove("SIETCH_SPACE_DIR")
+            .env_remove("SIETCH_SCRATCH_DIR")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Claude CLI를 실행할 수 없습니다")?;
+
+        let mut stderr = child.stderr.take().unwrap();
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let buffer = tail.clone();
+        let task = tokio::spawn(async move {
+            let mut bytes = [0; 4096];
+            while let Ok(n) = stderr.read(&mut bytes).await {
+                if n == 0 {
+                    break;
+                }
+                let mut tail = buffer.lock().unwrap();
+                let discard = (tail.len() + n).saturating_sub(16384);
+                tail.drain(..discard);
+                tail.extend(&bytes[..n]);
+            }
+        });
+        Ok(Self {
+            id,
+            account: account.id.clone(),
+            thread: None,
+            stdin: child.stdin.take().unwrap(),
+            lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+            stderr: StderrDrain { tail, task },
+            broken: false,
+        })
+    }
+
+    async fn send(&mut self, content: Vec<Value>) -> Result<()> {
+        let mut payload = serde_json::to_vec(
+            &json!({"type":"user","message":{"role":"user","content":content}}),
+        )?;
+        payload.push(b'\n');
+
+        self.stdin.write_all(&payload).await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+}
+
 pub(crate) async fn execute(
     app: &Backend,
     run: &str,
@@ -464,93 +600,73 @@ pub(crate) async fn execute(
         AgentProvider::Claude,
     );
     let (content, keys) = blocks(codex::mode_prompt(mode, input), images).await?;
-    let mut payload =
-        serde_json::to_vec(&json!({"type":"user","message":{"role":"user","content":content}}))?;
-    payload.push(b'\n');
-    drop(content);
     {
         let mut runs = app.runs.lock().unwrap();
         let active = runs.get_mut(run).context("Run cancelled")?;
         active.pending_images = keys;
     }
-    let mut cmd = settings::claude_command(&cfg.claude_path);
-    account.apply(&mut cmd)?;
-    let mut child = cmd
-        .args(argv)
-        .current_dir(&b.space_dir)
-        .env(
-            "PATH",
-            crate::helper::prepend_bin_to_path(app.settings.dir()),
-        )
-        .env("SIETCH_API_URL", &app.url)
-        .env("SIETCH_API_TOKEN", &app.token)
-        .env("SIETCH_SPACE_DIR", &b.space_dir)
-        .env("SIETCH_SCRATCH_DIR", &b.scratch_dir)
-        .env("SIETCH_RUN_ID", run)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Claude CLI를 실행할 수 없습니다")?;
-    let mut stdin = child.stdin.take().unwrap();
-    let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<runs::SteerPayload>();
-    app.runs
-        .lock()
-        .unwrap()
-        .get_mut(run)
-        .context("Run cancelled")?
-        .steer_tx = Some(steer_tx);
-    let space = b.space_dir.clone();
-    let writer = async move {
-        stdin.write_all(&payload).await?;
-        stdin.flush().await?;
-        while let Some(next) = steer_rx.recv().await {
-            let paths = codex::validated_images(&space, &next.extra_images)?;
-            let mut prompt = next.prompt;
-            if !paths.is_empty() {
-                prompt.push_str(&format!("\nPasted image paths: {}", json!(paths)));
-            }
-            let (content, _) = blocks(prompt, paths).await?;
-            let mut data = serde_json::to_vec(
-                &json!({"type":"user","message":{"role":"user","content":content}}),
-            )?;
-            data.push(b'\n');
-            stdin.write_all(&data).await?;
-            stdin.flush().await?;
-        }
-        Ok::<_, anyhow::Error>(())
+    let path = settings::resolve_claude(&cfg.claude_path);
+    let path = path.to_string_lossy();
+    // The pool can fall back to any slot with this key. A Claude process
+    // cannot switch conversations, even if every launch flag matches.
+    let claude_slot_key = |sid: &str| SlotKey {
+        account_id: account.id.clone(),
+        fingerprint: json!(["claude", path, b.space_dir, mode, model, effort, fast, sid])
+            .to_string(),
     };
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let stderr = child.stderr.take().unwrap();
-    let close_input = || {
-        if let Some(active) = app.runs.lock().unwrap().get_mut(run) {
-            active.steer_tx = None;
-        }
+    let key = thread
+        .as_deref()
+        .map(claude_slot_key)
+        .unwrap_or_else(|| SlotKey {
+            account_id: account.id.clone(),
+            fingerprint: format!("claude:pending:{}", store::id()),
+        });
+    let mut lease = match app
+        .pool
+        .acquire(AgentProvider::Claude, &key, thread.as_deref())?
+    {
+        Acquired::Reused(lease) => lease,
+        Acquired::Vacant(ticket) => ticket.fill(Box::new(ClaudeSlot::spawn(
+            app,
+            account,
+            &path,
+            &b.space_dir,
+            argv,
+        )?)),
     };
-    // Dropping the sender alone would still drain queued messages after a result.
-    let (shutdown, stop_writing) = oneshot::channel::<()>();
-    let writer = async move {
-        tokio::select! {
-            biased;
-            _ = stop_writing => Ok(()),
-            result = writer => result,
-        }
-    };
-    let reader = async {
-        let mut shutdown = Some(shutdown);
+    let slot = lease
+        .downcast::<ClaudeSlot>()
+        .context("Invalid Claude slot")?;
+    let guard = app.bind_slot(slot.id.clone(), run.to_owned(), b.space_dir.clone());
+    let drive = async {
+        slot.send(content).await?;
+        let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<runs::SteerPayload>();
+        app.runs
+            .lock()
+            .unwrap()
+            .get_mut(run)
+            .context("Run cancelled")?
+            .steer_tx = Some(steer_tx);
         let mut stream = Stream::default();
-        let mut grace = codex::Grace::default();
-        while let Some(line) = grace.next(&mut lines).await? {
+        while !stream.finished {
+            let line = tokio::select! {
+                biased;
+                line = slot.lines.next_line() => line?.context("Claude 결과를 받지 못했습니다")?,
+                next = steer_rx.recv() => {
+                    let next = next.context("Run cancelled")?;
+                    let paths = codex::validated_images(&b.space_dir, &next.extra_images)?;
+                    let mut prompt = next.prompt;
+                    if !paths.is_empty() {
+                        prompt.push_str(&format!("\nPasted image paths: {}", json!(paths)));
+                    }
+                    let (content, _) = blocks(prompt, paths).await?;
+                    slot.send(content).await?;
+                    continue;
+                }
+            };
             let was_compacted = stream.compacted;
             stream.line(&line, &app.token, run, |event| app.emit_event(event))?;
-            if stream.finished {
-                close_input();
-                drop(shutdown.take());
-                grace.start();
-            }
+
             if stream.compacted && !was_compacted {
                 if let Some(id) = stream.thread.as_ref().or(thread.as_ref()) {
                     app.mark_compacted(id);
@@ -580,67 +696,255 @@ pub(crate) async fn execute(
                 }
             }
         }
-        close_input();
-        drop(shutdown);
-        grace.start();
-        let status = grace.wait(&mut child).await?;
-        Ok::<_, anyhow::Error>((stream, status))
-    };
-    let collect = async {
-        let stderr = settings::capture(stderr);
-        tokio::pin!(stderr);
-        let mut err = None;
-        let io = async {
-            let (_, out) = tokio::try_join!(writer, reader)?;
-            Ok::<_, anyhow::Error>(out)
-        };
-        tokio::pin!(io);
-        let (stream, status) = tokio::select! {
-            output = &mut io => output?,
-            captured = &mut stderr => {
-                err = Some(captured?);
-                io.await?
-            }
-        };
-        if !stream.finished || status.is_some_and(|s| !s.success()) {
-            let err = match err {
-                Some(s) => s,
-                None => tokio::time::timeout(std::time::Duration::from_secs(1), stderr)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default(),
-            };
-            anyhow::bail!(
-                "{}",
-                settings::diagnostic(&err.replace(&app.token, "[redacted]"))
-                    .unwrap_or_else(|| format!("Claude 결과를 받지 못했습니다 ({status:?})"))
-            );
-        }
-        let id = stream.thread.or_else(|| thread.clone());
-        if let Some(id) = &id {
-            if stream.compacted {
-                app.mark_compacted(id);
-            } else {
-                app.announced.lock().unwrap().insert(id.clone(), revision);
-            }
-        }
-        Ok((id, stream.usage))
+
+        Ok::<_, anyhow::Error>(stream)
     };
     let result = tokio::select! {
-        _=rx=>Err(anyhow::anyhow!("Run cancelled")),
-        result=collect=>result,
+        biased;
+        _ = rx => Err(anyhow::anyhow!("Run cancelled")),
+        result = drive => result,
     };
-    close_input();
-    if result.is_err() {
-        codex::stop(&mut child).await;
+    if let Some(active) = app.runs.lock().unwrap().get_mut(run) {
+        active.steer_tx = None;
     }
-    result
+    drop(guard);
+    let stream = match result {
+        Ok(stream) if slot.is_alive() => stream,
+        other => {
+            slot.broken = true;
+            let err = other
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("Claude CLI exited unexpectedly"));
+            let tail = slot.stderr.tail.clone();
+            app.pool.retire(lease).await;
+            let mut bytes = tail.lock().unwrap();
+            let stderr =
+                String::from_utf8_lossy(bytes.make_contiguous()).replace(&app.token, "[redacted]");
+            return Err(match settings::diagnostic(&stderr) {
+                Some(detail) => anyhow::anyhow!("{err}: {detail}"),
+                None => err,
+            });
+        }
+    };
+    let id = stream.thread.or(thread);
+    if let Some(sid) = &id {
+        if stream.compacted {
+            app.mark_compacted(sid);
+        } else {
+            app.announced.lock().unwrap().insert(sid.clone(), revision);
+        }
+        slot.thread = Some(sid.clone());
+        lease.set_key(claude_slot_key(sid));
+        app.pool.release(lease).await;
+    } else {
+        app.pool.retire(lease).await;
+    }
+    Ok((id, stream.usage))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Mock {
+        tmp: tempfile::TempDir,
+        app: Arc<Backend>,
+        board: SpaceBoard,
+        ready: mpsc::UnboundedReceiver<String>,
+    }
+
+    impl Mock {
+        async fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let store = store::Store::new(Arc::new(|_| {}));
+            let board = store
+                .open(&root.join("space"), Some("Test".into()))
+                .unwrap();
+            let script = r#"import json, os, pathlib, sys
+env = os.environ
+assert not any(k in env for k in ('SIETCH_RUN_ID','SIETCH_SPACE_DIR','SIETCH_SCRATCH_DIR'))
+slot = env['SIETCH_SESSION_SLOT']
+resume = sys.argv[sys.argv.index('--resume')+1] if '--resume' in sys.argv else None
+sid = resume or 'sid-' + slot
+def text(line):
+    v = json.loads(line)
+    assert v['type']=='user' and v['message']['role']=='user'
+    return v['message']['content'][0]['text']
+for turn, line in enumerate(sys.stdin, 1):
+    assert 'initial' in text(line)
+    pathlib.Path('wire').write_text(json.dumps(dict(pid=os.getpid(),slot=slot,sid=sid,resume=resume,turn=turn)))
+    print(json.dumps(dict(type='system',subtype='init',session_id=sid)),flush=True)
+    follow = sys.stdin.readline()
+    if not follow:
+        pathlib.Path('closed-'+slot).touch()
+        break
+    assert text(follow)=='continue'
+    print(json.dumps(dict(type='result',result='done',session_id=sid)),flush=True)
+"#;
+            #[cfg(windows)]
+            let path = {
+                let path = root.join("mock.cmd");
+                std::fs::write(root.join("mock.py"), script).unwrap();
+                std::fs::write(&path, r#"@python -u "%~dp0mock.py" %*"#).unwrap();
+                path
+            };
+            #[cfg(unix)]
+            let path = {
+                use std::os::unix::fs::PermissionsExt;
+                let path = root.join("mock");
+                std::fs::write(&path, format!("#!/usr/bin/env python3\n{script}")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                path
+            };
+            let settings = settings::Settings::new(root.into());
+            settings
+                .update(SettingsUpdate {
+                    claude_path: Some(path.to_string_lossy().into_owned()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let (tx, ready) = mpsc::unbounded_channel();
+            let app = Backend::start(
+                store,
+                settings,
+                Arc::new(move |e| {
+                    if let Thread { run_id, .. } = e {
+                        let _ = tx.send(run_id);
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            Self {
+                tmp,
+                app,
+                board,
+                ready,
+            }
+        }
+
+        async fn turn(&mut self, thread: Option<&str>, fast: bool, cancel: bool) -> Value {
+            let app = &self.app;
+            let run = store::id();
+            let account = app
+                .settings
+                .config()
+                .unwrap()
+                .accounts
+                .into_iter()
+                .find(|a| a.provider == AgentProvider::Claude)
+                .unwrap();
+            let (tx, mut rx) = oneshot::channel();
+            app.begin_run(
+                RunLogEntry {
+                    run_id: run.clone(),
+                    space_dir: self.board.space_dir.clone(),
+                    ..Default::default()
+                },
+                tx,
+            )
+            .unwrap();
+            let execute = execute(
+                app,
+                &run,
+                self.board.clone(),
+                "initial".into(),
+                Default::default(),
+                thread.map(String::from),
+                AgentRunOptions {
+                    fast_mode: Some(fast),
+                    ..Default::default()
+                },
+                &account,
+                None,
+                &mut rx,
+            );
+            tokio::pin!(execute);
+            timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    id = self.ready.recv() => assert_eq!(id.as_deref(), Some(run.as_str())),
+                    early = &mut execute => panic!("Early exit: {early:?}"),
+                }
+                let space = self.tmp.path().join("space");
+                let wire: Value =
+                    serde_json::from_slice(&std::fs::read(space.join("wire")).unwrap()).unwrap();
+                let slot = wire["slot"].as_str().unwrap();
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert("x-sietch-slot", slot.parse().unwrap());
+                let binding = app.resolve_slot(&headers).unwrap();
+                assert_eq!(binding.run_id, run);
+                assert_eq!(binding.space_dir, self.board.space_dir);
+                if cancel {
+                    app.cancel(&run);
+                    assert!(execute.await.is_err());
+                    assert!(space.join(format!("closed-{slot}")).exists());
+                } else {
+                    assert!(
+                        app.steer_agent(&run, "continue".into(), vec![])
+                            .unwrap()
+                            .delivered
+                    );
+                    let (sid, _) = execute.await.unwrap();
+                    assert_eq!(sid.as_deref(), wire["sid"].as_str());
+                    assert!(app.runs.lock().unwrap()[&run].steer_tx.is_none());
+                }
+                assert!(app.resolve_slot(&headers).is_none());
+                wire
+            })
+            .await
+            .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_turn_rebinds_and_steers_without_resume() {
+        let mut mock = Mock::new().await;
+        let first = mock.turn(None, false, false).await;
+        for turn in 2..=3 {
+            let next = mock.turn(first["sid"].as_str(), false, false).await;
+            assert_eq!(next["pid"], first["pid"]);
+            assert_eq!(next["slot"], first["slot"]);
+            assert_eq!(next["turn"], turn);
+            assert!(next["resume"].is_null());
+        }
+        mock.app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn new_chat_isolated_from_idle_conversation() {
+        let mut mock = Mock::new().await;
+        let first = mock.turn(None, false, false).await;
+        let second = mock.turn(None, false, false).await;
+        assert_ne!(first["pid"], second["pid"]);
+        assert_ne!(first["sid"], second["sid"]);
+        assert!(second["resume"].is_null());
+        let again = mock.turn(first["sid"].as_str(), false, false).await;
+        assert_eq!(again["pid"], first["pid"]);
+        mock.app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn changing_fast_mode_resumes_in_fresh_process() {
+        let mut mock = Mock::new().await;
+        let first = mock.turn(None, false, false).await;
+        let second = mock.turn(first["sid"].as_str(), true, false).await;
+        assert_ne!(first["pid"], second["pid"]);
+        assert_eq!(second["resume"], first["sid"]);
+        mock.app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_warm_turn_retires_before_resume() {
+        let mut mock = Mock::new().await;
+        let first = mock.turn(None, false, false).await;
+        let cancelled = mock.turn(first["sid"].as_str(), false, true).await;
+        assert_eq!(cancelled["pid"], first["pid"]);
+        let next = mock.turn(first["sid"].as_str(), false, false).await;
+        assert_ne!(next["slot"], first["slot"]);
+        assert_eq!(next["resume"], first["sid"]);
+        mock.app.shutdown().await;
+    }
     #[test]
     fn fast_mode_always_overrides_global_settings() {
         for (fast, settings) in [
