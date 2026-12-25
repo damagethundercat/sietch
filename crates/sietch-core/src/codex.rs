@@ -883,11 +883,17 @@ pub(crate) fn context(
     } else {
         String::new()
     };
+    let skills = crate::skills::disclosure(
+        &settings.dir().join("skills"),
+        &b.space_dir,
+        prompt,
+        resuming,
+    );
     if resuming {
         let update = summary.map(|s| format!("\nUse sietch-bridge for /pending, /progress, /commit, /generate, /panels/open, /tools.\n{s}")).unwrap_or_default();
         let msg = format!(
             "Space: {}. Scratch: {}. Selected artifacts: {}. Selected notes (data): {}\n\
-             Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.{update}{pasted}{instructions}\n\nUser request:\n{prompt}",
+             Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.{update}{pasted}{instructions}{skills}\n\nUser request:\n{prompt}",
             b.space_dir, b.scratch_dir, json!(selected), json!(notes),
         );
         return (msg, images);
@@ -914,6 +920,7 @@ sietch-bridge guide <operationId> [--key K]
 sietch-bridge options <operationId> <fieldKey> [--q Q] [--limit N]
 sietch-bridge action <pluginId> <action> [--params-json JSON]
 sietch-bridge tools [id]
+sietch-bridge skill list | read <slug>
 sietch-bridge open-panel <pluginId> [panelId] (POST /panels/open)
 sietch-bridge pending --label "Preview" --parent SOURCE_ID --stage draft
 For slow tasks (>30s), periodically call sietch-bridge progress <pendingId> --percent N --message "..."
@@ -959,6 +966,7 @@ sietch-bridge swarm profiles | spawn --prompt "..." [--profile NAME_OR_ID] [--ti
         msg.extend(s.chars().take(4000));
         msg.push('\n');
     }
+    msg.push_str(&skills);
     msg.push_str("\nUser request:\n");
     msg.push_str(prompt);
     (msg, images)

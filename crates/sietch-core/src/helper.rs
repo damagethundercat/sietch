@@ -152,6 +152,18 @@ try {
     $allowed = @()
     $query = @()
     switch ($cmd) {
+        'skill' {
+            $method = 'GET'
+            $route = '/skills'
+            switch ($args[$i++]) {
+                'list' {}
+                'read' {
+                    if (!$args[$i]) { throw 'Missing skill slug' }
+                    $route += '/' + [uri]::EscapeDataString($args[$i++])
+                }
+                default { throw 'Unknown skill command' }
+            }
+        }
         'swarm' {
             $op = $args[$i++]
             $route = "/swarm/$op"
@@ -308,6 +320,9 @@ def main(token):
     parser = SafeParser()
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('context').add_argument('--all', action='store_const', const='1')
+    skill = commands.add_parser('skill').add_subparsers(dest='op', required=True)
+    skill.add_parser('list')
+    skill.add_parser('read').add_argument('slug')
     swarm = commands.add_parser('swarm').add_subparsers(dest='op', required=True)
     swarm.add_parser('profiles')
     spawn = swarm.add_parser('spawn')
@@ -385,7 +400,11 @@ def main(token):
     if command not in ('guide','options','tools') and os.getenv('SIETCH_RUN_ID'):
         data['runId'] = os.environ['SIETCH_RUN_ID']
     route = '/' + command
-    if command == 'swarm':
+    if command == 'skill':
+        route = '/skills'
+        if data.pop('op') == 'read':
+            route += '/' + url.quote(data.pop('slug'), safe='')
+    elif command == 'swarm':
         op = data.pop('op')
         route += '/' + op
         if op == 'status':
@@ -417,7 +436,7 @@ def main(token):
         route = '/panels/open'
     elif command == 'progress':
         route = '/pending/' + url.quote(data.pop('id'), safe='') + '/progress'
-    body = None if route.startswith(('/swarm/status?', '/swarm/profiles')) or command in ('tools','context','guide','options') else json.dumps(data, ensure_ascii=False).encode()
+    body = None if route.startswith(('/swarm/status?', '/swarm/profiles')) or command in ('skill','tools','context','guide','options') else json.dumps(data, ensure_ascii=False).encode()
     req = http.Request(os.environ['SIETCH_API_URL'].rstrip('/') + route, body,
                        {'Content-Type':'application/json'})
     req.add_unredirected_header('Authorization','Bearer ' + token)

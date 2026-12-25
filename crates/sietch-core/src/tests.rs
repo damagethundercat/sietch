@@ -4683,6 +4683,8 @@ async fn helper_routes_and_error_bodies() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     for (args, route, status) in [
+        (vec!["skill", "list"], "/skills", 200),
+        (vec!["skill", "read", "demo"], "/skills/demo", 200),
         (vec!["swarm", "profiles"], "/swarm/profiles", 200),
         (
             vec![
@@ -4756,7 +4758,7 @@ async fn helper_routes_and_error_bodies() {
         };
         let native = tokio::process::Command::new(bin.join(exe));
         let mut commands = vec![native];
-        if cfg!(windows) && args[0] == "swarm" {
+        if cfg!(windows) && matches!(args[0], "swarm" | "skill") {
             let mut python = tokio::process::Command::new("python");
             python.args(["-c", helper::PYTHON]);
             commands.push(python);
@@ -5919,6 +5921,25 @@ async fn session_slot_rebinds_runs() {
     assert_eq!(context(None).await.1["spaceDir"], b.space_dir);
     assert_eq!(context(Some("other")).await.1["spaceDir"], b.space_dir);
 
+    let root = app.settings.dir().join("skills");
+    skills::save(
+        &root,
+        Some(&second.space_dir),
+        SkillScope::Space,
+        "demo",
+        "slot body",
+    )
+    .unwrap();
+    let (_, index) = call("GET", "/skills?runId=turn1", Some("s"), Value::Null).await;
+    assert_eq!(index[0]["slug"], "demo");
+    let (_, detail) = call("GET", "/skills/demo?runId=turn1", Some("s"), Value::Null).await;
+    assert_eq!(detail["content"], "slot body");
+    assert_eq!(
+        call("GET", "/skills/demo?runId=turn1", None, Value::Null)
+            .await
+            .0,
+        404
+    );
     // Every write below names the stale run and space.
     let stale = |mut body: Value| {
         body["runId"] = json!("turn1");
@@ -5987,3 +6008,54 @@ async fn session_slot_rebinds_runs() {
     assert_eq!(stop("worker2").await.0, 400);
 }
 mod codex_server;
+
+#[test]
+fn skills_progressive_prompt() {
+    let (tmp, _store, b, _) = fixture();
+    let settings = Settings::new(tmp.path().into());
+    let g = settings.dir().join("skills");
+    let d = skills::save(
+        &g,
+        None,
+        SkillScope::Global,
+        "paint",
+        "---\ndescription: Short\n---\nPrivate body",
+    )
+    .unwrap();
+    let ctx = |prompt: &str, resume| {
+        codex::context(
+            &b,
+            &Default::default(),
+            &[],
+            &[],
+            prompt,
+            &settings,
+            resume,
+            &Default::default(),
+            None,
+            None,
+            None,
+            AgentProvider::Codex,
+        )
+        .0
+    };
+    let fresh = ctx("go", false);
+    assert!(fresh.contains("- paint: Short") && fresh.contains("sietch-bridge skill list"));
+    assert!(!fresh.contains("Private body"));
+    for prompt in [
+        "go",
+        "foo/paint https://test/paint /paint/file /painted /missing",
+    ] {
+        let warm = ctx(prompt, true);
+        assert!(
+            !warm.contains("Available skills")
+                && !warm.contains("Invoked skills")
+                && !warm.contains("Private body")
+        );
+    }
+    for resume in [true, false] {
+        let msg = ctx("/paint\u{B85C} /paint, /PAINT!", resume);
+        assert!(msg.contains(&d.entry.path) && msg.contains("Invoked skills:"));
+        assert_eq!(msg.matches("Private body").count(), 1);
+    }
+}

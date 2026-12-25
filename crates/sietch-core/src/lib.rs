@@ -11,6 +11,7 @@ pub mod plugins;
 pub mod pool;
 pub mod runs;
 pub mod settings;
+pub mod skills;
 pub mod store;
 pub mod swarm;
 pub mod terminal;

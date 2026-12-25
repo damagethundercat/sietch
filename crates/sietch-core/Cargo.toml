@@ -17,6 +17,7 @@ axum = "0.8"
 tokio-util = { version = "0.7", features = ["io"] }
 tokio = { version = "1", features = ["full"] }
 portable-pty = "0.9"
+serde_yaml_ng = "0.10.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

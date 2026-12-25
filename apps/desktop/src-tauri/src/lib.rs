@@ -671,6 +671,150 @@ async fn save_workspaces(space_dir: String, data: serde_json::Value) -> Result<(
 }
 
 #[tauri::command]
+async fn list_skills(
+    app: State<'_, Arc<Backend>>,
+    space_dir: Option<String>,
+) -> Result<Vec<SkillEntry>, String> {
+    skills::list(&app.settings.dir().join("skills"), space_dir.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn read_skill(
+    app: State<'_, Arc<Backend>>,
+    space_dir: Option<String>,
+    scope: Option<SkillScope>,
+    slug: String,
+) -> Result<SkillDetail, String> {
+    skills::read(
+        &app.settings.dir().join("skills"),
+        space_dir.as_deref(),
+        scope,
+        &slug,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_skill(
+    app: State<'_, Arc<Backend>>,
+    space_dir: Option<String>,
+    scope: SkillScope,
+    slug: String,
+    content: String,
+) -> Result<SkillDetail, String> {
+    skills::save(
+        &app.settings.dir().join("skills"),
+        space_dir.as_deref(),
+        scope,
+        &slug,
+        &content,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_skill(
+    app: State<'_, Arc<Backend>>,
+    space_dir: Option<String>,
+    scope: SkillScope,
+    slug: String,
+) -> Result<(), String> {
+    skills::delete(
+        &app.settings.dir().join("skills"),
+        space_dir.as_deref(),
+        scope,
+        &slug,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn copy_skill(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    from: SkillScope,
+    to: SkillScope,
+    slug: String,
+    overwrite: bool,
+) -> Result<SkillEntry, String> {
+    skills::copy_skill(
+        &app.settings.dir().join("skills"),
+        &space_dir,
+        from,
+        to,
+        &slug,
+        overwrite,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_skill_enabled(space_dir: String, slug: String, enabled: bool) -> Result<(), String> {
+    skills::set_enabled(&space_dir, &slug, enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_skills_local(
+    app: State<'_, Arc<Backend>>,
+    space_dir: Option<String>,
+    scope: SkillScope,
+    source_dir: String,
+    overwrite: bool,
+) -> Result<Vec<SkillEntry>, String> {
+    skills::import_local(
+        &app.settings.dir().join("skills"),
+        space_dir.as_deref(),
+        scope,
+        std::path::Path::new(&source_dir),
+        overwrite,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_skills_github(
+    app: State<'_, Arc<Backend>>,
+    space_dir: Option<String>,
+    scope: SkillScope,
+    url: String,
+    overwrite: bool,
+) -> Result<Vec<SkillEntry>, String> {
+    skills::import_github(
+        &app.settings.dir().join("skills"),
+        space_dir.as_deref(),
+        scope,
+        &url,
+        overwrite,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_external_skill_sources() -> Result<Vec<ExternalSkillSource>, String> {
+    Ok(skills::list_external_sources())
+}
+
+#[tauri::command]
+async fn open_skills_folder(
+    app: State<'_, Arc<Backend>>,
+    scope: SkillScope,
+    space_dir: Option<String>,
+    slug: Option<String>,
+) -> Result<String, String> {
+    let path = skills::ensure_dir(
+        &app.settings.dir().join("skills"),
+        scope,
+        space_dir.as_deref(),
+        slug.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    open_default(&path)?;
+    Ok(path)
+}
+
+#[tauri::command]
 async fn list_space_skills(space_dir: String) -> Result<Vec<SpaceSkillEntry>, String> {
     store::list_space_skills(&space_dir).map_err(|e| e.to_string())
 }
@@ -1669,6 +1813,16 @@ pub fn run() {
             save_sessions,
             get_workspaces,
             save_workspaces,
+            list_skills,
+            read_skill,
+            save_skill,
+            delete_skill,
+            copy_skill,
+            set_skill_enabled,
+            import_skills_local,
+            import_skills_github,
+            list_external_skill_sources,
+            open_skills_folder,
             list_space_skills,
             open_space_skills_folder,
             open_space_folder,

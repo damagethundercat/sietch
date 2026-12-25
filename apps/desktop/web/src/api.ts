@@ -24,6 +24,7 @@ import type {
   CanvasArtifact,
   CanvasNote,
   CanvasSection,
+  ExternalSkillSource,
   GenerateImageArgs,
   ImportBytesArgs,
   MarketplaceCatalog,
@@ -39,6 +40,9 @@ import type {
   ProviderUsage,
   SelectionSnapshot,
   SettingsUpdate,
+  SkillDetail,
+  SkillEntry,
+  SkillScope,
   SteerResult,
   SpaceBoard,
   SpaceSkillEntry,
@@ -145,6 +149,21 @@ export interface SietchApi {
   listSpaceSkills(spaceDir: string): Promise<SpaceSkillEntry[]>;
   /** Creates the folder if needed, opens it and returns its path. */
   openSpaceSkillsFolder(spaceDir: string): Promise<string>;
+  /** Global skills, plus those of the Space when given. */
+  listSkills(spaceDir?: string): Promise<SkillEntry[]>;
+  readSkill(slug: string, options?: { spaceDir?: string; scope?: SkillScope }): Promise<SkillDetail>;
+  /** Creates the skill or replaces its SKILL.md. The `space` scope needs a `spaceDir`. */
+  saveSkill(scope: SkillScope, slug: string, content: string, spaceDir?: string): Promise<SkillDetail>;
+  deleteSkill(scope: SkillScope, slug: string, spaceDir?: string): Promise<void>;
+  copySkill(spaceDir: string, from: SkillScope, to: SkillScope, slug: string, overwrite?: boolean): Promise<SkillEntry>;
+  /** Turns a skill on or off for one Space. */
+  setSkillEnabled(spaceDir: string, slug: string, enabled: boolean): Promise<void>;
+  importSkillsLocal(scope: SkillScope, sourceDir: string, options?: { spaceDir?: string; overwrite?: boolean }): Promise<SkillEntry[]>;
+  importSkillsGithub(scope: SkillScope, url: string, options?: { spaceDir?: string; overwrite?: boolean }): Promise<SkillEntry[]>;
+  /** Skill folders of other tools found on this machine. */
+  listExternalSkillSources(): Promise<ExternalSkillSource[]>;
+  /** Opens the folder of a scope, or of one skill, and returns its path. */
+  openSkillsFolder(scope: SkillScope, options?: { spaceDir?: string; slug?: string }): Promise<string>;
   cancelAgent(runId: string): Promise<void>;
   getProviderUsage(): Promise<UsageSnapshot>;
   getProviderAuth(): Promise<ProviderAuthSnapshot>;
@@ -267,6 +286,18 @@ const tauriApi: SietchApi = {
   saveWorkspaces: (spaceDir, data) => invoke("save_workspaces", { spaceDir, data }),
   listSpaceSkills: (spaceDir) => invoke("list_space_skills", { spaceDir }),
   openSpaceSkillsFolder: (spaceDir) => invoke("open_space_skills_folder", { spaceDir }),
+  listSkills: (spaceDir) => invoke("list_skills", { spaceDir: spaceDir ?? null }),
+  readSkill: (slug, options) => invoke("read_skill", { spaceDir: options?.spaceDir ?? null, scope: options?.scope ?? null, slug }),
+  saveSkill: (scope, slug, content, spaceDir) => invoke("save_skill", { spaceDir: spaceDir ?? null, scope, slug, content }),
+  deleteSkill: (scope, slug, spaceDir) => invoke("delete_skill", { spaceDir: spaceDir ?? null, scope, slug }),
+  copySkill: (spaceDir, from, to, slug, overwrite) => invoke("copy_skill", { spaceDir, from, to, slug, overwrite: overwrite ?? false }),
+  setSkillEnabled: (spaceDir, slug, enabled) => invoke("set_skill_enabled", { spaceDir, slug, enabled }),
+  importSkillsLocal: (scope, sourceDir, options) =>
+    invoke("import_skills_local", { spaceDir: options?.spaceDir ?? null, scope, sourceDir, overwrite: options?.overwrite ?? false }),
+  importSkillsGithub: (scope, url, options) =>
+    invoke("import_skills_github", { spaceDir: options?.spaceDir ?? null, scope, url, overwrite: options?.overwrite ?? false }),
+  listExternalSkillSources: () => invoke("list_external_skill_sources"),
+  openSkillsFolder: (scope, options) => invoke("open_skills_folder", { scope, spaceDir: options?.spaceDir ?? null, slug: options?.slug ?? null }),
   cancelAgent: (runId) => invoke("cancel_agent", { runId }),
   getProviderUsage: () => invoke("get_provider_usage"),
   getProviderAuth: () => invoke("get_provider_auth"),
@@ -526,6 +557,33 @@ function mockInstalledPlugin(item: MockMarketplaceItem, config: PluginInfo["conf
 
 const mockPrompt = (cwd: string) => `\x1b[36m${cwd.split(/[\\/]/).pop()}\x1b[0m \x1b[90m❯\x1b[0m `;
 
+/** Skill files by relative path. `SKILL.md` is missing for a folder that is not a skill yet. */
+type MockSkillFiles = Record<string, string>;
+
+const mockSkillMd = (name: string, description: string, tags: string[], body: string) =>
+  `---\nname: ${name}\ndescription: ${description}\ntags: [${tags.join(", ")}]\n---\n\n${body}\n`;
+
+const mockGlobalSkills = (): [string, MockSkillFiles][] => [
+  ["silver-gelatin-grade", {
+    "SKILL.md": mockSkillMd("Silver Gelatin Grade", "은염 인화지 느낌의 깊은 흑백 톤으로 보정합니다", ["grade", "monochrome", "photo"],
+      "# Silver Gelatin Grade\n\n1. 채도를 제거하고 중간 톤 대비를 올립니다.\n2. 암부는 완전한 검정 직전에서 멈춥니다.\n3. 하이라이트에 옅은 웜 톤을 더합니다."),
+    "references/tone-curve.md": "# Tone curve\n\n0:6 · 64:48 · 128:132 · 192:208 · 255:248\n",
+  }],
+  ["storyboard-beats", {
+    "SKILL.md": mockSkillMd("Storyboard Beats", "짧은 시놉시스를 6컷 스토리보드로 나눕니다", ["storyboard", "video"],
+      "# Storyboard Beats\n\n컷마다 샷 크기, 카메라 움직임, 핵심 동작을 한 줄씩 적습니다."),
+  }],
+];
+
+const mockSpaceSkills = (): [string, MockSkillFiles][] => [
+  ["film-grain-35mm", {
+    "SKILL.md": mockSkillMd("35mm Film Grain", "35mm 필름 그레인과 헐레이션을 자연스럽게 입힙니다", ["film", "texture", "photo"],
+      "# 35mm Film Grain\n\n- 그레인은 중간 톤에서 가장 강하게 둡니다.\n- 헐레이션은 밝은 경계에만 적용합니다."),
+    "scripts/grain.py": "# preview only\n",
+  }],
+  ["lookbook-draft", { "notes.txt": "SKILL.md 작성 전\n" }],
+];
+
 class MockBackend {
   media = new Map<string, string>();
   private selections = new Map<string, SelectionSnapshot>();
@@ -586,6 +644,56 @@ class MockBackend {
     agentProfiles: [],
     autoFailover: true,
   };
+  /** Skills by root folder, then slug. */
+  private skillRoots = new Map<string, Map<string, MockSkillFiles>>();
+  /** Slugs turned off, by Space. */
+  private disabledSkills = new Map<string, Set<string>>();
+  private skillRoot(scope: SkillScope, dir?: string) {
+    if (scope === "global") return "C:/Users/preview/.sietch/skills";
+    if (!dir) throw new Error("Space 스킬에는 Space 경로가 필요합니다");
+    return dir + "/.agents/skills";
+  }
+  private skillsIn(scope: SkillScope, dir?: string) {
+    const root = this.skillRoot(scope, dir);
+    let skills = this.skillRoots.get(root);
+    if (!skills) this.skillRoots.set(root, (skills = new Map(scope === "global" ? mockGlobalSkills() : mockSpaceSkills())));
+    return skills;
+  }
+  private skillDetail(scope: SkillScope, slug: string, dir?: string): SkillDetail {
+    const files = this.skillsIn(scope, dir).get(slug);
+    if (!files) throw new Error(`스킬을 찾을 수 없습니다: ${slug}`);
+    const content = files["SKILL.md"] ?? "";
+    const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1] ?? "";
+    const field = (key: string) => new RegExp(`^${key}:[ \\t]*(.+)$`, "m").exec(front)?.[1].trim();
+    const tags = field("tags")?.replace(/^\[|\]$/g, "").split(",").map((t) => t.trim()).filter(Boolean);
+    // Only the supporting files, like the backend.
+    const paths = Object.keys(files).filter((path) => path !== "SKILL.md").sort();
+    return {
+      entry: {
+        slug, name: field("name") ?? slug, description: field("description"), tags, scope,
+        path: `${this.skillRoot(scope, dir)}/${slug}`,
+        hasSkillMd: "SKILL.md" in files,
+        enabled: !dir || !this.disabledSkills.get(dir)?.has(slug),
+        overridesGlobal: scope === "space" && this.skillsIn("global").has(slug),
+        fileCount: paths.length,
+      },
+      content,
+      files: paths,
+    };
+  }
+  private putSkill(scope: SkillScope, slug: string, files: MockSkillFiles, dir?: string, overwrite = false) {
+    if (!/^(?!\.)(?!.*\.\.)[\w.-]{1,64}$/.test(slug)) throw new Error(`사용할 수 없는 스킬 이름입니다: ${slug}`);
+    const skills = this.skillsIn(scope, dir);
+    if (skills.has(slug) && !overwrite) throw new Error(`이미 있는 스킬입니다: ${slug}`);
+    skills.set(slug, { ...files });
+    return this.skillDetail(scope, slug, dir);
+  }
+  /** The preview cannot read the source, so it imports one skill named after it. */
+  private importSkill(scope: SkillScope, source: string, options?: { spaceDir?: string; overwrite?: boolean }) {
+    const slug = source.replace(/[\\/]+$/, "").split(/[\\/]/).pop()!.replace(/\.git$/, "").toLowerCase().replace(/[^\w.-]+/g, "-");
+    const content = mockSkillMd(slug, `${source}에서 가져온 미리보기용 스킬`, ["imported"], `# ${slug}`);
+    return [this.putSkill(scope, slug, { "SKILL.md": content }, options?.spaceDir, options?.overwrite).entry];
+  }
   /** Accounts other than the default ones, whose state lives in `auth`. */
   private extraAuth = new Map<string, ProviderAuthStatus>([
     ["codex-a1b2c3d4", { provider: "codex", loggedIn: true, method: "chatgpt", account: "team@example.com", plan: "team" }],
@@ -1328,6 +1436,42 @@ class MockBackend {
       { name: "storyboard", path: dir + "/.agents/skills/storyboard", hasSkillMd: false },
     ],
     openSpaceSkillsFolder: async (dir) => dir + "/.agents/skills",
+    listSkills: async (dir) => {
+      const own = dir ? this.skillsIn("space", dir) : new Map<string, MockSkillFiles>();
+      // A Space skill replaces the global one of the same name.
+      return [
+        ...[...own.keys()].map((slug) => this.skillDetail("space", slug, dir).entry),
+        ...[...this.skillsIn("global").keys()].filter((slug) => !own.has(slug)).map((slug) => this.skillDetail("global", slug, dir).entry),
+      ].sort((a, b) => a.slug.localeCompare(b.slug));
+    },
+    readSkill: async (slug, { spaceDir, scope } = {}) =>
+      this.skillDetail(scope ?? (spaceDir && this.skillsIn("space", spaceDir).has(slug) ? "space" : "global"), slug, spaceDir),
+    saveSkill: async (scope, slug, content, spaceDir) =>
+      this.putSkill(scope, slug, { ...this.skillsIn(scope, spaceDir).get(slug), "SKILL.md": content }, spaceDir, true),
+    deleteSkill: async (scope, slug, spaceDir) => {
+      if (!this.skillsIn(scope, spaceDir).delete(slug)) throw new Error(`스킬을 찾을 수 없습니다: ${slug}`);
+    },
+    copySkill: async (dir, from, to, slug, overwrite) => {
+      const files = this.skillsIn(from, dir).get(slug);
+      if (!files) throw new Error(`스킬을 찾을 수 없습니다: ${slug}`);
+      return this.putSkill(to, slug, files, dir, overwrite).entry;
+    },
+    setSkillEnabled: async (dir, slug, enabled) => {
+      const off = this.disabledSkills.get(dir) ?? new Set<string>();
+      if (enabled) off.delete(slug);
+      else off.add(slug);
+      this.disabledSkills.set(dir, off);
+    },
+    importSkillsLocal: async (scope, sourceDir, options) => this.importSkill(scope, sourceDir, options),
+    importSkillsGithub: async (scope, url, options) => {
+      if (!/^https:\/\/github\.com\/[^/]+\/[^/]+/.test(url)) throw new Error("GitHub 저장소 주소가 아닙니다");
+      return this.importSkill(scope, url, options);
+    },
+    listExternalSkillSources: async () => [
+      { id: "claude", label: "Claude Code", path: "C:/Users/preview/.claude/skills", skillCount: 4 },
+      { id: "codex", label: "Codex", path: "C:/Users/preview/.codex/skills", skillCount: 2 },
+    ],
+    openSkillsFolder: async (scope, { spaceDir, slug } = {}) => this.skillRoot(scope, spaceDir) + (slug ? `/${slug}` : ""),
     runAgent: async (spaceDir, prompt, threadId, selection, options) => {
       if (this.board(spaceDir).localOnly) throw new Error("로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다");
       const runId = uid("run");

@@ -1079,3 +1079,41 @@ pub enum AgentErrorKind {
     Cancelled,
     Other,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkillScope {
+    Global,
+    Space,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillEntry {
+    pub slug: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub scope: SkillScope,
+    pub path: String,
+    pub has_skill_md: bool,
+    pub enabled: bool,
+    pub overrides_global: bool,
+    pub file_count: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDetail {
+    pub entry: SkillEntry,
+    pub content: String,
+    pub files: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSkillSource {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub skill_count: usize,
+}
