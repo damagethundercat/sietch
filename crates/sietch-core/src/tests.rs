@@ -5667,7 +5667,7 @@ fn harness_settings_roundtrip_and_compaction() {
 }
 
 #[tokio::test]
-async fn claude_steering_delivers_two_messages_and_closes_stdin_on_result() {
+async fn claude_steering_delivers_two_messages_and_closes_stdin_on_shutdown() {
     use std::time::Duration;
     let (tmp, store, b, _) = fixture();
     let settings = Settings::new(tmp.path().into());
@@ -5772,8 +5772,11 @@ pathlib.Path("clean-exit").touch()
     })
     .await
     .unwrap();
-    assert!(delivered && Path::new(&b.space_dir).join("clean-exit").exists());
+    let marker = Path::new(&b.space_dir).join("clean-exit");
+    assert!(delivered && !marker.exists());
     assert_eq!(steer(&run).reason.as_deref(), Some("not_running"));
+    app.shutdown().await;
+    assert!(marker.exists());
 }
 
 #[test]

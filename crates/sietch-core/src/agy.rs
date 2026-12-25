@@ -1,13 +1,34 @@
-use crate::{bridge::Backend, *};
+use crate::{
+    bridge::Backend,
+    pool::{Acquired, ResidentSlot, SlotFuture, SlotKey},
+    *,
+};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::{collections::HashMap, process::Stdio};
+use std::{
+    collections::HashMap,
+    path::Path,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout, Command},
     sync::oneshot,
+    task::JoinHandle,
+    time::timeout,
 };
+
+#[cfg(test)]
+mod tests;
+
+const CANCELLED: &str = "취소되었습니다";
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
+const STDERR_LIMIT: usize = 4096;
 
 pub(crate) fn bridge_command(command: &str, plan: bool) -> bool {
     if command
@@ -204,7 +225,214 @@ fn acp_usage_preserves_context_across_prompt_reply() {
     assert_eq!(counts.context_window, Some(500));
 }
 
+/// Config options last applied to the loaded session.
+#[derive(Default)]
+struct Applied {
+    mode: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+/// A resident `agy acp --stdio` process.
+struct Server {
+    id: String,
+    account: String,
+    child: Child,
+    /// Taken on shutdown: closing it asks the process to exit.
+    stdin: Option<ChildStdin>,
+    lines: Lines<BufReader<ChildStdout>>,
+    seq: u64,
+    initialized: bool,
+    loaded_session: Option<String>,
+    applied: Applied,
+    broken: bool,
+    token: String,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    drain: JoinHandle<()>,
+}
+
+impl ResidentSlot for Server {
+    fn slot_id(&self) -> &str {
+        &self.id
+    }
+    fn provider(&self) -> AgentProvider {
+        AgentProvider::Antigravity
+    }
+    fn account_id(&self) -> &str {
+        &self.account
+    }
+    fn loaded_thread_id(&self) -> Option<&str> {
+        self.loaded_session.as_deref()
+    }
+    fn is_alive(&mut self) -> bool {
+        !self.broken && matches!(self.child.try_wait(), Ok(None))
+    }
+    fn shutdown(mut self: Box<Self>) -> SlotFuture<'static> {
+        Box::pin(async move {
+            drop(self.stdin.take());
+            // A broken process may leave tools running if it exits by itself: kill its tree.
+            if self.broken || timeout(EXIT_TIMEOUT, self.child.wait()).await.is_err() {
+                codex::stop(&mut self.child).await;
+            }
+        })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        self.drain.abort();
+    }
+}
+
+impl Server {
+    fn spawn(
+        app: &Backend,
+        path: &Path,
+        account: &ProviderAccount,
+        cwd: &str,
+        full_access: bool,
+    ) -> Result<Self> {
+        let id = store::id();
+        let mut cmd = Command::new(path);
+        account.apply(&mut cmd)?;
+        cmd.args(["acp", "--stdio"]);
+        account.apply_agy_acp(&mut cmd)?;
+        if full_access {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .current_dir(cwd)
+            .env(
+                "PATH",
+                crate::helper::prepend_bin_to_path(app.settings.dir()),
+            )
+            .env("SIETCH_API_URL", &app.url)
+            .env("SIETCH_API_TOKEN", &app.token)
+            .env("SIETCH_SESSION_SLOT", &id)
+            // These change per turn; the bridge resolves them from the slot binding.
+            .env_remove("SIETCH_RUN_ID")
+            .env_remove("SIETCH_SPACE_DIR")
+            .env_remove("SIETCH_SCRATCH_DIR")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .env_remove("GEMINI_API_KEY")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Cannot launch Antigravity CLI (agy)")?;
+        let mut pipe = child.stderr.take().unwrap();
+        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let tail = stderr.clone();
+        let drain = tokio::spawn(async move {
+            let mut buf = [0; STDERR_LIMIT];
+            while let Ok(n) = pipe.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let mut bytes = tail.lock().unwrap();
+                let excess = (bytes.len() + n).saturating_sub(STDERR_LIMIT);
+                bytes.drain(..excess);
+                bytes.extend_from_slice(&buf[..n]);
+            }
+        });
+        Ok(Self {
+            id,
+            account: account.id.clone(),
+            stdin: child.stdin.take(),
+            lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+            seq: 0,
+            initialized: false,
+            loaded_session: None,
+            applied: Applied::default(),
+            broken: false,
+            token: app.token.clone(),
+            stderr,
+            drain,
+        })
+    }
+
+    async fn write(&mut self, v: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&v)?;
+        bytes.push(b'\n');
+        let stdin = self.stdin.as_mut().context("Antigravity ACP is closed")?;
+        stdin.write_all(&bytes).await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn send(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.seq += 1;
+        let id = self.seq;
+        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        Ok(id)
+    }
+
+    /// Cancel safe.
+    async fn read(&mut self, method: &str) -> Result<Value> {
+        while let Some(line) = self.lines.next_line().await? {
+            if !line.trim().is_empty() {
+                return serde_json::from_str(&line.replace(&self.token, "[redacted]"))
+                    .context("Invalid ACP response");
+            }
+        }
+        bail!("Antigravity ACP closed during {method}")
+    }
+
+    /// Answers a request from the agent. Ignores notifications and replies.
+    async fn respond(
+        &mut self,
+        msg: &Value,
+        permission: impl FnOnce(&Value) -> Value,
+    ) -> Result<()> {
+        let id = &msg["id"];
+        let reply = match msg["method"].as_str() {
+            Some("session/request_permission") => {
+                json!({"jsonrpc":"2.0","id":id,"result":permission(&msg["params"])})
+            }
+            Some(_) if !id.is_null() => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32601, "message": "Method not found"}
+            }),
+            _ => return Ok(()),
+        };
+        timeout(REPLY_TIMEOUT, self.write(reply)).await?
+    }
+
+    /// Cancels the prompt `id` and waits until the agent has settled it.
+    async fn cancel_prompt(&mut self, id: u64, sid: &str) -> Result<()> {
+        self.write(json!({
+            "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}
+        }))
+        .await?;
+        loop {
+            let msg = self.read("session/cancel").await?;
+            if is_reply(&msg, id) {
+                return Ok(());
+            }
+            self.respond(&msg, |_| json!({"outcome":{"outcome":"cancelled"}}))
+                .await?;
+        }
+    }
+}
+
+fn is_reply(msg: &Value, id: u64) -> bool {
+    msg["method"].is_null() && msg["id"] == id
+}
+
+/// One turn on a borrowed server.
 struct Client<'a> {
+    server: &'a mut Server,
     usage: Option<RunLogUsage>,
     dir: &'a str,
     parents: Vec<String>,
@@ -212,8 +440,6 @@ struct Client<'a> {
     app: &'a Backend,
     run: &'a str,
     mode: AgentAccessMode,
-    stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
     titles: HashMap<String, String>,
 }
 
@@ -231,109 +457,160 @@ fn check(reply: Value) -> Result<Value> {
 }
 
 impl Client<'_> {
-    async fn write(&mut self, v: Value) -> Result<()> {
-        let mut bytes = serde_json::to_vec(&v)?;
-        bytes.push(b'\n');
-        self.stdin.write_all(&bytes).await?;
-        self.stdin.flush().await?;
+    async fn handle(&mut self, msg: &Value) -> Result<()> {
+        if msg["method"] == "session/update" {
+            self.update(&msg["params"]);
+            return Ok(());
+        }
+        let mode = self.mode;
+        self.server.respond(msg, |p| permission(mode, p)).await
+    }
+
+    fn update(&mut self, p: &Value) {
+        record_usage(&mut self.usage, &p["update"]);
+        let Some(event) = update(self.run, &p["update"], &mut self.titles) else {
+            return;
+        };
+        match &event {
+            AgentEvent::CommandStart { id, .. }
+                if detect_image_generation(&p["update"]) && self.generating.insert(id.clone()) =>
+            {
+                self.app.emit_pending(
+                    self.run,
+                    id,
+                    self.dir,
+                    self.parents.clone(),
+                    "이미지 생성 중…".into(),
+                    Some("AGY 내장 이미지 생성".into()),
+                    Some(ArtifactStage::Draft),
+                );
+            }
+            AgentEvent::CommandEnd { id, .. } if self.generating.remove(id) => {
+                self.app.finish_pending(self.run, id, None)
+            }
+            _ => {}
+        }
+        self.app.emit_event(event);
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.server.send(method, params).await?;
+        loop {
+            let msg = self.server.read(method).await?;
+            if is_reply(&msg, id) {
+                return Ok(msg);
+            }
+            self.handle(&msg).await?;
+        }
+    }
+
+    async fn initialize(&mut self) -> Result<()> {
+        if !self.server.initialized {
+            let params = json!({
+                "protocolVersion": 1,
+                "clientInfo": {"name": "sietch", "version": "0.2.0"},
+                "clientCapabilities": {}
+            });
+            check(self.call("initialize", params).await?)?;
+            self.server.initialized = true;
+        }
         Ok(())
     }
 
-    async fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
-        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await?;
-        while let Some(line) = self.lines.next_line().await? {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let msg: Value = serde_json::from_str(&line.replace(&self.app.token, "[redacted]"))
-                .context("Invalid ACP response")?;
-            let p = &msg["params"];
-            match msg["method"].as_str() {
-                Some("session/update") => {
-                    record_usage(&mut self.usage, &p["update"]);
-                    if let Some(event) = update(self.run, &p["update"], &mut self.titles) {
-                        match &event {
-                            AgentEvent::CommandStart { id, .. }
-                                if detect_image_generation(&p["update"])
-                                    && self.generating.insert(id.clone()) =>
-                            {
-                                self.app.emit_pending(
-                                    self.run,
-                                    id,
-                                    self.dir,
-                                    self.parents.clone(),
-                                    "이미지 생성 중…".into(),
-                                    Some("AGY 내장 이미지 생성".into()),
-                                    Some(ArtifactStage::Draft),
-                                );
-                            }
-                            AgentEvent::CommandEnd { id, .. } if self.generating.remove(id) => {
-                                self.app.finish_pending(self.run, id, None)
-                            }
-                            _ => {}
-                        }
-                        self.app.emit_event(event);
-                    }
-                }
-                Some("session/request_permission") => {
-                    self.write(json!({
-                        "jsonrpc": "2.0", "id": msg["id"], "result": permission(self.mode, p)
-                    }))
-                    .await?;
-                }
-                Some(_) if !msg["id"].is_null() => {
-                    self.write(json!({
-                        "jsonrpc": "2.0", "id": msg["id"],
-                        "error": {"code": -32601, "message": "Method not found"}
-                    }))
-                    .await?;
-                }
-                None if msg["id"] == id => return Ok(msg),
-                _ => {}
-            }
+    /// Loads `thread` or a new session. Returns its id and whether `thread` was continued.
+    async fn load_session(&mut self, thread: Option<&str>) -> Result<(String, bool)> {
+        if let Some(sid) = thread.filter(|sid| self.server.loaded_session.as_deref() == Some(*sid))
+        {
+            return Ok((sid.to_owned(), true));
         }
-        bail!("Antigravity ACP closed during {method}")
-    }
-
-    async fn session(&mut self, cwd: &str, thread: Option<String>) -> Result<(String, bool)> {
-        let params = json!({
-            "protocolVersion": 1,
-            "clientInfo": {"name": "sietch", "version": "0.2.0"},
-            "clientCapabilities": {}
-        });
-        check(self.call(1, "initialize", params).await?)?;
-        let mut id = 2;
+        self.server.loaded_session = None;
+        self.server.applied = Applied::default();
+        let cwd = self.dir;
+        let mut resumed = None;
         if let Some(sid) = thread {
-            let reply = self
-                .call(
-                    id,
-                    "session/resume",
-                    json!({"sessionId":sid,"cwd":cwd,"mcpServers":[]}),
-                )
-                .await?;
+            let params = json!({"sessionId":sid,"cwd":cwd,"mcpServers":[]});
+            let reply = self.call("session/resume", params).await?;
             if reply["error"].is_null() {
-                return Ok((
+                resumed = Some(
                     check(reply)?["sessionId"]
                         .as_str()
-                        .unwrap_or(&sid)
+                        .unwrap_or(sid)
                         .to_owned(),
-                    true,
-                ));
+                );
             }
-            id += 1;
         }
-        let result = check(
-            self.call(id, "session/new", json!({"cwd":cwd,"mcpServers":[]}))
-                .await?,
-        )?;
-        Ok((
-            result["sessionId"]
-                .as_str()
-                .context("Missing ACP sessionId")?
-                .to_owned(),
-            false,
-        ))
+        let continued = resumed.is_some();
+        let sid = match resumed {
+            Some(sid) => sid,
+            None => {
+                let params = json!({"cwd":cwd,"mcpServers":[]});
+                check(self.call("session/new", params).await?)?["sessionId"]
+                    .as_str()
+                    .context("Missing ACP sessionId")?
+                    .to_owned()
+            }
+        };
+        self.server.loaded_session = Some(sid.clone());
+        Ok((sid, continued))
+    }
+
+    async fn configure(&mut self, sid: &str, mode: &str, model: &str, effort: &str) -> Result<()> {
+        for (key, value) in [("mode", mode), ("model", model), ("thought_level", effort)] {
+            let applied = &self.server.applied;
+            let current = match key {
+                "mode" => &applied.mode,
+                "model" => &applied.model,
+                _ => &applied.effort,
+            };
+            if value.is_empty() || current.as_deref() == Some(value) {
+                continue;
+            }
+            let params = json!({"sessionId":sid,"configId":key,"value":value});
+            let reply = self.call("session/set_config_option", params).await?;
+            if key != "thought_level"
+                || reply["error"]["code"] == -32000
+                || reply["error"].is_null()
+            {
+                check(reply)?;
+            }
+            let applied = &mut self.server.applied;
+            let value = Some(value.to_owned());
+            match key {
+                "mode" => applied.mode = value,
+                "model" => {
+                    applied.model = value;
+                    // Thought levels belong to a model, so the agent may have reset this one.
+                    applied.effort = None;
+                }
+                _ => applied.effort = value,
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads until the prompt `id` is answered. Returns None if it was cancelled and settled;
+    /// after an error the process is in an unknown state.
+    async fn finish_prompt(
+        &mut self,
+        id: u64,
+        sid: &str,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Result<Option<Value>> {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = &mut *cancel => {
+                    let settled = timeout(CANCEL_TIMEOUT, self.server.cancel_prompt(id, sid)).await;
+                    anyhow::ensure!(matches!(settled, Ok(Ok(()))), CANCELLED);
+                    return Ok(None);
+                }
+                msg = self.server.read("session/prompt") => msg?,
+            };
+            if is_reply(&msg, id) {
+                return check(msg).map(Some);
+            }
+            self.handle(&msg).await?;
+        }
     }
 }
 
@@ -398,55 +675,37 @@ pub(crate) async fn execute(
         AcceptEdits => "accept-edits",
         Auto | FullAccess => "auto",
     };
-    let mut cmd = Command::new(settings::resolve_agy(&cfg.agy_path));
-    account.apply(&mut cmd)?;
-    cmd.args(["acp", "--stdio"]);
-    account.apply_agy_acp(&mut cmd)?;
-    if mode == FullAccess {
-        cmd.arg("--dangerously-skip-permissions");
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd
-        .current_dir(&b.space_dir)
-        .env(
-            "PATH",
-            crate::helper::prepend_bin_to_path(app.settings.dir()),
-        )
-        .env("SIETCH_API_URL", &app.url)
-        .env("SIETCH_API_TOKEN", &app.token)
-        .env("SIETCH_SPACE_DIR", &b.space_dir)
-        .env("SIETCH_SCRATCH_DIR", &b.scratch_dir)
-        .env("SIETCH_RUN_ID", run)
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("GOOGLE_API_KEY")
-        .env_remove("GEMINI_API_KEY")
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Cannot launch Antigravity CLI (agy)")?;
-    let mut stderr = child.stderr.take().unwrap();
-    let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let output = tail.clone();
-    let mut drain = tokio::spawn(async move {
-        let mut buf = [0; 4096];
-        while let Ok(n) = stderr.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            let mut bytes = output.lock().unwrap();
-            let excess = (bytes.len() + n).saturating_sub(4096);
-            bytes.drain(..excess);
-            bytes.extend_from_slice(&buf[..n]);
-        }
-    });
+    let path = settings::resolve_agy(&cfg.agy_path);
+    let full_access = mode == FullAccess;
+    let key = SlotKey {
+        account_id: account.id.clone(),
+        fingerprint: format!(
+            "agy:{}:full={full_access}:cwd={}",
+            path.display(),
+            b.space_dir
+        ),
+    };
+    let mut lease = match app
+        .pool
+        .acquire(AgentProvider::Antigravity, &key, thread.as_deref())?
+    {
+        Acquired::Reused(lease) => lease,
+        Acquired::Vacant(ticket) => ticket.fill(Box::new(Server::spawn(
+            app,
+            &path,
+            account,
+            &b.space_dir,
+            full_access,
+        )?)),
+    };
+    let server = lease
+        .downcast::<Server>()
+        .context("Invalid Antigravity slot")?;
+    // Earlier turns' diagnostics must not be blamed for a failure of this one.
+    server.stderr.lock().unwrap().clear();
+    let guard = app.bind_slot(server.id.clone(), run.to_owned(), b.space_dir.clone());
     let mut client = Client {
+        server: &mut *server,
         usage: None,
         dir: &b.space_dir,
         parents: app
@@ -460,14 +719,12 @@ pub(crate) async fn execute(
         app,
         run,
         mode,
-        stdin: child.stdin.take().unwrap(),
-        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
         titles: HashMap::new(),
     };
-    let exchange = async {
-        let resuming = thread.is_some();
-        let (sid, resumed) = client.session(&b.space_dir, thread).await?;
-        if resuming && !resumed {
+    let start = async {
+        client.initialize().await?;
+        let (sid, resumed) = client.load_session(thread.as_deref()).await?;
+        if thread.is_some() && !resumed {
             app.emit_event(AgentEvent::Thinking{run_id:run.into(),text:"이전 Antigravity 세션을 이어받지 못해 새 세션으로 전환하고 대화 요약을 전달했습니다.".into(),delta:None});
         }
         let previous = if resumed {
@@ -500,28 +757,7 @@ pub(crate) async fn execute(
             run_id: run.into(),
             thread_id: sid.clone(),
         });
-        for (id, key, value) in [
-            (4, "mode", wire),
-            (5, "model", model),
-            (6, "thought_level", effort),
-        ] {
-            if value.is_empty() {
-                continue;
-            }
-            let reply = client
-                .call(
-                    id,
-                    "session/set_config_option",
-                    json!({"sessionId":sid,"configId":key,"value":value}),
-                )
-                .await?;
-            if key != "thought_level"
-                || reply["error"]["code"] == -32000
-                || reply["error"].is_null()
-            {
-                check(reply)?;
-            }
-        }
+        client.configure(&sid, wire, model, effort).await?;
         let (prompt, attached) = blocks(codex::mode_prompt(mode, input), images).await?;
         {
             let mut runs = app.runs.lock().unwrap();
@@ -530,41 +766,53 @@ pub(crate) async fn execute(
             active.pending_images = attached;
         }
         client.usage = None;
-        let reply = check(
-            client
-                .call(
-                    7,
-                    "session/prompt",
-                    json!({"sessionId":sid,"prompt":prompt}),
-                )
-                .await?,
-        )?;
-        record_usage(&mut client.usage, &reply);
-        if let Some(counts) = &mut client.usage {
-            counts.context_tokens.get_or_insert(counts.total_tokens);
-            counts
-                .context_window
-                .get_or_insert_with(|| codex::estimate_context_window("antigravity", Some(model)));
+        let params = json!({"sessionId":sid,"prompt":prompt});
+        let request = client.server.send("session/prompt", params).await?;
+        Ok::<_, anyhow::Error>((sid, revision, request))
+    };
+    // Interrupting the setup can leave a half-written request behind, so that retires the slot.
+    let started = tokio::select! {
+        biased;
+        _ = &mut *rx => Err(None),
+        started = start => started.map_err(Some),
+    };
+    let outcome = match started {
+        Ok((sid, revision, request)) => client
+            .finish_prompt(request, &sid, rx)
+            .await
+            .map(|reply| reply.map(|reply| (sid, revision, reply))),
+        Err(error) => Err(error.unwrap_or_else(|| anyhow::anyhow!(CANCELLED))),
+    };
+    let mut usage = client.usage.take();
+    drop(guard);
+    let error = match outcome {
+        Ok(reply) => {
+            app.pool.release(lease).await;
+            let (sid, revision, reply) = reply.context(CANCELLED)?;
+            record_usage(&mut usage, &reply);
+            if let Some(counts) = &mut usage {
+                counts.context_tokens.get_or_insert(counts.total_tokens);
+                counts.context_window.get_or_insert_with(|| {
+                    codex::estimate_context_window("antigravity", Some(model))
+                });
+            }
+            app.announced.lock().unwrap().insert(sid.clone(), revision);
+            return Ok((Some(sid), usage));
         }
-        app.announced.lock().unwrap().insert(sid.clone(), revision);
-        Ok((Some(sid), client.usage.take()))
+        Err(error) => error,
     };
-    let result = tokio::select! {
-        _ = rx => Err(anyhow::anyhow!("취소되었습니다")),
-        result = exchange => result,
-    };
-    codex::stop(&mut child).await;
-    if result.is_err() {
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), &mut drain).await;
+    server.broken = true;
+    let cancelled = error.to_string() == CANCELLED;
+    if !cancelled {
+        // Lets a process that just died flush its last words.
+        let _ = timeout(Duration::from_millis(200), &mut server.drain).await;
     }
-    drain.abort();
-    result.map_err(|err| {
-        let detail =
-            String::from_utf8_lossy(&tail.lock().unwrap()).replace(&app.token, "[redacted]");
-        if detail.trim().is_empty() {
-            err
-        } else {
-            anyhow::anyhow!("{err}: {}", detail.trim())
-        }
-    })
+    let stderr = server.stderr.clone();
+    app.pool.retire(lease).await;
+    let detail = String::from_utf8_lossy(&stderr.lock().unwrap()).replace(&app.token, "[redacted]");
+    if cancelled || detail.trim().is_empty() {
+        Err(error)
+    } else {
+        Err(anyhow::anyhow!("{error}: {}", detail.trim()))
+    }
 }

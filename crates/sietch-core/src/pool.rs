@@ -183,6 +183,12 @@ pub struct Lease {
     entry: Entry,
 }
 impl Lease {
+    /// Finalize the fingerprint once the CLI reports its session ID.
+    pub fn set_key(&mut self, key: SlotKey) {
+        assert_eq!(self.entry.key.account_id, key.account_id);
+        self.entry.key = key;
+    }
+
     pub fn slot(&mut self) -> &mut dyn ResidentSlot {
         self.slot.as_deref_mut().expect("slot held until release")
     }
