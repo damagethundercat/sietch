@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::{
     extract::{Query, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -19,7 +19,40 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub(crate) const SLOT_HEADER: &str = "x-sietch-slot";
+
+/// Run currently served by a resident CLI process, whose environment outlives a turn.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SlotBinding {
+    pub run_id: String,
+    pub space_dir: String,
+    /// Identifies the guard that owns this binding.
+    generation: String,
+}
+type Slots = Arc<Mutex<HashMap<String, SlotBinding>>>;
+
+/// Unbinds the slot on drop unless a later turn has already rebound it.
+#[must_use = "dropping the guard unbinds the slot"]
+pub struct SlotGuard {
+    slots: Slots,
+    slot_id: String,
+    generation: String,
+}
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let mut slots = self.slots.lock().unwrap();
+        if slots
+            .get(&self.slot_id)
+            .is_some_and(|b| b.generation == self.generation)
+        {
+            slots.remove(&self.slot_id);
+        }
+    }
+}
+
 pub struct Backend {
+    pub(crate) pool: Arc<pool::SessionPool>,
+    pub(crate) slots: Slots,
     pub(crate) watermarks: Mutex<HashMap<String, RunLogUsage>>,
     pub panels: panels::Panels,
     pub plugins: Arc<plugins::PluginManager>,
@@ -60,6 +93,8 @@ impl Backend {
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let app = Arc::new(Self {
+            pool: Default::default(),
+            slots: Default::default(),
             plugins,
             store,
             watermarks: Mutex::new(
@@ -116,11 +151,33 @@ impl Backend {
             .merge(panels::ui_routes())
             .with_state(app.clone());
         panels::watch(&app);
+        app.pool.spawn_reaper(pool::REAP_INTERVAL);
         tokio::task::spawn_blocking(crate::codex::warm_local_tools);
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok(app)
+    }
+    /// Routes bridge calls carrying `X-Sietch-Slot: <slot_id>` to this run until the guard drops.
+    pub fn bind_slot(&self, slot_id: String, run_id: String, space_dir: String) -> SlotGuard {
+        let generation = id();
+        self.slots.lock().unwrap().insert(
+            slot_id.clone(),
+            SlotBinding {
+                run_id,
+                space_dir,
+                generation: generation.clone(),
+            },
+        );
+        SlotGuard {
+            slots: self.slots.clone(),
+            slot_id,
+            generation,
+        }
+    }
+    pub(crate) fn resolve_slot(&self, headers: &HeaderMap) -> Option<SlotBinding> {
+        let slot = headers.get(SLOT_HEADER)?.to_str().ok()?;
+        self.slots.lock().unwrap().get(slot).cloned()
     }
     fn panel(&self, plugin: &str, panel: &str) -> Option<(PathBuf, PathBuf)> {
         let info = self
@@ -206,6 +263,13 @@ pub(crate) struct Target {
     run_id: Option<String>,
 }
 impl Target {
+    /// Replaces the caller's possibly stale run and space with the active slot binding.
+    pub(crate) fn bind(&mut self, app: &Backend, headers: &HeaderMap) {
+        if let Some(slot) = app.resolve_slot(headers) {
+            self.run_id = Some(slot.run_id);
+            self.space_dir = Some(slot.space_dir);
+        }
+    }
     pub(crate) fn dir(&self, app: &Backend) -> String {
         self.space_dir
             .clone()
@@ -230,8 +294,10 @@ struct OpenPanel {
 }
 async fn open_panel(
     State(app): State<App>,
-    Json(p): Json<OpenPanel>,
+    headers: HeaderMap,
+    Json(mut p): Json<OpenPanel>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    p.target.bind(&app, &headers);
     let unavailable = || {
         (
             StatusCode::NOT_FOUND,
@@ -271,7 +337,12 @@ struct ContextQuery {
     target: Target,
     all: Option<String>,
 }
-async fn context(State(app): State<App>, Query(q): Query<ContextQuery>) -> Reply<Value> {
+async fn context(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(mut q): Query<ContextQuery>,
+) -> Reply<Value> {
+    q.target.bind(&app, &headers);
     let snapshot = q.target.run_id.as_ref().and_then(|id| {
         let runs = app.runs.lock().unwrap();
         let log = &runs.get(id)?.log;
@@ -334,7 +405,12 @@ struct Pending {
     parent_ids: Option<Vec<String>>,
     stage: Option<ArtifactStage>,
 }
-async fn pending(State(app): State<App>, Json(p): Json<Pending>) -> Reply<Value> {
+async fn pending(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(mut p): Json<Pending>,
+) -> Reply<Value> {
+    p.target.bind(&app, &headers);
     let dir = p.target.dir(&app);
     let run = p
         .target
@@ -374,8 +450,10 @@ struct PendingProgress {
 async fn pending_progress(
     State(app): State<App>,
     axum::extract::Path(pid): axum::extract::Path<String>,
-    Json(p): Json<PendingProgress>,
+    headers: HeaderMap,
+    Json(mut p): Json<PendingProgress>,
 ) -> Reply<Value> {
+    p.target.bind(&app, &headers);
     let dir = p.target.dir(&app);
     let inactive = || bad(anyhow::anyhow!("Unknown or inactive pendingId"));
     let run = p
@@ -430,7 +508,12 @@ struct Commit {
     model: Option<String>,
     command: Option<String>,
 }
-async fn commit(State(app): State<App>, Json(mut c): Json<Commit>) -> Reply<CanvasArtifact> {
+async fn commit(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(mut c): Json<Commit>,
+) -> Reply<CanvasArtifact> {
+    c.target.bind(&app, &headers);
     let d = c.target.dir(&app);
     if c.target.run_id.is_none() {
         if let Some(pid) = &c.pending_id {
@@ -511,7 +594,12 @@ struct SectionRequest {
     padding: Option<f64>,
     color: Option<String>,
 }
-async fn section(State(app): State<App>, Json(s): Json<SectionRequest>) -> Reply<CanvasSection> {
+async fn section(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(mut s): Json<SectionRequest>,
+) -> Reply<CanvasSection> {
+    s.target.bind(&app, &headers);
     let d = s.target.dir(&app);
     if s.artifact_ids.is_empty() {
         app.store.section(
@@ -550,7 +638,12 @@ struct LayoutRequest {
     #[serde(default)]
     sections: Vec<Move>,
 }
-async fn batch_move(State(app): State<App>, Json(m): Json<LayoutRequest>) -> Reply<Value> {
+async fn batch_move(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(mut m): Json<LayoutRequest>,
+) -> Reply<Value> {
+    m.target.bind(&app, &headers);
     let board = app
         .store
         .batch_move(&m.target.dir(&app), m.artifacts, m.notes, m.sections)
@@ -565,7 +658,12 @@ struct Note {
     x: Option<f64>,
     y: Option<f64>,
 }
-async fn note(State(app): State<App>, Json(n): Json<Note>) -> Reply<CanvasNote> {
+async fn note(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(mut n): Json<Note>,
+) -> Reply<CanvasNote> {
+    n.target.bind(&app, &headers);
     app.store
         .note(
             &n.target.dir(&app),
@@ -662,8 +760,10 @@ async fn tool_options(
 async fn plugin_action(
     State(app): State<App>,
     axum::extract::Path((id, action)): axum::extract::Path<(String, String)>,
-    Json(body): Json<ActionRequest>,
+    headers: HeaderMap,
+    Json(mut body): Json<ActionRequest>,
 ) -> Reply<Value> {
+    body.target.bind(&app, &headers);
     let dir = body.target.dir(&app);
     app.plugins
         .run_action(
@@ -700,8 +800,10 @@ async fn tool_guide(
 }
 async fn generate(
     State(app): State<App>,
-    Json(g): Json<RequestImage>,
+    headers: HeaderMap,
+    Json(mut g): Json<RequestImage>,
 ) -> Result<Json<CanvasArtifact>, Response> {
+    g.target.bind(&app, &headers);
     if let Some(guide) = g.options.model_id.as_deref().and_then(|m| {
         app.plugins
             .resolve_prompt_guide(m, g.options.params.as_ref())

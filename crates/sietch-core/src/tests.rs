@@ -3731,6 +3731,20 @@ async fn panel_plugins_are_discoverable() {
         200
     );
     assert_eq!(rx.try_recv().unwrap().panel_id, "two");
+    let slot = app.bind_slot("s".into(), "slot-run".into(), "slot-space".into());
+    let res = client
+        .post(format!("{}/panels/open", app.url))
+        .bearer_auth(&app.token)
+        .header("X-Sietch-Slot", "s")
+        .json(&json!({"pluginId":"glsl","runId":"stale","spaceDir":"stale"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    drop(slot);
+    let event = rx.try_recv().unwrap();
+    assert_eq!(event.run_id.as_deref(), Some("slot-run"));
+    assert_eq!(event.space_dir, "slot-space");
     let (cancel, _rx) = tokio::sync::oneshot::channel();
     app.begin_run(
         RunLogEntry {
@@ -4651,7 +4665,7 @@ async fn sharp_drop_clears_thread_state() {
 #[tokio::test]
 async fn helper_routes_and_error_bodies() {
     use axum::{
-        http::{Method, StatusCode, Uri},
+        http::{HeaderMap, Method, StatusCode, Uri},
         Json, Router,
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -4661,9 +4675,9 @@ async fn helper_routes_and_error_bodies() {
     std::fs::write(bin.join("sietch-bridge.ps1"), "stale").unwrap();
     helper::prepend_bin_to_path(tmp.path());
     assert!(!bin.join("sietch-bridge.ps1").exists());
-    let router=Router::new().fallback(|uri:Uri,method:Method,body:String|async move{
+    let router=Router::new().fallback(|uri:Uri,method:Method,headers:HeaderMap,body:String|async move{
  let status=match uri.path(){"/generate"=>StatusCode::CONFLICT,"/plugins/foo/test"=>StatusCode::BAD_REQUEST,_=>StatusCode::OK};
- (status,Json(json!({"uri":uri.to_string(),"method":method.to_string(),"body":serde_json::from_str::<Value>(&body).ok(),"error":"prompt_guide_required","token":"hidden-token","guideRev":"rev42"})))
+ (status,Json(json!({"uri":uri.to_string(),"method":method.to_string(),"body":serde_json::from_str::<Value>(&body).ok(),"error":"prompt_guide_required","token":"hidden-token","slot":headers.get("x-sietch-slot").and_then(|v|v.to_str().ok()),"guideRev":"rev42"})))
  });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4753,6 +4767,7 @@ async fn helper_routes_and_error_bodies() {
                 .env("SIETCH_API_URL", &url)
                 .env("SIETCH_API_TOKEN", "hidden-token")
                 .env("SIETCH_RUN_ID", "run")
+                .env("SIETCH_SESSION_SLOT", "slot-1")
                 .output()
                 .await
                 .unwrap();
@@ -4771,6 +4786,7 @@ async fn helper_routes_and_error_bodies() {
             let data: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
             assert_eq!(data["uri"], route);
             assert_eq!(data["guideRev"], "rev42");
+            assert_eq!(data["slot"], "slot-1");
             match route {
                 "/swarm/spawn" => assert_eq!(
                     data["body"],
@@ -5758,4 +5774,212 @@ pathlib.Path("clean-exit").touch()
     .unwrap();
     assert!(delivered && Path::new(&b.space_dir).join("clean-exit").exists());
     assert_eq!(steer(&run).reason.as_deref(), Some("not_running"));
+}
+
+#[test]
+fn native_helper_materialization() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    let native = tmp.path().join("built");
+    let installed = bin.join(helper::NATIVE);
+    std::fs::write(&native, "v1").unwrap();
+    helper::materialize(&bin, None).unwrap();
+    assert_ne!(std::fs::read(bin.join("sietch-bridge")).unwrap(), b"v1");
+    assert_eq!(bin.join("sietch-bridge.cmd").exists(), cfg!(windows));
+
+    helper::materialize(&bin, Some(&native)).unwrap();
+    assert_eq!(std::fs::read(&installed).unwrap(), b"v1");
+    #[cfg(windows)]
+    {
+        assert!(!bin.join("sietch-bridge.cmd").exists());
+        let shim = std::fs::read_to_string(bin.join("sietch-bridge")).unwrap();
+        assert_eq!(shim, helper::SHIM);
+        assert!(shim.contains("/sietch-bridge.exe\"") && !shim.contains("powershell"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    // Unchanged content is not rewritten, changed content of equal size is.
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&installed)
+        .unwrap();
+    file.set_modified(old).unwrap();
+    drop(file);
+    let modified = || std::fs::metadata(&installed).unwrap().modified().unwrap();
+    helper::materialize(&bin, Some(&native)).unwrap();
+    assert_eq!(modified(), old);
+    std::fs::write(&native, "v2").unwrap();
+    helper::materialize(&bin, Some(&native)).unwrap();
+    assert_eq!(std::fs::read(&installed).unwrap(), b"v2");
+    assert_ne!(modified(), old);
+
+    // A missing native build falls back to scripts, without a stale .exe shadowing them.
+    helper::materialize(&bin, Some(&tmp.path().join("missing"))).unwrap();
+    assert_ne!(std::fs::read(bin.join("sietch-bridge")).unwrap(), b"v2");
+    #[cfg(windows)]
+    assert!(!installed.exists() && bin.join("sietch-bridge.cmd").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn native_helper_replaces_running_exe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    let native = tmp.path().join("built.exe");
+    let system = std::env::var("SystemRoot").unwrap();
+    std::fs::copy(Path::new(&system).join("System32/PING.EXE"), &native).unwrap();
+    helper::materialize(&bin, Some(&native)).unwrap();
+    let mut running = std::process::Command::new(bin.join(helper::NATIVE))
+        .args(["-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(&native, "v2").unwrap();
+    let result = helper::materialize(&bin, Some(&native));
+    let still_running = running.try_wait().unwrap().is_none();
+    running.kill().unwrap();
+    running.wait().unwrap();
+    result.unwrap();
+    assert!(still_running);
+    assert_eq!(std::fs::read(bin.join(helper::NATIVE)).unwrap(), b"v2");
+}
+
+#[tokio::test]
+async fn session_slot_rebinds_runs() {
+    let (tmp, store, b, _) = fixture();
+    let second = store
+        .open(&tmp.path().join("second"), Some("Second".into()))
+        .unwrap();
+    let events = Arc::new(Mutex::new(vec![]));
+    let sink = events.clone();
+    let app = Backend::start(
+        store,
+        Settings::new(tmp.path().into()),
+        Arc::new(move |e| sink.lock().unwrap().push(json!(e))),
+    )
+    .await
+    .unwrap();
+    let begin = |run: &str, dir: &str, parent: Option<&str>| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: run.into(),
+                space_dir: dir.into(),
+                parent_run_id: parent.map(Into::into),
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+        rx
+    };
+    // Turn 1 is still active, so a stale runId would silently hit the wrong run.
+    let _turn1 = begin("turn1", &b.space_dir, None);
+    let _worker1 = begin("worker1", &b.space_dir, Some("turn1"));
+    let _turn2 = begin("turn2", &second.space_dir, None);
+    let _worker2 = begin("worker2", &second.space_dir, Some("turn2"));
+    let client = reqwest::Client::new();
+    let call = |method: &str, route: &str, slot: Option<&str>, body: Value| {
+        let mut req = client
+            .request(method.parse().unwrap(), format!("{}{route}", app.url))
+            .bearer_auth(&app.token);
+        if let Some(slot) = slot {
+            req = req.header("X-Sietch-Slot", slot);
+        }
+        if method != "GET" {
+            req = req.json(&body);
+        }
+        async move {
+            let res = req.send().await.unwrap();
+            let status = res.status().as_u16();
+            let text = res.text().await.unwrap();
+            (
+                status,
+                serde_json::from_str::<Value>(&text).unwrap_or(json!(text)),
+            )
+        }
+    };
+    let context = |slot| call("GET", "/context?runId=turn1", slot, Value::Null);
+
+    let first = app.bind_slot("s".into(), "turn1".into(), b.space_dir.clone());
+    assert_eq!(context(Some("s")).await.1["spaceDir"], b.space_dir);
+    let guard = app.bind_slot("s".into(), "turn2".into(), second.space_dir.clone());
+    // The previous turn's guard must not unbind the new turn, even for the same run.
+    drop(first);
+    assert_eq!(context(Some("s")).await.1["spaceDir"], second.space_dir);
+    assert_eq!(context(None).await.1["spaceDir"], b.space_dir);
+    assert_eq!(context(Some("other")).await.1["spaceDir"], b.space_dir);
+
+    // Every write below names the stale run and space.
+    let stale = |mut body: Value| {
+        body["runId"] = json!("turn1");
+        body["spaceDir"] = json!(b.space_dir);
+        body
+    };
+    let post = |route: &'static str, body: Value| call("POST", route, Some("s"), stale(body));
+    let (_, pending) = post("/pending", json!({"label":"p"})).await;
+    let pid = pending["pendingId"].as_str().unwrap().to_owned();
+    let owner = || app.pending_run(&second.space_dir, &pid);
+    assert_eq!(owner().as_deref(), Some("turn2"));
+    assert_eq!(app.pending_run(&b.space_dir, &pid), None);
+    let progress = format!("/pending/{pid}/progress");
+    assert_eq!(
+        call("POST", &progress, Some("s"), stale(json!({"percent":5})))
+            .await
+            .0,
+        200
+    );
+    image::RgbaImage::new(4, 2)
+        .save(Path::new(&second.scratch_dir).join("out.png"))
+        .unwrap();
+    let (status, card) = post("/commit", json!({"path":"scratch/out.png","pendingId":pid})).await;
+    assert_eq!(status, 200, "{card}");
+    assert_eq!(card["recipe"]["runId"], "turn2");
+    assert_eq!(owner(), None);
+    assert_eq!(post("/note", json!({"text":"n"})).await.0, 200);
+    assert_eq!(post("/sections", json!({"title":"t"})).await.0, 200);
+    let moves = json!({"artifacts":[{"id":card["id"],"x":7,"y":8}]});
+    assert_eq!(post("/canvas/move", moves).await.0, 200);
+    // Fails without a network call, after announcing the pending card.
+    let body = json!({"prompt":"generated","modelId":"missing:model"});
+    assert_eq!(post("/generate", body).await.0, 400);
+    {
+        let events = events.lock().unwrap();
+        let card = events.iter().find(|e| e["label"] == "generated").unwrap();
+        assert_eq!(card["runId"], "turn2");
+        assert_eq!(card["spaceDir"], second.space_dir);
+    }
+    let doc = "/docs/glsl/slot.txt";
+    let written = call("PUT", doc, Some("s"), stale(json!({"content":"x"}))).await;
+    assert_eq!(written.0, 200, "{}", written.1);
+    assert!(Path::new(&second.space_dir)
+        .join("docs/glsl/slot.txt")
+        .is_file());
+    let board = app.store.board(&second.space_dir).unwrap();
+    assert_eq!((board.notes.len(), board.sections.len()), (1, 1));
+    assert_eq!(board.artifacts[0].x, 7.);
+    let untouched = app.store.board(&b.space_dir).unwrap();
+    assert!(untouched.artifacts.is_empty() && untouched.notes.is_empty());
+    assert!(untouched.sections.is_empty());
+
+    let (_, status) = call("GET", "/swarm/status?runId=turn1", Some("s"), Value::Null).await;
+    assert_eq!(status["workers"][0]["runId"], "worker2");
+    // Resident processes may send no runId at all.
+    let stop = |id: &str| call("POST", "/swarm/stop", Some("s"), json!({"workerId":id}));
+    assert_eq!(stop("worker1").await.0, 404);
+    assert_eq!(stop("worker2").await.0, 200);
+
+    let again = app.bind_slot("s".into(), "turn2".into(), second.space_dir.clone());
+    drop(guard);
+    assert_eq!(context(Some("s")).await.1["spaceDir"], second.space_dir);
+    drop(again);
+    assert!(app.slots.lock().unwrap().is_empty());
+    assert_eq!(context(Some("s")).await.1["spaceDir"], b.space_dir);
+    assert_eq!(stop("worker2").await.0, 400);
 }

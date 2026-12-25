@@ -1,7 +1,7 @@
 use crate::{bridge::Backend, *};
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -57,6 +57,12 @@ fn bad(e: anyhow::Error) -> Failure {
         &msg,
     )
 }
+/// Active slot binding first, then the caller's `runId`.
+fn bind(app: &App, headers: &HeaderMap, run_id: &mut String) {
+    if let Some(slot) = app.resolve_slot(headers) {
+        *run_id = slot.run_id;
+    }
+}
 fn compact(mut v: Value) -> Value {
     v.as_object_mut().unwrap().retain(|_, x| !x.is_null());
     v
@@ -86,7 +92,8 @@ struct Spawn {
     artifact_ids: Vec<String>,
     note_ids: Vec<String>,
 }
-async fn spawn(State(app): State<App>, Json(body): Json<Spawn>) -> Reply {
+async fn spawn(State(app): State<App>, headers: HeaderMap, Json(mut body): Json<Spawn>) -> Reply {
+    bind(&app, &headers, &mut body.run_id);
     let prompt = body.prompt.trim();
     if prompt.is_empty() {
         return Err(failure(StatusCode::BAD_REQUEST, "Missing prompt"));
@@ -223,7 +230,8 @@ fn snapshot(app: &App, parent: &str, ids: &[String]) -> (bool, Vec<Value>) {
         .collect();
     (done || !runs.contains_key(parent), workers)
 }
-async fn status(State(app): State<App>, Query(q): Query<Targets>) -> Reply {
+async fn status(State(app): State<App>, headers: HeaderMap, Query(mut q): Query<Targets>) -> Reply {
+    bind(&app, &headers, &mut q.run_id);
     let ids = q
         .ids
         .split(',')
@@ -234,7 +242,8 @@ async fn status(State(app): State<App>, Query(q): Query<Targets>) -> Reply {
     let ids = targets(&app, &q.run_id, &ids, false)?;
     Ok(Json(json!({"workers":snapshot(&app,&q.run_id,&ids).1})))
 }
-async fn wait(State(app): State<App>, Json(q): Json<Targets>) -> Reply {
+async fn wait(State(app): State<App>, headers: HeaderMap, Json(mut q): Json<Targets>) -> Reply {
+    bind(&app, &headers, &mut q.run_id);
     let ids = targets(&app, &q.run_id, &q.worker_ids, true)?;
     let deadline =
         Instant::now() + Duration::from_secs(q.timeout_secs.unwrap_or(300).clamp(1, 600) as u64);
@@ -250,10 +259,12 @@ async fn wait(State(app): State<App>, Json(q): Json<Targets>) -> Reply {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Stop {
+    #[serde(default)]
     run_id: String,
     worker_id: String,
 }
-async fn stop(State(app): State<App>, Json(q): Json<Stop>) -> Reply {
+async fn stop(State(app): State<App>, headers: HeaderMap, Json(mut q): Json<Stop>) -> Reply {
+    bind(&app, &headers, &mut q.run_id);
     targets(&app, &q.run_id, std::slice::from_ref(&q.worker_id), true)?;
     app.cancel(&q.worker_id);
     Ok(Json(json!({"ok":true,"workerId":q.worker_id})))
