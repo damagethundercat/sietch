@@ -117,6 +117,13 @@ impl Backend {
             workers: Default::default(),
             runs: Default::default(),
         });
+        let weak = Arc::downgrade(&app);
+        *app.plugins.commit.lock().unwrap() = Some(Arc::new(move |plugin, params| {
+            let app = weak
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("Backend stopped"))?;
+            commit_plugin_files(&app.store, plugin, serde_json::from_value(params)?)
+        }));
         let router = Router::new()
             .merge(panels::agent_routes())
             .merge(swarm::routes())
@@ -978,4 +985,68 @@ async fn panel_asset(
         data,
     )
         .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginCommitRequest {
+    #[serde(default)]
+    paths: Vec<PathBuf>,
+    path: Option<PathBuf>,
+    space_dir: Option<String>,
+    label: Option<String>,
+    prompt: Option<String>,
+    method: Option<String>,
+    model: Option<String>,
+    stage: Option<ArtifactStage>,
+    metadata: Option<Value>,
+    #[serde(default)]
+    remove_source: bool,
+}
+
+fn commit_plugin_files(
+    store: &Store,
+    plugin: String,
+    mut req: PluginCommitRequest,
+) -> anyhow::Result<()> {
+    let dir = req
+        .space_dir
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| store.active());
+    anyhow::ensure!(!dir.trim().is_empty(), "No active Space");
+    if req.paths.is_empty() {
+        req.paths.extend(req.path);
+    }
+    let count = req.paths.len();
+    anyhow::ensure!(count > 0, "Missing path or paths");
+    let mut recipe = ArtifactRecipe {
+        created_by: "user".into(),
+        plugin_id: Some(plugin),
+        prompt: req.prompt,
+        method: req.method,
+        model: req.model,
+        stage: req.stage,
+        metadata: req.metadata,
+        ..Default::default()
+    };
+    let mut import = Import {
+        label: req.label,
+        ..Default::default()
+    };
+    for (index, path) in req.paths.iter().enumerate() {
+        if count > 1 {
+            let meta = recipe.metadata.get_or_insert_with(|| json!({}));
+            anyhow::ensure!(meta.is_object(), "Batch metadata must be an object");
+            meta["batchIndex"] = json!(index);
+            meta["batchCount"] = json!(count);
+        }
+        import.recipe = Some(recipe.clone());
+        let art = store.file(&dir, path, import.clone())?;
+        import.x = Some(art.x + art.w + 24.);
+        import.y = Some(art.y);
+        if req.remove_source {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }

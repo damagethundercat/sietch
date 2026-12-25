@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <title>Sietch Midjourney Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="status" role="status">
+      <span id="dot" class="dot"></span>
+      <span id="status">연결 중</span>
+      <span id="queued" class="queued"></span>
+    </div>
+    <form id="form">
+      <label for="bridgeUrl">브리지 주소</label>
+      <input id="bridgeUrl" type="text" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:47621" />
+      <label for="token">페어링 토큰</label>
+      <input id="token" type="password" spellcheck="false" autocomplete="off" aria-describedby="hint" />
+      <p id="hint">Sietch 설정 → 플러그인 → Midjourney 브리지 환경 진단에서 확인</p>
+      <button id="save" type="submit">저장 및 연결</button>
+      <p id="error" class="error" role="alert" hidden></p>
+    </form>
+    <button id="overlay" class="toggle" type="button" role="switch" aria-checked="true">
+      <span>페이지 미니 바 · 선택 버튼 표시</span>
+      <span class="track"></span>
+    </button>
+    <button id="open" class="link" type="button">Midjourney 열기</button>
+    <script src="shared.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>
