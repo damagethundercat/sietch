@@ -918,7 +918,7 @@ sietch-bridge open-panel <pluginId> [panelId] (POST /panels/open)
 sietch-bridge pending --label "Preview" --parent SOURCE_ID --stage draft
 For slow tasks (>30s), periodically call sietch-bridge progress <pendingId> --percent N --message "..."
 When asked to organize the canvas, group cards with sietch-bridge section --title "..." --artifact ID [--artifact ID ...] or move them with sietch-bridge layout --moves-json JSON (artifacts, notes, sections arrays of id, x, y, optional w, h).
-sietch-bridge commit <path> --pending <pendingId> --stage final [--section ID]
+sietch-bridge commit <path> --pending <pendingId> --stage final [--section ID] [--params-json '<object>']  # Record key processing settings such as color grade, grain, blur or script parameters.
 Prefer POST /generate with a configured modelId for generation and editing. It uses the user's key, shows a live card and records provenance. Include prompt, aspectRatio, imageSize, parentIds, stage and summary. Use local Python (PIL, cv2) or ffmpeg for compositing, crops, masks, alpha and finishing.
 Use stage "final" directly for single-pass outputs. Use stage "draft" only for intermediate candidates before a real edit or composite, and never re-commit an unchanged file as "final".
 If /generate returns 409 prompt_guide_required, follow the returned guide and retry with its guideRev.

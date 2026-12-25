@@ -210,7 +210,7 @@ try {
         'pending' { $allowed = 'label','method','parent','stage' }
         'commit' {
             $data.path = $args[$i++]
-            $allowed = 'pending','label','method','summary','prompt','parent','section','stage'
+            $allowed = 'pending','label','method','summary','prompt','parent','section','stage','params-json'
         }
         default { throw 'Unknown command' }
     }
@@ -238,7 +238,10 @@ try {
             'aspect' { $data.aspectRatio = $value }
             'size' { $data.imageSize = $value }
             'guide-rev' { $data.guideRev = $value }
-            'params-json' { $data.params = ConvertFrom-Json -InputObject $value }
+            'params-json' {
+                if (!$value.TrimStart().StartsWith('{')) { throw 'Expected a JSON object for --params-json' }
+                $data.params = ConvertFrom-Json -InputObject $value -ErrorAction Stop
+            }
             'section' { $data.sectionId = $value }
             'parent' { $data.parentIds = @($data.parentIds + @($value)) }
             'percent' { $data.percent = [double]$value }
@@ -340,8 +343,6 @@ def main(token):
     generate.add_argument('--guide-rev', dest='guideRev')
     generate.add_argument('--section', dest='sectionId')
     generate.add_argument('--parent', dest='parentIds', action='append')
-    for p in (action, generate):
-        p.add_argument('--params-json', dest='params', type=json.loads)
     commands.add_parser('tools').add_argument('id', nargs='?')
     panel = commands.add_parser('open-panel')
     panel.add_argument('pluginId')
@@ -362,6 +363,13 @@ def main(token):
     progress.add_argument('--message')
     progress.add_argument('--preview', dest='previewPath')
     commit = commands.add_parser('commit')
+    def params_object(raw):
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise argparse.ArgumentTypeError('expected a JSON object')
+        return value
+    for p in (action, generate, commit):
+        p.add_argument('--params-json', dest='params', type=params_object)
     commit.add_argument('path')
     commit.add_argument('--section', dest='sectionId')
     commit.add_argument('--pending', dest='pendingId')

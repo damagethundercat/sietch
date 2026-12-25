@@ -1,9 +1,10 @@
 import { ModalSurface } from "./ModalSurface";
-import { Brush, Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, FolderOpen, PanelsTopLeft, X } from "lucide-react";
+import { Brush, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, FolderOpen, PanelsTopLeft, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact, PluginPanelSpec } from "../types";
 import { artifactCaption } from "../lib/artifact";
+import { fieldLabel, paramRows } from "../lib/recipeParams";
 
 /** Prefer the recorded panel, then the producer's own panels, then declared peers. */
 export function recipePanel(artifact: CanvasArtifact, panels: ReadonlyMap<string, PluginPanelSpec>): { tileId: string; docPath?: string } | null {
@@ -118,6 +119,24 @@ export function LightboxModal(props: Props | FileProps) {
   return "file" in props ? <FilePreview key={props.file.filePath} {...props} /> : <ArtifactPreview {...props} />;
 }
 
+const QUIET = "outline-none! focus-visible:ring-1 focus-visible:ring-line-3";
+
+/** A small copy button that says so for a moment. */
+function CopyText({ label, value, onToast }: { label: string; value: () => string; onToast: Props["onToast"] }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1400);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  return (
+    <button className={`flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[12px] text-fg-muted hover:bg-hover hover:text-fg ${QUIET}`} aria-label={label}
+      onClick={() => navigator.clipboard.writeText(value()).then(() => setCopied(true), (err) => onToast(`복사하지 못했습니다: ${errorText(err)}`, "error"))}>
+      {copied ? <Check size={12} /> : <Copy size={12} />} {copied ? "복사됨" : "복사"}
+    </button>
+  );
+}
+
 function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onClose, onOpenMask, onToast, onOpenPanel }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | undefined>(undefined);
@@ -127,6 +146,8 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
   // Also keyed by artifact id: a video this webview cannot decode, and a failed hand-off to the OS.
   const [unplayable, setUnplayable] = useState<string | null>(null);
   const [openError, setOpenError] = useState<{ id: string; message: string } | null>(null);
+  /** The artifact whose raw command is unfolded. */
+  const [commandOpen, setCommandOpen] = useState<string | null>(null);
   const [fileCopied, setFileCopied] = useState<string | null>(null);
   const fileTimer = useRef<number | undefined>(undefined);
   const src = mediaSrc(a.filePath); // always full resolution, never the canvas thumbnail
@@ -147,6 +168,7 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
     setCopied(false);
     setUnplayable(null);
     setOpenError(null);
+    setCommandOpen(null);
     window.clearTimeout(copiedTimer.current);
   }, [a.id, a.width, a.height]);
   useEffect(() => () => {
@@ -243,7 +265,6 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
     ["해상도", [dims.w && dims.h ? `${dims.w} × ${dims.h}` : undefined, a.recipe?.imageSize].filter(Boolean).join(" · ")],
     ["생성 해상도", generated],
     ["파일", a.filename],
-    ["명령", a.recipe?.command],
     ...Object.entries(a.recipe?.metadata ?? {}).flatMap(([key, value]): [string, string][] => {
       if (META_HIDDEN.has(key)) return [];
       if (!["string", "number", "boolean"].includes(typeof value) || !String(value).trim()) return [];
@@ -252,10 +273,11 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
       if (upscaleMode === "off" && (key === "upscaleModel" || key === "upscaleTargetScale")) return [];
       if (key === "upscaleTargetScale") return [[META_LABELS[key], `${value}×`]];
       if (META_LABELS[key]) return [[META_LABELS[key], String(value)]];
-      const label = key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]/g, " ");
-      return [[label.charAt(0).toUpperCase() + label.slice(1), String(value)]];
+      return [[fieldLabel(key), String(value)]];
     }),
   ];
+  const params = paramRows(a.recipe, META_HIDDEN);
+  const command = a.recipe?.command?.trim();
 
   return (
     <ModalSurface aria-label="크게 보기" className="pop-in fixed inset-0 z-[60] flex bg-stage" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -346,10 +368,38 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
               .map(([k, v]) => (
                 <div key={k} className="flex items-baseline gap-3 text-[13px] tabular-nums">
                   <span className="w-[84px] shrink-0 text-fg-muted [overflow-wrap:anywhere]">{k}</span>
-                  <span className={`min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-fg-soft select-text ${k === "방식" ? "font-medium text-fg" : k === "명령" ? "font-mono text-[12px]" : ""}`}>{v}</span>
+                  <span className={`min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-fg-soft select-text ${k === "방식" ? "font-medium text-fg" : ""}`}>{v}</span>
                 </div>
               ))}
           </section>
+          {params.length > 0 && (
+            <section className="space-y-1.5">
+              <div className="flex items-center justify-between text-[12px] text-fg-muted">
+                파라미터
+                <CopyText key={a.id} label="파라미터 복사" value={() => JSON.stringify(a.recipe?.params, null, 2)} onToast={onToast} />
+              </div>
+              {params.map((p) => (
+                <div key={p.key} className="flex items-baseline gap-3 text-[13px] tabular-nums">
+                  <span className="w-[84px] shrink-0 text-fg-muted [overflow-wrap:anywhere]" title={p.key}>{p.label}</span>
+                  <span className="min-w-0 flex-1 text-fg-soft select-text [overflow-wrap:anywhere]" title={p.title}>{p.value}</span>
+                </div>
+              ))}
+            </section>
+          )}
+          {command && (
+            <section>
+              <div className="flex items-center justify-between text-[12px] text-fg-muted">
+                <button className={`-ml-1 flex items-center gap-1 rounded-[4px] py-0.5 pr-1.5 pl-0.5 hover:bg-hover hover:text-fg ${QUIET}`}
+                  aria-expanded={commandOpen === a.id} onClick={() => setCommandOpen(commandOpen === a.id ? null : a.id)}>
+                  {commandOpen === a.id ? <ChevronDown size={13} /> : <ChevronRight size={13} />} 원본 명령
+                </button>
+                {commandOpen === a.id && <CopyText key={a.id} label="원본 명령 복사" value={() => command} onToast={onToast} />}
+              </div>
+              {commandOpen === a.id && (
+                <pre className="scroll-thin mt-1.5 max-h-[220px] overflow-y-auto rounded-[6px] border-[0.5px] border-line-2 bg-base p-2.5 font-mono text-[11.5px] leading-[17px] whitespace-pre-wrap text-fg-soft select-text [overflow-wrap:anywhere]">{command}</pre>
+              )}
+            </section>
+          )}
         </div>
         <div className="flex flex-wrap gap-2 border-t border-line p-3">
           {onOpenPanel && (

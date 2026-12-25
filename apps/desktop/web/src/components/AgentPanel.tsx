@@ -9,7 +9,7 @@ import { contextUsage } from "../lib/usage";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 import { Ring } from "./Ring";
 import {
-  activeReferences, aliasQuery, canvasReferences, matchReferences, mentionedAliases, removeMention, toRunReference,
+  activeReferences, aliasQuery, canvasReferences, matchReferences, mentionedAliases, removeMention, splitMentions, toRunReference,
   type AliasPins, type CanvasReference,
 } from "../lib/references";
 import { refLabel, type AgentSession, type AssistantItem, type SubagentRun, type Turn, type TurnRef } from "../agentSession";
@@ -633,33 +633,39 @@ function FileThumb({ filePath, size }: { filePath: string; size: number }) {
 
 type StopWorker = AgentSession["cancelSubagent"];
 
+/** A reference in a sent message. Shows its item on the canvas, or previews a pasted file. */
+function SentRef({ r, className = "", board, onFocusArtifact, onPreviewFile }: ItemProps & { r: TurnRef; className?: string }) {
+  const a = r.artifactId ? board?.artifacts.find((x) => x.id === r.artifactId) : undefined;
+  return (
+    <button
+      className={`inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-tint/[0.08] pr-1.5 pl-0.5 text-[12px] leading-none text-fg-soft hover:bg-tint/[0.14] ${QUIET_FOCUS} ${className}`}
+      onClick={() => {
+        if (r.filePath) onPreviewFile?.({ filePath: r.filePath, name: r.filePath.split(/[\\/]/).pop()!, mediaKind: "image" });
+        else if (r.artifactId) onFocusArtifact(r.artifactId);
+      }}
+    >
+      {r.filePath ? <FileThumb filePath={r.filePath} size={16} /> : a ? <Thumb a={a} size={16} spaceDir={board?.spaceDir} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
+      {refLabel(r)}
+      {r.kind === "mask" && !r.alias && <span className="text-fg-muted">마스크</span>}
+    </button>
+  );
+}
+
 /** What the user wrote, as a prompt or into a run that was already working. */
-function UserBubble({ text, refs, board, onFocusArtifact, onPreviewFile }: ItemProps & { text: string; refs: TurnRef[] }) {
+function UserBubble({ text, refs, ...view }: ItemProps & { text: string; refs: TurnRef[] }) {
+  // A mentioned reference sits where it was typed. The rest lead the message.
+  const parts = splitMentions(text).map((p) => ({ ...p, ref: p.alias ? refs.find((r) => r.alias?.toLowerCase() === p.alias) : undefined }));
+  const inline = new Set(parts.map((p) => p.ref));
+  const leading = refs.filter((r) => !inline.has(r));
   return (
     <div className="flex flex-col items-end gap-1">
       <div className="user-bubble whitespace-pre-wrap select-text">
-        {refs.length > 0 && (
-          <span className="mr-1.5 inline-flex flex-wrap gap-1 align-[1px]">
-            {refs.map((r, i) => {
-              const a = r.artifactId ? board?.artifacts.find((x) => x.id === r.artifactId) : undefined;
-              return (
-                <button
-                  key={i}
-                  className={`inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-tint/[0.08] pr-1.5 pl-0.5 text-[12px] leading-none text-fg-soft hover:bg-tint/[0.14] ${QUIET_FOCUS}`}
-                  onClick={() => {
-                    if (r.filePath) onPreviewFile?.({ filePath: r.filePath, name: r.filePath.split(/[\\/]/).pop()!, mediaKind: "image" });
-                    else if (r.artifactId) onFocusArtifact(r.artifactId);
-                  }}
-                >
-                  {r.filePath ? <FileThumb filePath={r.filePath} size={16} /> : a ? <Thumb a={a} size={16} spaceDir={board?.spaceDir} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
-                  {refLabel(r)}
-                  {r.kind === "mask" && !r.alias && <span className="text-fg-muted">마스크</span>}
-                </button>
-              );
-            })}
+        {leading.length > 0 && (
+          <span className="mr-1.5 inline-flex flex-wrap gap-1 align-[-2px]">
+            {leading.map((r, i) => <SentRef key={i} r={r} {...view} />)}
           </span>
         )}
-        {text}
+        {parts.map((p, i) => p.ref ? <SentRef key={i} r={p.ref} className="relative -top-[2px] -my-px align-middle" {...view} /> : p.text)}
       </div>
     </div>
   );

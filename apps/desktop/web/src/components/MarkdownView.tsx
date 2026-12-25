@@ -106,7 +106,77 @@ const INLINE = new RegExp([
   /\*([^*\n]+)\*/,
 ].map((r) => r.source).join("|"), "g");
 
-const block = /^(#{1,3} |[-*] |\d+\. |> ?|---$|```)/;
+const block = /^(#{1,3} |[-*] |\d{1,3}\. |> ?|---$|```)/;
+/** Indent, marker, number, content. Up to three digits, so a date such as `2026. 12. 26` stays text. */
+const listItem = /^([ \t]*)([-*]|(\d{1,3})\.) (.*)$/;
+/** An item indented this much more than its list belongs to the item above it. */
+const NEST = 2;
+const TAB = 4;
+const indentOf = (line: string) => [.../^[ \t]*/.exec(line)![0]].reduce((n, c) => n + (c === "\t" ? TAB : 1), 0);
+function dedented(line: string, columns: number) {
+  let i = 0;
+  for (; columns > 0 && (line[i] === " " || line[i] === "\t"); i++) columns -= line[i] === "\t" ? TAB : 1;
+  return line.slice(i);
+}
+
+interface ListBlock {
+  ordered: boolean;
+  start: number;
+  /** Blank lines separate the items. */
+  loose: boolean;
+  /** The lines of each item, without its marker and indentation. */
+  items: string[][];
+  next: number;
+}
+
+/** The list that starts at line `i`. Nested blocks stay as lines of their item, to be parsed on their own. */
+function parseList(lines: string[], i: number): ListBlock | null {
+  const first = lines[i].match(listItem);
+  if (!first) return null;
+  const base = indentOf(lines[i]);
+  const ordered = first[3] !== undefined;
+  const sibling = (line = "") => {
+    const m = line.match(listItem);
+    return m && indentOf(line) < base + NEST && (m[3] !== undefined) === ordered ? m : null;
+  };
+  const items: string[][] = [];
+  let loose = false;
+  for (let m = sibling(lines[i]); m; m = sibling(lines[i])) {
+    const body = [m[4]];
+    let dedent = Infinity;
+    let fenced = m[4].startsWith("```");
+    // Whether unindented text may still continue this item's paragraph.
+    let open = !fenced;
+    for (i++; i < lines.length; i++) {
+      const line = lines[i];
+      const text = line.trim();
+      const nested = indentOf(line) >= base + NEST;
+      if (fenced) {
+        body.push(line);
+        if (text === "```") fenced = open = false;
+      } else if (!text) {
+        let j = i + 1;
+        while (j < lines.length && !lines[j].trim()) j++;
+        if (j < lines.length && indentOf(lines[j]) >= base + NEST) body.push("");
+        else {
+          if (sibling(lines[j])) {
+            loose = true;
+            i = j;
+          }
+          break;
+        }
+      } else if (nested) {
+        dedent = Math.min(dedent, indentOf(line));
+        body.push(line);
+        fenced = text.startsWith("```");
+        open = !fenced;
+      } else if (open && !block.test(text) && !isTableStart(lines, i) && !mathBlock(lines, i)) body.push(text);
+      else break;
+    }
+    items.push(body.map((l, n) => (n ? dedented(l, dedent) : l)));
+  }
+  return { ordered, start: Number(first[3] ?? 1), loose, items, next: i };
+}
 const tableRule = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
 type Align = "left" | "center" | "right" | undefined;
 
@@ -178,54 +248,70 @@ export function MarkdownView({ text, compact, ...ctx }: Context & { text: string
     return [...nodes, line.slice(end)];
   }
 
-  const lines = text.replaceAll("\r", "").split("\n");
-  const blocks: ReactNode[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const key = i;
-    const line = lines[i++].trim();
-    if (!line) continue;
-    const heading = line.match(/^(#{1,3}) (.*)/);
-    const math = mathBlock(lines, key);
-    if (math) {
-      i = math.next;
-      blocks.push(<MathView key={key} expr={math.expr} display />);
-      continue;
-    }
-    if (isTableStart(lines, key)) {
-      const head = splitRow(line);
-      const aligns = splitRow(lines[i++].trim()).map(alignOf);
-      const body: string[][] = [];
-      while (i < lines.length && lines[i].trim().includes("|") && !block.test(lines[i].trim())) body.push(splitRow(lines[i++]));
-      const pad = (row: string[]) => head.map((_, c) => row[c] ?? "");
-      blocks.push(<div key={key} className="md-table scroll-thin">
-        <table>
-          <thead><tr>{head.map((h, c) => <th key={c} style={{ textAlign: aligns[c] }}>{inline(h)}</th>)}</tr></thead>
-          <tbody>{body.map((row, r) => <tr key={r}>{pad(row).map((v, c) =>
-            <td key={c} style={{ textAlign: aligns[c] }}>{inline(v)}</td>)}</tr>)}</tbody>
-        </table>
-      </div>);
-    } else if (line.startsWith("```")) {
-      const start = i;
-      while (i < lines.length && lines[i].trim() !== "```") i++;
-      blocks.push(<Code key={key} lang={line.slice(3)} value={lines.slice(start, i++).join("\n")} />);
-    } else if (heading) {
-      const H = (["h1", "h2", "h3"] as const)[heading[1].length - 1];
-      blocks.push(<H key={key}>{inline(heading[2])}</H>);
-    } else if (line === "---") {
-      blocks.push(<hr key={key} />);
-    } else if (/^([-*]|\d+\.) /.test(line)) {
-      const List = /^\d/.test(line) ? "ol" : "ul";
-      const marker = List === "ol" ? /^\d+\. / : /^[-*] /;
-      while (i < lines.length && marker.test(lines[i].trim())) i++;
-      blocks.push(<List key={key}>{lines.slice(key, i).map((l, j) =>
-        <li key={j}>{inline(l.trim().replace(marker, ""))}</li>)}</List>);
-    } else {
-      const Tag = line.startsWith(">") ? "blockquote" : "p";
-      while (i < lines.length && lines[i].trim() && !isTableStart(lines, i) && !mathBlock(lines, i) && (Tag === "blockquote"
-        ? lines[i].trim().startsWith(">") : !block.test(lines[i].trim()))) i++;
-      blocks.push(<Tag key={key}>{inline(lines.slice(key, i).join("\n").replace(/^ *> ?/gm, ""))}</Tag>);
-    }
+  /** An item's own text sits next to its marker. Whatever follows it is rendered as blocks. */
+  function item(lines: string[]): ReactNode {
+    if (/^(#{1,3} |> ?|```)/.test(lines[0]) || isTableStart(lines, 0) || mathBlock(lines, 0)) return render(lines);
+    let i = 1;
+    while (i < lines.length && lines[i].trim() && !block.test(lines[i].trim()) && !isTableStart(lines, i) && !mathBlock(lines, i)) i++;
+    return <><span>{inline(lines.slice(0, i).map((l) => l.trim()).join("\n"))}</span>{render(lines.slice(i))}</>;
   }
-  return <div className={`answer select-text ${compact ? "is-compact" : ""}`}>{blocks}</div>;
+
+  function render(lines: string[]): ReactNode[] {
+    const blocks: ReactNode[] = [];
+    let i = 0;
+    while (i < lines.length) {
+      const key = i;
+      const line = lines[i++].trim();
+      if (!line) continue;
+      const heading = line.match(/^(#{1,3}) (.*)/);
+      const math = mathBlock(lines, key);
+      const list = parseList(lines, key);
+      if (math) {
+        i = math.next;
+        blocks.push(<MathView key={key} expr={math.expr} display />);
+        continue;
+      }
+      if (isTableStart(lines, key)) {
+        const head = splitRow(line);
+        const aligns = splitRow(lines[i++].trim()).map(alignOf);
+        const body: string[][] = [];
+        while (i < lines.length && lines[i].trim().includes("|") && !block.test(lines[i].trim())) body.push(splitRow(lines[i++]));
+        const pad = (row: string[]) => head.map((_, c) => row[c] ?? "");
+        blocks.push(<div key={key} className="md-table scroll-thin">
+          <table>
+            <thead><tr>{head.map((h, c) => <th key={c} style={{ textAlign: aligns[c] }}>{inline(h)}</th>)}</tr></thead>
+            <tbody>{body.map((row, r) => <tr key={r}>{pad(row).map((v, c) =>
+              <td key={c} style={{ textAlign: aligns[c] }}>{inline(v)}</td>)}</tr>)}</tbody>
+          </table>
+        </div>);
+      } else if (line.startsWith("```")) {
+        const start = i;
+        while (i < lines.length && lines[i].trim() !== "```") i++;
+        blocks.push(<Code key={key} lang={line.slice(3)} value={lines.slice(start, i++).join("\n")} />);
+      } else if (heading) {
+        const H = (["h1", "h2", "h3"] as const)[heading[1].length - 1];
+        blocks.push(<H key={key}>{inline(heading[2])}</H>);
+      } else if (line === "---") {
+        blocks.push(<hr key={key} />);
+      } else if (list) {
+        i = list.next;
+        const List = list.ordered ? "ol" : "ul";
+        const digits = String(list.start + list.items.length - 1).length;
+        blocks.push(<List key={key} data-loose={list.loose || undefined}
+          start={list.ordered && list.start !== 1 ? list.start : undefined}
+          // Room for the longest number, which hangs left of the text.
+          style={list.ordered && digits > 1 ? { paddingLeft: `${digits * 0.6 + 0.9}em` } : undefined}>
+          {list.items.map((lines, j) => <li key={j}>{item(lines)}</li>)}
+        </List>);
+      } else {
+        const Tag = line.startsWith(">") ? "blockquote" : "p";
+        while (i < lines.length && lines[i].trim() && !isTableStart(lines, i) && !mathBlock(lines, i) && (Tag === "blockquote"
+          ? lines[i].trim().startsWith(">") : !block.test(lines[i].trim()))) i++;
+        blocks.push(<Tag key={key}>{inline(lines.slice(key, i).join("\n").replace(/^ *> ?/gm, ""))}</Tag>);
+      }
+    }
+    return blocks;
+  }
+
+  return <div className={`answer select-text ${compact ? "is-compact" : ""}`}>{render(text.replaceAll("\r", "").split("\n"))}</div>;
 }

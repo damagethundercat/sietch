@@ -31,20 +31,23 @@ function resetElapsed(now = Date.now()) {
   });
 }
 
+/** How soon to ask again when a window is past its reset and the refetch failed. */
+const EXPIRED_RETRY_MS = 5 * 60_000;
 let resetTimer: number | undefined;
-/** While someone is listening, refetch shortly after the earliest upcoming reset. */
+/** While someone is listening, refetch shortly after the earliest upcoming reset, or retry past one when that failed. */
 function scheduleResetRefresh() {
   if (resetTimer !== undefined) window.clearTimeout(resetTimer);
   resetTimer = undefined;
   if (!listeners.size || typeof window === "undefined") return;
   const now = Date.now();
-  const next = Math.min(
+  const wait = Math.min(
     ...allWindows()
       .map((w) => (w.resetsAt ? new Date(w.resetsAt).getTime() : NaN))
-      .filter((t) => Number.isFinite(t) && t > now),
+      .filter(Number.isFinite)
+      .map((t) => (t > now ? t - now + 5_000 : state.error ? EXPIRED_RETRY_MS : Infinity)),
   );
-  if (!Number.isFinite(next)) return;
-  resetTimer = window.setTimeout(() => void refreshUsage(0), Math.min(next - now + 5_000, 2_147_000_000));
+  if (!Number.isFinite(wait)) return;
+  resetTimer = window.setTimeout(() => void refreshUsage(0), Math.min(wait, 2_147_000_000));
 }
 
 /** Fetch provider usage unless a fresh snapshot (younger than `maxAgeMs`) already exists. */
@@ -70,24 +73,24 @@ function onVisible() {
   if (document.visibilityState === "visible") void refreshUsage(60_000);
 }
 
+/** Kept outside the hook: a new function per render would resubscribe, and restart the timer, every time. */
+function subscribe(fn: () => void) {
+  listeners.add(fn);
+  if (listeners.size === 1) {
+    document.addEventListener("visibilitychange", onVisible);
+    scheduleResetRefresh();
+  }
+  return () => {
+    listeners.delete(fn);
+    if (!listeners.size) {
+      document.removeEventListener("visibilitychange", onVisible);
+      scheduleResetRefresh();
+    }
+  };
+}
+
 export function useUsage(): UsageState {
-  return useSyncExternalStore(
-    (fn) => {
-      if (!listeners.size && typeof document !== "undefined") {
-        document.addEventListener("visibilitychange", onVisible);
-        listeners.add(fn);
-        scheduleResetRefresh();
-      } else listeners.add(fn);
-      return () => {
-        listeners.delete(fn);
-        if (!listeners.size && typeof document !== "undefined") {
-          document.removeEventListener("visibilitychange", onVisible);
-          scheduleResetRefresh();
-        }
-      };
-    },
-    () => state,
-  );
+  return useSyncExternalStore(subscribe, () => state);
 }
 
 const FIVE_HOURS = /(?:^|[^\d])5\s*(?:h|시간)/i;
@@ -108,11 +111,11 @@ export function fiveHourWindow(usage: ProviderUsage | undefined): UsageWindow | 
 const pad = (n: number) => String(n).padStart(2, "0");
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 
-/** `16:58 리셋`, `내일 09:00 리셋`, `12월 24일 (화) 09:00 리셋`. */
+/** `16:58 리셋`, `내일 09:00 리셋`, `12월 24일 (화) 09:00 리셋`. Null once it has passed. */
 export function resetClock(iso?: string, now = new Date()): string | null {
   if (!iso) return null;
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
+  if (Number.isNaN(d.getTime()) || d <= now) return null;
   const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const diffDays = Math.round((day(d) - day(now)) / 86_400_000);
