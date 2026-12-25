@@ -74,6 +74,8 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
   const [busy, setBusy] = useState<"refresh" | "save" | null>("refresh");
   const [refreshId, setRefreshId] = useState(0);
   const [editing, setEditing] = useState<string | null>(null);
+  const pane = useRef<HTMLDivElement>(null);
+  const pluginBack = useRef<(() => void) | null>(null);
   const locked = busy !== null;
   const root = rootDraft ?? settings?.spacesRoot ?? "";
   // Null until the first probe answers: "not logged in" is never assumed.
@@ -200,8 +202,12 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
       onCancel={(event) => {
         event.preventDefault();
         if (editing) setEditing(null);
+        else if (pluginBack.current) pluginBack.current();
         else onClose();
       }}
+      // Browsers close the dialog without asking when Escape repeats with no other input in between.
+      // StrictMode's extra mount also fires this, but by then the dialog is open again.
+      onClose={(event) => { if (!event.currentTarget.open) onClose(); }}
       className="fixed inset-0 z-[70] flex items-center justify-center bg-scrim"
       onPointerDown={(event) => event.target === event.currentTarget && onClose()}
     >
@@ -239,8 +245,8 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
               <button className={`icon-btn ${quiet}`} title="닫기 (Esc)" aria-label="닫기" onClick={onClose}><X size={16} /></button>
             </div>
           </header>
-          <div key={category} className="scroll-thin @container flex-1 space-y-6 overflow-y-auto px-8 py-6 max-sm:px-4">
-            {category === "플러그인" && <PluginsSettings plugins={plugins} onToast={onToast} />}
+          <div key={category} ref={pane} className="scroll-thin @container flex-1 space-y-6 overflow-y-auto px-8 py-6 max-sm:px-4">
+            {category === "플러그인" && <PluginsSettings plugins={plugins} onToast={onToast} pane={pane} back={pluginBack} />}
             {!settings && category !== "플러그인" && category !== "단축키" && (
               <Card><div className={row}>{locked ? "설정을 불러오는 중…" : "설정을 불러오지 못했습니다."}{retry}</div></Card>
             )}

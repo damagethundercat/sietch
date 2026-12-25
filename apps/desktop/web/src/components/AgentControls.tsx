@@ -81,8 +81,8 @@ export function modelUpdate(settings: AppSettings, provider: AgentProvider, slug
 }
 
 // Native popovers live in the top layer, outside the tile's clipping boundaries.
-export function Menu({ title, trigger, children, below = false, chevron = !below, className, popoverClassName = "", onOpen, onClose }: {
-  title: string; trigger: ReactNode; children: ReactNode; below?: boolean; chevron?: boolean; className?: string; popoverClassName?: string;
+export function Menu({ title, trigger, children, below = false, chevron = !below, align = "left", className, popoverClassName = "", onOpen, onClose }: {
+  title: string; trigger: ReactNode; children: ReactNode; below?: boolean; chevron?: boolean; align?: "left" | "right"; className?: string; popoverClassName?: string;
   onOpen?: () => void; onClose?: () => void;
 }) {
   const id = useId();
@@ -126,7 +126,8 @@ export function Menu({ title, trigger, children, below = false, chevron = !below
           const r = button.current.getBoundingClientRect();
           const down = below ? innerHeight - r.bottom >= 180 || r.top < innerHeight - r.bottom : r.top < 250 && r.top < innerHeight - r.bottom;
           Object.assign(e.currentTarget.style, {
-            left: Math.max(6, Math.min(innerWidth - Math.min(250, innerWidth * .95) - 6, r.left)) + "px",
+            left: align === "right" ? "auto" : Math.max(6, Math.min(innerWidth - Math.min(250, innerWidth * .95) - 6, r.left)) + "px",
+            right: align === "right" ? Math.max(6, innerWidth - r.right) + "px" : "auto",
             top: down ? r.bottom + 3 + "px" : "auto",
             bottom: down ? "auto" : innerHeight - r.top + 5 + "px",
             maxHeight: Math.max(60, (down ? innerHeight - r.bottom : r.top) - 12) + "px",
