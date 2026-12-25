@@ -664,7 +664,7 @@ class MockBackend {
     if (!files) throw new Error(`스킬을 찾을 수 없습니다: ${slug}`);
     const content = files["SKILL.md"] ?? "";
     const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1] ?? "";
-    const field = (key: string) => new RegExp(`^${key}:[ \\t]*(.+)$`, "m").exec(front)?.[1].trim();
+    const field = (key: string) => new RegExp(`^${key}:[ \\t]*(.+)$`, "m").exec(front)?.[1].trim().replace(/^"(.*)"$/, "$1");
     const tags = field("tags")?.replace(/^\[|\]$/g, "").split(",").map((t) => t.trim()).filter(Boolean);
     // Only the supporting files, like the backend.
     const paths = Object.keys(files).filter((path) => path !== "SKILL.md").sort();

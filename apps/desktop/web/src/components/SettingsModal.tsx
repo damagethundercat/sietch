@@ -1,11 +1,12 @@
 import { access, accessOptions, agentOptions, effortLabels, hasFastMode, Menu, Picker, profileSettings, providerKey } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Keyboard,
+  BookOpen, Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Keyboard,
   Pencil, Plug, Plus, Puzzle, RefreshCw, RotateCcw, SlidersHorizontal, Trash2, X, Zap,
 } from "lucide-react";
 import { api, errorText, isTauri, mediaSrc, pickFolder, pickMediaFiles } from "../api";
 import { PluginsSettings } from "./PluginsSettings";
+import { SkillsSettings } from "./SkillsSettings";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 import type { PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
@@ -15,6 +16,11 @@ import { ModalSurface } from "./ModalSurface";
 
 interface Props {
   plugins: PluginInfo[];
+  /** The open Space, for its own skills. */
+  spaceDir?: string;
+  initialCategory?: Category;
+  /** Slug of the skill to open right away. */
+  initialSkill?: string;
   settings: AppSettings | null;
   onChange: (s: AppSettings) => void;
   onClose: () => void;
@@ -22,9 +28,9 @@ interface Props {
 }
 
 const categories = [
-  ["일반", SlidersHorizontal], ["프로바이더", Plug], ["에이전트", Bot], ["플러그인", Puzzle], ["단축키", Keyboard],
+  ["일반", SlidersHorizontal], ["프로바이더", Plug], ["에이전트", Bot], ["스킬", BookOpen], ["플러그인", Puzzle], ["단축키", Keyboard],
 ] as const;
-type Category = (typeof categories)[number][0];
+export type Category = (typeof categories)[number][0];
 const folders = [
   [Images, "assets/", "캔버스에 추가한 이미지와 영상"],
   [Folder, "scratch/", "에이전트의 임시 작업 파일"],
@@ -68,14 +74,15 @@ let authJob: AuthJob | null = null;
 /** Drains a request sent before the accounts changed, then reads the new numbers. */
 const reloadUsage = () => void refreshUsage(Infinity).then(() => refreshUsage(0));
 
-export function SettingsModal({ plugins, settings, onChange, onClose, onToast }: Props) {
-  const [category, setCategory] = useState<Category>("일반");
+export function SettingsModal({ plugins, spaceDir, initialCategory = "일반", initialSkill, settings, onChange, onClose, onToast }: Props) {
+  const [category, setCategory] = useState<Category>(initialCategory);
+  const [skill, setSkill] = useState(initialSkill);
   const [rootDraft, setRootDraft] = useState<string>();
   const [busy, setBusy] = useState<"refresh" | "save" | null>("refresh");
   const [refreshId, setRefreshId] = useState(0);
   const [editing, setEditing] = useState<string | null>(null);
   const pane = useRef<HTMLDivElement>(null);
-  const pluginBack = useRef<(() => void) | null>(null);
+  const detailBack = useRef<(() => void) | null>(null);
   const locked = busy !== null;
   const root = rootDraft ?? settings?.spacesRoot ?? "";
   // Null until the first probe answers: "not logged in" is never assumed.
@@ -100,6 +107,18 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
     // Refresh only on open or explicit retry, independent of parent renders.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshId]);
+
+  // Browsers let a dialog refuse only the first of several Escapes in a row, so leaving a detail view step by step
+  // has to stop the key itself. On the window, since focus may have been on something that just went away.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || !detailBack.current || document.querySelector(":popover-open")) return;
+      event.preventDefault();
+      if (!event.repeat) detailBack.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     if (!job) return;
@@ -202,7 +221,7 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
       onCancel={(event) => {
         event.preventDefault();
         if (editing) setEditing(null);
-        else if (pluginBack.current) pluginBack.current();
+        else if (detailBack.current) detailBack.current();
         else onClose();
       }}
       // Browsers close the dialog without asking when Escape repeats with no other input in between.
@@ -219,7 +238,7 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
               key={name}
               aria-current={category === name ? "page" : undefined}
               title={name}
-              onClick={() => { setEditing(null); setCategory(name); }}
+              onClick={() => { setEditing(null); setSkill(undefined); setCategory(name); }}
               className={`flex h-8 shrink-0 items-center gap-2.5 rounded-[8px] px-2.5 text-[13px] transition-colors max-sm:justify-center max-sm:px-0 ${quiet} ${
                 category === name ? "bg-tint/[0.09] font-medium text-fg" : "text-fg-soft hover:bg-tint/[0.05] hover:text-fg"
               }`}
@@ -246,8 +265,9 @@ export function SettingsModal({ plugins, settings, onChange, onClose, onToast }:
             </div>
           </header>
           <div key={category} ref={pane} className="scroll-thin @container flex-1 space-y-6 overflow-y-auto px-8 py-6 max-sm:px-4">
-            {category === "플러그인" && <PluginsSettings plugins={plugins} onToast={onToast} pane={pane} back={pluginBack} />}
-            {!settings && category !== "플러그인" && category !== "단축키" && (
+            {category === "플러그인" && <PluginsSettings plugins={plugins} onToast={onToast} pane={pane} back={detailBack} />}
+            {category === "스킬" && <SkillsSettings spaceDir={spaceDir} initialSkill={skill} onToast={onToast} pane={pane} back={detailBack} />}
+            {!settings && category !== "스킬" && category !== "플러그인" && category !== "단축키" && (
               <Card><div className={row}>{locked ? "설정을 불러오는 중…" : "설정을 불러오지 못했습니다."}{retry}</div></Card>
             )}
             {category === "일반" && <Appearance onToast={onToast} />}

@@ -1,13 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, Check, ChevronRight, Copy, Ellipsis, RefreshCw } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronRight, Ellipsis, RefreshCw } from "lucide-react";
 import { api, errorText } from "../api";
 import type { PluginInfo } from "../types";
 import { Menu } from "./AgentControls";
 import { SchemaFields, schemaDefaults, schemaDiffers, schemaValid, schemaValues, type Values } from "./pluginSchema";
-import { alert, button, EnabledSwitch, iconButton, pill, PluginAvatar, quiet, rows, statuses, type Run, type Toast } from "./pluginUi";
+import { alert, button, CopyButton, EnabledSwitch, heading, iconButton, InfoRow, linkButton, pill, PluginAvatar, rows, statuses, type Run, type Toast } from "./pluginUi";
 
-const heading = "text-[12px] font-medium text-fg-muted";
-const linkButton = "flex items-center gap-1.5 rounded-[6px] py-1 text-[12px] text-fg-muted transition-colors hover:text-fg " + quiet;
 
 export function PluginDetailView({ plugin: p, managed, busy, error, run, onToast, onBack, update, updateVersion, updating, updateError, draft, setDraft }: {
   plugin: PluginInfo;
@@ -158,13 +156,6 @@ function DoctorSection({ plugin: p, busy, locked, reload }: { plugin: PluginInfo
   </section>;
 }
 
-function InfoRow({ label, children }: { label: string; children: ReactNode }) {
-  return <div className="flex items-start gap-4 px-4 py-3">
-    <span className="w-20 shrink-0 leading-[20px] text-fg">{label}</span>
-    {children}
-  </div>;
-}
-
 function Chips({ label, items }: { label: string; items: { id: string; label: string; title?: string }[] }) {
   if (!items.length) return null;
   return <InfoRow label={label}>
@@ -173,19 +164,6 @@ function Chips({ label, items }: { label: string; items: { id: string; label: st
         className="rounded-[6px] bg-base px-2 leading-[20px] text-fg-soft [overflow-wrap:anywhere]">{item.label}</span>)}
     </span>
   </InfoRow>;
-}
-
-function CopyButton({ label, value, onToast }: { label: string; value: string; onToast: Toast }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1400);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
-  return <button className={iconButton + " h-6! w-6!"} title={copied ? "복사됨" : label} aria-label={copied ? "복사됨" : label}
-    onClick={() => navigator.clipboard.writeText(value).then(() => setCopied(true), err => onToast(`복사하지 못했습니다: ${errorText(err)}`, "error"))}>
-    {copied ? <Check size={12} /> : <Copy size={12} />}
-  </button>;
 }
 
 function LogSection({ id, onToast }: { id: string; onToast: Toast }) {
