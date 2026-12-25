@@ -337,7 +337,7 @@ fn hint(s: String) -> String {
             .collect::<String>()
     )
 }
-fn resolve(path: &str) -> PathBuf {
+pub(crate) fn resolve(path: &str) -> PathBuf {
     resolve_binary(path, "codex")
 }
 pub(crate) fn resolve_claude(custom: &str) -> PathBuf {

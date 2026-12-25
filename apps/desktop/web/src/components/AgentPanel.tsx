@@ -296,8 +296,8 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   const context = contextUsage(usage, {
     provider, profile, model: chatSettings ? agentOptions(chatSettings, provider).model : undefined, overrides: settings?.contextWindowOverrides,
   });
-  /** Only Claude takes a message while it works. The others get it once they are done. */
-  const steers = running && provider === "claude";
+  /** Claude and Codex take mid-turn steering; others queue until the turn finishes. */
+  const steers = running && (provider === "claude" || provider === "codex");
   const composerRef = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(true);
   useLayoutEffect(() => {

@@ -943,7 +943,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         if (current.running) {
           const { prompt, selection, refs, options } = action;
           const message = { prompt, selection, refs, options };
-          if (current.provider === "claude" && runId && !urgent.has(id)) return steer(id, runId, message);
+          if ((current.provider === "claude" || current.provider === "codex") && runId && !urgent.has(id)) return steer(id, runId, message);
           return update({ ...current, queued: [...(current.queued ?? []), { id: nid(), ...message }] });
         }
         const { prompt, selection, refs, options } = action;

@@ -1,3 +1,4 @@
+mod server;
 use crate::{bridge::Backend, store::id, AgentEvent::*, *};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -1034,12 +1035,10 @@ pub(crate) fn mode_prompt(mode: AgentAccessMode, input: String) -> String {
     }
 }
 
-pub(crate) fn exec_args(
-    cfg: &settings::Config,
-    options: &AgentRunOptions,
-    thread: Option<&str>,
-    dir: &str,
-) -> Result<Vec<String>> {
+fn parameters<'a>(
+    cfg: &'a settings::Config,
+    options: &'a AgentRunOptions,
+) -> (&'a str, &'a str, &'static str) {
     let model = options
         .model
         .as_deref()
@@ -1057,6 +1056,16 @@ pub(crate) fn exec_args(
         AgentAccessMode::AcceptEdits | AgentAccessMode::Auto => "workspace-write",
         AgentAccessMode::FullAccess => "danger-full-access",
     };
+    (model, effort, sandbox)
+}
+
+pub(crate) fn exec_args(
+    cfg: &settings::Config,
+    options: &AgentRunOptions,
+    thread: Option<&str>,
+    dir: &str,
+) -> Result<Vec<String>> {
+    let (model, effort, sandbox) = parameters(cfg, options);
     let mut args = vec!["exec".to_owned()];
     if let Some(t) = thread {
         anyhow::ensure!(!t.starts_with('-') && !t.is_empty(), "Invalid thread");
@@ -1247,6 +1256,7 @@ impl Backend {
                             system_prompt.as_deref(),
                             AgentProvider::Codex,
                         );
+                        let mut compacted = false;
                         let result = app
                             .execute(
                                 &run_id,
@@ -1257,11 +1267,14 @@ impl Backend {
                                 &options,
                                 &account,
                                 &mut rx,
+                                &mut compacted,
                             )
                             .await;
                         if let Ok((id, _)) = &result {
-                            if let Some(id) = id.as_ref().or(thread_id.as_ref()) {
-                                app.announced.lock().unwrap().insert(id.clone(), revision);
+                            if !compacted {
+                                if let Some(id) = id.as_ref().or(thread_id.as_ref()) {
+                                    app.announced.lock().unwrap().insert(id.clone(), revision);
+                                }
                             }
                         }
                         result
@@ -1375,6 +1388,7 @@ impl Backend {
         options: &AgentRunOptions,
         account: &ProviderAccount,
         cancel: &mut oneshot::Receiver<()>,
+        compacted: &mut bool,
     ) -> Result<(Option<String>, Option<RunLogUsage>)> {
         let cfg = self.settings.config()?;
         let input = mode_prompt(options.access_mode.unwrap_or(cfg.codex_access_mode), input);
@@ -1403,6 +1417,24 @@ impl Backend {
                 active.log.model = Some(cfg.codex_model.trim().into());
             }
         }
+        if let Some(result) = server::execute(
+            self,
+            run,
+            b,
+            &input,
+            &images,
+            thread.as_deref(),
+            options,
+            &cfg,
+            account,
+            cancel,
+            compacted,
+        )
+        .await?
+        {
+            return Ok(result);
+        }
+        cmd.env_remove("SIETCH_SESSION_SLOT");
         for path in images {
             cmd.arg("-i").arg(path);
         }
