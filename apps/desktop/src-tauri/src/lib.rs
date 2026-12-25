@@ -180,8 +180,8 @@ async fn update_provider_account(
     enabled: Option<bool>,
     is_default: Option<bool>,
 ) -> Result<AppSettings, String> {
-    app.settings
-        .update_account(&id, label, enabled, is_default)
+    app.update_account(&id, label, enabled, is_default)
+        .await
         .map_err(|e| e.to_string())?;
     get_settings(app).await
 }
@@ -190,9 +190,7 @@ async fn remove_provider_account(
     app: State<'_, Arc<Backend>>,
     id: String,
 ) -> Result<AppSettings, String> {
-    app.settings
-        .remove_account(&id)
-        .map_err(|e| e.to_string())?;
+    app.remove_account(&id).await.map_err(|e| e.to_string())?;
     get_settings(app).await
 }
 #[tauri::command]
@@ -220,8 +218,7 @@ async fn login_account_oauth(
     app: State<'_, Arc<Backend>>,
     account_id: String,
 ) -> Result<ProviderAccountAuthStatus, String> {
-    app.settings
-        .login_account_oauth(&account_id)
+    app.login_account_oauth(&account_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -230,8 +227,7 @@ async fn logout_account_oauth(
     app: State<'_, Arc<Backend>>,
     account_id: String,
 ) -> Result<ProviderAccountAuthStatus, String> {
-    app.settings
-        .logout_account_oauth(&account_id)
+    app.logout_account_oauth(&account_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -259,8 +255,7 @@ async fn login_provider_oauth(
     app: State<'_, Arc<Backend>>,
     provider: AgentProvider,
 ) -> Result<ProviderAuthStatus, String> {
-    app.settings
-        .login_provider_oauth(provider)
+    app.login_provider_oauth(provider)
         .await
         .map_err(|e| e.to_string())
 }
@@ -269,8 +264,7 @@ async fn logout_provider_oauth(
     app: State<'_, Arc<Backend>>,
     provider: AgentProvider,
 ) -> Result<ProviderAuthStatus, String> {
-    app.settings
-        .logout_provider_oauth(provider)
+    app.logout_provider_oauth(provider)
         .await
         .map_err(|e| e.to_string())
 }
@@ -307,7 +301,7 @@ async fn update_settings(
     update: SettingsUpdate,
 ) -> Result<AppSettings, String> {
     async {
-        app.settings.update(update)?;
+        app.update_settings(update).await?;
         app.settings.get().await
     }
     .await
@@ -1706,9 +1700,7 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<Arc<TerminalManager>>().close_all();
                 let backend = app.state::<Arc<Backend>>();
-                tauri::async_runtime::block_on(
-                    backend.cancel_all_and_wait(std::time::Duration::from_secs(2)),
-                );
+                tauri::async_runtime::block_on(backend.shutdown());
                 tauri::async_runtime::block_on(backend.plugins.stop_all());
             }
         });

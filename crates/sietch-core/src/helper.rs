@@ -1,17 +1,99 @@
-use std::{env, ffi::OsString, fs, path::Path};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub(crate) const NATIVE: &str = if cfg!(windows) {
+    "sietch-bridge.exe"
+} else {
+    "sietch-bridge"
+};
 
 pub fn prepend_bin_to_path(settings_dir: &Path) -> OsString {
     let bin = settings_dir.join("bin");
     let path = env::var_os("PATH").unwrap_or_default();
-    if let Err(err) = materialize(&bin) {
+    if let Err(err) = materialize(&bin, native().as_deref()) {
         eprintln!("Cannot install sietch-bridge: {err}");
         return path;
     }
     env::join_paths(std::iter::once(bin).chain(env::split_paths(&path))).unwrap_or(path)
 }
 
-fn materialize(bin: &Path) -> anyhow::Result<()> {
+/// Native helper shipped next to the running executable.
+fn native() -> Option<PathBuf> {
+    let path = env::current_exe().ok()?.with_file_name(NATIVE);
+    path.is_file().then_some(path)
+}
+
+/// Installs the native helper when there is one, otherwise the slower scripts.
+pub(crate) fn materialize(bin: &Path, native: Option<&Path>) -> anyhow::Result<()> {
     fs::create_dir_all(bin)?;
+    if let Some(native) = native {
+        match install_native(bin, native) {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!("Cannot install native sietch-bridge: {e}"),
+        }
+    }
+    install_scripts(bin)
+}
+
+/// Writes only when the size or content differs.
+fn install(path: &Path, body: &[u8]) -> anyhow::Result<()> {
+    let same = fs::metadata(path).is_ok_and(|m| m.len() == body.len() as u64)
+        && fs::read(path).is_ok_and(|b| b == body);
+    if !same {
+        #[cfg(windows)]
+        if path.extension().is_some_and(|e| e == "exe") {
+            set_aside(path);
+        }
+        crate::store::atomic(path, body)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(path)?.permissions().mode() & 0o777 != 0o755 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
+}
+
+/// Windows cannot overwrite a running executable, such as a pending `swarm wait`, but can rename it.
+#[cfg(windows)]
+fn set_aside(path: &Path) {
+    const SUFFIX: &str = ".sietch-bridge.old";
+    let dir = path.parent().unwrap();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().ends_with(SUFFIX) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    // Replace atomically unless the file is locked.
+    if path.exists() && fs::OpenOptions::new().write(true).open(path).is_err() {
+        let _ = fs::rename(path, dir.join(format!("{}{SUFFIX}", crate::store::id())));
+    }
+}
+
+fn install_native(bin: &Path, native: &Path) -> anyhow::Result<()> {
+    install(&bin.join(NATIVE), &fs::read(native)?)?;
+    #[cfg(windows)]
+    {
+        // Git Bash may resolve the extensionless name first.
+        install(&bin.join("sietch-bridge"), SHIM.as_bytes())?;
+        for stale in ["sietch-bridge.cmd", "sietch-bridge.ps1"] {
+            // Harmless leftovers: PATHEXT ranks .exe above .cmd.
+            let _ = fs::remove_file(bin.join(stale));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) const SHIM: &str = "#!/bin/sh\nexec \"$(dirname \"$0\")/sietch-bridge.exe\" \"$@\"\n";
+
+fn install_scripts(bin: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         fs::create_dir_all(bin.parent().unwrap().join("lib"))?;
@@ -20,6 +102,11 @@ fn materialize(bin: &Path) -> anyhow::Result<()> {
                 return Err(e.into());
             }
         }
+        // Left by another build, it would shadow the .cmd below.
+        let exe = bin.join(NATIVE);
+        if exe.exists() && fs::remove_file(&exe).is_err() {
+            set_aside(&exe);
+        }
     }
     for &(name, body) in SCRIPTS {
         let path = if name.ends_with(".ps1") {
@@ -27,16 +114,7 @@ fn materialize(bin: &Path) -> anyhow::Result<()> {
         } else {
             bin.join(name)
         };
-        if fs::read(&path).as_deref().ok() != Some(body.as_bytes()) {
-            crate::store::atomic(&path, body.as_bytes())?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if fs::metadata(&path)?.permissions().mode() & 0o777 != 0o755 {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
-            }
-        }
+        install(&path, body.as_bytes())?;
     }
     Ok(())
 }
@@ -83,7 +161,7 @@ try {
                 'status' {
                     $method = 'GET'
                     $allowed = @('id')
-                    $query += 'runId=' + [uri]::EscapeDataString($data.runId)
+                    if ($data.runId) { $query += 'runId=' + [uri]::EscapeDataString($data.runId) }
                 }
                 'wait' { $allowed = 'id','timeout' }
                 'stop' { $data.workerId = $args[$i++] }
@@ -182,6 +260,7 @@ try {
         MaximumRedirection = 0
         TimeoutSec = $(if ($route -eq "/swarm/wait") { 660 } elseif ($cmd -in 'action','generate') { 600 } else { 60 })
     }
+    if ($env:SIETCH_SESSION_SLOT) { $request.Headers['X-Sietch-Slot'] = $env:SIETCH_SESSION_SLOT }
     if ($method -eq 'POST') {
         $request.ContentType = 'application/json; charset=utf-8'
         $request.Body = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $data -Compress -Depth 100))
@@ -334,6 +413,8 @@ def main(token):
     req = http.Request(os.environ['SIETCH_API_URL'].rstrip('/') + route, body,
                        {'Content-Type':'application/json'})
     req.add_unredirected_header('Authorization','Bearer ' + token)
+    if os.getenv('SIETCH_SESSION_SLOT'):
+        req.add_unredirected_header('X-Sietch-Slot', os.environ['SIETCH_SESSION_SLOT'])
     with http.build_opener(http.ProxyHandler({})).open(req, timeout=660 if route == "/swarm/wait" else 600 if command in ('generate','action') else 60) as response:
         sys.stdout.buffer.write(response.read().replace(token.encode(), b'[redacted]') + b'\n')
 

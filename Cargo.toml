@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sietch-core", "apps/desktop/src-tauri"]
+members = ["crates/sietch-core", "crates/sietch-bridge", "apps/desktop/src-tauri"]
 
 [workspace.package]
 edition = "2021"

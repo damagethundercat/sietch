@@ -6,6 +6,7 @@ APP_NAME="Sietch"
 BUNDLE_DIR="$ROOT/target/release/bundle/macos"
 APP_DIR="$BUNDLE_DIR/$APP_NAME.app"
 BIN="$ROOT/target/release/sietch-desktop"
+BRIDGE="$ROOT/target/release/sietch-bridge"
 ICON="$ROOT/apps/desktop/src-tauri/icons/icon.icns"
 
 INSTALL=0
@@ -23,15 +24,17 @@ if [ ! -d node_modules ]; then
 fi
 npm run build
 
-echo "[2/3] Building Rust release binary..."
+echo "[2/3] Building Rust release binaries..."
 cd "$ROOT"
-cargo build --release -p sietch-desktop
+cargo build --release -p sietch-desktop -p sietch-bridge
 
 echo "[3/3] Assembling $APP_NAME.app..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN" "$APP_DIR/Contents/MacOS/sietch-desktop"
 chmod +x "$APP_DIR/Contents/MacOS/sietch-desktop"
+cp "$BRIDGE" "$APP_DIR/Contents/MacOS/sietch-bridge"
+chmod +x "$APP_DIR/Contents/MacOS/sietch-bridge"
 cp "$ICON" "$APP_DIR/Contents/Resources/icon.icns"
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
@@ -87,6 +90,7 @@ if [ "$INSTALL" -eq 1 ]; then
   trap 'rm -rf "$stage"' EXIT
   ditto "$APP_DIR" "$stage"
   test -x "$stage/Contents/MacOS/sietch-desktop"
+  test -x "$stage/Contents/MacOS/sietch-bridge"
   diff -qr "$APP_DIR" "$stage"
   if command -v codesign >/dev/null 2>&1; then
     codesign --verify --deep --strict "$stage"
