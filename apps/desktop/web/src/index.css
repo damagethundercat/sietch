@@ -694,6 +694,13 @@
 .answer ul { list-style: disc; }
 .answer ol { list-style: decimal; }
 .answer :is(ul,ol) { padding-left: 1.4em; }
+.answer li { white-space: pre-wrap; }
+.answer li::marker { font-variant-numeric: tabular-nums; }
+.answer li + li, .answer li > * + :is(ul,ol) { margin-top: 3px; }
+.answer li > * + :not(ul,ol) { margin-top: 6px; }
+.answer [data-loose] > li + li { margin-top: 8px; }
+.answer ul ul { list-style: circle; }
+.answer ul ul ul { list-style: square; }
 .answer blockquote { padding-left: 10px; border-left: 2px solid var(--mx-quote); opacity: .8; }
 /* A formula scrolls inside its own line instead of widening the tile. */
 .answer .katex { font-size: 1.08em; }

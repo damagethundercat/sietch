@@ -108,6 +108,105 @@ impl ProviderAccount {
         format!("claude_usage_{}.json", self.id)
     }
 }
+fn parse_claude_usage(body: &Value) -> Option<ProviderUsage> {
+    let mut windows = Vec::new();
+    for (id, label, minutes) in [
+        ("five_hour", "5시간 한도", 300),
+        ("seven_day", "주간 한도", 10080),
+    ] {
+        let w = &body[id];
+        // OAuth reports percentage points, unlike the CLI's fractional rate_limit_event.
+        let Some(pct) = w["utilization"].as_f64() else {
+            continue;
+        };
+        let used_pct = pct.clamp(0., 100.);
+        windows.push(UsageWindow {
+            id: id.into(),
+            label: label.into(),
+            window_minutes: Some(minutes),
+            used_pct,
+            remaining_pct: (100. - used_pct).clamp(0., 100.),
+            resets_at: w["resets_at"]
+                .as_str()
+                .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+                .map(str::to_owned),
+        });
+    }
+    (!windows.is_empty()).then(|| ProviderUsage {
+        provider: Claude,
+        status: "available".into(),
+        windows,
+        updated_at: Some(chrono::Utc::now().to_rfc3339()),
+        ..Default::default()
+    })
+}
+
+fn live_claude_usage(a: &ProviderAccount, base: &str) -> Option<ProviderUsage> {
+    let dir = a
+        .config_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".claude")))?;
+    let raw = match fs::read(dir.join(".credentials.json")) {
+        Ok(bytes) => bytes,
+        #[cfg(target_os = "macos")]
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && a.config_dir.is_none()
+                && a.is_default == Some(true) =>
+        {
+            crate::codex::probe_command(
+                std::process::Command::new("/usr/bin/security"),
+                &[
+                    "find-generic-password",
+                    "-s",
+                    "Claude Code-credentials",
+                    "-w",
+                ],
+                Duration::from_secs(2),
+            )?
+            .into_bytes()
+        }
+        Err(_) => return None,
+    };
+    let credentials: Value = serde_json::from_slice(&raw).ok()?;
+    let oauth = &credentials["claudeAiOauth"];
+    if oauth["expiresAt"]
+        .as_i64()
+        .is_some_and(|ms| ms <= chrono::Utc::now().timestamp_millis())
+    {
+        return None;
+    }
+    let token = oauth["accessToken"].as_str()?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?
+        .block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(6))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()?;
+            let response = client
+                .get(format!("{base}/api/oauth/usage"))
+                .bearer_auth(token)
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .header("User-Agent", "claude-code/2.1.0")
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            parse_claude_usage(&response.json().await.ok()?)
+        })
+}
+
 fn remove_file(path: PathBuf) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -281,6 +380,33 @@ impl Settings {
         }
         Ok(())
     }
+    fn claude_usage(&self, a: &ProviderAccount, base: Option<&str>) -> Option<ProviderUsage> {
+        if let Some(usage) = base.and_then(|url| live_claude_usage(a, url)) {
+            let _ = self.record_usage(a, &usage);
+            return Some(usage);
+        }
+        let mut file = a.cache();
+        if a.is_default == Some(true) && !self.dir.join(&file).exists() {
+            file = CLAUDE_USAGE.into();
+        }
+        let mut usage = self
+            .load::<ProviderUsage>(&file)
+            .ok()
+            .filter(|u| u.provider == Claude && !u.windows.is_empty())?;
+        let now = chrono::Utc::now();
+        for w in &mut usage.windows {
+            if w.resets_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|t| t <= now)
+            {
+                w.used_pct = 0.;
+                w.remaining_pct = 100.;
+                w.resets_at = None;
+            }
+        }
+        Some(usage)
+    }
     pub(crate) fn account_usage(&self, c: &Config, a: &ProviderAccount) -> ProviderUsage {
         let note = match a.provider {
             Codex => "최근 Codex 세션에서 한도 정보를 찾지 못했습니다. Codex로 작업한 뒤 다시 확인하세요.",
@@ -299,15 +425,8 @@ impl Settings {
                     a.codex_home()
                         .and_then(|d| codex_usage(&d.join("sessions")))
                 }),
-            Claude => {
-                let mut file = a.cache();
-                if a.is_default == Some(true) && !self.dir.join(&file).exists() {
-                    file = CLAUDE_USAGE.into();
-                }
-                self.load::<ProviderUsage>(&file)
-                    .ok()
-                    .filter(|u| u.provider == Claude && !u.windows.is_empty())
-            }
+            // Unit tests opt into live requests only with isolated credentials and a mock URL.
+            Claude => self.claude_usage(a, (!cfg!(test)).then_some("https://api.anthropic.com")),
             Antigravity => {
                 if a.config_dir.is_some() {
                     return unavailable(
@@ -440,5 +559,97 @@ impl Settings {
             account_id: id.into(),
             label: a.label.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod claude_usage_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn oauth_percentages_are_not_fractions() {
+        let u = parse_claude_usage(&json!({
+            "five_hour": {"utilization": 0.35, "resets_at": null},
+            "seven_day": {"utilization": 107},
+            "seven_day_sonnet": null
+        }))
+        .unwrap();
+        assert_eq!(u.windows.len(), 2);
+        let [short, week] = &u.windows[..] else {
+            unreachable!()
+        };
+        assert_eq!((short.used_pct, short.remaining_pct), (0.35, 99.65));
+        assert_eq!(short.window_minutes, Some(300));
+        assert_eq!(short.resets_at, None);
+        assert_eq!((week.used_pct, week.remaining_pct), (100., 0.));
+        assert_eq!(week.window_minutes, Some(10080));
+        let u =
+            parse_claude_usage(&json!({"five_hour":null,"seven_day":{"utilization":-2}})).unwrap();
+        assert_eq!(u.windows.len(), 1);
+        assert_eq!(u.windows[0].used_pct, 0.);
+        assert!(
+            parse_claude_usage(&json!({"five_hour":{"utilization":null},"seven_day":null}))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn live_usage_refreshes_cache_and_failure_clears_only_expired_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = Settings::new(temp.path().into());
+        let mut account = settings.config().unwrap().default_account(Claude).clone();
+        account.config_dir = Some(temp.path().to_string_lossy().into_owned());
+        let file = temp.path().join(".credentials.json");
+        let credentials = |expires| {
+            json!({"claudeAiOauth":{"accessToken":"mock-only","expiresAt":expires}}).to_string()
+        };
+        fs::write(&file, credentials(i64::MAX)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in ["200 OK", "503 Service Unavailable"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = BufReader::new(&socket)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert_eq!(request[0], "GET /api/oauth/usage HTTP/1.1");
+                for header in [
+                    "authorization: Bearer mock-only",
+                    "anthropic-beta: oauth-2025-04-20",
+                    "user-agent: claude-code/2.1.0",
+                    "accept: application/json",
+                ] {
+                    assert!(request.iter().any(|h| h.eq_ignore_ascii_case(header)));
+                }
+                let body = r#"{"five_hour":{"utilization":53,"resets_at":"2000-01-01T00:00:00Z"},"seven_day":{"utilization":17.5,"resets_at":"2999-01-01T00:00:00+09:00"}}"#;
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let get = || settings.claude_usage(&account, Some(&base)).unwrap();
+        let live = get();
+        assert_eq!(live.windows[0].used_pct, 53.);
+        let cache = fs::read_to_string(temp.path().join(account.cache())).unwrap();
+        assert!(!cache.contains("mock-only"));
+        assert_eq!(serde_json::from_str::<Value>(&cache).unwrap(), json!(live));
+        let cached = get();
+        server.join().unwrap();
+        let w = &cached.windows[0];
+        assert_eq!(
+            (w.used_pct, w.remaining_pct, &w.resets_at),
+            (0., 100., &None)
+        );
+        assert_eq!(json!(cached.windows[1]), json!(live.windows[1]));
+        fs::write(&file, credentials(1)).unwrap();
+        assert!(live_claude_usage(&account, &base).is_none());
     }
 }

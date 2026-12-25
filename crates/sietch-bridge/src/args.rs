@@ -15,7 +15,7 @@ Usage: sietch-bridge <command>
   pending --label L [--method M] [--parent ID]... [--stage draft|final]
   progress <pendingId> [--percent N] [--stage S] [--message M] [--preview P]
   commit <path> [--pending P] [--label L] [--method M] [--summary S] [--prompt P]
-         [--parent ID]... [--section ID] [--stage draft|final]
+         [--parent ID]... [--section ID] [--stage draft|final] [--params-json OBJECT]
   note <text>
   section --title T [--artifact ID]... [--id ID] [--x N] [--y N] [--w N] [--h N]
           [--padding N] [--color C]
@@ -133,6 +133,7 @@ fn lookup(command: &str) -> Option<Spec> {
             &["path"],
             0,
             &[
+                ("params-json", "params", Json),
                 ("pending", "pendingId", Text),
                 ("label", "label", Text),
                 ("method", "method", Text),
@@ -204,7 +205,12 @@ fn insert(data: &mut Map<String, Value>, flag: &Flag, raw: String) -> Result<(),
             .filter(|n| n.is_finite())
             .ok_or_else(|| format!("Expected a number for --{name}"))?),
         Json => {
-            serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON for --{name}: {e}"))?
+            let value: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid JSON for --{name}: {e}"))?;
+            if key == "params" && !value.is_object() {
+                return Err(format!("Expected a JSON object for --{name}"));
+            }
+            value
         }
         List => {
             if let Value::Array(items) = data.entry(key).or_insert_with(|| json!([])) {
@@ -527,6 +533,17 @@ mod tests {
                 60,
             ),
             (
+                &[
+                    "commit",
+                    "path",
+                    "--params-json",
+                    r#"{"grain":0.35,"blurSigma":0.8}"#,
+                ],
+                "/commit",
+                json!({"path":"path","params":{"grain":0.35,"blurSigma":0.8}}),
+                60,
+            ),
+            (
                 &["note", "--- todo"],
                 "/note",
                 json!({"text":"--- todo"}),
@@ -648,6 +665,11 @@ mod tests {
             &["progress"],
             &["progress", "p", "--percent", "NaN"],
             &["commit"],
+            &["commit", "path", "--params-json", "{"],
+            &["commit", "path", "--params-json", "[]"],
+            &["commit", "path", "--params-json", "null"],
+            &["action", "foo", "bar", "--params-json", "false"],
+            &["generate", "--prompt", "p", "--params-json", "42"],
             &["commit", "a", "--stage", "x"],
             &["note"],
             &["section"],

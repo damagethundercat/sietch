@@ -61,6 +61,20 @@ export function mentionedAliases(text: string): string[] {
   return [...new Set(Array.from(text.matchAll(MENTION), (m) => m[2].toLowerCase()))];
 }
 
+/** A prompt cut at its mentions, in order. `alias` is lowercase and only set on a mention. */
+export function splitMentions(text: string): { text: string; alias?: string }[] {
+  const parts: { text: string; alias?: string }[] = [];
+  let end = 0;
+  for (const m of text.matchAll(MENTION)) {
+    const start = m.index + m[1].length;
+    if (start > end) parts.push({ text: text.slice(end, start) });
+    parts.push({ text: m[2], alias: m[2].toLowerCase() });
+    end = start + m[2].length;
+  }
+  if (end < text.length) parts.push({ text: text.slice(end) });
+  return parts;
+}
+
 /** The prompt without any mention of one alias. */
 export function removeMention(text: string, alias: string): string {
   return text.replace(MENTION, (all, before: string, found: string) => (found.toLowerCase() === alias ? `${before}\0` : all)).replace(/\0 ?/g, "");

@@ -608,7 +608,7 @@ function UsageBars({ usage }: { usage?: ProviderAccountUsage }) {
           <div className="flex items-center justify-between gap-3 text-[11.5px] leading-4">
             <span className="flex min-w-0 items-center gap-2">
               <span className="truncate font-medium text-fg-soft" title={w.label}>{windowLabel(w)}</span>
-              <span className="shrink-0 text-fg-muted tabular-nums">{resetCountdown(w.resetsAt) ?? "—"}</span>
+              <span className="shrink-0 text-fg-muted tabular-nums">{resetCountdown(w.resetsAt)}</span>
             </span>
             <span className="shrink-0 text-fg-soft tabular-nums" title={[`남음 ${pct(w.remainingPct)}`, resetClock(w.resetsAt)].filter(Boolean).join(" · ")}>{pct(w.usedPct)}</span>
           </div>
