@@ -5983,3 +5983,4 @@ async fn session_slot_rebinds_runs() {
     assert_eq!(context(Some("s")).await.1["spaceDir"], b.space_dir);
     assert_eq!(stop("worker2").await.0, 400);
 }
+mod codex_server;

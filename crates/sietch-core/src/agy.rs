@@ -9,7 +9,7 @@ use tokio::{
     sync::oneshot,
 };
 
-fn bridge_command(command: &str, plan: bool) -> bool {
+pub(crate) fn bridge_command(command: &str, plan: bool) -> bool {
     if command
         .chars()
         .any(|c| c.is_control() || ";|&$<>%()^!`".contains(c))

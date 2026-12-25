@@ -740,7 +740,7 @@ export type AgentEvent =
 83. **`upsert_agent_profile`** `({ profile: AgentProfile })` -> `AppSettings` (creates or updates a named Paseo-style agent profile)
 84. **`delete_agent_profile`** `({ id: string })` -> `AppSettings`
 85. **`open_space_folder`** `({ spaceDir: string })` -> `void` (validates that `spaceDir` is a Sietch Space directory and opens it in the OS file manager)
-86. **`steer_agent`** `({ runId: string, prompt: string, extraImages?: string[] })` -> `SteerResult` (injects a mid-turn follow-up message into an active streaming agent run without interrupting it when supported by the provider, e.g. Claude `stream-json` stdin; emits `user_steered` on delivery, or returns `{ delivered: false, reason: "unsupported" | "not_running" | "closed" }`)
+86. **`steer_agent`** `({ runId: string, prompt: string, extraImages?: string[] })` -> `SteerResult` (injects a mid-turn follow-up message into an active streaming agent run without interrupting it when supported by the provider, Claude `stream-json` stdin or Codex app-server `turn/steer` once a turn starts, excluding the legacy `exec` fallback; emits `user_steered` on delivery, or returns `{ delivered: false, reason: "unsupported" | "not_running" | "closed" }`)
 87. **`save_pasted_image`** `({ spaceDir: string, filename?: string, mimeType: string, bytesBase64: string })` -> `WorkspaceFileEntry` (validates image MIME type and max 16 MiB size, atomically writes to `<spaceDir>/scratch/pasted-<ts>-<id>.<ext>`, and returns its workspace file entry for chat attachment without cluttering the canvas)
 
 ## Tauri Events (`listen`)
