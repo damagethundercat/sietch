@@ -1,0 +1,20 @@
+{
+  "protocolVersion": 1,
+  "id": "midjourney-bridge",
+  "name": "Midjourney 브리지",
+  "version": "0.2.0",
+  "idleTimeoutSecs": 0,
+  "platforms": ["windows", "macos", "linux"],
+  "capabilities": ["action"],
+  "backend": {
+    "type": "stdio-jsonrpc",
+    "command": {
+      "windows": "target/release/sietch-plugin-midjourney-bridge.exe",
+      "default": "target/release/sietch-plugin-midjourney-bridge"
+    }
+  },
+  "settingsSchema": [
+    {"key":"bridgePort","kind":"number","label":"브리지 포트","min":1024,"max":65535,"defaultValue":47621},
+    {"key":"pairingToken","kind":"text","label":"페어링 토큰","placeholder":"비워두면 자동 생성 (아래 환경 진단에서 확인)"}
+  ]
+}

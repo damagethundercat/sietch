@@ -232,6 +232,8 @@ pub struct ProgressContext {
 }
 type Change = Arc<dyn Fn(Vec<PluginInfo>) + Send + Sync>;
 type Progress = Arc<dyn Fn(PluginProgressEvent) + Send + Sync>;
+pub type CommitCallback = Arc<dyn Fn(String, Value) -> Result<()> + Send + Sync>;
+type CommitHandler = Arc<Mutex<Option<CommitCallback>>>;
 type Logs = Arc<Mutex<VecDeque<String>>>;
 fn log(logs: &Logs, line: impl Into<String>) {
     let mut lines = logs.lock().unwrap();
@@ -243,6 +245,8 @@ fn log(logs: &Logs, line: impl Into<String>) {
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 #[derive(Default)]
 struct Rpc {
+    commit: CommitHandler,
+    logs: Logs,
     pending: Pending,
     jobs: Mutex<HashMap<String, ProgressContext>>,
     sequence: AtomicU64,
@@ -277,6 +281,21 @@ impl Rpc {
                 };
                 let _ = tx.send(reply);
             }
+        } else if msg["method"] == "plugin.commit" {
+            let callback = self.commit.lock().ok().and_then(|cb| cb.clone());
+            let logs = self.logs.clone();
+            let plugin = plugin.to_owned();
+            let params = msg["params"].take();
+            tokio::task::spawn_blocking(move || {
+                let result = callback
+                    .context("No commit handler")
+                    .and_then(|cb| cb(plugin.clone(), params));
+                if let Err(err) = result {
+                    let message = format!("[{plugin}] plugin.commit: {err:#}");
+                    eprintln!("{message}");
+                    log(&logs, message);
+                }
+            });
         } else if msg["method"] == "plugin.progress" {
             let mut p = msg["params"].take();
             if p["jobId"] == "" && p["stage"].as_str().is_some_and(|s| !s.trim().is_empty()) {
@@ -922,6 +941,7 @@ impl Drop for GroupGuard {
 }
 #[derive(Clone)]
 pub struct PluginManager {
+    pub commit: CommitHandler,
     pub gpu: Arc<Mutex<Option<GpuCallback>>>,
     cache: Arc<DiscoveryCache>,
     usage: Arc<Mutex<Usage>>,
@@ -941,6 +961,7 @@ impl PluginManager {
         let cache = Arc::new(DiscoveryCache::default());
         let updates = cache.clone();
         Self {
+            commit: Default::default(),
             gpu: Default::default(),
             cache,
             usage: Arc::new(Mutex::new(Usage {
@@ -1038,7 +1059,11 @@ impl PluginManager {
         let mut errors = BufReader::new(child.stderr.take().unwrap()).lines();
         let (send, mut queue) = mpsc::channel::<Vec<u8>>(32);
         let (shutdown, mut stop) = oneshot::channel();
-        let rpc = Arc::new(Rpc::default());
+        let rpc = Arc::new(Rpc {
+            commit: self.commit.clone(),
+            logs: logs.clone(),
+            ..Default::default()
+        });
         let runtime = Arc::new(Runtime {
             activity: Mutex::new(Activity {
                 active: 0,
@@ -1932,4 +1957,80 @@ fn rpc_routes_plugin_and_job_events() {
     assert_eq!(job.run_id.as_deref(), Some("run"));
     assert_eq!(job.pending_id.as_deref(), Some("card"));
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn plugin_commit_notifications() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store::Store::new(Arc::new(|_| {}));
+    let dir = store
+        .open(&root.path().join("space"), Some("Space".into()))
+        .unwrap()
+        .space_dir;
+    let app = bridge::Backend::start(
+        store,
+        settings::Settings::new(root.path().into()),
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap();
+    let rpc = Rpc {
+        commit: app.plugins.commit.clone(),
+        ..Default::default()
+    };
+    let progress: Progress = Arc::new(|_| {});
+    let notify = |params: Value| {
+        rpc.receive(
+            json!({"jsonrpc":"2.0","method":"plugin.commit","params":params}),
+            "test-plugin",
+            &progress,
+        )
+    };
+    let paths: Vec<_> = (0..3)
+        .map(|i| {
+            let path = root.path().join(format!("{i}.png"));
+            image::RgbaImage::new(4, 2).save(&path).unwrap();
+            path
+        })
+        .collect();
+    notify(json!({"path":paths[0],"spaceDir":"","prompt":"scene","stage":"draft"}));
+    timeout(Duration::from_secs(5), async {
+        while app.store.board(&dir).unwrap().artifacts.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        app.store
+            .open(&root.path().join("other"), Some("Other".into()))
+            .unwrap();
+        notify(json!({"paths":paths[1..],"spaceDir":dir,"removeSource":true,"metadata":{"tag":1}}));
+        while paths[2].exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(paths[0].exists() && !paths[1].exists());
+    let arts = app.store.board(&dir).unwrap().artifacts;
+    assert_eq!(arts.len(), 3);
+    let recipe = arts[0].recipe.as_ref().unwrap();
+    assert_eq!(recipe.plugin_id.as_deref(), Some("test-plugin"));
+    assert_eq!(recipe.created_by, "user");
+    assert_eq!(recipe.prompt.as_deref(), Some("scene"));
+    assert_eq!(arts[2].x, arts[1].x + arts[1].w + 24.);
+    assert_eq!(arts[2].y, arts[1].y);
+    for (i, a) in arts[1..].iter().enumerate() {
+        assert_eq!(
+            a.recipe.as_ref().unwrap().metadata,
+            Some(json!({"tag":1,"batchIndex":i,"batchCount":2}))
+        );
+    }
+    fs::write(&paths[0], b"bad").unwrap();
+    notify(json!({"path":paths[0],"removeSource":true}));
+    timeout(Duration::from_secs(5), async {
+        while rpc.logs.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(paths[0].exists());
 }

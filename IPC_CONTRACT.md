@@ -840,6 +840,7 @@ Manifest `<pluginDir>/sietch-plugin.json`:
   - `plugin.unload` (optional): `{}` -> `{ unloaded: boolean }`. Release resident resources. Errors including method not found (-32601) are logged and do not block handoff or suspension.
   - `plugin.cancel`: `{ jobId }` -> `{ cancelled: boolean }`
 - **Plugin → Host notifications**:
+  - `plugin.commit`: `{ paths: string[] | path: string, spaceDir?, label?, prompt?, method?, model?, stage?, metadata?, removeSource?: boolean }`. Imports staged media into the specified Space or the active Space when omitted or blank. Recipes record the emitting plugin and `createdBy: "user"`. Batches use a horizontal row with 24px gaps and add zero-based `batchIndex` and `batchCount` to metadata. With `removeSource: true`, each source is removed only after successful import. Errors go to stderr and plugin logs.
   - `plugin.progress`: `{ jobId, percent?, stage?, message?, previewPath? }`
 
 ## Plugin panels (protocol v1 + SDK v2, backward-compatible)

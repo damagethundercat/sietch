@@ -1,0 +1,144 @@
+:root {
+  color-scheme: dark;
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  width: 280px;
+  margin: 0;
+  padding: 12px;
+  font: 12px/1.45 "Segoe UI", -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif;
+  color: #e4e4e7;
+  background: #111113;
+}
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+:focus-visible {
+  outline: 1px solid #5bb0ff;
+  outline-offset: 1px;
+}
+.status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -12px -12px 12px;
+  padding: 10px 12px;
+  font-weight: 600;
+  background: #18181b;
+  border-bottom: 0.5px solid rgba(255, 255, 255, 0.12);
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border: 1px solid #8b8b93;
+  border-radius: 50%;
+}
+.dot[data-on="true"] {
+  background: #e4e4e7;
+  border-color: #e4e4e7;
+}
+.queued {
+  margin-left: auto;
+  font-weight: 400;
+  color: #a1a1aa;
+}
+label {
+  display: block;
+  margin-bottom: 4px;
+  color: #a1a1aa;
+}
+input {
+  width: 100%;
+  height: 30px;
+  margin-bottom: 10px;
+  padding: 0 8px;
+  background: #222225;
+  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+}
+input:focus {
+  border-color: #5bb0ff;
+  outline: none;
+}
+#hint {
+  margin: -5px 0 10px;
+  font-size: 11px;
+  color: #8b8b93;
+  word-break: keep-all;
+}
+#save {
+  width: 100%;
+  height: 30px;
+  font-weight: 600;
+  background: #2f2f34;
+  border: 0.5px solid rgba(255, 255, 255, 0.18);
+  border-radius: 6px;
+}
+#save:hover {
+  background: #3a3a40;
+}
+#save:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.error {
+  margin: 8px 0 0;
+  color: #d4d4d8;
+  word-break: keep-all;
+}
+.toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  margin-top: 12px;
+  padding: 10px 0;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-top: 0.5px solid rgba(255, 255, 255, 0.12);
+}
+.track {
+  flex: none;
+  width: 28px;
+  height: 16px;
+  padding: 2px;
+  background: #3a3a40;
+  border-radius: 8px;
+  transition: background 0.12s;
+}
+.track::before {
+  display: block;
+  width: 12px;
+  height: 12px;
+  content: "";
+  background: #e4e4e7;
+  border-radius: 50%;
+  transition: transform 0.12s;
+}
+.toggle[aria-checked="true"] .track {
+  background: #5bb0ff;
+}
+.toggle[aria-checked="true"] .track::before {
+  transform: translateX(12px);
+}
+.link {
+  padding: 0;
+  color: #a1a1aa;
+  background: none;
+  border: 0;
+}
+.link:hover {
+  color: #e4e4e7;
+  text-decoration: underline;
+}
