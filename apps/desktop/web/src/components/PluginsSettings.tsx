@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { Check, ChevronRight, CircleAlert, FolderOpen, RefreshCw, Search } from "lucide-react";
+import { Check, ChevronRight, CircleAlert, FolderOpen, RefreshCw } from "lucide-react";
 import { api, errorText, isTauri, onMarketplaceProgress, pickFolder } from "../api";
 import type {
   MarketplaceCatalog, MarketplaceCategory, MarketplaceItem, MarketplaceProgressEvent, MarketplaceStage, PluginInfo,
 } from "../types";
 import { PluginDetailView } from "./PluginDetailView";
 import type { Values } from "./pluginSchema";
-import { alert, button, EnabledSwitch, field, iconButton, list, pill, PluginAvatar, pluginIssue, quiet, rows, statuses, type Run, type Toast } from "./pluginUi";
+import { alert, button, EnabledSwitch, field, iconButton, list, pill, PluginAvatar, pluginIssue, quiet, rowButton, rows, SearchField, Segmented, statuses, type Run, type Toast } from "./pluginUi";
 
 export { SchemaFields, schemaValid, schemaValues } from "./pluginSchema";
 
@@ -178,11 +178,8 @@ export function PluginsSettings({ plugins, onToast, pane, back }: {
     {/* The lists stay mounted so searches and filters survive a visit to a plugin. */}
     <div hidden={!!plugin} className="min-w-0 space-y-4">
       <div className="flex items-center gap-2">
-        <div ref={tabs} role="group" aria-label="플러그인 보기" className="flex gap-0.5 rounded-[9px] border-[0.5px] border-line bg-band p-0.5">
-          {([["installed", `설치됨 (${plugins.length})`], ["market", "마켓플레이스"]] as const).map(([id, name]) =>
-            <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}
-              className={"h-7 rounded-[7px] px-3 text-[12px] text-fg-muted transition-colors hover:text-fg aria-pressed:bg-tint/[0.09] aria-pressed:font-medium aria-pressed:text-fg " + quiet}>{name}</button>)}
-        </div>
+        <Segmented ref={tabs} label="플러그인 보기" value={tab} change={setTab}
+          options={[["installed", `설치됨 (${plugins.length})`], ["market", "마켓플레이스"]]} />
         <div className="ml-auto flex items-center gap-1.5">
           {catalog?.offlineFallback === true &&
             <span className={pill} title="원격 카탈로그에 연결하지 못해 내장 목록을 표시합니다.">오프라인</span>}
@@ -213,15 +210,6 @@ export function PluginsSettings({ plugins, onToast, pane, back }: {
       </div>
     </div>
   </>;
-}
-
-const rowButton = "absolute inset-0 transition-colors hover:bg-tint/[0.035] outline-none! focus-visible:ring-1 focus-visible:ring-line-3 focus-visible:ring-inset";
-
-function SearchField({ label, value, change }: { label: string; value: string; change: (value: string) => void }) {
-  return <div className="relative min-w-0 flex-[1_1_200px]">
-    <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-faint" />
-    <input className={field + " w-full pl-8!"} aria-label={label} placeholder={label} value={value} onChange={e => change(e.target.value)} />
-  </div>;
 }
 
 function InstalledList({ plugins, busy, run, open, badge }: {

@@ -12,7 +12,7 @@ import {
   activeReferences, aliasQuery, canvasReferences, matchReferences, mentionedAliases, removeMention, splitMentions, toRunReference,
   type AliasPins, type CanvasReference,
 } from "../lib/references";
-import { matchSkills, skillQuery } from "../lib/skills";
+import { matchSkills, skillQuery, useSkillsVersion } from "../lib/skills";
 import { refLabel, type AgentSession, type AssistantItem, type SubagentRun, type Turn, type TurnRef } from "../agentSession";
 import type { AgentProvider, AppSettings, CanvasArtifact, SelectionSnapshot, SkillEntry, SpaceBoard } from "../types";
 
@@ -79,31 +79,35 @@ const MAX_SUGGESTIONS = 40;
 const SKILLS_STALE_MS = 15_000;
 const NO_SKILLS: SkillEntry[] = [];
 /** Skills by Space, shared by every chat tile. */
-const skillCache = new Map<string, { at: number; skills: SkillEntry[]; loading?: Promise<SkillEntry[]> }>();
+const skillCache = new Map<string, { at: number; version: number; skills: SkillEntry[]; loading?: Promise<SkillEntry[]> }>();
 
-/** Asks the backend only when the last answer is stale. A failure keeps what was known. */
-function loadSkills(spaceDir: string): Promise<SkillEntry[]> {
+/** Asks the backend only when the last answer is stale or from before a change. A failure keeps what was known. */
+function loadSkills(spaceDir: string, version: number): Promise<SkillEntry[]> {
   const known = skillCache.get(spaceDir);
-  if (known?.loading) return known.loading;
-  if (known && Date.now() - known.at < SKILLS_STALE_MS) return Promise.resolve(known.skills);
+  if (known?.version === version) {
+    if (known.loading) return known.loading;
+    if (Date.now() - known.at < SKILLS_STALE_MS) return Promise.resolve(known.skills);
+  }
   const last = known?.skills ?? NO_SKILLS;
   const loading = api.listSkills(spaceDir).catch(() => last).then((skills) => {
-    skillCache.set(spaceDir, { at: Date.now(), skills });
+    // An answer from before a change must not replace the newer one.
+    if (skillCache.get(spaceDir)?.version === version) skillCache.set(spaceDir, { at: Date.now(), version, skills });
     return skills;
   });
-  skillCache.set(spaceDir, { at: 0, skills: last, loading });
+  skillCache.set(spaceDir, { at: 0, version, skills: last, loading });
   return loading;
 }
 
-/** Skills of a Space, checked again each time a `/` query opens. */
+/** Skills of a Space, checked again each time a `/` query opens and whenever a skill changes. */
 function useSkills(spaceDir: string | undefined, querying: boolean): SkillEntry[] {
+  const version = useSkillsVersion();
   const [loaded, setLoaded] = useState<{ spaceDir: string; skills: SkillEntry[] } | null>(null);
   useEffect(() => {
     if (!spaceDir) return;
     let live = true;
-    void loadSkills(spaceDir).then((skills) => live && setLoaded({ spaceDir, skills }));
+    void loadSkills(spaceDir, version).then((skills) => live && setLoaded({ spaceDir, skills }));
     return () => { live = false; };
-  }, [spaceDir, querying]);
+  }, [spaceDir, querying, version]);
   return loaded && loaded.spaceDir === spaceDir ? loaded.skills : NO_SKILLS;
 }
 

@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Check, File, Film, Folder, FolderOpen, Lock, Plus, RefreshCw, Square } from "lucide-react";
+import { Check, File, Film, Folder, FolderOpen, Lock, Plus, RefreshCw, SlidersHorizontal, Square } from "lucide-react";
 import { api, errorText, mediaSrc } from "../api";
-import type { CanvasArtifact, PluginInfo, SpaceBoard, SpaceSkillEntry, SpaceStorageSummary, WorkspaceFileEntry } from "../types";
+import type { CanvasArtifact, PluginInfo, SkillEntry, SpaceBoard, SpaceStorageSummary, WorkspaceFileEntry } from "../types";
 import {
   canCancel,
   cancelActivity,
@@ -17,6 +17,7 @@ import {
   type Generation,
 } from "../lib/activity";
 import { useArtifactSrc } from "../lib/artifact";
+import { notifySkillsChanged, useSkillsVersion } from "../lib/skills";
 
 function size(n: number) {
   if (n < 1024) return n + " B";
@@ -75,65 +76,76 @@ export function LocalOnlyToggle({ on, toggle }: { on: boolean; toggle: () => voi
   );
 }
 
-function Skills({ spaceDir }: { spaceDir: string }) {
-  const [skills, setSkills] = useState<SpaceSkillEntry[] | null>(null);
-  const [refresh, setRefresh] = useState(0);
+const SKILLS_PAGE = 8;
+
+/** The skills agents can use in this Space, its own first. `onOpen` without a slug opens the whole list. */
+function Skills({ spaceDir, onOpen }: { spaceDir: string; onOpen?: (slug?: string) => void }) {
+  const version = useSkillsVersion();
+  const [skills, setSkills] = useState<SkillEntry[] | null>(null);
+  const [limit, setLimit] = useState(SKILLS_PAGE);
   const [error, setError] = useState("");
-  const reload = () => {
-    setError("");
-    setRefresh((x) => x + 1);
-  };
   useEffect(() => {
     let live = true;
-    api.listSpaceSkills(spaceDir).then(
-      (list) => live && setSkills(list),
+    api.listSkills(spaceDir).then(
+      (list) => live && setSkills([...list.filter((s) => s.scope === "space"), ...list.filter((s) => s.scope === "global")]),
       (e) => live && setError(errorText(e)),
     );
     return () => {
       live = false;
     };
-  }, [spaceDir, refresh]);
-  async function openFolder() {
-    let failure = "";
+  }, [spaceDir, version]);
+  const act = async (task: () => Promise<unknown>) => {
+    setError("");
     try {
-      await api.openSpaceSkillsFolder(spaceDir);
+      await task();
     } catch (e) {
-      failure = errorText(e);
+      setError(errorText(e));
     }
-    reload();
-    setError(failure);
-  }
+    notifySkillsChanged();
+  };
   return (
     <section>
       <div className="drawer-heading">
         스킬
-        <span className="ml-2 truncate text-[12px] text-fg-faint">.agents/skills/</span>
-        <button className="icon-btn ml-auto" title="폴더 열기" aria-label="스킬 폴더 열기" onClick={() => void openFolder()}>
-          <FolderOpen size={14} />
-        </button>
-        <button className="icon-btn" title="새로고침" aria-label="스킬 새로고침" onClick={reload}>
-          <RefreshCw size={14} />
-        </button>
+        <span className="ml-auto flex">
+          {onOpen && (
+            <button className="icon-btn" title="스킬 관리" aria-label="스킬 관리" onClick={() => onOpen()}>
+              <SlidersHorizontal size={14} />
+            </button>
+          )}
+          <button className="icon-btn" title="폴더 열기" aria-label="스킬 폴더 열기" onClick={() => void act(() => api.openSkillsFolder("space", { spaceDir }))}>
+            <FolderOpen size={14} />
+          </button>
+          <button className="icon-btn" title="새로고침" aria-label="스킬 새로고침" onClick={() => void act(async () => {})}>
+            <RefreshCw size={14} />
+          </button>
+        </span>
       </div>
-      {error && <p className="px-1 pb-2 text-danger [overflow-wrap:anywhere]">{error}</p>}
-      {skills && !skills.length && (
-        <p className="px-1 pb-3">
-          등록된 Space 스킬 없음
-          <span className="block text-fg-faint">.agents/skills/</span>
-        </p>
-      )}
+      {error && <p role="alert" className="px-1 pb-2 text-danger [overflow-wrap:anywhere]">{error}</p>}
+      {skills && !skills.length && <p className="px-1 pb-3">사용할 수 있는 스킬이 없습니다</p>}
       {!!skills?.length && (
-        <div className="flex flex-wrap gap-1 px-1 pt-1.5 pb-3">
-          {skills.map((skill) => (
-            <span
-              key={skill.path}
-              title={skill.description ?? skill.path}
-              className={`flex max-w-full items-center gap-1 rounded-full border-[0.5px] border-line px-2 py-0.5 ${skill.hasSkillMd ? "bg-base text-fg-soft" : "text-fg-muted"}`}
-            >
-              <span className="truncate">{skill.name}</span>
-              {!skill.hasSkillMd && <span className="shrink-0 text-[11px] text-fg-faint">SKILL.md 없음</span>}
-            </span>
-          ))}
+        <div className="pb-3">
+          {skills.slice(0, limit).map((skill) => {
+            const scope = skill.scope === "space" ? "Space" : "전역";
+            return (
+              <div key={skill.slug} className="flex h-[30px] items-center rounded-[6px] hover:bg-hover">
+                <button
+                  title={[skill.name, skill.description, `/${skill.slug} · ${scope}`].filter(Boolean).join("\n")}
+                  className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-[6px] px-1 text-left"
+                  onClick={() => onOpen?.(skill.slug)}
+                >
+                  <span className={`min-w-0 truncate ${skill.enabled && skill.hasSkillMd ? "text-fg-soft" : ""}`}>{skill.name}</span>
+                  <span className="ml-auto shrink-0 text-[11px] text-fg-faint">{skill.hasSkillMd ? scope : "SKILL.md 없음"}</span>
+                </button>
+                <button role="switch" aria-checked={skill.enabled} aria-label={`${skill.name} 사용`} title={skill.enabled ? "끄기" : "켜기"}
+                  className="flex h-full shrink-0 items-center rounded-[6px] pl-1"
+                  onClick={() => void act(() => api.setSkillEnabled(spaceDir, skill.slug, !skill.enabled))}>
+                  <span className="switch" />
+                </button>
+              </div>
+            );
+          })}
+          <MoreButton left={skills.length - limit} onClick={() => setLimit(Infinity)} />
         </div>
       )}
     </section>
@@ -260,7 +272,7 @@ function ScratchCleaner({ summary, onDelete }: { summary: SpaceStorageSummary; o
   );
 }
 
-export function Files({ board, promote, onPreviewFile }: { onPreviewFile?: PreviewFile; board: SpaceBoard; promote: (paths: string[]) => void }) {
+export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPreviewFile?: PreviewFile; onOpenSkill?: (slug?: string) => void; board: SpaceBoard; promote: (paths: string[]) => void }) {
   const { spaceDir } = board;
   const [files, setFiles] = useState<WorkspaceFileEntry[] | null>(null);
   const [summary, setSummary] = useState<SpaceStorageSummary | null>(null);
@@ -314,7 +326,7 @@ export function Files({ board, promote, onPreviewFile }: { onPreviewFile?: Previ
   const [add] = useState(() => (path: string) => promoteRef.current([path]));
   return (
     <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
-      <Skills spaceDir={spaceDir} />
+      <Skills spaceDir={spaceDir} onOpen={onOpenSkill} />
       {error && <p role="alert" className="px-1 pb-2 text-danger [overflow-wrap:anywhere]">{error}</p>}
       {(["scratch", "assets"] as const).map((scope) => {
         const scratch = scope === "scratch";

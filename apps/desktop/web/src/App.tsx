@@ -21,7 +21,7 @@ import { notifyTaskDone, type DoneKind } from "./lib/notify";
 import { moveSpace, updateSpaceGroups, useQuotaPosition } from "./lib/prefs";
 import { SpaceSidebar, type SidebarEdit } from "./components/SpaceSidebar";
 import { TerminalPanel } from "./components/TerminalPanel";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsModal, type Category } from "./components/SettingsModal";
 import type { PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
 
 const LS_LAST_SPACE = "sietch.lastSpaceDir";
@@ -67,7 +67,9 @@ export default function App() {
   const [drawer, setDrawer] = useState(0);
   const remote = useRef(EMPTY_SEL);
   const loadVersion = useRef(0);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState<{ category?: Category; skill?: string } | null>(null);
+  const openSettings = () => setSettingsOpen({});
+  const openSkills = (skill?: string) => setSettingsOpen({ category: "스킬", skill });
   const [maskFor, setMaskFor] = useState<string | null>(null);
   const [previewFile, setPreviewFile] = useState<PreviewMediaFile | null>(null);
   const [lightboxFor, setLightboxFor] = useState<string | null>(null);
@@ -631,7 +633,7 @@ export default function App() {
   const lightboxArtifacts = lightboxArtifact && board
     ? [...board.artifacts].sort((p, q) => p.x - q.x || p.y - q.y || p.createdAt.localeCompare(q.createdAt) || p.id.localeCompare(q.id))
     : [];
-  const modalOpen = !!previewFile || settingsOpen || !!maskArtifact || !!lightboxArtifact;
+  const modalOpen = !!previewFile || !!settingsOpen || !!maskArtifact || !!lightboxArtifact;
   const naming = !!sidebarEdit || titleEditing;
   const showCaption = isTauri && !IS_MAC;
   const { theme } = useTheme();
@@ -732,7 +734,7 @@ export default function App() {
       update={update}
       board={board}
       selection={selection}
-      onOpenSettings={() => setSettingsOpen(true)}
+      onOpenSettings={openSettings}
       onFocusArtifact={focusArtifact}
       onAttach={() => void importViaPicker()}
     />
@@ -901,7 +903,7 @@ export default function App() {
               >
                 <ThemeIcon key={theme} size={18} className="pop-in" />
               </button>
-              <button className="rail-btn" title="설정" onClick={() => setSettingsOpen(true)}>
+              <button className="rail-btn" title="설정" onClick={openSettings}>
                 <Settings size={20} />
               </button>
             </nav>
@@ -915,6 +917,7 @@ export default function App() {
                       key={board.spaceDir}
                       board={board}
                       onPreviewFile={setPreviewFile}
+                      onOpenSkill={openSkills}
                       promote={(paths) =>
                         importPaths(paths, !board.artifacts.length && !board.notes.length ? canvasRef.current?.viewportCenter() : undefined)
                       }
@@ -1049,7 +1052,8 @@ export default function App() {
           onOpenPanel={recipePanel(lightboxArtifact, panelSpecs) ? () => openFromRecipe(lightboxArtifact.id) : undefined}
         />
       )}
-      {settingsOpen && <SettingsModal plugins={plugins} settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(false)} onToast={toast} />}
+      {settingsOpen && <SettingsModal plugins={plugins} spaceDir={board?.spaceDir} initialCategory={settingsOpen.category} initialSkill={settingsOpen.skill}
+        settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(null)} onToast={toast} />}
     </div>
   );
 }
