@@ -129,7 +129,7 @@ fn checked_url(raw: &str) -> Result<Url> {
     );
     Ok(url)
 }
-async fn download(url: Url, seconds: u64, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn download(url: Url, seconds: u64, limit: usize) -> Result<Vec<u8>> {
     let client = Client::builder()
         .timeout(Duration::from_secs(seconds))
         .redirect(reqwest::redirect::Policy::custom(|a| {
@@ -307,6 +307,19 @@ pub(crate) fn relative(name: &str) -> Result<&Path> {
 // Reject links and special files before tar writes anything. Keep tar's own
 // traversal protections enabled and only extract into a fresh directory.
 pub(crate) fn extract(archive: &Path, out: &Path, subdir: Option<&str>) -> Result<PathBuf> {
+    extract_inner(archive, out, subdir, None)
+}
+
+pub(crate) fn extract_skills(archive: &Path, out: &Path) -> Result<PathBuf> {
+    extract_inner(archive, out, None, Some(128 * 1024 * 1024))
+}
+
+fn extract_inner(
+    archive: &Path,
+    out: &Path,
+    subdir: Option<&str>,
+    limit: Option<u64>,
+) -> Result<PathBuf> {
     let tar = if cfg!(target_os = "linux") && command("bsdtar").arg("--version").output().is_ok() {
         "bsdtar"
     } else {
@@ -320,6 +333,21 @@ pub(crate) fn extract(archive: &Path, out: &Path, subdir: Option<&str>) -> Resul
             && details.lines().all(|line| line.starts_with(['d', '-'])),
         "링크 또는 특수 파일이 포함된 압축 파일입니다."
     );
+    // On Windows and macOS bsdtar lists mode, links, owner, group, size.
+    // Bound the whole repository before extracting even unselected folders.
+    if let Some(mut remaining) = limit {
+        ensure!(names.lines().count() <= 16384, "Too many archive entries");
+        for line in details.lines() {
+            let size = line
+                .split_whitespace()
+                .nth(4)
+                .context("Missing archive size")?
+                .parse::<u64>()?;
+            remaining = remaining
+                .checked_sub(size)
+                .context("Expanded archive exceeds 128 MiB")?;
+        }
+    }
     for name in names.lines() {
         relative(name)?;
     }

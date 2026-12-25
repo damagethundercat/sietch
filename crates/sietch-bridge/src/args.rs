@@ -20,6 +20,8 @@ Usage: sietch-bridge <command>
   section --title T [--artifact ID]... [--id ID] [--x N] [--y N] [--w N] [--h N]
           [--padding N] [--color C]
   layout --moves-json JSON
+  skill list
+  skill read <slug>
   swarm profiles
   swarm spawn --prompt P [--profile P] [--title T] [--artifact ID]... [--note ID]...
   swarm status [--id ID]...
@@ -163,6 +165,8 @@ fn lookup(command: &str) -> Option<Spec> {
             &["title"],
         ),
         "layout" => spec(&[], 0, &[("moves-json", "moves", Json)], &["moves"]),
+        "skill list" => spec(&[], 0, &[], &[]),
+        "skill read" => spec(&["slug"], 0, &[], &["slug"]),
         "swarm profiles" => spec(&[], 0, &[], &[]),
         "swarm spawn" => spec(
             &[],
@@ -240,8 +244,12 @@ fn encode(s: &str) -> String {
 pub fn parse(args: &[String], run_id: Option<&str>) -> Result<Call, String> {
     let mut args = args.iter().cloned();
     let mut command = args.next().ok_or("Missing command")?;
-    if command == "swarm" {
-        command = format!("swarm {}", args.next().ok_or("Missing swarm command")?);
+    if command == "swarm" || command == "skill" {
+        command = format!(
+            "{command} {}",
+            args.next()
+                .ok_or_else(|| format!("Missing {command} command"))?
+        );
     }
     let spec = lookup(&command).ok_or_else(|| format!("Unknown command: {command}"))?;
 
@@ -311,6 +319,14 @@ fn build(
     };
     let mut get = false;
     let mut route = match command {
+        "skill list" => {
+            get = true;
+            "/skills".into()
+        }
+        "skill read" => {
+            get = true;
+            format!("/skills/{}", take("slug"))
+        }
         "context" | "swarm status" | "swarm profiles" => {
             get = true;
             format!("/{}", command.replace(' ', "/"))
@@ -414,6 +430,8 @@ mod tests {
                 &["options", "foo", "field", "--limit", "3", "--q", "a&b"],
                 "/tools/foo/options/field?q=a%26b&limit=3",
             ),
+            (&["skill", "list"], "/skills"),
+            (&["skill", "read", "a b"], "/skills/a%20b"),
             (&["swarm", "profiles"], "/swarm/profiles"),
             (&["swarm", "status"], "/swarm/status?runId=run"),
             (

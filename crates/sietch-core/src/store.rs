@@ -34,7 +34,7 @@ pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     file.persist(path)?;
     Ok(())
 }
-fn absolute(p: &Path) -> Result<String> {
+pub(crate) fn absolute(p: &Path) -> Result<String> {
     Ok(display_path(&fs::canonicalize(p)?))
 }
 pub fn validated_external_url(raw: &str) -> Result<reqwest::Url> {
@@ -956,7 +956,7 @@ pub(crate) fn is_linked_dir(path: &Path) -> Result<bool> {
     let meta = fs::symlink_metadata(path)?;
     Ok(!meta.is_dir() || linked(&meta))
 }
-fn linked(meta: &fs::Metadata) -> bool {
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

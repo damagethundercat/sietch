@@ -128,6 +128,8 @@ impl Backend {
             .route("/plugins/{plugin_id}", get(plugin_detail))
             .route("/plugins/{plugin_id}/{action}", post(plugin_action))
             .route("/context", get(context))
+            .route("/skills", get(skill_list))
+            .route("/skills/{slug}", get(skill_read))
             .route("/panels/open", post(open_panel))
             .route("/pending", post(pending))
             .route("/pending/{pending_id}/progress", post(pending_progress))
@@ -336,6 +338,40 @@ struct ContextQuery {
     #[serde(flatten)]
     target: Target,
     all: Option<String>,
+}
+async fn skill_list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(mut q): Query<Target>,
+) -> Reply<Vec<SkillEntry>> {
+    q.bind(&app, &headers);
+    skills::list(&app.settings.dir().join("skills"), Some(&q.dir(&app)))
+        .map(Json)
+        .map_err(bad)
+}
+async fn skill_read(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(mut q): Query<Target>,
+    axum::extract::Path(slug): axum::extract::Path<String>,
+) -> Reply<SkillDetail> {
+    q.bind(&app, &headers);
+    skills::read(
+        &app.settings.dir().join("skills"),
+        Some(&q.dir(&app)),
+        None,
+        &slug,
+    )
+    .map(Json)
+    .map_err(|e| {
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            (StatusCode::NOT_FOUND, e.to_string())
+        } else {
+            bad(e)
+        }
+    })
 }
 async fn context(
     State(app): State<App>,

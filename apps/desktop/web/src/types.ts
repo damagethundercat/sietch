@@ -586,6 +586,34 @@ export interface SpaceSkillEntry {
   description?: string;
 }
 
+export type SkillScope = "global" | "space";
+
+export interface SkillEntry {
+  slug: string;
+  name: string;
+  description?: string;
+  tags?: string[];
+  scope: SkillScope;
+  path: string;
+  hasSkillMd: boolean;
+  enabled: boolean;
+  overridesGlobal: boolean;
+  fileCount: number;
+}
+
+export interface SkillDetail {
+  entry: SkillEntry;
+  content: string;
+  files: string[];
+}
+
+export interface ExternalSkillSource {
+  id: string;
+  label: string;
+  path: string;
+  skillCount: number;
+}
+
 export interface SpaceChangedEvent {
   spaceDir: string;
 }

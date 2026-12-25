@@ -1,7 +1,7 @@
 import { MarkdownView } from "./MarkdownView";
 import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
 import { ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode, type Ref } from "react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { api, blobToBase64, errorText, mediaSrc } from "../api";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
@@ -12,8 +12,9 @@ import {
   activeReferences, aliasQuery, canvasReferences, matchReferences, mentionedAliases, removeMention, splitMentions, toRunReference,
   type AliasPins, type CanvasReference,
 } from "../lib/references";
+import { matchSkills, skillQuery } from "../lib/skills";
 import { refLabel, type AgentSession, type AssistantItem, type SubagentRun, type Turn, type TurnRef } from "../agentSession";
-import type { AgentProvider, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard } from "../types";
+import type { AgentProvider, AppSettings, CanvasArtifact, SelectionSnapshot, SkillEntry, SpaceBoard } from "../types";
 
 export interface AgentPanelHandle {
   focus(insert?: string): void;
@@ -74,6 +75,37 @@ const PASTE_TYPES = /^image\/(png|jpeg|webp|gif)$/;
 /** Unsent messages by Space and session. They outlive the tile, which remounts when it switches sessions. */
 const savedDrafts = new Map<string, Draft>();
 const MAX_SUGGESTIONS = 40;
+
+const SKILLS_STALE_MS = 15_000;
+const NO_SKILLS: SkillEntry[] = [];
+/** Skills by Space, shared by every chat tile. */
+const skillCache = new Map<string, { at: number; skills: SkillEntry[]; loading?: Promise<SkillEntry[]> }>();
+
+/** Asks the backend only when the last answer is stale. A failure keeps what was known. */
+function loadSkills(spaceDir: string): Promise<SkillEntry[]> {
+  const known = skillCache.get(spaceDir);
+  if (known?.loading) return known.loading;
+  if (known && Date.now() - known.at < SKILLS_STALE_MS) return Promise.resolve(known.skills);
+  const last = known?.skills ?? NO_SKILLS;
+  const loading = api.listSkills(spaceDir).catch(() => last).then((skills) => {
+    skillCache.set(spaceDir, { at: Date.now(), skills });
+    return skills;
+  });
+  skillCache.set(spaceDir, { at: 0, skills: last, loading });
+  return loading;
+}
+
+/** Skills of a Space, checked again each time a `/` query opens. */
+function useSkills(spaceDir: string | undefined, querying: boolean): SkillEntry[] {
+  const [loaded, setLoaded] = useState<{ spaceDir: string; skills: SkillEntry[] } | null>(null);
+  useEffect(() => {
+    if (!spaceDir) return;
+    let live = true;
+    void loadSkills(spaceDir).then((skills) => live && setLoaded({ spaceDir, skills }));
+    return () => { live = false; };
+  }, [spaceDir, querying]);
+  return loaded && loaded.spaceDir === spaceDir ? loaded.skills : NO_SKILLS;
+}
 
 export function AgentPanel({ panelButtons, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, onPreviewFile, onOpenSubagent, onForked, onAttach, update }: Props) {
   const id = sessionId ?? session.id;
@@ -182,13 +214,36 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   const token = caret === null ? null : aliasQuery(input, caret);
   const query = token?.text;
   const suggestions = useMemo(() => (query === undefined ? [] : matchReferences(refs, query).slice(0, MAX_SUGGESTIONS)), [refs, query]);
-  const suggesting = !!token && token.start !== dismissed && suggestions.length > 0;
-  const tokenStart = token?.start;
-  useEffect(() => setCursor(0), [tokenStart, query]);
+  const suggestingRefs = !!token && token.start !== dismissed && suggestions.length > 0;
+  // `/` suggestions work the same way and give way to `@`.
+  const skillToken = caret === null || suggestingRefs ? null : skillQuery(input, caret);
+  const skillText = skillToken?.text;
+  const skills = useSkills(board?.spaceDir, !!skillToken);
+  const skillMatches = useMemo(() => (skillText === undefined ? [] : matchSkills(skills, skillText).slice(0, MAX_SUGGESTIONS)), [skills, skillText]);
+  // A finished `/slug` needs no more suggestions, so Enter sends it.
+  const skillDone = skillMatches.length === 1 && skillMatches[0].slug.toLowerCase() === skillText?.toLowerCase();
+  const suggestingSkills = !!skillToken && skillToken.start !== dismissed && skillMatches.length > 0 && !skillDone;
+  const suggesting = suggestingRefs || suggestingSkills;
+  const openToken = suggestingRefs ? token : skillToken;
+  const tokenStart = (token ?? skillToken)?.start;
+  useEffect(() => setCursor(0), [tokenStart, query, skillText]);
   useEffect(() => setDismissed(null), [tokenStart]);
-  const choice = Math.min(cursor, suggestions.length - 1);
-  const pick = (r: CanvasReference) => token && insertWord(r.alias, token.start, caret!);
+  const optionCount = suggestingRefs ? suggestions.length : skillMatches.length;
+  const choice = Math.min(cursor, optionCount - 1);
+  const pick = (i: number) => openToken && insertWord(suggestingRefs ? suggestions[i].alias : `/${skillMatches[i].slug}`, openToken.start, caret!);
   const listId = useId();
+  const optionProps = (i: number) => ({
+    id: `${listId}-${i}`,
+    role: "option",
+    "aria-selected": i === choice,
+    ref: i === choice ? (el: HTMLDivElement | null) => el?.scrollIntoView({ block: "nearest" }) : undefined,
+    className: `flex h-[36px] items-center gap-2 rounded-[6px] px-1 text-[12.5px] ${i === choice ? "bg-hover" : ""}`,
+    onPointerMove: () => i !== choice && setCursor(i),
+    onMouseDown: (e: MouseEvent) => {
+      e.preventDefault(); // Keeps the caret in the message.
+      if (e.button === 0) pick(i);
+    },
+  });
 
   useImperativeHandle(ref, () => ({
     focus(insert?: string) {
@@ -345,25 +400,19 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
       <div className="relative shrink-0 px-[12px] pb-[12px]">
         {suggesting && (
           <div className="pointer-events-none absolute inset-x-[12px] bottom-full z-30 mb-1.5">
-            <div id={listId} role="listbox" aria-label="캔버스 참조" className="menu pop-in scroll-thin pointer-events-auto mx-auto max-h-[min(264px,40vh)] w-full max-w-[1040px] overflow-y-auto">
-              {suggestions.map((r, i) => (
-                <div
-                  key={r.id}
-                  id={`${listId}-${i}`}
-                  role="option"
-                  aria-selected={i === choice}
-                  ref={i === choice ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined}
-                  className={`flex h-[36px] items-center gap-2 rounded-[6px] px-1 text-[12.5px] ${i === choice ? "bg-hover" : ""}`}
-                  onPointerMove={() => i !== choice && setCursor(i)}
-                  onMouseDown={(e) => {
-                    e.preventDefault(); // Keeps the caret in the message.
-                    if (e.button === 0) pick(r);
-                  }}
-                >
+            <div id={listId} role="listbox" aria-label={suggestingRefs ? "캔버스 참조" : "스킬"} className="menu pop-in scroll-thin pointer-events-auto mx-auto max-h-[min(264px,40vh)] w-full max-w-[1040px] overflow-y-auto">
+              {suggestingRefs ? suggestions.map((r, i) => (
+                <div key={r.id} {...optionProps(i)}>
                   <RefThumb r={r} size={28} spaceDir={board?.spaceDir} />
                   <span className="shrink-0 rounded-[4px] bg-tint/[0.08] px-1.5 text-[12px] leading-[18px] font-medium text-fg tabular-nums">{r.alias}</span>
                   <span className="min-w-0 flex-1 truncate text-fg-muted">{r.label}</span>
                   {r.selected && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">선택됨</span>}
+                </div>
+              )) : skillMatches.map((s, i) => (
+                <div key={`${s.scope}:${s.slug}`} {...optionProps(i)}>
+                  <span className="max-w-[50%] shrink-0 truncate pl-1.5 font-mono text-[12px] text-fg">/{s.slug}</span>
+                  <span className="shrink-0 rounded-[4px] border-[0.5px] border-line px-1.5 text-[11px] leading-[16px] text-fg-muted">{s.scope === "global" ? "전역" : "Space"}</span>
+                  <span className="min-w-0 flex-1 truncate pr-1 text-fg-muted">{s.description || s.name}</span>
                 </div>
               ))}
             </div>
@@ -458,9 +507,9 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
                 if (step || insert || e.key === "Escape") {
                   e.preventDefault();
                   e.stopPropagation();
-                  if (step) setCursor((choice + step + suggestions.length) % suggestions.length);
-                  else if (insert) pick(suggestions[choice]);
-                  else setDismissed(token.start);
+                  if (step) setCursor((choice + step + optionCount) % optionCount);
+                  else if (insert) pick(choice);
+                  else setDismissed(openToken!.start);
                   return;
                 }
               }
