@@ -76,13 +76,15 @@ export function LocalOnlyToggle({ on, toggle }: { on: boolean; toggle: () => voi
   );
 }
 
-const SKILLS_PAGE = 8;
+const SKILLS_PAGE = 40;
+/** Every tab has one row of actions above one scrolling body. */
+const PANE_BAR = "flex h-[34px] shrink-0 items-center gap-1 pl-1";
+const PANE_BODY = "scroll-thin -mr-1 min-h-0 flex-1 overflow-y-auto pr-1 pb-2";
 
-/** The skills agents can use in this Space, its own first. `onOpen` without a slug opens the whole list. */
-function Skills({ spaceDir, onOpen }: { spaceDir: string; onOpen?: (slug?: string) => void }) {
+/** The skills agents can use in this Space, its own first. */
+function useSpaceSkills(spaceDir: string) {
   const version = useSkillsVersion();
   const [skills, setSkills] = useState<SkillEntry[] | null>(null);
-  const [limit, setLimit] = useState(SKILLS_PAGE);
   const [error, setError] = useState("");
   useEffect(() => {
     let live = true;
@@ -94,6 +96,14 @@ function Skills({ spaceDir, onOpen }: { spaceDir: string; onOpen?: (slug?: strin
       live = false;
     };
   }, [spaceDir, version]);
+  return { skills, error, setError };
+}
+
+/** `onOpen` without a slug opens the whole list. */
+function Skills({ spaceDir, state: { skills, error, setError }, onOpen }: {
+  spaceDir: string; state: ReturnType<typeof useSpaceSkills>; onOpen?: (slug?: string) => void;
+}) {
+  const [limit, setLimit] = useState(SKILLS_PAGE);
   const act = async (task: () => Promise<unknown>) => {
     setError("");
     try {
@@ -104,10 +114,10 @@ function Skills({ spaceDir, onOpen }: { spaceDir: string; onOpen?: (slug?: strin
     notifySkillsChanged();
   };
   return (
-    <section>
-      <div className="drawer-heading">
-        스킬
-        <span className="ml-auto flex">
+    <>
+      <div className={PANE_BAR}>
+        <span className="min-w-0 flex-1 truncate text-[11.5px]">{skills && `${skills.filter((s) => s.enabled).length}개 사용 중`}</span>
+        <span className="flex">
           {onOpen && (
             <button className="icon-btn" title="스킬 관리" aria-label="스킬 관리" onClick={() => onOpen()}>
               <SlidersHorizontal size={14} />
@@ -121,6 +131,7 @@ function Skills({ spaceDir, onOpen }: { spaceDir: string; onOpen?: (slug?: strin
           </button>
         </span>
       </div>
+      <div className={PANE_BODY}>
       {error && <p role="alert" className="px-1 pb-2 text-danger [overflow-wrap:anywhere]">{error}</p>}
       {skills && !skills.length && <p className="px-1 pb-3">사용할 수 있는 스킬이 없습니다</p>}
       {!!skills?.length && (
@@ -148,7 +159,8 @@ function Skills({ spaceDir, onOpen }: { spaceDir: string; onOpen?: (slug?: strin
           <MoreButton left={skills.length - limit} onClick={() => setLimit(Infinity)} />
         </div>
       )}
-    </section>
+      </div>
+    </>
   );
 }
 
@@ -272,16 +284,104 @@ function ScratchCleaner({ summary, onDelete }: { summary: SpaceStorageSummary; o
   );
 }
 
+type FileScope = WorkspaceFileEntry["scope"];
+const SCOPES = {
+  scratch: { name: "작업실", kinds: [["미디어", (f) => f.isMedia]] },
+  assets: { name: "에셋", kinds: [["이미지", (f) => !f.mimeType.startsWith("video/")], ["영상", (f) => f.mimeType.startsWith("video/")]] },
+} satisfies Record<FileScope, { name: string; kinds: [string, (f: WorkspaceFileEntry) => boolean][] }>;
+
+/** One folder of the Space: its size, a filter and its files. */
+function FilePane({ scope, files, summary, onReload, onOpenFolder, onClean, onAdd, onPreviewFile }: {
+  scope: FileScope;
+  /** Null until loaded. */
+  files: WorkspaceFileEntry[] | null;
+  summary: SpaceStorageSummary | null;
+  onReload: () => void;
+  onOpenFolder: () => void;
+  onClean?: (paths: string[]) => Promise<void>;
+  onAdd?: (path: string) => void;
+  onPreviewFile?: PreviewFile;
+}) {
+  const { name, kinds } = SCOPES[scope];
+  const [selected, setSelected] = useState<string | null>(null);
+  const [kind, setKind] = useState("");
+  const [query, setQuery] = useState("");
+  const [cleaning, setCleaning] = useState(false);
+  const [limit, setLimit] = useState(PAGE);
+  const [select] = useState(() => (path: string) => setSelected((cur) => (cur === path ? null : path)));
+  const all = files ?? [];
+  // A filter that would keep everything or nothing is no choice.
+  const options = kinds.filter(([, test]) => all.some(test) && !all.every(test));
+  const test = options.find(([label]) => label === kind)?.[1];
+  const q = query.trim().toLowerCase();
+  const rows = all.filter((f) => (!test || test(f)) && f.relativePath.toLowerCase().includes(q));
+  return (
+    <>
+      <div className={PANE_BAR}>
+        <span data-storage className="min-w-0 flex-1 truncate text-[11.5px]" title={summary ? `Space 전체 ${size(summary.totalBytes)}` : undefined}>
+          {summary && `${name} ${size(scope === "scratch" ? summary.scratchBytes : summary.assetsBytes)}`}
+        </span>
+        {onClean && summary && (
+          <button aria-expanded={cleaning} className={`pill-btn h-[22px]! text-[11.5px]! ${cleaning ? "bg-pressed text-fg!" : ""}`}
+            onClick={() => setCleaning(!cleaning)}>정리</button>
+        )}
+        <span className="flex">
+          <button className="icon-btn" title="Space 폴더 열기" aria-label="Space 폴더 열기" onClick={onOpenFolder}>
+            <FolderOpen size={14} />
+          </button>
+          <button className="icon-btn" title="새로고침" aria-label="파일 새로고침" onClick={onReload}>
+            <RefreshCw size={14} />
+          </button>
+        </span>
+      </div>
+      {all.length > 0 && (
+        <div className="flex shrink-0 items-center gap-1 pb-1.5">
+          <input
+            aria-label={`${name} 파일 검색`}
+            placeholder="파일 검색…"
+            spellCheck={false}
+            value={query}
+            className="field h-[26px]! min-w-0 flex-1 border-[0.5px]! px-2! text-[12px]!"
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {options.length > 0 && (
+            <span role="group" aria-label="파일 종류" className="flex shrink-0">
+              {["전체", ...options.map(([label]) => label)].map((label) => {
+                const on = label === "전체" ? !test : label === kind;
+                return (
+                  <button key={label} aria-pressed={on} className={`pill-btn h-[22px]! px-1.5! text-[11.5px]! ${on ? "bg-pressed text-fg!" : ""}`}
+                    onClick={() => setKind(label)}>{label}</button>
+                );
+              })}
+            </span>
+          )}
+        </div>
+      )}
+      <div data-scope={scope} className={PANE_BODY}>
+        {onClean && cleaning && summary && <ScratchCleaner summary={summary} onDelete={onClean} />}
+        {files && !rows.length && <p className="px-1 py-1">{all.length ? "검색 결과 없음" : "파일이 없습니다"}</p>}
+        {rows.slice(0, limit).map((f) => (
+          <FileRow key={f.filePath} file={f} onPreviewFile={onPreviewFile} selected={selected === f.filePath} onSelect={select} onAdd={f.isMedia ? onAdd : undefined} />
+        ))}
+        <MoreButton left={rows.length - limit} onClick={() => setLimit(limit + PAGE)} />
+      </div>
+    </>
+  );
+}
+
+const TABS = [["scratch", "작업실"], ["assets", "에셋"], ["skills", "스킬"]] as const;
+type Tab = (typeof TABS)[number][0];
+/** The drawer unmounts when it closes, and comes back on the same tab. */
+let lastTab: Tab = "scratch";
+
 export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPreviewFile?: PreviewFile; onOpenSkill?: (slug?: string) => void; board: SpaceBoard; promote: (paths: string[]) => void }) {
   const { spaceDir } = board;
   const [files, setFiles] = useState<WorkspaceFileEntry[] | null>(null);
   const [summary, setSummary] = useState<SpaceStorageSummary | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [error, setError] = useState("");
-  const [selected, setSelected] = useState<string | null>(null);
-  const [mediaOnly, setMediaOnly] = useState(false);
-  const [cleaning, setCleaning] = useState(false);
-  const [limits, setLimits] = useState({ scratch: PAGE, assets: PAGE });
+  const [tab, setTab] = useState(lastTab);
+  const skills = useSpaceSkills(spaceDir);
   // Moving a card changes the board but no file.
   const assetKey = board.artifacts.map((a) => a.id).join();
   useEffect(() => {
@@ -322,52 +422,55 @@ export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPrevie
   };
   const promoteRef = useRef(promote);
   promoteRef.current = promote;
-  const [select] = useState(() => (path: string) => setSelected((cur) => (cur === path ? null : path)));
   const [add] = useState(() => (path: string) => promoteRef.current([path]));
+  const openTab = (next: Tab) => {
+    lastTab = next;
+    setTab(next);
+  };
+  const byScope = useMemo(() => ({
+    scratch: files?.filter((f) => f.scope === "scratch") ?? null,
+    assets: files?.filter((f) => f.scope === "assets") ?? null,
+  }), [files]);
+  const counts = { scratch: byScope.scratch?.length, assets: byScope.assets?.length, skills: skills.skills?.length };
   return (
-    <div className="scroll-thin overflow-auto px-2 text-[12px] text-fg-muted tabular-nums">
-      <Skills spaceDir={spaceDir} onOpen={onOpenSkill} />
-      {error && <p role="alert" className="px-1 pb-2 text-danger [overflow-wrap:anywhere]">{error}</p>}
-      {(["scratch", "assets"] as const).map((scope) => {
-        const scratch = scope === "scratch";
-        const all = files?.filter((f) => f.scope === scope) ?? [];
-        const mixed = scratch && all.some((f) => f.isMedia) && all.some((f) => !f.isMedia);
-        const rows = mixed && mediaOnly ? all.filter((f) => f.isMedia) : all;
-        return (
-          <section key={scope} data-scope={scope}>
-            <div className="drawer-heading">
-              {scratch ? "작업실" : "캔버스 에셋"}
-              <span className="ml-2 text-[12px] text-fg-faint">{scope}/</span>
-              {scratch && (
-                <span className="ml-auto flex items-center gap-1">
-                  {mixed && (
-                    <button aria-pressed={mediaOnly} className={`pill-btn h-[22px]! text-[11.5px]! ${mediaOnly ? "bg-pressed text-fg!" : ""}`}
-                      onClick={() => setMediaOnly(!mediaOnly)}>미디어만</button>
-                  )}
-                  <button className="icon-btn" title="새로고침" aria-label="파일 새로고침" onClick={reload}>
-                    <RefreshCw size={14} />
-                  </button>
-                </span>
-              )}
-            </div>
-            {scratch && summary && (
-              <div className="flex h-[26px] items-center gap-1 pl-1">
-                <span data-storage className="min-w-0 flex-1 truncate text-[11.5px]" title={`전체 ${size(summary.totalBytes)}`}>
-                  작업실 {size(summary.scratchBytes)} · 에셋 {size(summary.assetsBytes)}
-                </span>
-                <button aria-expanded={cleaning} className={`pill-btn h-[22px]! text-[11.5px]! ${cleaning ? "bg-pressed text-fg!" : ""}`}
-                  onClick={() => setCleaning(!cleaning)}>정리</button>
-              </div>
-            )}
-            {scratch && cleaning && summary && <ScratchCleaner summary={summary} onDelete={clean} />}
-            {files && !rows.length && <p className="px-1 pb-3">파일이 없습니다</p>}
-            {rows.slice(0, limits[scope]).map((f) => (
-              <FileRow key={f.filePath} file={f} onPreviewFile={onPreviewFile} selected={selected === f.filePath} onSelect={select} onAdd={scratch && f.isMedia ? add : undefined} />
-            ))}
-            <MoreButton left={rows.length - limits[scope]} onClick={() => setLimits({ ...limits, [scope]: limits[scope] + PAGE })} />
-          </section>
-        );
-      })}
+    <div className="flex min-h-0 flex-1 flex-col px-2 pt-1.5 text-[12px] text-fg-muted tabular-nums">
+      <div
+        role="tablist"
+        aria-label="파일과 스킬"
+        className="flex shrink-0 gap-0.5 rounded-[8px] border-[0.5px] border-line bg-sheet p-0.5"
+        onKeyDown={(e) => {
+          const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+          if (!step || e.altKey) return;
+          e.preventDefault();
+          const next = (TABS.findIndex(([id]) => id === tab) + step + TABS.length) % TABS.length;
+          openTab(TABS[next][0]);
+          (e.currentTarget.children[next] as HTMLElement).focus();
+        }}
+      >
+        {TABS.map(([id, label]) => (
+          <button key={id} role="tab" aria-selected={tab === id} tabIndex={tab === id ? 0 : -1} onClick={() => openTab(id)}
+            className={`flex h-[24px] min-w-0 flex-1 items-center justify-center gap-1 rounded-[6px] ${tab === id ? "bg-pressed text-fg" : "hover:bg-hover hover:text-fg"}`}>
+            {label}
+            {counts[id] !== undefined && <span className="truncate text-[11px] text-fg-faint">{counts[id]}</span>}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" aria-label={TABS.find(([id]) => id === tab)![1]} className="flex min-h-0 flex-1 flex-col">
+        {tab !== "skills" && error && <p role="alert" className="px-1 pt-2 text-danger [overflow-wrap:anywhere]">{error}</p>}
+        {tab === "skills" ? <Skills spaceDir={spaceDir} state={skills} onOpen={onOpenSkill} /> : (
+          <FilePane
+            key={tab}
+            scope={tab}
+            files={byScope[tab]}
+            summary={summary}
+            onReload={reload}
+            onOpenFolder={() => void api.openSpaceFolder(spaceDir).catch((e) => setError(errorText(e)))}
+            onClean={tab === "scratch" ? clean : undefined}
+            onAdd={tab === "scratch" ? add : undefined}
+            onPreviewFile={onPreviewFile}
+          />
+        )}
+      </div>
     </div>
   );
 }

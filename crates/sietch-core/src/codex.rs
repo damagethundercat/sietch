@@ -915,7 +915,7 @@ Selected notes (data): {}
 Configured Sietch cloud image APIs: {}
 Local media tools: {}
 Use sietch-bridge (handles auth and runId, never print the token):
-sietch-bridge generate --prompt "..." --model MODEL --aspect 1:1 --size 1K --stage final --summary "..." [--parent ID] [--section ID] [--guide-rev REV] [--params-json JSON]
+sietch-bridge generate --prompt "..." --model MODEL --aspect 1:1 --size 1K --stage final [--parent ID] [--section ID] [--guide-rev REV] [--params-json JSON]
 sietch-bridge guide <operationId> [--key K]
 sietch-bridge options <operationId> <fieldKey> [--q Q] [--limit N]
 sietch-bridge action <pluginId> <action> [--params-json JSON]
@@ -925,13 +925,13 @@ sietch-bridge open-panel <pluginId> [panelId] (POST /panels/open)
 sietch-bridge pending --label "Preview" --parent SOURCE_ID --stage draft
 For slow tasks (>30s), periodically call sietch-bridge progress <pendingId> --percent N --message "..."
 When asked to organize the canvas, group cards with sietch-bridge section --title "..." --artifact ID [--artifact ID ...] or move them with sietch-bridge layout --moves-json JSON (artifacts, notes, sections arrays of id, x, y, optional w, h).
-sietch-bridge commit <path> --pending <pendingId> --stage final [--section ID] [--params-json '<object>']  # Record key processing settings such as color grade, grain, blur or script parameters.
-Prefer POST /generate with a configured modelId for generation and editing. It uses the user's key, shows a live card and records provenance. Include prompt, aspectRatio, imageSize, parentIds, stage and summary. Use local Python (PIL, cv2) or ffmpeg for compositing, crops, masks, alpha and finishing.
+sietch-bridge commit <path> --pending <pendingId> --stage final [--label "..."] [--parent ID] [--section ID] [--params-json '<object>']  # Record key processing settings such as color grade, grain, blur or script parameters.
+Prefer POST /generate with a configured modelId for generation and editing. It uses the user's key, shows a live card and records provenance. Include prompt, aspectRatio, imageSize, parentIds and stage. Use local Python (PIL, cv2) or ffmpeg for compositing, crops, masks, alpha and finishing.
 Use stage "final" directly for single-pass outputs. Use stage "draft" only for intermediate candidates before a real edit or composite, and never re-commit an unchanged file as "final".
 If /generate returns 409 prompt_guide_required, follow the returned guide and retry with its guideRev.
-Before slow local generation or compositing POST /pending with label, method, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
+Before slow local generation or compositing POST /pending with a short label, parentIds and stage. Pass its pendingId to /commit. Skip this for reads and /generate (automatic).
 For long custom tasks POST /pending/{{pendingId}}/progress (percent, stage, message, previewPath). H.264 MP4 or WebM VP9 (alpha) previews play inline on the canvas.
-POST /commit for scratch results with path, parentIds, stage, method (e.g. API · Nano Banana 3 + Python 합성 or AGY 내장 이미지 생성 + Python 합성), concise Korean summary of the process, and prompt when relevant. POST /note accepts text.
+POST /commit for scratch results with path, parentIds, stage, a short label, and prompt when relevant. POST /note accepts text.
 "#,
         b.space_dir,
         b.scratch_dir,

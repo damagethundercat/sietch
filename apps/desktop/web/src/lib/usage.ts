@@ -183,13 +183,13 @@ export const defaultContextWindow = (model?: string): number | undefined => EFFE
 export function contextUsage(usage: RunLogUsage | undefined, { provider, model, profile, overrides }: {
   provider: AgentProvider; model?: string; profile?: Pick<AgentProfile, "contextWindow">; overrides?: Record<string, number>;
 }) {
-  if (!usage) return { value: 0, label: "컨텍스트 0%" };
+  if (!usage) return { value: 0, label: "컨텍스트 0%", used: 0, size: 0, notes: [] };
   const used = usage.contextTokens ?? usage.inputTokens + usage.outputTokens;
   const raw = usage.contextWindow || fallbackWindow(provider, model);
   const custom = [profile?.contextWindow, model ? overrides?.[model] : undefined].find((n) => n && n > 0);
   // The built-in limit only ever lowers what the run reported.
   const size = custom ?? Math.min(defaultContextWindow(model) ?? raw, raw);
   const value = Math.max(0, Math.min(1, used / size));
-  const notes = [pct(value * 100), custom ? "사용자 설정" : size !== raw && "권장 한도", size !== raw && `모델 전체 ${compactTokens(raw)}`];
-  return { value, label: `컨텍스트 ${compactTokens(used)} / ${compactTokens(size)} (${notes.filter(Boolean).join(" · ")})` };
+  const notes = [custom ? "사용자 설정" : size !== raw && "권장 한도", size !== raw && `모델 전체 ${compactTokens(raw)}`].filter((n) => typeof n === "string");
+  return { value, used, size, notes, label: `컨텍스트 ${compactTokens(used)} / ${compactTokens(size)} (${[pct(value * 100), ...notes].join(" · ")})` };
 }

@@ -613,24 +613,14 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   const pills = workspaces.map((w, i) => ({ w, i })).filter(({ w, i }) => i < 9 || w === workspace);
   const menu = state.data && (
     <>
-      <Menu below title="타일 추가" trigger={<Plus size={16} />}>
-        <button className="menu-item" onClick={() => void add()}>
-          <Bot size={14} />에이전트
-        </button>
-        {!visible.includes("canvas") && (
-          <button className="menu-item" onClick={() => void restore("canvas")}>
-            <Images size={14} />캔버스
-          </button>
-        )}
-        <button className="menu-item" onClick={() => addTerminal()}>
-          <Terminal size={14} />터미널
-        </button>
-        {[...panelSpecs.values()].map((p) => (
-          <button key={p.id} className="menu-item" onClick={() => openPanel(p.id)}>
-            <Puzzle size={14} />{p.title}
-          </button>
-        ))}
-      </Menu>
+      <AddTileMenu
+        base={[
+          ...(visible.includes("canvas") ? [] : [{ title: "캔버스", icon: Images, add: () => void restore("canvas") }]),
+          { title: "에이전트", icon: Bot, add: () => void add() },
+          { title: "터미널", icon: Terminal, add: () => addTerminal() },
+        ]}
+        openPanel={openPanel}
+      />
       <div role="group" aria-label="워크스페이스 전환" className="mx-1 flex items-center gap-0.5">
         {pills.map(({ w, i }) => (
           <button
@@ -739,6 +729,58 @@ function reconcileTiles(data: Data, session: AgentSession, popped: Set<string>):
 /** xterm reads keys through a hidden textarea. The tiling shortcuts still apply there. */
 const isEditable = (t: EventTarget | null) =>
   t instanceof HTMLElement && !t.closest(".xterm") && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName));
+
+/** From this many plugin panels on, the add menu gets a search field. */
+const PANEL_SEARCH_MIN = 3;
+
+function AddTileMenu({ base, openPanel }: { base: { title: string; icon: typeof Bot; add: () => void }[]; openPanel: (panelId: string) => void }) {
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const matches = (...names: string[]) => names.some((name) => name.toLowerCase().includes(q));
+  const panels = [...panelSpecs.values()];
+  const groups = [
+    { label: "기본 타일", items: base.filter((t) => matches(t.title)).map((t) => ({ key: t.title, ...t })) },
+    {
+      label: "플러그인 패널",
+      items: panels.filter((p) => matches(p.title, p.pluginId)).map((p) => ({ key: p.id, title: p.title, icon: Puzzle, add: () => openPanel(p.id) })),
+    },
+  ].filter((g) => g.items.length);
+  return (
+    <Menu below title="타일 추가" trigger={<Plus size={16} />} popoverClassName="picker-split" onClose={() => setQuery("")}>
+      {panels.length >= PANEL_SEARCH_MIN && (
+        <input
+          aria-label="패널 검색"
+          placeholder="패널 검색…"
+          spellCheck={false}
+          value={query}
+          className="field mb-1 h-[28px]! shrink-0 border-[0.5px]! px-2! text-[12.5px]!"
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            // Enter opens the first match. The click also closes the menu.
+            if (e.key !== "Enter" || e.nativeEvent.isComposing || !q) return;
+            e.preventDefault();
+            e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(".menu-item")?.click();
+          }}
+        />
+      )}
+      <div className="scroll-thin max-h-[340px] min-h-0 overflow-y-auto">
+        {!groups.length && <p className="px-2.5 py-2 text-[12px] text-fg-muted">검색 결과 없음</p>}
+        {groups.map((g, i) => (
+          <div key={g.label} role="group" aria-label={g.label}>
+            {i > 0 && <div className="menu-sep" />}
+            <div className="px-2.5 pt-1.5 pb-1 text-[11.5px] text-fg-faint">{g.label}</div>
+            {g.items.map(({ key, title, icon: Icon, add }) => (
+              <button key={key} className="menu-item" onClick={add}>
+                <Icon size={14} className="shrink-0" /><span className="min-w-0 truncate">{title}</span>
+              </button>
+            ))}
+          </div>
+        ))}
+      </div>
+    </Menu>
+  );
+}
 
 const css = (v: Len) => `calc(${v.pct}% + ${v.px}px)`;
 const style = (r: Rect) => ({ left: css(r.left), top: css(r.top), width: css(r.width), height: css(r.height) });
