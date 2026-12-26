@@ -1063,7 +1063,10 @@ function SessionMenu({ id, session, dock }: { id: string; session: AgentSession;
       title="대화 전환 · 더블클릭해서 이름 변경"
       onClose={() => setRenaming((r) => (r?.inList ? null : r))}
       className="agent-picker min-w-0 max-w-full px-2! text-[12.5px]! font-medium"
-      trigger={<span className="truncate" onDoubleClick={() => setRenaming({ id, inList: false })}>{current ? chatTitle(current) : agentTitle(id)}</span>}
+      trigger={<>
+        {current?.running && <span aria-hidden className="pulse-dot size-1.5 shrink-0 rounded-full bg-fg-muted" />}
+        <span className="truncate" onDoubleClick={() => setRenaming({ id, inList: false })}>{current ? chatTitle(current) : agentTitle(id)}</span>
+      </>}
     >
       <button className={`menu-item focus-visible:ring-inset ${QUIET_FOCUS}`} onClick={() => void dock.newSession(id)}>
         <Plus size={14} className="shrink-0" />새 대화
@@ -1434,7 +1437,6 @@ export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, 
                   onLostPointerCapture={cancel}
                 >
                   <div className="flex items-center gap-1 text-[11px] text-fg-muted">
-                    {session.get(id)?.running && <span className="pulse-dot size-1.5 rounded-full bg-fg-muted" />}
                     {zoom && (
                       <button title="확대 해제 (Alt+Z)" onClick={() => setZoom(null)}>
                         확대 해제

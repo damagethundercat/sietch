@@ -476,18 +476,15 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
           </div>
         )}
         {!!plan?.length && <AgentPlanPill key={id} steps={plan} />}
-        <div ref={composerRef} className="composer mx-auto w-full max-w-[760px] p-[10px]">
+        <div
+          ref={composerRef}
+          title={creatorMode ? "Creator Mode 활성 · /creator로 해제" : undefined}
+          className={`composer mx-auto w-full max-w-[760px] p-[10px] ${creatorMode ? "outline outline-1 -outline-offset-1 outline-accent/60" : ""}`}
+        >
           {blindMode && (
             <div className="mb-1 flex items-center gap-2 rounded-[7px] border-[0.5px] border-line bg-[#18181b] px-2 py-1 text-[11px] leading-4 text-fg-muted">
               <span className="flex-1">블라인드 모드 · 캔버스 이미지·프롬프트 숨김</span>
               <button disabled={loading || running} onClick={() => void session.setBlindMode(id, false)} className={`shrink-0 rounded px-1 py-0.5 text-fg-soft hover:bg-pressed disabled:opacity-50 ${QUIET_FOCUS}`}>해제</button>
-            </div>
-          )}
-          {creatorMode && (
-            <div className="mb-1 flex items-center gap-2 rounded-[7px] border-[0.5px] border-line bg-band px-2 py-1 text-[11px] leading-4 text-fg-muted">
-              <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-accent" />
-              <span className="min-w-0 flex-1">Creator Mode · 플러그인 생성·수정 및 라이브 리로드 허용</span>
-              <button disabled={loading || running} onClick={() => void session.setCreatorMode(id, false)} className={`shrink-0 rounded px-1 py-0.5 text-fg-soft hover:bg-pressed disabled:opacity-50 ${QUIET_FOCUS}`}>해제</button>
             </div>
           )}
           {compacting && <div role="status" className="px-3 py-1 text-[11px] text-fg-muted">컨텍스트 압축 중…</div>}

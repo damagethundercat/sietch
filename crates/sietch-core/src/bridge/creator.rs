@@ -47,6 +47,41 @@ async fn runtime(State(app): State<App>) -> Reply<Value> {
     })).collect();
     Ok(Json(json!({
         "customPluginsDir":custom_dir(&app).map_err(bad)?,
+        "protocol":{
+            "transport":"stdio-jsonrpc: one JSON-RPC 2.0 object per line. Read stdin, echo the request id, flush stdout after each reply. Log to stderr.",
+            "describe":{
+                "request":{"jsonrpc":"2.0","id":1,"method":"plugin.describe","params":{}},
+                "response":{"jsonrpc":"2.0","id":1,"result":{"healthy":true,
+                    "actions":[{"id":"stats","label":"Stats","description":"Read item count"}],
+                    "doctor":[{"name":"Storage","ok":true,"detail":"Ready"}]}}
+            },
+            "action":{
+                "request":{"jsonrpc":"2.0","id":2,"method":"plugin.action","params":{"action":"stats","params":{}}},
+                "response":{"jsonrpc":"2.0","id":2,"result":{"count":42}}
+            },
+            "hostParams":"Both methods receive config. plugin.describe also receives hostPlatform. sietch.action calls plugin.action (action.run is unsupported) with spaceDir."
+        },
+        "manifestSchema":{
+            "file":"plugin.json",
+            "protocolVersion":2,
+            "required":["id","name","version","protocolVersion","backend"],
+            "backend":[{"type":"ui-only"},{"type":"stdio-jsonrpc","command":"string or platform map (windows, macos, linux, default)","args":"string[]"}],
+            "panels":[{"id":"string","title":"string","entry":"relative HTML path","minWidth":"optional px","minHeight":"optional px"}],
+            "widgets":[{"id":"string","title":"string","entry":"relative HTML path","slot":"topbar-left|topbar-right","width":"28-360 px",
+                "popover":{"entry":"relative HTML path","width":"180-520 px","height":"120-560 px"}}]
+        },
+        "manifestExample":{
+            "id":"stats","name":"Stats","version":"1.0.0","protocolVersion":2,
+            "backend":{"type":"stdio-jsonrpc","command":{"windows":"stats.exe","macos":"stats","default":"stats"},"args":[]},
+            "panels":[{"id":"main","title":"Stats","entry":"panel.html"}],
+            "widgets":[{"id":"count","title":"Count","entry":"widget.html","slot":"topbar-right","width":96,
+                "popover":{"entry":"details.html","width":320,"height":240}}]
+        },
+        "widgetTips":[
+            "Load /plugin-sdk/v2/sietch-panel.css and /plugin-sdk/v2/sietch-panel.js. Set body { background: transparent }.",
+            "Use sietch.onContext(ctx => { ... }) and await sietch.action(id, params).",
+            "Call sietch.resizeWidget(px) to adjust width and sietch.togglePopover() to toggle the configured popover."
+        ],
         "sdk":{"version":2,"jsUrl":"/plugin-sdk/v2/sietch-panel.js","cssUrl":"/plugin-sdk/v2/sietch-panel.css",
         "widgetHelpers":["sietch.resizeWidget(width)","sietch.togglePopover(open?)"],
         "messages":["sietch:ready","sietch:context","sietch:action","sietch:widgetResize","sietch:widgetTogglePopover"]},

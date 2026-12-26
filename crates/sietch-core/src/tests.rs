@@ -6946,6 +6946,16 @@ async fn creator_routes_and_widget_lifecycle() {
         .await
         .unwrap();
     assert_eq!(info["sdk"]["version"], 2);
+    assert_eq!(
+        info["protocol"]["describe"]["request"]["method"],
+        "plugin.describe"
+    );
+    assert_eq!(
+        info["protocol"]["action"]["request"]["method"],
+        "plugin.action"
+    );
+    assert_eq!(info["manifestSchema"]["protocolVersion"], 2);
+    assert_eq!(info["manifestExample"]["backend"]["type"], "stdio-jsonrpc");
     let dir = Path::new(info["customPluginsDir"].as_str().unwrap()).join("demo");
     fs::create_dir(&dir).unwrap();
     let manifest = dir.join("plugin.json");
