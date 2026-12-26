@@ -5748,7 +5748,7 @@ fn section_placement_wraps_expands_and_keeps_unrelated_cards_outside() {
             )
             .unwrap()
     };
-    section("outer", 0., 1800., 1500.);
+    section("outer", -2000., 1800., 1500.);
     section("inner", 32., parent.w + 100., parent.h + 100.);
     section("other", 2100., 160., 120.);
     let child = add(Import {
@@ -7113,4 +7113,277 @@ async fn creator_routes_and_widget_lifecycle() {
     assert!(logs["logs"][0].is_string());
     app.cancel("author");
     assert_eq!(slot_req().send().await.unwrap().status(), 403);
+}
+
+#[test]
+fn section_growth_avoids_sibling_below() {
+    let (_tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let image = Path::new(&b.scratch_dir).join("sample.png");
+    let add = |opt| store.file(d, &image, opt).unwrap();
+    let parent = add(Import::default());
+    let height = parent.h + 128.;
+    for (id, y) in [("a", 0.), ("b", height + 32.)] {
+        store
+            .section(
+                d,
+                Move {
+                    id: id.into(),
+                    x: 0.,
+                    y,
+                    w: Some(parent.w + 128.),
+                    h: Some(height),
+                },
+                id.into(),
+                None,
+            )
+            .unwrap();
+    }
+    let below = add(Import {
+        section_id: Some("b".into()),
+        ..Default::default()
+    });
+    let child = add(Import {
+        parent_ids: Some(vec![parent.id]),
+        ..Default::default()
+    });
+    let board = store.board(d).unwrap();
+    assert_eq!(board.sections[0].h, height);
+    assert!(child.y >= board.sections[1].y + board.sections[1].h + 32.);
+    assert!(child.y > below.y + below.h);
+    let explicit = add(Import {
+        section_id: Some("a".into()),
+        ..Default::default()
+    });
+    let board = store.board(d).unwrap();
+    let a = &board.sections[0];
+    assert!(explicit.x >= parent.x + parent.w + 32. && explicit.x + explicit.w + 32. <= a.x + a.w);
+    assert!(explicit.y + explicit.h <= a.y + a.h && a.y + a.h + 16. <= board.sections[1].y);
+}
+
+#[test]
+fn arrange_grid_avoids_other_items_and_reuses_position() {
+    let (_tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let image = Path::new(&b.scratch_dir).join("sample.png");
+    let cards: Vec<_> = (0..4)
+        .map(|_| store.file(d, &image, Import::default()).unwrap())
+        .collect();
+    let obstacle = |x| Move {
+        id: String::new(),
+        x,
+        y: 80.,
+        w: Some(220.),
+        h: Some(400.),
+    };
+    let other = store
+        .section(d, obstacle(600.), "other".into(), None)
+        .unwrap();
+    let note = store.note(d, obstacle(900.), "note".into()).unwrap();
+    let ids = [3, 1, 1, 2].map(|i| cards[i].id.clone());
+    let arrange = |id| {
+        store
+            .arrange_section(
+                d,
+                id,
+                "정리".into(),
+                &ids,
+                Some(2),
+                Some(20.),
+                24.,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let (s, count, seq) = arrange(None);
+    assert_eq!(count, 3);
+    for (x, w) in [
+        (other.x, other.w),
+        (note.x, note.w),
+        (cards[0].x, cards[0].w),
+    ] {
+        assert!(s.x >= x + w + 64. || s.x + s.w + 64. <= x || s.y >= 544.);
+    }
+    let board = store.board(d).unwrap();
+    assert_eq!(board.seq, seq);
+    let a = &board.artifacts;
+    assert_eq!((a[3].x, a[3].y), (s.x + 24., s.y + 44.));
+    assert_eq!((a[1].x, a[1].y), (a[3].x + a[3].w + 20., a[3].y));
+    assert_eq!((a[2].x, a[2].y), (a[3].x, a[3].y + a[3].h + 20.));
+    for i in 1..4 {
+        assert_eq!((a[i].w, a[i].h), (cards[i].w, cards[i].h));
+        assert!(a[i].x + a[i].w <= s.x + s.w && a[i].y + a[i].h <= s.y + s.h);
+    }
+    let (updated, _, _) = arrange(Some(s.id));
+    assert_eq!((updated.x, updated.y), (s.x, s.y));
+}
+
+#[tokio::test]
+async fn canvas_delete_and_arrange_routes() {
+    let (tmp, store, b, changes) = fixture();
+    let d = &b.space_dir;
+    let image = Path::new(&b.scratch_dir).join("large.png");
+    image::RgbImage::new(1200, 800).save(&image).unwrap();
+    let card = store.file(d, &image, Import::default()).unwrap();
+    let thumb = card.thumb_path.unwrap();
+    let note = store
+        .note(
+            d,
+            Move {
+                id: "n".into(),
+                x: 0.,
+                y: 0.,
+                w: None,
+                h: None,
+            },
+            "n".into(),
+        )
+        .unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |p: &str, v: Value| {
+        c.post(format!("{}{p}", app.url))
+            .bearer_auth(&app.token)
+            .json(&v)
+            .send()
+    };
+    assert_eq!(
+        post("/canvas/delete", json!({})).await.unwrap().status(),
+        400
+    );
+    assert_eq!(
+        post("/sections", json!({"title":"t","arrange":true}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let s: Value = post(
+        "/sections",
+        json!({"title":"t","arrange":true,"artifactIds":[card.id]}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(s["title"], "t");
+    let seq = app.store.board(d).unwrap().seq;
+    let before = changes.lock().unwrap().len();
+    assert!(Path::new(&thumb).exists() && Path::new(&card.file_path).exists());
+    let result: Value = post(
+        "/canvas/delete",
+        json!({"artifactIds":[card.id,card.id],"noteIds":[note.id],"sectionIds":[s["id"]]}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        result,
+        json!({"ok":true,"deletedArtifacts":1,"deletedNotes":1,"deletedSections":1,"seq":seq+1})
+    );
+    assert_eq!(changes.lock().unwrap().len(), before + 1);
+    assert!(!Path::new(&thumb).exists() && !Path::new(&card.file_path).exists());
+    let b = app.store.board(d).unwrap();
+    assert!(b.artifacts.is_empty() && b.notes.is_empty() && b.sections.is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn fallback_canvas_utf8() {
+    use axum::{http::Uri, Json, Router};
+    let tmp = tempfile::tempdir().unwrap();
+    helper::materialize(&tmp.path().join("bin"), None).unwrap();
+    let moves = tmp.path().join("파일·배치.json");
+    std::fs::write(
+        &moves,
+        format!(
+            "\u{feff}{}",
+            json!({"sections":[{"id":"한글·영상","x":1,"y":2}]})
+        ),
+    )
+    .unwrap();
+    let router = Router::new().fallback(|uri: Uri, Json(body): Json<Value>| async move {
+        (
+            [("content-type", "application/json; charset=utf-8")],
+            json!({"request":[uri.path(), body]}).to_string(),
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    for (args, expected) in [
+        (
+            vec![
+                "section",
+                "--title",
+                "한글·영상",
+                "--artifact",
+                "a",
+                "--arrange",
+                "--cols",
+                "2",
+                "--gap",
+                "12.5",
+            ],
+            json!(["/sections",{"title":"한글·영상","artifactIds":["a"],"arrange":true,"cols":2,"gap":12.5}]),
+        ),
+        (
+            vec![
+                "delete",
+                "--artifact",
+                "a",
+                "--note",
+                "n",
+                "--section",
+                "s",
+                "--section",
+                "t",
+            ],
+            json!(["/canvas/delete",{"artifactIds":["a"],"noteIds":["n"],"sectionIds":["s","t"]}]),
+        ),
+        (
+            vec!["layout", "--moves-file", moves.to_str().unwrap()],
+            json!(["/canvas/move",{"sections":[{"id":"한글·영상","x":1,"y":2}]}]),
+        ),
+    ] {
+        let mut ps = tokio::process::Command::new("powershell.exe");
+        ps.creation_flags(0x08000000)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(tmp.path().join("lib/sietch-bridge.ps1"));
+        let mut python = tokio::process::Command::new("python");
+        python.args(["-c", helper::PYTHON]).env("PYTHONUTF8", "1");
+        for mut command in [ps, python] {
+            let out = command
+                .args(&args)
+                .env_remove("SIETCH_RUN_ID")
+                .env("SIETCH_API_URL", &url)
+                .env("SIETCH_API_TOKEN", "test-token")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["request"],
+                expected
+            );
+        }
+    }
+    server.abort();
 }

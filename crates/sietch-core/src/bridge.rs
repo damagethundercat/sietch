@@ -148,6 +148,7 @@ impl Backend {
             .route("/commit", post(commit))
             .route("/note", post(note))
             .route("/sections", post(section))
+            .route("/canvas/delete", post(delete_canvas))
             .route("/canvas/move", post(batch_move))
             .route("/generate", post(generate))
             .layer(middleware::from_fn(utf8_json))
@@ -742,7 +743,48 @@ async fn commit(
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DeleteRequest {
+    #[serde(flatten)]
+    target: Target,
+    #[serde(default)]
+    artifact_ids: Vec<String>,
+    #[serde(default)]
+    note_ids: Vec<String>,
+    #[serde(default)]
+    section_ids: Vec<String>,
+}
+async fn delete_canvas(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(mut req): Json<DeleteRequest>,
+) -> Reply<Value> {
+    req.target.bind(&app, &headers);
+    if req.artifact_ids.is_empty() && req.note_ids.is_empty() && req.section_ids.is_empty() {
+        return Err(bad(anyhow::anyhow!(
+            "Missing artifactIds, noteIds, or sectionIds"
+        )));
+    }
+    let (a, n, s, seq) = app
+        .store
+        .delete_canvas(
+            &req.target.dir(&app),
+            &req.artifact_ids,
+            &req.note_ids,
+            &req.section_ids,
+        )
+        .map_err(bad)?;
+    Ok(Json(
+        json!({"ok":true,"deletedArtifacts":a,"deletedNotes":n,"deletedSections":s,"seq":seq}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SectionRequest {
+    #[serde(default)]
+    arrange: bool,
+    cols: Option<usize>,
+    gap: Option<f64>,
     #[serde(flatten)]
     target: Target,
     id: Option<String>,
@@ -763,7 +805,25 @@ async fn section(
 ) -> Reply<CanvasSection> {
     s.target.bind(&app, &headers);
     let d = s.target.dir(&app);
-    if s.artifact_ids.is_empty() {
+    if s.arrange {
+        if s.artifact_ids.is_empty() {
+            return Err(bad(anyhow::anyhow!("Missing artifactIds")));
+        }
+        app.store
+            .arrange_section(
+                &d,
+                s.id,
+                s.title,
+                &s.artifact_ids,
+                s.cols,
+                s.gap,
+                s.padding.unwrap_or(36.),
+                s.x,
+                s.y,
+                s.color,
+            )
+            .map(|(section, _, _)| section)
+    } else if s.artifact_ids.is_empty() {
         app.store.section(
             &d,
             Move {
