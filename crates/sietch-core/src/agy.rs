@@ -88,7 +88,7 @@ pub(crate) fn permission(mode: AgentAccessMode, p: &Value) -> Value {
 pub(crate) fn update(
     run: &str,
     u: &Value,
-    titles: &mut HashMap<String, String>,
+    titles: &mut HashMap<String, Option<String>>,
 ) -> Option<AgentEvent> {
     use AgentEvent::*;
     let run_id = run.to_owned();
@@ -99,7 +99,36 @@ pub(crate) fn update(
             .or_else(|| u["name"].as_str())
             .map(str::to_owned)
     };
-    Some(match u["sessionUpdate"].as_str()? {
+    let kind = u["sessionUpdate"].as_str()?;
+    if matches!(kind, "tool_call" | "tool_call_update") {
+        let id = u["toolCallId"].as_str();
+        let named_plan = [&u["title"], &u["name"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .any(|name| {
+                let name = name.to_ascii_lowercase();
+                name.contains("update_steps") || name.contains("update_plan")
+            });
+        let steps = [&u["rawInput"], &u["input"]]
+            .into_iter()
+            .flat_map(|input| [&input["steps"], &input["plan"]])
+            .find_map(|entries| PlanStep::snapshot(entries, &["title", "content", "step"]));
+        // A plan call has no command title. Its input and terminal status can arrive separately.
+        if named_plan
+            || steps.is_some()
+            || id.is_some_and(|id| matches!(titles.get(id), Some(None)))
+        {
+            if let Some(id) = id {
+                if matches!(u["status"].as_str(), Some("completed" | "failed")) {
+                    titles.remove(id);
+                } else {
+                    titles.insert(id.to_owned(), None);
+                }
+            }
+            return steps.map(|steps| PlanUpdated { run_id, steps });
+        }
+    }
+    Some(match kind {
         "plan" => PlanUpdated {
             run_id,
             steps: PlanStep::snapshot(&u["entries"], &["content", "title"])?,
@@ -116,7 +145,7 @@ pub(crate) fn update(
         "tool_call" => {
             let id = u["toolCallId"].as_str()?.to_owned();
             let command = title().unwrap_or_else(|| id.clone());
-            titles.insert(id.clone(), command.clone());
+            titles.insert(id.clone(), Some(command.clone()));
             CommandStart {
                 run_id,
                 id,
@@ -130,7 +159,9 @@ pub(crate) fn update(
                 _ => return None,
             };
             let id = u["toolCallId"].as_str()?.to_owned();
-            let command = title().or(titles.remove(&id)).unwrap_or_else(|| id.clone());
+            let command = title()
+                .or(titles.remove(&id).flatten())
+                .unwrap_or_else(|| id.clone());
             let output = u.get("rawOutput").filter(|v| !v.is_null()).map(|v| {
                 let s = v
                     .as_str()
@@ -444,7 +475,7 @@ struct Client<'a> {
     app: &'a Backend,
     run: &'a str,
     mode: AgentAccessMode,
-    titles: HashMap<String, String>,
+    titles: HashMap<String, Option<String>>,
 }
 
 fn check(reply: Value) -> Result<Value> {
@@ -873,4 +904,34 @@ fn plan_update() {
         serde_json::to_value(event).unwrap(),
         json!({"kind":"plan_updated","runId":"r","steps":[{"title":"read","status":"completed"},{"title":"test","status":"skipped"}]})
     );
+}
+
+#[test]
+fn update_steps_tool_call() {
+    let mut titles = HashMap::new();
+    let start = json!({"sessionUpdate":"tool_call","toolCallId":"p","title":"Run UPDATE_STEPS","rawInput":{"steps":[{"title":"Build","status":"done"}]}});
+    let event = update("r", &start, &mut titles).unwrap();
+    assert_eq!(
+        json!(event),
+        json!({"kind":"plan_updated","runId":"r","steps":[{"title":"Build","status":"completed"}]})
+    );
+    let end = json!({"sessionUpdate":"tool_call_update","toolCallId":"p","status":"completed"});
+    assert!(update("r", &end, &mut titles).is_none());
+    assert!(titles.is_empty());
+}
+
+#[test]
+fn update_steps_tool_call_update() {
+    let mut titles = HashMap::new();
+    let start = json!({"sessionUpdate":"tool_call","toolCallId":"p","title":"Run tool","name":"update_steps"});
+    assert!(update("r", &start, &mut titles).is_none());
+    let progress = json!({"sessionUpdate":"tool_call_update","toolCallId":"p","input":{"steps":[{"content":"Build"}]}});
+    assert!(
+        matches!(update("r",&progress,&mut titles),Some(AgentEvent::PlanUpdated {steps,..}) if steps[0].title=="Build")
+    );
+    let end = json!({"sessionUpdate":"tool_call_update","toolCallId":"p","status":"completed","rawInput":{"plan":[{"step":"Test"}]}});
+    assert!(
+        matches!(update("r",&end,&mut titles),Some(AgentEvent::PlanUpdated {steps,..}) if steps[0].title=="Test")
+    );
+    assert!(titles.is_empty());
 }
