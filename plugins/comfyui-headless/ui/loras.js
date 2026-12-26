@@ -1476,9 +1476,16 @@ $("newRecipe").onclick = () => openRecipe();
 $("saveStack").onclick = () => stack?.loras?.length && openRecipe(stackDraft());
 // Workspace and tile shortcuts belong to the host, except while typing.
 window.addEventListener("keydown", (e) => {
-  if (!e.altKey || e.ctrlKey || e.metaKey || e.isComposing || e.repeat) return;
-  if (!e.key.startsWith("Arrow") && !/^(KeyZ|Digit[1-9]|Backquote)$/.test(e.code)) return;
-  if (e.target.closest?.("input, textarea, [contenteditable]")) return;
+  // The scratchpad (Alt+S, Alt+Shift+S) and the command palette (Ctrl/Cmd+K) also open while typing.
+  const anywhere =
+    (e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyS") ||
+    ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === "KeyK");
+  if (e.repeat) return;
+  if (!anywhere) {
+    if (!e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
+    if (!e.key.startsWith("Arrow") && !/^(KeyZ|Digit[1-9]|Backquote)$/.test(e.code)) return;
+    if (e.target.closest?.("input, textarea, [contenteditable]")) return;
+  }
   e.preventDefault();
   const { key, code, altKey, shiftKey, ctrlKey, metaKey } = e;
   send({ type: "sietch:keydown", key, code, altKey, shiftKey, ctrlKey, metaKey });

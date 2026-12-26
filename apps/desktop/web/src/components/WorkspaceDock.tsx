@@ -1,5 +1,5 @@
 import { type CSSProperties, type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Bot, ChevronDown, Images, LayoutGrid, Pencil, Plus, Puzzle, Terminal, Trash2, X } from "lucide-react";
+import { Bot, ChevronDown, Images, Layers, LayoutGrid, Pencil, Plus, Puzzle, Search, Terminal, Trash2, X } from "lucide-react";
 import { api, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow } from "../api";
 import { agentTitle, byRecency, chatSubagents, chatTitle, isAgentId, type AgentSession, type Chat } from "../agentSession";
 import type { PanelDockEvent, SpaceBoard, SpaceWorkspaceItem, SpaceWorkspacesState } from "../types";
@@ -8,6 +8,7 @@ import { findWorker, SubagentViewerPanel } from "./SubagentViewerPanel";
 import { type PreviewMediaFile, QUIET_FOCUS, SubagentStatus, WORKER_PILL } from "./AgentPanel";
 import { InlineEditor } from "./Drawers";
 import { ProviderLogo } from "./ProviderLogo";
+import { SCRATCHPAD_BODY, ScratchpadOverlay } from "./ScratchpadOverlay";
 import { overviewSlots, WorkspaceOverview } from "./WorkspaceOverview";
 import {
   panelSpecs,
@@ -158,6 +159,46 @@ const giveBack = (data: Data, { homes }: Popped, w = 1600, h = 1000) =>
     data,
   );
 
+// ------------------------------------------------------------------ scratchpad
+
+export type ScratchpadItem = { id: string; panelId: string };
+/** Tiles parked over the layout. A tile is either in a workspace, in its own window, or here. */
+export type Scratchpad = { open: boolean; items: ScratchpadItem[]; activeId: string | null };
+const scratchpadKey = (dir: string) => "sietch:scratchpad:" + dir;
+
+/** `taken` tiles already live elsewhere. The scratchpad always starts closed. */
+function readScratchpad(dir: string, taken: Set<string>): Scratchpad {
+  const items: ScratchpadItem[] = [];
+  let activeId: string | null = null;
+  try {
+    const raw = JSON.parse(localStorage.getItem(scratchpadKey(dir)) ?? "null");
+    for (const entry of Array.isArray(raw?.items) ? raw.items : []) {
+      const { id, panelId } = entry ?? {};
+      const valid = id === panelId ? isPanel(id) || isSubagentPanel(id) : isInstanceId(id) && isPluginPanel(panelId);
+      if (valid && !taken.has(id) && !items.some((i) => i.id === id)) items.push({ id, panelId });
+    }
+    activeId = items.find((i) => i.id === raw?.activeId)?.id ?? null;
+  } catch {
+    // Unreadable entries only lose their parking spot.
+  }
+  return { open: false, items, activeId: activeId ?? items[0]?.id ?? null };
+}
+function saveScratchpad(dir: string, { items, activeId }: Scratchpad) {
+  try {
+    if (items.length) localStorage.setItem(scratchpadKey(dir), JSON.stringify({ items, activeId }));
+    else localStorage.removeItem(scratchpadKey(dir));
+  } catch {
+    // Storage is full or blocked. The scratchpad still works until the window closes.
+  }
+}
+/** Drops an item. Its neighbour becomes active. */
+function unpark(pad: Scratchpad, id: string): Scratchpad {
+  const at = pad.items.findIndex((i) => i.id === id);
+  if (at < 0) return pad;
+  const items = pad.items.filter((i) => i.id !== id);
+  return { ...pad, items, activeId: pad.activeId === id ? (items[at] ?? items[at - 1])?.id ?? null : pad.activeId };
+}
+
 // ------------------------------------------------------------------ dock state
 
 interface DockState {
@@ -169,20 +210,24 @@ interface DockState {
   /** Workspace ids, most recently used first. */
   recent: string[];
   popped: Popped[];
+  scratchpad: Scratchpad;
 }
 type Save = { dir: string; data: Data; json: string; timer: number };
 
 export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?: "error") => void, session: AgentSession, panelsReady: boolean) {
-  const [state, setState] = useState<DockState>({ data: null, savable: false, recent: [], popped: [] });
+  const [state, setState] = useState<DockState>({ data: null, savable: false, recent: [], popped: [], scratchpad: { open: false, items: [], activeId: null } });
   // Callbacks run between renders (IPC events, awaits), so they read and write through this ref.
   const latest = useRef(state);
   function commit(next: DockState) {
+    const { dir, scratchpad } = latest.current;
+    if (next.dir && next.dir === dir && next.scratchpad !== scratchpad) saveScratchpad(next.dir, next.scratchpad);
     latest.current = next;
     setState(next);
   }
   const dirRef = useRef(spaceDir);
   dirRef.current = spaceDir;
   const [overview, setOverview] = useState(false);
+  const [palette, setPalette] = useState(false);
   /** The last workspace switch: tiles slide in from this side (-1 left, 1 right). */
   const slide = useRef({ side: 0, at: -Infinity });
   const stage = useRef<HTMLDivElement>(null);
@@ -250,7 +295,8 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
         data = taken.data;
         return { ...p, homes: taken.homes };
       });
-      commit({ dir, data, savable, recent: [data.activeWorkspaceId], popped });
+      const taken = new Set([...data.workspaces.flatMap((w) => leaves(w.tree).map((l) => l.id)), ...popped.map((p) => p.id)]);
+      commit({ dir, data, savable, recent: [data.activeWorkspaceId], popped, scratchpad: readScratchpad(dir, taken) });
     }
     const known = cache.current.get(spaceDir);
     if (known) swap(spaceDir, known, true);
@@ -300,6 +346,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     (id) => workspaces.find((w) => w.id === id) ?? [],
   );
   const popped = state.popped;
+  const scratchpad = state.scratchpad;
 
   // ---------------------------------------------------------------- edits
 
@@ -331,18 +378,20 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     if (!spaceDir || !current || !session.hydrated) return;
     if (!reconciled.current.has(spaceDir)) {
       reconciled.current.add(spaceDir);
-      const next = reconcileTiles(current, session, new Set(popped.map((p) => p.id)));
+      const next = reconcileTiles(current, session, new Set([...popped, ...scratchpad.items].map((p) => p.id)));
       if (next) {
         edit(() => next.data);
         if (session.id !== next.id) void session.select(next.id);
         return;
       }
     }
-    const ids = [...current.workspaces.flatMap((w) => leaves(w.tree).map((l) => l.id)), ...popped.map((p) => p.id)];
+    const ids = [...current.workspaces.flatMap((w) => leaves(w.tree).map((l) => l.id)), ...[...popped, ...scratchpad.items].map((p) => p.id)];
     for (const id of ids) if (isAgentId(id)) session.ensure(id);
   }, [state, spaceDir, session.ensure, session.hydrated]);
   useEffect(() => {
     if (!panelsReady || !current) return;
+    for (const { id, panelId } of scratchpad.items)
+      if (isPluginPanel(panelId) && !panelSpecs.has(panelId)) setScratchpad((pad) => unpark(pad, id));
     const stale = (l: Leaf) => leafPanelId(l).startsWith("plugin:") && !panelSpecs.has(leafPanelId(l));
     if (!current.workspaces.some((w) => leaves(w.tree).some(stale))) return;
     edit((d) => ({
@@ -378,12 +427,16 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     const item = typeof tile === "string" ? leaf(tile) : tile;
     if (isAgentId(item.id)) session.ensure(item.id);
     const { w, h } = area();
+    // A parked tile moves back into the layout.
+    setScratchpad((pad) => unpark(pad, item.id));
+    lowerScratchpad();
     setTree((t) => insertDwindle(t, target, item, w, h));
     select(item.id);
   }
   function activate(id: string) {
     const data = live();
     setOverview(false);
+    lowerScratchpad();
     if (!data?.workspaces.some((w) => w.id === id)) return;
     const s = latest.current;
     if (data.activeWorkspaceId === id) return focusStage();
@@ -407,9 +460,14 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   /** Shows a tile wherever it lives. False when it is in its own window. */
   function focus(id: string) {
     if (latest.current.popped.some((p) => p.id === id)) return false;
+    if (isParked(id)) {
+      selectScratchpadItem(id);
+      return true;
+    }
     const found = locate((l) => l.id === id);
     if (!found) open(id);
     else {
+      lowerScratchpad();
       if (found.workspaceId !== live()!.activeWorkspaceId) activate(found.workspaceId);
       select(id);
     }
@@ -418,11 +476,14 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   /** Brings up any tile of a panel, opening one if needed. Returns its tile id. */
   function reveal(panelId: string) {
     const id =
-      locate((l) => leafPanelId(l) === panelId)?.tile.id ?? latest.current.popped.find((p) => p.panelId === panelId)?.id ?? panelId;
+      locate((l) => leafPanelId(l) === panelId)?.tile.id ??
+      [...latest.current.scratchpad.items, ...latest.current.popped].find((p) => p.panelId === panelId)?.id ??
+      panelId;
     if (!focus(id)) void restore(id);
     return id;
   }
   function hide(id: string) {
+    if (isParked(id)) return closeScratchpadItem(id);
     setTree((t) => removeTile(t, id));
     setZoom(null);
   }
@@ -434,7 +495,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     if (away) {
       if (entry) return;
       const taken = data ? withdraw(data, id) : { data, homes: [] };
-      commit({ ...s, data: taken.data, popped: [...s.popped, { id, panelId, homes: taken.homes }] });
+      commit({ ...s, data: taken.data, popped: [...s.popped, { id, panelId, homes: taken.homes }], scratchpad: unpark(s.scratchpad, id) });
       return;
     }
     if (!entry) return;
@@ -481,7 +542,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   const instanceOf = (id: string, panelId: string) => (id === panelId ? undefined : id);
   const panelOf = (id: string) => {
     for (const w of workspaces) for (const l of leaves(w.tree)) if (l.id === id) return leafPanelId(l);
-    return popped.find((p) => p.id === id)?.panelId ?? id;
+    return [...popped, ...scratchpad.items].find((p) => p.id === id)?.panelId ?? id;
   };
   async function detach(id: string, position: { width: number; height: number; x: number; y: number }) {
     if (!isTauri) return toast("별도 창은 데스크톱 앱에서 열 수 있습니다");
@@ -509,11 +570,12 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       error(e);
     }
   }
-  /** The latest conversation that is neither on the active workspace nor in its own window. */
+  /** The latest conversation that is neither on the active workspace, in its own window, nor parked. */
   function closedSession(except?: string) {
     const data = live();
     if (!data) return;
-    const shown = new Set([...leaves(activeOf(data).tree).map((l) => l.id), ...latest.current.popped.map((p) => p.id)]);
+    const { popped, scratchpad } = latest.current;
+    const shown = new Set([...leaves(activeOf(data).tree), ...popped, ...scratchpad.items].map((p) => p.id));
     return byRecency(session.sessions).find((s) => s.id !== except && !shown.has(s.id))?.id;
   }
   async function createSession(from?: string) {
@@ -534,7 +596,15 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       if (spaceDir) void api.openPanelWindow({ panelId: id, title: panelTitle(id), spaceDir }).catch(error);
       return;
     }
-    if (!has(activeOf(data).tree, id)) editActive((w) => rebind(w, tileId, id));
+    if (isParked(id)) return selectScratchpadItem(id);
+    if (isParked(tileId)) {
+      edit((d) => withdraw(d, id).data);
+      setScratchpad((pad) => ({
+        ...pad,
+        items: pad.items.map((i) => (i.id === tileId ? { id, panelId: id } : i)),
+        activeId: pad.activeId === tileId ? id : pad.activeId,
+      }));
+    } else if (!has(activeOf(data).tree, id)) editActive((w) => rebind(w, tileId, id));
     select(id);
   }
   async function newSession(tileId: string) {
@@ -557,25 +627,125 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       ...d,
       workspaces: d.workspaces.map((w) => (has(w.tree, id) ? { ...w, tree: removeTile(w.tree, id) } : w)),
     }));
+    setScratchpad((pad) => unpark(pad, id));
     void session.remove(id);
   }
   const usedIds = () =>
-    new Set([...(live()?.workspaces ?? []).flatMap((w) => leaves(w.tree).map((l) => l.id)), ...latest.current.popped.map((p) => p.id)]);
-  function addInstance(panelId: string, target = focused) {
+    new Set(
+      [...(live()?.workspaces ?? []).flatMap((w) => leaves(w.tree)), ...latest.current.popped, ...latest.current.scratchpad.items].map((p) => p.id),
+    );
+  /** An unused tile id for a plugin panel. */
+  function freeInstance(panelId: string): Leaf {
     const used = usedIds();
-    if (!used.has(panelId)) return open(panelId, target);
+    if (!used.has(panelId)) return leaf(panelId);
     const base = panelId.slice("plugin:".length).replace(":", "-");
     let n = 2;
     while (used.has(`${base}-${n}`)) n++;
-    open(leaf(`${base}-${n}`, { panelId }), target);
+    return leaf(`${base}-${n}`, { panelId });
   }
-  function addTerminal(target = focused) {
+  function freeTerminal() {
     const used = usedIds();
     let n = 1;
     while (used.has(`terminal-${n}`)) n++;
-    open(`terminal-${n}`, target);
+    return `terminal-${n}`;
+  }
+  function addTerminal(target = focused) {
+    open(freeTerminal(), target);
     focusStage();
   }
+
+  // ---------------------------------------------------------------- scratchpad
+
+  function setScratchpad(fn: (pad: Scratchpad) => Scratchpad) {
+    if (!live()) return;
+    const s = latest.current;
+    const next = fn(s.scratchpad);
+    if (next !== s.scratchpad) commit({ ...s, scratchpad: next });
+  }
+  const isParked = (id: string) => latest.current.scratchpad.items.some((i) => i.id === id);
+  /** Hides the scratchpad to show something below it. Focus goes there, not back. */
+  const lowerScratchpad = () => setScratchpad((pad) => (pad.open ? { ...pad, open: false } : pad));
+  /** What had keyboard focus in the layout before the scratchpad covered it. */
+  const returnFocus = useRef<Element | null>(null);
+  function raise() {
+    if (!latest.current.scratchpad.open) returnFocus.current = document.activeElement;
+    setOverview(false);
+  }
+  function toggleScratchpad(next = !latest.current.scratchpad.open) {
+    if (!live() || next === latest.current.scratchpad.open) return;
+    if (next) raise();
+    setScratchpad((pad) => ({ ...pad, open: next }));
+    if (next) return;
+    const el = returnFocus.current;
+    requestAnimationFrame(() => {
+      if (latest.current.scratchpad.open) return;
+      if (el instanceof HTMLElement && stage.current?.contains(el) && !el.closest("[data-scratchpad]")) {
+        el.focus({ preventScroll: true });
+        if (document.activeElement === el) return;
+      }
+      focusStage();
+    });
+  }
+  function selectScratchpadItem(id: string) {
+    if (!live() || !isParked(id)) return;
+    raise();
+    setScratchpad((pad) => (pad.open && pad.activeId === id ? pad : { ...pad, open: true, activeId: id }));
+    if (isAgentId(id) && session.id !== id) void session.select(id);
+  }
+  /** Takes a tile out of every workspace and shows it in the scratchpad. */
+  function park(item: ScratchpadItem) {
+    const data = live();
+    if (!data) return;
+    const s = latest.current;
+    raise();
+    if (isAgentId(item.id)) session.ensure(item.id);
+    // One step, so the tile keeps its element and nothing inside it restarts.
+    commit({ ...s, data: withdraw(data, item.id).data, scratchpad: { ...s.scratchpad, items: [...s.scratchpad.items.filter((i) => i.id !== item.id), item] } });
+    selectScratchpadItem(item.id);
+  }
+  /** `panelId` is a panel, "terminal" or "agent". Shows a parked one if there is any, unless `fresh`. */
+  async function openInScratchpad(panelId: string, fresh = false) {
+    if (!live()) return;
+    const matches = ({ id, panelId: shown }: ScratchpadItem) =>
+      panelId === "terminal" ? isTerminalId(id) : panelId === "agent" ? isAgentId(id) : shown === panelId;
+    const { items, activeId } = latest.current.scratchpad;
+    const parked = items.find((i) => i.id === activeId && matches(i)) ?? items.find(matches);
+    if (parked && !fresh) return selectScratchpadItem(parked.id);
+    if (panelId === "agent") {
+      const used = usedIds();
+      const closed = session.hydrated && byRecency(session.sessions).find((s) => !used.has(s.id))?.id;
+      const id = closed || (await createSession(focused));
+      if (id) park({ id, panelId: id });
+    } else if (panelId === "terminal") {
+      const id = freeTerminal();
+      park({ id, panelId: id });
+    } else if (panelId === "canvas") {
+      const entry = latest.current.popped.find((p) => p.id === panelId);
+      try {
+        if (entry) await bringBack(entry);
+        park({ id: panelId, panelId });
+      } catch (e) {
+        error(e);
+      }
+    } else if (panelSpecs.has(panelId)) park({ id: freeInstance(panelId).id, panelId });
+  }
+  /** Parks a tile of the active workspace. The canvas stays when it is the only one. */
+  function sendToScratchpad(tileId = focused) {
+    const data = live();
+    const tiles = data ? leaves(activeOf(data).tree) : [];
+    const tile = tiles.find((l) => l.id === tileId);
+    if (!tile) return;
+    if (tile.id === "canvas" && tiles.length < 2) return toast("캔버스만 남았을 때는 스크래치패드로 보낼 수 없습니다");
+    park({ id: tile.id, panelId: leafPanelId(tile) });
+  }
+  function dockFromScratchpad(id: string) {
+    const item = latest.current.scratchpad.items.find((i) => i.id === id);
+    if (!item || !live()) return;
+    open(item.id === item.panelId ? item.id : leaf(item.id, { panelId: item.panelId }));
+    focusStage();
+  }
+  const closeScratchpadItem = (id: string) => setScratchpad((pad) => unpark(pad, id));
+
   // ---------------------------------------------------------------- workspaces
 
   function freeName(taken: string[]) {
@@ -606,7 +776,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
 
   function openPanel(panelId: string) {
     if (popped.some((p) => p.id === panelId)) void restore(panelId);
-    else if (visible.includes(panelId)) addInstance(panelId);
+    else if (visible.includes(panelId) || isParked(panelId)) open(freeInstance(panelId));
     else open(panelId);
   }
   // Alt+1..9 reaches nine workspaces. Later ones appear here only while active.
@@ -621,6 +791,9 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
         ]}
         openPanel={openPanel}
       />
+      <button className="icon-btn" title="커맨드 팔레트 (Ctrl+K)" aria-haspopup="dialog" onClick={() => setPalette(true)}>
+        <Search size={15} />
+      </button>
       <div role="group" aria-label="워크스페이스 전환" className="mx-1 flex items-center gap-0.5">
         {pills.map(({ w, i }) => (
           <button
@@ -644,9 +817,24 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       >
         <LayoutGrid size={16} />
       </button>
+      <button
+        className={"icon-btn relative" + (scratchpad.open ? " is-active" : "")}
+        title="스크래치패드 (Alt+S)"
+        aria-label={"스크래치패드" + (scratchpad.items.length ? `, 패널 ${scratchpad.items.length}개` : "")}
+        aria-pressed={scratchpad.open}
+        onClick={() => toggleScratchpad()}
+      >
+        <Layers size={16} />
+        {scratchpad.items.length > 0 && (
+          <span aria-hidden className="absolute top-[1px] right-[1px] grid h-[12px] min-w-[12px] place-items-center rounded-full bg-layer-3 px-[3px] text-[9px] leading-none text-fg tabular-nums">
+            {scratchpad.items.length}
+          </span>
+        )}
+      </button>
     </>
   );
   function toggleOverview(next = !overview) {
+    if (next) lowerScratchpad();
     setOverview(next);
     if (!next) focusStage();
   }
@@ -673,7 +861,19 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     overview,
     toggleOverview,
     menu,
-    isTileVisible: (id: string) => visible.includes(id) && (!zoom || zoom === id),
+    isTileVisible: (id: string) =>
+      scratchpad.items.some((i) => i.id === id) ? scratchpad.open && scratchpad.activeId === id : visible.includes(id) && (!zoom || zoom === id),
+    palette,
+    setPalette,
+    scratchpad,
+    toggleScratchpad,
+    openInScratchpad,
+    sendToScratchpad,
+    dockFromScratchpad,
+    closeScratchpadItem,
+    selectScratchpadItem,
+    openPanel,
+    addTerminal,
     panelOf,
     select,
     focus,
@@ -990,6 +1190,10 @@ export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, 
 
   // One flat list over every workspace. A tile keeps its element when workspaces switch, so iframes never reload.
   const mounted = useRef<{ dir?: string; ids: Set<string> }>({ ids: new Set() });
+  const wasMounted = (id: string) => mounted.current.dir === dock.dir && mounted.current.ids.has(id);
+  const { scratchpad } = dock;
+  // Parked tiles stay alive while hidden and do not count toward the plugin limit. Those of a past session start once shown.
+  const parked = scratchpad.items.filter((i) => (scratchpad.open && scratchpad.activeId === i.id) || wasMounted(i.id));
   const tiles = new Map<string, Tile>();
   let plugins = 0;
   for (const w of dock.stack) {
@@ -998,15 +1202,14 @@ export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, 
       if (tiles.has(pane.id)) continue;
       if (pane.panelId.startsWith("plugin:")) {
         // Hidden plugin tiles are kept alive, never started. Past the limit the least recent ones unmount.
-        const alive = mounted.current.dir === dock.dir && mounted.current.ids.has(pane.id);
-        if (!inActive && (!alive || plugins >= MAX_LIVE_PLUGIN_TILES)) continue;
+        if (!inActive && (!wasMounted(pane.id) || plugins >= MAX_LIVE_PLUGIN_TILES)) continue;
         plugins++;
       }
       tiles.set(pane.id, { pane, owner: w, inActive, zoom: zoomOf(w) });
     }
   }
   useLayoutEffect(() => {
-    mounted.current = { dir: dock.dir, ids: new Set(tiles.keys()) };
+    mounted.current = { dir: dock.dir, ids: new Set([...tiles.keys(), ...parked.map((i) => i.id)]) };
   });
   const slots = overviewSlots(dock.workspaces.length, stageW, stageH);
   const activeIndex = dock.workspaces.findIndex((w) => w === dock.workspace);
@@ -1071,11 +1274,20 @@ export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, 
         !e.altKey ||
         e.metaKey ||
         e.ctrlKey ||
-        e.isComposing ||
+        (e.isComposing && e.code !== "KeyS") ||
         drag.current ||
         gutter.current
       )
         return;
+      // Works from text fields too, so the scratchpad opens and closes while typing.
+      if (e.code === "KeyS") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        if (!e.shiftKey) dock.toggleScratchpad();
+        else if (!dock.overview) dock.sendToScratchpad();
+        return;
+      }
       const dir = directions[e.key];
       // Option changes e.key on macOS, so these go by physical key.
       const digit = !e.shiftKey && /^Digit[1-9]$/.test(e.code) ? Number(e.code[5]) : 0;
@@ -1093,7 +1305,7 @@ export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, 
         if (target) dock.activate(target.id);
         return;
       }
-      if (!tree || !focused) return;
+      if (!tree || !focused || scratchpad.open) return;
       if (!dir) {
         if (!e.repeat && (zoom || dock.visible.includes(focused))) setZoom(zoom ? null : focused);
         return;
@@ -1164,27 +1376,34 @@ export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, 
     cancel();
     if (s.moving) setTree(s.live);
   }
+  const titleOf = (id: string, panelId: string) =>
+    (isSubagentPanel(panelId) && findWorker(session, panelId.slice("subagent:".length))?.title) || tileTitle({ id, panelId });
+  const shown: { id: string; panelId: string; tile?: Tile }[] = [
+    ...[...tiles.values()].map((tile) => ({ id: tile.pane.id, panelId: tile.pane.panelId, tile })),
+    ...parked,
+  ];
   return (
     <div className="dock-shell h-full bg-band pr-[8px] pb-[8px]">
       <div ref={stage} tabIndex={-1} className="relative isolate h-full outline-none!" data-resizing={!!gutter.current}
         style={{ "--slide-from": `${sliding * (stageW + GAP)}px`, "--tile-ms": sliding ? "200ms" : undefined } as CSSProperties}>
-        {/* Sorted by id: reordering would move elements and reload their iframes. */}
-        {[...tiles.values()]
-          .sort((a, b) => (a.pane.id < b.pane.id ? -1 : 1))
-          .map((tile) => {
-            const { id, panelId } = tile.pane;
+        {/* Sorted by id: reordering would move elements and reload their iframes.
+            Parked tiles share the list, so moving one in or out of the scratchpad keeps its element too. */}
+        {shown
+          .sort((a, b) => (a.id < b.id ? -1 : 1))
+          .map(({ id, panelId, tile }) => {
             const active = drag.current?.moving && drag.current.id === id;
-            const hidden = (!tile.inActive && !dock.overview) || (!!tile.zoom && tile.zoom !== id);
+            const hidden = tile ? (!tile.inActive && !dock.overview) || (!!tile.zoom && tile.zoom !== id) : !dock.isTileVisible(id);
             const runId = isSubagentPanel(panelId) ? panelId.slice("subagent:".length) : null;
-            const title = (runId && findWorker(session, runId)?.title) || tileTitle({ id, panelId });
+            const title = titleOf(id, panelId);
             const floating = id === "canvas" || isTerminalId(id) || (panelId ?? id).startsWith("plugin:");
             return (
               <section
                 key={id}
                 data-tile={id}
                 data-active={active || undefined}
-                style={place(tile)}
-                inert={hidden || !dock.ready || dock.overview}
+                data-scratchpad={tile ? undefined : !hidden ? "shown" : scratchpad.open ? "behind" : "closed"}
+                style={tile ? place(tile) : SCRATCHPAD_BODY}
+                inert={hidden || !dock.ready || dock.overview || (!!tile && scratchpad.open)}
                 aria-hidden={hidden || undefined}
                 onDoubleClick={isAgentId(id) ? e => {
                   const row = (e.target as Element).closest("[data-worker] > div > button[aria-expanded]");
@@ -1193,9 +1412,10 @@ export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, 
                 } : undefined}
                 onPointerDownCapture={() => dock.select(id)}
                 onFocusCapture={() => dock.select(id)}
-                className={`tile absolute flex flex-col overflow-hidden rounded-[12px] border-[0.5px] bg-sheet ${dock.overview || leaving ? "z-[31]" : tile.zoom === id ? "z-10" : ""} ${active ? "z-20 border-accent/60 shadow-lg ring-1 ring-accent/20" : focused === id ? "border-tint/[0.14]" : "border-line"} ${hidden ? "pointer-events-none invisible" : ""}`}
+                className={!tile ? "scratchpad-tile absolute z-[36] flex flex-col overflow-hidden rounded-[14px] border-[0.5px] border-t-0 border-line-2" : `tile absolute flex flex-col overflow-hidden rounded-[12px] border-[0.5px] bg-sheet ${dock.overview || leaving ? "z-[31]" : tile.zoom === id ? "z-10" : ""} ${active ? "z-20 border-accent/60 shadow-lg ring-1 ring-accent/20" : focused === id ? "border-tint/[0.14]" : "border-line"} ${hidden ? "pointer-events-none invisible" : ""}`}
               >
-                <header
+                {/* The scratchpad has its own bar. Floating headers leave their space inside the panel, the others need it here. */}
+                {!tile ? !floating && <div className="h-[34px] shrink-0" /> : <header
                   tabIndex={-1}
                   className={`grid h-[34px] shrink-0 cursor-grab touch-none grid-cols-[minmax(56px,1fr)_minmax(0,auto)_minmax(56px,1fr)] items-center px-2.5 select-none active:cursor-grabbing ${floating ? "floating-header absolute inset-x-0 top-0 z-20" : ""}`}
                   onPointerDown={(e) => {
@@ -1235,12 +1455,12 @@ export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, 
                       <X size={14} />
                     </button>
                   </div>
-                </header>
+                </header>}
                 <div className="relative min-h-0 flex-1">
                   {id === "canvas" ? canvas : isAgentId(id) ? agent(id, onPreviewFile, onOpenSubagent) :
                     runId ? <SubagentViewerPanel runId={runId} session={session} board={board}
                       onFocusArtifact={onFocusArtifact} onPreviewFile={onPreviewFile} /> :
-                    isTerminalId(id) ? dock.ready && terminal(id) : dock.ready && plugin(id, dock.overview ? !hidden : dock.isTileVisible(id))}
+                    isTerminalId(id) ? dock.ready && terminal(id) : dock.ready && plugin(id, tile && dock.overview ? !hidden : dock.isTileVisible(id))}
                 </div>
               </section>
             );
@@ -1298,6 +1518,7 @@ export function WorkspaceDock({ onPreviewFile, onOpenSubagent, onFocusArtifact, 
             ))}
           </div>
         )}
+        <ScratchpadOverlay dock={dock} session={session} enabled={enabled} title={titleOf} />
         {(dock.overview || leaving) && (
           <WorkspaceOverview
             dock={dock}

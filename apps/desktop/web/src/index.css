@@ -502,18 +502,32 @@
   animation: sietch-in 0.14s var(--ease-out-expo);
 }
 
-/* Visibility is in the list so a leaving tile stays painted until it has moved away. */
+/* Visibility is in the list so a leaving tile stays painted until it has moved away. An arriving one shows at once, to take focus. */
 .tile, .slide-in {
   transform-origin: 0 0;
   transition-property: left, top, width, height, border-color, transform, visibility;
-  transition-duration: var(--tile-ms, 220ms);
+  transition-duration: var(--tile-ms, 220ms), var(--tile-ms, 220ms), var(--tile-ms, 220ms), var(--tile-ms, 220ms), var(--tile-ms, 220ms), var(--tile-ms, 220ms), 0s;
   transition-timing-function: cubic-bezier(.22,1,.36,1);
 }
+.tile.invisible { transition-duration: var(--tile-ms, 220ms); }
 /* A tile first mounted by a workspace switch slides in with the rest. */
 @starting-style {
   [data-tile], .slide-in { transform: translateX(var(--slide-from, 0px)); }
 }
 :is([data-resizing="true"], [data-instant]) > .tile { transition: none; }
+/* Parked tiles and the scratchpad frame fade together. Tiles also glide between the layout and the frame. */
+.scratchpad-tile, .scratchpad-layer {
+  transition: left 220ms, top 220ms, width 220ms, height 220ms, opacity 140ms;
+  transition-timing-function: cubic-bezier(.22,1,.36,1);
+}
+:is(.scratchpad-tile, .scratchpad-layer):is([data-scratchpad="closed"], [data-scratchpad="behind"]) {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+/* Shown at once so it can take focus, hidden only after the fade. A background tab leaves at once. */
+[data-scratchpad="closed"] { transition: opacity 140ms, visibility 0s 140ms; }
+.scratchpad-tile[data-scratchpad="behind"] { transition: none; }
 .overview {
   transition: opacity 220ms cubic-bezier(.22,1,.36,1);
   box-shadow: inset 0 0 0 .5px var(--mx-border-muted);
@@ -681,7 +695,7 @@
 @media (prefers-reduced-motion: reduce) {
   .pop-in, .shimmer, .pulse-dot { animation: none; }
   .shimmer { background: var(--mx-bg-base); }
-  .tile, .slide-in, .overview, .drop-preview { transition: none; }
+  .tile, .slide-in, .overview, .drop-preview, .scratchpad-tile, .scratchpad-layer { transition: none; }
 }
 
 .answer { overflow-wrap: anywhere; }

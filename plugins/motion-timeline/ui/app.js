@@ -698,6 +698,21 @@ document.addEventListener("keydown", (e) => {
   e.preventDefault();
   if (!e.repeat) toggle();
 });
+// The panel SDK forwards the tiling shortcuts, but not these.
+window.addEventListener("keydown", (e) => {
+  // The scratchpad (Alt+S, Alt+Shift+S) and the command palette (Ctrl/Cmd+K) also open while typing.
+  const anywhere =
+    (e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyS") ||
+    ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === "KeyK");
+  // Already handled, so a newer SDK that forwards them cannot toggle twice.
+  if (!anywhere || e.repeat || e.defaultPrevented) return;
+  e.preventDefault();
+  const { key, code, altKey, shiftKey, ctrlKey, metaKey } = e;
+  window.parent.postMessage(
+    { type: "sietch:keydown", key, code, altKey, shiftKey, ctrlKey, metaKey },
+    document.referrer ? new URL(document.referrer).origin : "*",
+  );
+});
 // Space would also click a focused button on release.
 document.addEventListener("keyup", (e) => {
   if (e.code === "Space" && !e.target.closest("#controls")) e.preventDefault();

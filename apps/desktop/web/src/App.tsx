@@ -1,4 +1,5 @@
 import { ActivityDrawer, Files, InlineEditor } from "./components/Drawers";
+import { CommandPalette } from "./components/CommandPalette";
 import { WorkspaceDock, useDock, isInstanceId, isPanel, panelTitle, TILE_HEADER_H, tileTitle } from "./components/WorkspaceDock";
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -539,6 +540,8 @@ export default function App() {
   const openRequestedPanel = (panelId: string) => {
     if (!panelSpecs.has(panelId)) return;
     if (dock.overview) dock.toggleOverview(false);
+    if (dock.scratchpad.items.some((i) => i.panelId === panelId)) return void dock.reveal(panelId);
+    if (dock.scratchpad.open) dock.toggleScratchpad(false);
     const shown = dock.visible.includes(panelId) ? panelId : dock.visible.find((id) => dock.panelOf(id) === panelId);
     const popped = dock.popped.find((p) => p.panelId === panelId);
     if (shown) dock.select(shown);
@@ -633,8 +636,24 @@ export default function App() {
   const lightboxArtifacts = lightboxArtifact && board
     ? [...board.artifacts].sort((p, q) => p.x - q.x || p.y - q.y || p.createdAt.localeCompare(q.createdAt) || p.id.localeCompare(q.id))
     : [];
-  const modalOpen = !!previewFile || !!settingsOpen || !!maskArtifact || !!lightboxArtifact;
+  const modalOpen = !!previewFile || !!settingsOpen || !!maskArtifact || !!lightboxArtifact || dock.palette;
   const naming = !!sidebarEdit || titleEditing;
+  // Ctrl+K works everywhere in the main window, also in text fields and terminals. By physical key, for any layout or IME.
+  useEffect(() => {
+    if (popout) return;
+    function keydown(e: KeyboardEvent) {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.code !== "KeyK" || (modalOpen && !dock.palette)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) dock.setPalette(!dock.palette);
+    }
+    window.addEventListener("keydown", keydown, true);
+    return () => window.removeEventListener("keydown", keydown, true);
+  });
+  const toggleDrawer = (i: number) => {
+    setDrawer(i);
+    setSidebarOpen(!sidebarOpen || i !== drawer);
+  };
   const showCaption = isTauri && !IS_MAC;
   const { theme } = useTheme();
   const themeIndex = THEMES.findIndex((t) => t.id === theme);
@@ -693,7 +712,7 @@ export default function App() {
       selection={selection}
       setSelection={setSelection}
       topInset={popout ? 0 : TILE_HEADER_H}
-      shortcutsEnabled={(!!popout || (dock.isTileVisible("canvas") && !dock.overview)) && !modalOpen && !naming}
+      shortcutsEnabled={(!!popout || (dock.isTileVisible("canvas") && !dock.overview && (!dock.scratchpad.open || dock.scratchpad.activeId === "canvas"))) && !modalOpen && !naming}
       onImport={(at) => void importViaPicker(at)}
       onFocusAgent={() => focusAgent()}
       onOpenMask={(id) => {
@@ -707,6 +726,8 @@ export default function App() {
   );
   const openSubagent = (runId: string) => {
     const id = `subagent:${runId}`;
+    if (dock.scratchpad.items.some((i) => i.id === id)) return dock.selectScratchpadItem(id);
+    if (dock.scratchpad.open) dock.toggleScratchpad(false);
     if (dock.visible.includes(id)) dock.select(id);
     else dock.open(id);
     dock.focusStage();
@@ -873,10 +894,7 @@ export default function App() {
                   title={label}
                   aria-pressed={sidebarOpen && drawer === i}
                   className={"rail-btn " + (sidebarOpen && drawer === i ? "is-active" : "")}
-                  onClick={() => {
-                    setDrawer(i);
-                    setSidebarOpen(!sidebarOpen || i !== drawer);
-                  }}
+                  onClick={() => toggleDrawer(i)}
                 >
                   <Icon size={20} />
                   {i === 2 && generating && <span className="pulse-dot absolute top-1 right-1 size-1.5 rounded-full bg-fg" />}
@@ -1039,6 +1057,9 @@ export default function App() {
           onToast={toast}
           onOpenPanel={recipePanel(lightboxArtifact, panelSpecs) ? () => openFromRecipe(lightboxArtifact.id) : undefined}
         />
+      )}
+      {dock.palette && !popout && (
+        <CommandPalette dock={dock} onOpenSettings={(category) => setSettingsOpen({ category })} onToggleDrawer={() => toggleDrawer(1)} />
       )}
       {settingsOpen && <SettingsModal plugins={plugins} spaceDir={board?.spaceDir} initialCategory={settingsOpen.category} initialSkill={settingsOpen.skill}
         settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(null)} onToast={toast} />}

@@ -103,7 +103,10 @@
 
     window.addEventListener("keydown", event => {
       const { key, code, altKey, shiftKey, ctrlKey, metaKey, target } = event;
-      if (!altKey || !context || !/^(Arrow(Up|Down|Left|Right)|KeyZ|Digit[1-9]|Backquote)$/.test(code)) return;
+      if (!context) return;
+      const palette = (ctrlKey || metaKey) && !altKey && !shiftKey && code === "KeyK";
+      const tiling = altKey && !ctrlKey && !metaKey && /^(Arrow(Up|Down|Left|Right)|KeyZ|KeyS|Digit[1-9]|Backquote)$/.test(code);
+      if (!palette && !tiling) return;
       if (code.startsWith("Arrow") && (target?.isContentEditable ||
           target?.closest?.("input, textarea, select, [role=textbox]"))) return;
       event.preventDefault();
