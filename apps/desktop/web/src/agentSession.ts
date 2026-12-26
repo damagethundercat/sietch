@@ -881,7 +881,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
         update({ ...current, queued: current.queued?.filter((q) => q !== next) });
         const { prompt, selection, refs } = next;
         // After an error the conversation may have moved to another provider, where the old model means nothing.
-        const options = next.options.provider === current.provider ? next.options : { references: next.options.references, extraImages: next.options.extraImages };
+        const options = next.options.provider === current.provider ? next.options
+          : { references: next.options.references, extraImages: next.options.extraImages, blindMode: next.options.blindMode };
         return dispatch({ kind: "send", id, prompt, selection, refs, options });
       }
       case "interrupt":
@@ -951,10 +952,17 @@ function createSpaceSessions(dir: string, detached: boolean) {
         if (current.running) {
           const { prompt, selection, refs, options } = action;
           const message = { prompt, selection, refs, options };
-          if ((current.provider === "claude" || current.provider === "codex") && runId && !urgent.has(id)) return steer(id, runId, message);
+          // A run that already sees the canvas cannot turn blind, so a blind message waits for the next one.
+          const turnsBlind = options.blindMode && !current.blindMode;
+          if ((current.provider === "claude" || current.provider === "codex") && runId && !urgent.has(id) && !turnsBlind) return steer(id, runId, message);
           return update({ ...current, queued: [...(current.queued ?? []), { id: nid(), ...message }] });
         }
         const { prompt, selection, refs, options } = action;
+        // Switched together with the message, so it can never reach the old thread.
+        if (options.blindMode && !current.blindMode) {
+          void dispatch({ kind: "blind", id, blindMode: true });
+          return dispatch(action);
+        }
         const user = { id: nid(), role: "user" as const, text: prompt, refs };
         const lastActiveAt = new Date().toISOString();
         const reply: Assistant = { id: nid(), role: "assistant", items: [], status: "running", runId: null, startedAt: lastActiveAt };

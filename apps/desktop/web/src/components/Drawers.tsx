@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Check, File, Film, Folder, FolderOpen, Lock, Plus, RefreshCw, SlidersHorizontal, Square } from "lucide-react";
+import { Check, File, Film, Folder, FolderOpen, Plus, RefreshCw, SlidersHorizontal, Square } from "lucide-react";
 import { api, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact, PluginInfo, SkillEntry, SpaceBoard, SpaceStorageSummary, WorkspaceFileEntry } from "../types";
 import {
@@ -62,17 +62,6 @@ export function InlineEditor({ initial, placeholder, className = "", onDone }: {
       }}
       className={`field px-2! ${className}`}
     />
-  );
-}
-
-/** Blocks external agents and cloud image generation for this Space. */
-export function LocalOnlyToggle({ on, toggle }: { on: boolean; toggle: () => void }) {
-  return (
-    <button role="switch" aria-checked={on} title="외부 에이전트 및 클라우드 이미지 생성 차단" className="session-row shrink-0 text-fg-muted!" onClick={toggle}>
-      <Lock size={13} className="shrink-0" />
-      <span className="flex-1">로컬 전용</span>
-      <span className="switch" />
-    </button>
   );
 }
 

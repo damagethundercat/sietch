@@ -1,9 +1,9 @@
-import { ActivityDrawer, Files, InlineEditor, LocalOnlyToggle } from "./components/Drawers";
+import { ActivityDrawer, Files, InlineEditor } from "./components/Drawers";
 import { WorkspaceDock, useDock, isInstanceId, isPanel, panelTitle, TILE_HEADER_H, tileTitle } from "./components/WorkspaceDock";
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Lock, Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
+import { Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
 import { isCancelError, isCancelling, trackGenerationEnd, trackGenerationStart, useActivityRunning } from "./lib/activity";
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -643,9 +643,10 @@ export default function App() {
   const quotaPosition = useQuotaPosition();
   const generating = useActivityRunning();
   const quota = <QuotaRings settings={settings} position={quotaPosition} />;
-  const toggleLocalOnly = () => {
+  /** Boards saved as local-only by older versions can still be unlocked from the composer. */
+  const clearLocalOnly = () => {
     if (!board) return;
-    void api.setSpaceLocalOnly(board.spaceDir, !board.localOnly)
+    void api.setSpaceLocalOnly(board.spaceDir, false)
       .then(next => setBoard(b => b.spaceDir === next.spaceDir && b.seq <= next.seq ? { ...b, localOnly: next.localOnly } : b))
       .catch(err => toast(errorText(err), "error"));
   };
@@ -719,6 +720,7 @@ export default function App() {
           else dock.reveal(p.id);
         }}>{p.title} 타일 열기</button>
       ))}
+      onClearLocalOnly={clearLocalOnly}
       onPreviewFile={onPreviewFile}
       onOpenSubagent={onOpenSubagent}
       onForked={(next) => {
@@ -815,19 +817,6 @@ export default function App() {
                   <span className="truncate">{board.title}</span>
                 </span>
               ))}
-            {board?.localOnly && (
-              <button
-                className="icon-btn ml-1 size-[22px]!"
-                title="로컬 전용 Space · 설정 위치 열기"
-                aria-label="로컬 전용 Space"
-                onClick={() => {
-                  setDrawer(0);
-                  setSidebarOpen(true);
-                }}
-              >
-                <Lock size={12} />
-              </button>
-            )}
           </div>
         )}
         <div className="flex h-full min-w-0 flex-1 items-center justify-center" data-tauri-drag-region>
@@ -937,7 +926,6 @@ export default function App() {
                       onRename={(dir, title) => void renameSpace(dir, title)}
                       onToast={toast}
                     />
-                    {board && <div className="px-2 pb-3"><LocalOnlyToggle on={!!board.localOnly} toggle={toggleLocalOnly} /></div>}
                   </>
                 )}
               </aside>

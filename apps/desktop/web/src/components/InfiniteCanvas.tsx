@@ -13,9 +13,11 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { flushSync } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { api, errorText, isTauri, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
 import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, mergeProgress, trackGenerationEnd, trackGenerationStart, useCancellingJobs, type ProgressState } from "../lib/activity";
+import { useArtifactSrc } from "../lib/artifact";
+import { endArtifactDrag, moveArtifactDrag } from "../lib/artifactDrag";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import { cardSize, fitView, freeSlot, resizeView, revealView, type Size, type View, type ViewMode } from "../lib/viewport";
 import type { CanvasArtifact, CanvasNote, CanvasSection, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
@@ -64,6 +66,8 @@ type Drag =
       clickKind: "a" | "n";
       shift: boolean;
       wasSelected: boolean;
+      /** Applied on release, so a card dropped on a panel never changes the selection the panel works from. */
+      pendingSelection?: SelectionSnapshot;
     }
   | { kind: "marquee"; wx: number; wy: number; base: SelectionSnapshot }
   | { kind: "resize-artifact"; id: string; handle: ResizeHandle; sx: number; sy: number;
@@ -212,6 +216,12 @@ export function InfiniteCanvas({
 
   const dragRef = useRef<Drag | null>(null);
   const [moveDelta, setMoveDelta] = useState<({ dx: number; dy: number } & Omit<Moving, "sIds"> & { sIds: ReadonlySet<string> }) | null>(null);
+  /** Cards held over a plugin panel that takes them. They stay in place on the canvas meanwhile. */
+  const [dragPill, setDragPill] = useState<{ x: number; y: number; id: string; count: number } | null>(null);
+  useEffect(() => () => {
+    if (dragRef.current?.kind === "move") dragRef.current = null;
+    endArtifactDrag();
+  }, []);
   /** Positions already dropped but not fully saved. The board events in between carry only part of the move. */
   const [settling, setSettling] = useState<ReadonlyMap<string, MoveSpec>>(new Map());
   const [sectionResize, setSectionResize] = useState<(Rect & { id: string }) | null>(null);
@@ -782,7 +792,9 @@ export function InfiniteCanvas({
       const dy = (e.clientY - d.sy) / z;
       if (!d.moved && Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 3) return;
       d.moved = true;
-      setMoveDelta({ dx, dy, aIds: d.aIds, nIds: d.nIds, sIds: NONE });
+      const over = d.aIds.size > 0 && moveArtifactDrag(d.aIds, e.clientX, e.clientY);
+      setDragPill(over ? { x: e.clientX, y: e.clientY, id: d.clickKind === "a" ? d.clickId : [...d.aIds][0], count: d.aIds.size } : null);
+      setMoveDelta(over ? null : { dx, dy, aIds: d.aIds, nIds: d.nIds, sIds: NONE });
     } else if (d.kind === "section") {
       if (!d.moved && Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 3) return;
       d.moved = true;
@@ -830,6 +842,11 @@ export function InfiniteCanvas({
       }
     } else if (d.kind === "move") {
       setMoveDelta(null);
+      setDragPill(null);
+      const over = d.moved && d.aIds.size > 0 && moveArtifactDrag(d.aIds, e.clientX, e.clientY);
+      endArtifactDrag(e.type === "pointerup");
+      if (over) return;
+      if (d.pendingSelection) setSelection(d.pendingSelection);
       if (d.moved) {
         const z = viewRef.current.z;
         const dx = Math.round((e.clientX - d.sx) / z);
@@ -927,6 +944,7 @@ export function InfiniteCanvas({
       const list = kind === "a" ? s.artifactIds : s.noteIds;
       const wasSelected = list.includes(id);
       let next = s;
+      let pendingSelection: SelectionSnapshot | undefined;
       if (e.shiftKey) {
         const toggled = wasSelected ? list.filter((x) => x !== id) : [...list, id];
         next = kind === "a" ? { ...s, artifactIds: toggled } : { ...s, noteIds: toggled };
@@ -934,7 +952,8 @@ export function InfiniteCanvas({
         if (wasSelected) return;
       } else if (!wasSelected) {
         next = kind === "a" ? { artifactIds: [id], noteIds: [] } : { artifactIds: [], noteIds: [id] };
-        setSelection(next);
+        if (kind === "a") pendingSelection = next;
+        else setSelection(next);
       }
       beginDrag({
         kind: "move",
@@ -947,6 +966,7 @@ export function InfiniteCanvas({
         clickKind: kind,
         shift: e.shiftKey,
         wasSelected,
+        pendingSelection,
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1240,6 +1260,7 @@ export function InfiniteCanvas({
   let gridSize = 24 * view.z;
   while (gridSize < 12) gridSize *= 2;
 
+  const pillArtifact = dragPill && board.artifacts.find((a) => a.id === dragPill.id);
   const isEmpty = !board.artifacts.length && !board.notes.length && !sections.length && !pending.length;
 
   return (
@@ -1257,6 +1278,10 @@ export function InfiniteCanvas({
       onDoubleClick={onCanvasDoubleClick}
       onContextMenu={onCanvasContextMenu}
     >
+      {dragPill && pillArtifact && createPortal(
+        <DragPill artifact={pillArtifact} spaceDir={spaceDir} count={dragPill.count} x={dragPill.x} y={dragPill.y} />,
+        document.body,
+      )}
       {/* World layer */}
       <div className="absolute top-0 left-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--canvas-chrome": clamp(1 / view.z, 1, 2), "--canvas-px": 1 / view.z } as CSSProperties}>
         {sections.map((s) => {
@@ -1604,6 +1629,21 @@ export function InfiniteCanvas({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/** Follows the pointer while cards are held over a panel that takes them. */
+function DragPill({ artifact, spaceDir, count, x, y }: { artifact: CanvasArtifact; spaceDir: string; count: number; x: number; y: number }) {
+  const { src, onError } = useArtifactSrc(artifact, false, spaceDir);
+  const thumb = "size-[36px] shrink-0 rounded-[6px] object-cover";
+  return (
+    <div data-artifact-drag-pill className="pointer-events-none fixed top-0 left-0 z-[80] flex items-center gap-2 rounded-[10px] border-[0.5px] border-line-2 bg-base p-1 pr-3 text-[12px] whitespace-nowrap text-fg shadow-lg"
+      style={{ transform: `translate(${x + 12}px, ${y + 12}px)` }}>
+      {artifact.mediaKind === "video"
+        ? <video src={src} muted preload="metadata" className={thumb} />
+        : <img src={src} onError={onError} alt="" draggable={false} className={thumb} />}
+      {count > 1 ? `${count}장 참조로 놓기` : "참조로 놓기"}
     </div>
   );
 }

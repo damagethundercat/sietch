@@ -1,6 +1,6 @@
 import { MarkdownView } from "./MarkdownView";
 import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
-import { ArrowUp, Ban, Check, ChevronDown, ChevronRight, EyeOff, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
+import { ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { api, blobToBase64, errorText, mediaSrc } from "../api";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
@@ -29,6 +29,8 @@ export interface PreviewMediaFile {
 
 interface Props {
   panelButtons?: import("react").ReactNode;
+  /** Unlocks a Space an older version saved as local-only. */
+  onClearLocalOnly?: () => void;
   ref?: Ref<AgentPanelHandle>;
   session: AgentSession;
   sessionId?: string;
@@ -76,6 +78,8 @@ const PASTE_TYPES = /^image\/(png|jpeg|webp|gif)$/;
 /** Unsent messages by Space and session. They outlive the tile, which remounts when it switches sessions. */
 const savedDrafts = new Map<string, Draft>();
 const MAX_SUGGESTIONS = 40;
+/** `/blind`, `/blind on`, `/blind off` or `/blind <message>`. */
+const BLIND_COMMAND = /^\/blind(?:\s+([\s\S]+))?$/i;
 
 const SKILLS_STALE_MS = 15_000;
 const NO_SKILLS: SkillEntry[] = [];
@@ -112,13 +116,11 @@ function useSkills(spaceDir: string | undefined, querying: boolean): SkillEntry[
   return loaded && loaded.spaceDir === spaceDir ? loaded.skills : NO_SKILLS;
 }
 
-export function AgentPanel({ panelButtons, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, onPreviewFile, onOpenSubagent, onForked, onAttach, update }: Props) {
+export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, onPreviewFile, onOpenSubagent, onForked, onAttach, update }: Props) {
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
   const { turns = [], running = false, provider = "codex", usage, accountId, profileId, fastMode, blindMode = false, queued = [] } = session.get(id) ?? {};
-  const blindCard = useHoverCard();
-  const toggleBlind = () => void session.setBlindMode(id, !blindMode);
   // A profile deleted in Settings simply stops applying.
   const savedProfile = settings?.agentProfiles.find((p) => p.id === profileId && p.provider === provider);
   // Fast Mode set by hand wins over the profile and leaves the rest of it alone.
@@ -151,15 +153,15 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   };
   /** How many clipboard images are still being saved, by draft. */
   const [saving, setSaving] = useState<Record<string, number>>({});
-  const [pasteError, setPasteError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const isSaving = !!saving[draftKey];
   const paste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const files = [...e.clipboardData.items].flatMap((item) => (item.kind === "file" && PASTE_TYPES.test(item.type) ? item.getAsFile() ?? [] : []));
     if (!files.length || !board || loading) return;
     e.preventDefault();
     e.stopPropagation();
-    if (blindMode) return setPasteError("블라인드 모드에서는 이미지를 붙여넣을 수 없습니다.");
-    setPasteError(null);
+    if (blindMode) return setNotice("블라인드 모드에서는 이미지를 붙여넣을 수 없습니다.");
+    setNotice(null);
     const { spaceDir } = board;
     const key = draftKey;
     const count = (n: number) => setSaving((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + n }));
@@ -172,7 +174,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
           patchDraft(key, ({ pasted }) => ({ pasted: [...pasted, { filePath, name }] }));
         }
       } catch (err) {
-        setPasteError(`이미지를 붙여넣지 못했습니다: ${errorText(err)}`);
+        setNotice(`이미지를 붙여넣지 못했습니다: ${errorText(err)}`);
       } finally {
         count(-1);
       }
@@ -229,17 +231,21 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   const skillText = skillToken?.text;
   const skills = useSkills(board?.spaceDir, !!skillToken);
   const skillMatches = useMemo(() => (skillText === undefined ? [] : matchSkills(skills, skillText).slice(0, MAX_SUGGESTIONS)), [skills, skillText]);
+  // Commands only work at the start of a message.
+  const command = !!skillToken && !input.slice(0, skillToken.start).trim() && "blind".startsWith(skillToken.text.toLowerCase());
+  const commandCount = command ? 1 : 0;
   // A finished `/slug` needs no more suggestions, so Enter sends it.
-  const skillDone = skillMatches.length === 1 && skillMatches[0].slug.toLowerCase() === skillText?.toLowerCase();
-  const suggestingSkills = !!skillToken && skillToken.start !== dismissed && skillMatches.length > 0 && !skillDone;
+  const skillDone = command ? skillText?.toLowerCase() === "blind"
+    : skillMatches.length === 1 && skillMatches[0].slug.toLowerCase() === skillText?.toLowerCase();
+  const suggestingSkills = !!skillToken && skillToken.start !== dismissed && commandCount + skillMatches.length > 0 && !skillDone;
   const suggesting = suggestingRefs || suggestingSkills;
   const openToken = suggestingRefs ? token : skillToken;
   const tokenStart = (token ?? skillToken)?.start;
   useEffect(() => setCursor(0), [tokenStart, query, skillText]);
   useEffect(() => setDismissed(null), [tokenStart]);
-  const optionCount = suggestingRefs ? suggestions.length : skillMatches.length;
+  const optionCount = suggestingRefs ? suggestions.length : commandCount + skillMatches.length;
   const choice = Math.min(cursor, optionCount - 1);
-  const pick = (i: number) => openToken && insertWord(suggestingRefs ? suggestions[i].alias : `/${skillMatches[i].slug}`, openToken.start, caret!);
+  const pick = (i: number) => openToken && insertWord(suggestingRefs ? suggestions[i].alias : i < commandCount ? "/blind" : `/${skillMatches[i - commandCount].slug}`, openToken.start, caret!);
   const listId = useId();
   const optionProps = (i: number) => ({
     id: `${listId}-${i}`,
@@ -316,8 +322,22 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
   };
 
   const send = () => {
-    const text = input.trim();
     if (!canSend || !board) return;
+    const blindCommand = BLIND_COMMAND.exec(input.trim());
+    const argument = blindCommand?.[1];
+    if (blindCommand && (!argument || /^(on|off)$/i.test(argument))) {
+      const on = argument ? argument.toLowerCase() === "on" : !blindMode;
+      // A running agent keeps the canvas access it started with.
+      if (running && on !== blindMode) return setNotice("실행 중에는 블라인드 모드를 바꿀 수 없습니다. 끝난 뒤 다시 시도하세요.");
+      if (on !== blindMode) void session.setBlindMode(id, on);
+      setNotice(null);
+      setDraft("");
+      setCaret(null);
+      return;
+    }
+    const text = argument ?? input.trim();
+    const blind = blindMode || !!blindCommand;
+    const images = blind ? [] : pasted;
     // Only references in use are sent. The rest of the canvas selection stays a suggestion.
     const references = active.map(toRunReference);
     const sent: SelectionSnapshot = {
@@ -326,10 +346,10 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     };
     const turnRefs: TurnRef[] = [
       ...references.map(({ alias, kind, artifactId, noteId }, i) => ({ index: i + 1, alias, kind, artifactId, noteId })),
-      ...pasted.map(({ filePath }, i) => ({ index: references.length + i + 1, kind: "image" as const, filePath })),
+      ...images.map(({ filePath }, i) => ({ index: references.length + i + 1, kind: "image" as const, filePath })),
     ];
     patchDraft(draftKey, EMPTY_DRAFT);
-    setPasteError(null);
+    setNotice(images.length < pasted.length ? "블라인드 모드에서는 붙여넣은 이미지를 전송하지 않습니다." : null);
     setCaret(null);
     stickRef.current = true;
     // An account removed in Settings takes its thread with it.
@@ -337,7 +357,8 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
     void (running ? session.enqueueFor : session.sendFor)(id, text, sent, turnRefs, {
       ...(chatSettings ? agentOptions(chatSettings, provider) : { provider }),
       references,
-      extraImages: pasted.length ? pasted.map((p) => p.filePath) : undefined,
+      blindMode: blind || undefined,
+      extraImages: images.length ? images.map((p) => p.filePath) : undefined,
       profileId: profile?.id,
       // A profile bound to one account stays on it.
       autoFailover: profile?.accountId && profile.accountId === accountId ? false : settings?.autoFailover,
@@ -409,7 +430,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
       <div className="relative shrink-0 px-[12px] pb-[12px]">
         {suggesting && (
           <div className="pointer-events-none absolute inset-x-[12px] bottom-full z-30 mb-1.5">
-            <div id={listId} role="listbox" aria-label={suggestingRefs ? "캔버스 참조" : "스킬"} className="menu pop-in scroll-thin pointer-events-auto mx-auto max-h-[min(264px,40vh)] w-full max-w-[760px] overflow-y-auto">
+            <div id={listId} role="listbox" aria-label={suggestingRefs ? "캔버스 참조" : "명령 및 스킬"} className="menu pop-in scroll-thin pointer-events-auto mx-auto max-h-[min(264px,40vh)] w-full max-w-[760px] overflow-y-auto">
               {suggestingRefs ? suggestions.map((r, i) => (
                 <div key={r.id} {...optionProps(i)}>
                   {!blindMode && <RefThumb r={r} size={28} spaceDir={board?.spaceDir} />}
@@ -417,27 +438,33 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
                   <span className="min-w-0 flex-1 truncate text-fg-muted">{r.label}</span>
                   {r.selected && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">선택됨</span>}
                 </div>
-              )) : skillMatches.map((s, i) => (
-                <div key={`${s.scope}:${s.slug}`} {...optionProps(i)}>
+              )) : <>{command && (
+                <div {...optionProps(0)}>
+                  <span className="shrink-0 pl-1.5 font-mono text-[12px] text-fg">/blind</span>
+                  <span className="min-w-0 flex-1 truncate text-fg-muted">블라인드 모드 켜기/끄기</span>
+                  {blindMode && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">켜짐</span>}
+                </div>
+              )}{skillMatches.map((s, i) => (
+                <div key={`${s.scope}:${s.slug}`} {...optionProps(i + commandCount)}>
                   <span className="max-w-[50%] shrink-0 truncate pl-1.5 font-mono text-[12px] text-fg">/{s.slug}</span>
                   <span className="shrink-0 rounded-[4px] border-[0.5px] border-line px-1.5 text-[11px] leading-[16px] text-fg-muted">{s.scope === "global" ? "전역" : "Space"}</span>
                   <span className="min-w-0 flex-1 truncate pr-1 text-fg-muted">{s.description || s.name}</span>
                 </div>
-              ))}
+              ))}</>}
             </div>
           </div>
         )}
         <div ref={composerRef} className="composer mx-auto w-full max-w-[760px] p-[10px]">
           {blindMode && (
             <div className="mb-1 flex items-center gap-2 rounded-[7px] border-[0.5px] border-line bg-[#18181b] px-2 py-1 text-[11px] leading-4 text-fg-muted">
-              <span className="flex-1">블라인드 모드 · 캔버스 이미지와 프롬프트가 에이전트에게 숨겨집니다</span>
-              <button disabled={loading || running} onClick={toggleBlind} className={`shrink-0 rounded px-1 py-0.5 text-fg-soft hover:bg-pressed disabled:opacity-50 ${QUIET_FOCUS}`}>해제</button>
+              <span className="flex-1">블라인드 모드 · 캔버스 이미지·프롬프트 숨김</span>
+              <button disabled={loading || running} onClick={() => void session.setBlindMode(id, false)} className={`shrink-0 rounded px-1 py-0.5 text-fg-soft hover:bg-pressed disabled:opacity-50 ${QUIET_FOCUS}`}>해제</button>
             </div>
           )}
-          {pasteError && (
+          {notice && (
             <p role="alert" className="flex items-center gap-2 px-2 pb-1.5 text-[12px] text-fg-soft">
-              <span className="min-w-0 flex-1 truncate" title={pasteError}>{pasteError}</span>
-              <button className={`${QUEUE_BTN} ${QUIET_FOCUS}`} title="닫기" aria-label="닫기" onClick={() => setPasteError(null)}><X size={12} /></button>
+              <span className="min-w-0 flex-1 truncate" title={notice}>{notice}</span>
+              <button className={`${QUEUE_BTN} ${QUIET_FOCUS}`} title="닫기" aria-label="닫기" onClick={() => setNotice(null)}><X size={12} /></button>
             </p>
           )}
           {(chips.length > 0 || pasted.length > 0 || isSaving) && (
@@ -495,6 +522,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
             <p className="px-3 py-2 text-xs leading-relaxed text-fg-soft" role="status">
               로컬 전용 모드 — 외부 프론티어 모델 전송이 차단되었습니다. 캔버스에서 로컬 엔진과 프로파일로 직접 생성하세요.
               {panelButtons}
+              {onClearLocalOnly && <button className="pill-btn mt-1" onClick={onClearLocalOnly}>해제</button>}
             </p>
           )}
           <textarea
@@ -543,16 +571,6 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               if (used) detach(used);
               else setDraft(input, [...attached, artifactId]);
             }} />}
-            <button {...blindCard.trigger} aria-label="블라인드 모드" aria-pressed={blindMode} disabled={loading || running}
-              onClick={toggleBlind}
-              className={`flex h-7 shrink-0 items-center gap-1 rounded-[7px] px-1.5 text-[12px] text-fg-muted hover:bg-pressed hover:text-fg disabled:opacity-50 aria-pressed:bg-[#222225] aria-pressed:text-fg ${QUIET_FOCUS}`}>
-              <EyeOff size={14} />{!compact && "블라인드"}
-            </button>
-            <HoverCard {...blindCard.card} side="top" className="w-[248px] leading-relaxed">
-              <div className="mb-1 font-medium text-fg">블라인드 모드</div>
-              캔버스 이미지와 썸네일, 라벨, 생성 프롬프트를 숨깁니다. 설정, 레시피, LoRA 조정과 플러그인 도구는 계속 사용할 수 있습니다.
-              <div className="mt-1 text-fg-muted">모드를 전환하면 에이전트가 새 대화를 시작합니다.</div>
-            </HoverCard>
             {chatSettings && <AgentControls compact={compact} settings={chatSettings} update={change} provider={provider} locked={loading || running}
               onProviderChange={(p) => void session.setProvider(id, p)}
               profileId={profile?.id} onProfile={(p) => void session.applyProfile(id, p)}

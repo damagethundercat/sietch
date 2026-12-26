@@ -3,6 +3,7 @@ import { api, errorText, onGpuBusy, onPanelSnapshotRequest, onPluginDocChanged, 
 import type { CanvasArtifact, PluginDocSnapshot, PluginInfo, PluginPanelSessionInfo, PluginPanelSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import type { QuickGenerateRequest } from "./canvas/QuickPopover";
 import { markJobCancelling } from "../lib/activity";
+import { registerDropTarget, useArtifactDrag } from "../lib/artifactDrag";
 import { useTheme } from "../lib/theme";
 
 /** A request to reopen a source document, or the settings a card was made with. Each request object is delivered once. */
@@ -46,6 +47,24 @@ function storageScope(value: unknown) {
   throw new Error("저장소 범위를 확인하세요.");
 }
 
+/** Canvas items as panels see them, in the given order. Ids no longer on the board are skipped. */
+function panelArtifacts(ids: string[], board: SpaceBoard, session: PluginPanelSessionInfo | null) {
+  return ids.flatMap(id => {
+    const a = board.artifacts.find(item => item.id === id);
+    if (!a) return [];
+    const r = a.recipe;
+    return [{
+      id, label: a.label, mediaKind: a.mediaKind, width: a.width, height: a.height, maskForId: a.maskForId,
+      mimeType: a.mimeType,
+      mediaUrl: session ? `${session.mediaBaseUrl}/${encodeURIComponent(id)}?space=${encodeURIComponent(board.spaceDir)}` : undefined,
+      recipe: r ? {
+        pluginId: r.pluginId, model: r.model, prompt: r.prompt, seed: r.seed, steps: r.steps, cfg: r.cfg,
+        checkpoint: r.checkpoint, loras: r.loras, method: r.method, metadata: r.metadata, params: r.params,
+      } : undefined,
+    }];
+  });
+}
+
 /** A docked tile floats its titlebar over the frame. A pop-out window has its own bar above it. */
 const HEADER_INSET = new URLSearchParams(window.location.search).has("popout") ? "0px" : "34px";
 
@@ -87,6 +106,11 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
   const activeDocPath = openDoc?.path ?? docPath;
   const [ready, setReady] = useState(0);
   const [error, setError] = useState("");
+  const root = useRef<HTMLDivElement>(null);
+  /** Set by the panel itself with `sietch:dropSupport`. */
+  const [takesArtifacts, setTakesArtifacts] = useState(false);
+  const droppable = takesArtifacts && ready > 0 && visible;
+  const artifactDrag = useArtifactDrag();
   const origin = url && new URL(url).origin;
 
   useEffect(() => {
@@ -126,28 +150,22 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
 
   useEffect(() => {
     if (!ready) return;
-    const selected = selection.artifactIds.flatMap(id => {
-      const a = board.artifacts.find(item => item.id === id);
-      if (!a) return [];
-      const r = a.recipe;
-      return [{
-        id, label: a.label, mediaKind: a.mediaKind, width: a.width, height: a.height, maskForId: a.maskForId,
-        mimeType: a.mimeType,
-        mediaUrl: session ? `${session.mediaBaseUrl}/${encodeURIComponent(id)}?space=${encodeURIComponent(board.spaceDir)}` : undefined,
-        recipe: r ? {
-          pluginId: r.pluginId, model: r.model, prompt: r.prompt, seed: r.seed, steps: r.steps, cfg: r.cfg,
-          checkpoint: r.checkpoint, loras: r.loras, method: r.method, metadata: r.metadata, params: r.params,
-        } : undefined,
-      }];
-    });
     frame.current?.contentWindow?.postMessage({
       type: "sietch:context", sdkVersion: 2, spaceDir: board.spaceDir, spaceTitle: board.title,
       localOnly: !!board.localOnly, theme, cssVars: themeVariables(theme),
-      plugin: publicPlugin(plugin), peers: Array.from(peerMap.values(), publicPlugin), selection: selected,
+      plugin: publicPlugin(plugin), peers: Array.from(peerMap.values(), publicPlugin), selection: panelArtifacts(selection.artifactIds, board, session),
       urls: session ? { mediaBaseUrl: session.mediaBaseUrl, commitUrl: session.commitUrl, snapshotUrl: session.snapshotUrl } : undefined,
       activeDocPath, gpuBusy,
     }, origin);
   }, [ready, board, theme, themeSettings, plugin, peerMap, selection, origin, session, activeDocPath, gpuBusy]);
+
+  useEffect(() => {
+    if (!droppable || !root.current) return;
+    return registerDropTarget(root.current, ids => {
+      const artifacts = panelArtifacts(ids, board, session);
+      if (artifacts.length) frame.current?.contentWindow?.postMessage({ type: "sietch:dropArtifacts", artifacts }, origin);
+    });
+  }, [droppable, board, session, origin]);
 
   // Declared after the context effect so a freshly opened panel receives its context first.
   useEffect(() => {
@@ -205,7 +223,8 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
       if (!source || event.source !== source || event.origin !== origin) return;
       const msg = event.data;
       if (!msg || typeof msg !== "object") return;
-      if (msg.type === "sietch:ready") { setReady(n => n + 1); setError(""); return; }
+      if (msg.type === "sietch:ready") { setReady(n => n + 1); setTakesArtifacts(false); setError(""); return; }
+      if (msg.type === "sietch:dropSupport") return setTakesArtifacts(msg.artifacts === true);
       if (msg.type === "sietch:focusArtifact" && typeof msg.artifactId === "string") return focusArtifact(msg.artifactId);
       if (msg.type === "sietch:toast" && typeof msg.message === "string") return toast(msg.message, msg.kind === "error" ? "error" : "info");
       if (msg.type === "sietch:diagnostics") {
@@ -288,9 +307,15 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
     return () => window.removeEventListener("message", receive);
   }, [origin, plugin, peerMap, panel.panelId, board.spaceDir, generate, focusArtifact, toast]);
 
-  return <div className="plugin-frame relative h-full bg-sheet">
+  return <div ref={root} data-artifact-drop-target={droppable ? "" : undefined} className="plugin-frame relative h-full bg-sheet">
     {url && <iframe ref={frame} title={panel.title} src={url} referrerPolicy="origin" allow="microphone; fullscreen" allowFullScreen sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox"
-      className={`block size-full border-0 bg-transparent outline-none focus:outline-none ${ready ? "" : "opacity-0"}`} />}
+      className={`block size-full border-0 bg-transparent outline-none focus:outline-none ${ready ? "" : "opacity-0"} ${
+        // The frame would swallow the pointer events the canvas drag depends on.
+        artifactDrag ? "pointer-events-none" : ""}`} />}
+    {droppable && artifactDrag?.over === root.current && <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center bg-scrim">
+      <div className="absolute inset-2 rounded-[8px] border border-dashed border-accent" />
+      <span className="floating-pill px-3 text-[12px]">여기에 놓아 참조 이미지 추가</span>
+    </div>}
     {!ready && <div role="status" className="absolute inset-0 grid place-items-center text-xs text-fg-muted">
       {error || "패널 준비 중…"}
     </div>}

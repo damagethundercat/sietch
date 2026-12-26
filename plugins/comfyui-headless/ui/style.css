@@ -327,6 +327,10 @@ summary:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#refs .hint {
+  font-size: 11px;
+  opacity: 0.6;
+}
 #refs button,
 #queuePanel button,
 #restoreNotice button {
