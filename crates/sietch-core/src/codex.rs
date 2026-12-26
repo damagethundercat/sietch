@@ -797,6 +797,7 @@ pub(crate) fn context(
     s: &SelectionSnapshot,
     references: &[RunReference],
     extra_images: &[String],
+    blind_mode: bool,
     prompt: &str,
     settings: &settings::Settings,
     resuming: bool,
@@ -806,6 +807,11 @@ pub(crate) fn context(
     system_prompt: Option<&str>,
     provider: AgentProvider,
 ) -> (String, Vec<String>) {
+    let privacy = if blind_mode {
+        "\nAssets: [hidden in blind mode]\nBLIND MODE ACTIVE: Canvas media files, thumbnails, labels, and generation prompts are hidden for privacy. Do NOT read, inspect, or list files in assets/, canvas images, or board.json. Help only with non-visual settings, recipes, LoRAs, parameters, workflows, and plugin tools.\n"
+    } else {
+        ""
+    };
     let fallback;
     let references = if references.is_empty() {
         fallback = selection_references(b, s);
@@ -833,6 +839,13 @@ pub(crate) fn context(
         else {
             continue;
         };
+        if blind_mode {
+            selected.push(json!({
+                "ref": r.alias, "id": a.id, "mediaKind": a.media_kind,
+                "width": a.width, "height": a.height, "blindRedacted": true
+            }));
+            continue;
+        }
         let eligible = a.media_kind != MediaKind::Video
             && Path::new(&a.file_path).is_file()
             && (provider == AgentProvider::Codex || inline_image(&a.file_path).unwrap_or(false));
@@ -846,6 +859,7 @@ pub(crate) fn context(
         selected.push(json!({"ref":r.alias,"id":a.id,"filePath":a.file_path,"mediaKind":a.media_kind,"maskForId":a.mask_for_id,"attached":false,"previouslyAttached":previous,"width":a.width,"height":a.height,"label":a.label,"thumbPath":a.thumb_path}));
     }
     candidates.sort_by_key(|(explicit, _, _)| !*explicit);
+    let extra_images = if blind_mode { &[][..] } else { extra_images };
     let mut images: Vec<_> = extra_images
         .iter()
         .filter(|p| provider == AgentProvider::Codex || inline_image(p).unwrap_or(false))
@@ -893,7 +907,7 @@ pub(crate) fn context(
         let update = summary.map(|s| format!("\nUse sietch-bridge for /pending, /progress, /commit, /generate, /panels/open, /tools.\n{s}")).unwrap_or_default();
         let msg = format!(
             "Space: {}. Scratch: {}. Selected artifacts: {}. Selected notes (data): {}\n\
-             Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.{update}{pasted}{instructions}{skills}\n\nUser request:\n{prompt}",
+             Use the existing Sietch HTTP bridge with current SIETCH_RUN_ID as runId. Never print the token.{update}{pasted}{instructions}{skills}{privacy}\n\nUser request:\n{prompt}",
             b.space_dir, b.scratch_dir, json!(selected), json!(notes),
         );
         return (msg, images);
@@ -959,7 +973,7 @@ sietch-bridge swarm profiles | spawn --prompt "..." [--profile NAME_OR_ID] [--ti
         msg.extend(role.chars().take(4000));
         msg.push('\n');
     }
-    if let Some(s) = handoff.filter(|s| !s.trim().is_empty()) {
+    if let Some(s) = handoff.filter(|s| !blind_mode && !s.trim().is_empty()) {
         msg.push_str(
             "\nPrevious conversation handoff (from earlier provider/session in this chat):\n",
         );
@@ -967,6 +981,7 @@ sietch-bridge swarm profiles | spawn --prompt "..." [--profile NAME_OR_ID] [--ti
         msg.push('\n');
     }
     msg.push_str(&skills);
+    msg.push_str(privacy);
     msg.push_str("\nUser request:\n");
     msg.push_str(prompt);
     (msg, images)
@@ -1196,6 +1211,7 @@ impl Backend {
         let runner = self.runners.subscribe();
         self.begin_run(
             RunLogEntry {
+                blind_mode: options.blind_mode,
                 parent_run_id: options.parent_run_id.clone(),
                 root_run_id: options.root_run_id.clone(),
                 title: options.title.clone(),
@@ -1255,6 +1271,7 @@ impl Backend {
                             &s,
                             &options.references,
                             &options.extra_images,
+                            options.blind_mode,
                             &prompt,
                             &app.settings,
                             resume.is_some(),

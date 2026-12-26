@@ -230,7 +230,10 @@ impl Mock {
     fn acquire(&self) -> Acquired {
         let key = SlotKey {
             account_id: "antigravity-default".into(),
-            fingerprint: format!("agy:{}:full=false:cwd={}", self.path, self.board.space_dir),
+            fingerprint: format!(
+                "agy:{}:full=false:cwd={}:blind=0",
+                self.path, self.board.space_dir
+            ),
         };
         self.app
             .pool

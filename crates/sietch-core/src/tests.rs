@@ -1276,6 +1276,7 @@ fn codex_reasoning_view_image_and_tools_hint() {
         &SelectionSnapshot::default(),
         &[],
         &[],
+        false,
         "hi",
         &Settings::new(tmp.path().into()),
         false,
@@ -1795,6 +1796,7 @@ fn resume_context_and_image_calls() {
             &s,
             &[],
             &[],
+            false,
             "go",
             &settings,
             resume,
@@ -1815,6 +1817,7 @@ fn resume_context_and_image_calls() {
             &s,
             &[],
             &[],
+            false,
             "go",
             &settings,
             resume,
@@ -1863,6 +1866,7 @@ fn resume_context_and_image_calls() {
             &s,
             &[],
             &[],
+            false,
             "go",
             &settings,
             true,
@@ -2041,6 +2045,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
             &s,
             &[],
             &[],
+            false,
             "retry",
             &app.settings,
             true,
@@ -2387,6 +2392,7 @@ async fn plugin_bridge_generation_and_prompt() {
             &s,
             &[],
             &[],
+            false,
             "go",
             &app.settings,
             resume,
@@ -2407,6 +2413,7 @@ async fn plugin_bridge_generation_and_prompt() {
             &s,
             &[],
             &[],
+            false,
             "go",
             &app.settings,
             false,
@@ -5025,6 +5032,7 @@ fn manifest_prioritizes_explicit_images() {
         &Default::default(),
         &refs,
         &[],
+        false,
         "go",
         &Settings::new(tmp.path().into()),
         true,
@@ -5152,6 +5160,7 @@ fn profiles_and_role_context() {
             &Default::default(),
             &[],
             &[],
+            false,
             "go",
             &s,
             resume,
@@ -5505,7 +5514,10 @@ echo '{"type":"turn.completed"}'
             "lead".into(),
             None,
             Default::default(),
-            Default::default(),
+            AgentRunOptions {
+                blind_mode: true,
+                ..Default::default()
+            },
         )
         .unwrap();
     let mut started = vec![];
@@ -5533,6 +5545,11 @@ echo '{"type":"turn.completed"}'
     assert_eq!(workers.len(), 2);
     for w in workers {
         assert!(started.contains(&w["runId"]));
+        assert!(
+            runs::get(&b.space_dir, w["runId"].as_str().unwrap())
+                .unwrap()
+                .blind_mode
+        );
         assert_eq!(w["status"], "done");
         assert_eq!(w["responseText"], "verified");
     }
@@ -5671,6 +5688,7 @@ fn harness_settings_roundtrip_and_compaction() {
             &Default::default(),
             &[],
             &[],
+            false,
             "go",
             &s,
             resume,
@@ -6053,6 +6071,7 @@ fn skills_progressive_prompt() {
             &Default::default(),
             &[],
             &[],
+            false,
             prompt,
             &settings,
             resume,
@@ -6083,4 +6102,115 @@ fn skills_progressive_prompt() {
         assert!(msg.contains(&d.entry.path) && msg.contains("Invoked skills:"));
         assert_eq!(msg.matches("Private body").count(), 1);
     }
+}
+
+#[tokio::test]
+async fn blind_mode_hides_canvas_media_and_prompts_but_preserves_settings() {
+    let (tmp, store, board, _) = fixture();
+    let a = store.commit(&board.space_dir, "secret.png".into(),
+        std::fs::read(Path::new(&board.scratch_dir).join("sample.png")).unwrap(),
+        Import {
+            label: Some("secret label".into()),
+            recipe: Some(ArtifactRecipe {
+                prompt: Some("secret prompt".into()),
+                summary: Some("secret summary".into()),
+                command: Some("secret command".into()),
+                model: Some("model-a".into()),
+                params: Some(json!({"prompt":"secret","negativePrompt":"secret","seed":42,"steps":20,"cfg":6.5,"loras":["style"]})),
+                metadata: Some(json!({"nodes":[{"text":"secret","negative_prompt":"secret","caption":"secret","positive":"secret","negative":"secret","positivePrompt":"secret","sampler":"euler"}]})),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }).unwrap();
+    let mut b = store.board(&board.space_dir).unwrap();
+    b.artifacts[0].thumb_path = Some("secret-thumb.png".into());
+    let selection = SelectionSnapshot {
+        artifact_ids: vec![a.id.clone()],
+        ..Default::default()
+    };
+    let settings = Settings::new(tmp.path().into());
+    for resumed in [false, true] {
+        let (prompt, images) = codex::context(
+            &b,
+            &selection,
+            &[],
+            std::slice::from_ref(&a.file_path),
+            true,
+            "settings",
+            &settings,
+            resumed,
+            &Default::default(),
+            None,
+            Some("secret handoff"),
+            None,
+            AgentProvider::Codex,
+        );
+        assert!(images.is_empty());
+        assert!(prompt.contains("BLIND MODE ACTIVE:"));
+        assert!(prompt.contains(r#""blindRedacted":true"#));
+        assert!(prompt.contains(&a.id));
+        for hidden in [
+            "filePath",
+            "thumbPath",
+            r#""label""#,
+            "assetsDir",
+            &b.assets_dir,
+            "secret",
+        ] {
+            assert!(!prompt.contains(hidden), "{hidden}");
+        }
+    }
+    let app = Backend::start(store, settings, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "blind".into(),
+            space_dir: b.space_dir.clone(),
+            blind_mode: true,
+            selected_artifact_ids: selection.artifact_ids,
+            status: "running".into(),
+            ..Default::default()
+        },
+        tx,
+    )
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for suffix in ["", "&all=1", "&all=true"] {
+        let ctx = client
+            .get(format!("{}/context?runId=blind{suffix}", app.url))
+            .bearer_auth(&app.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(ctx["blindMode"], true);
+        assert_eq!(ctx.get("assetsDir"), Some(&Value::Null));
+        assert!(!ctx.to_string().contains("secret"));
+        let selected = &ctx["selectedArtifacts"][0];
+        assert_eq!(selected["filePath"], "");
+        assert_eq!(selected["label"], "");
+        assert!(selected["thumbPath"].is_null());
+        let recipe = &selected["recipe"];
+        assert!(recipe["prompt"].is_null());
+        assert_eq!(recipe["model"], "model-a");
+        assert_eq!(
+            recipe["params"],
+            json!({"seed":42,"steps":20,"cfg":6.5,"loras":["style"]})
+        );
+        assert_eq!(recipe["metadata"], json!({"nodes":[{"sampler":"euler"}]}));
+        if !suffix.is_empty() {
+            assert!(ctx["board"]["assetsDir"].is_null());
+            assert_eq!(&ctx["board"]["artifacts"][0], selected);
+        }
+    }
+    assert_eq!(
+        app.store.board(&b.space_dir).unwrap().artifacts[0].file_path,
+        a.file_path
+    );
 }

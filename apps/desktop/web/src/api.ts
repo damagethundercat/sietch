@@ -269,7 +269,7 @@ const tauriApi: SietchApi = {
   runAgent: (spaceDir, prompt, threadId, selection, options) =>
     invoke("run_agent", {
       spaceDir, prompt, threadId, selection,
-      provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode,
+      provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode, blindMode: options?.blindMode,
       handoffContext: options?.handoffContext, references: options?.references,
       extraImages: options?.extraImages?.length ? options.extraImages : undefined,
       accountId: options?.accountId, profileId: options?.profileId, autoFailover: options?.autoFailover,
@@ -1480,7 +1480,7 @@ class MockBackend {
       let accountId = options?.accountId ?? accounts.find((a) => a.isDefault)?.id;
       let thread = threadId ?? uid("thread");
       const log: RunLogEntry = {
-        ...options, provider, accountId, runId, spaceDir, prompt, threadId: thread,
+        ...options, blindMode: options?.blindMode ?? false, provider, accountId, runId, spaceDir, prompt, threadId: thread,
         selectedArtifactIds: selection.artifactIds, selectedNoteIds: selection.noteIds,
         startedAt: new Date().toISOString(), status: "running", thinking: [], commands: [],
         committedArtifactIds: [], responseText: "",

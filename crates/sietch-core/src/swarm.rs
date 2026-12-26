@@ -106,6 +106,7 @@ async fn spawn(State(app): State<App>, headers: HeaderMap, Json(mut body): Json<
         (
             p.space_dir.clone(),
             AgentRunOptions {
+                blind_mode: p.blind_mode,
                 parent_run_id: Some(parent.clone()),
                 root_run_id: Some(p.root_run_id.clone().unwrap_or_else(|| parent.clone())),
                 provider: Some(p.provider),

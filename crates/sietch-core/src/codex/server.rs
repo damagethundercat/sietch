@@ -241,7 +241,11 @@ pub(super) async fn execute(
     let path = settings::resolve(&cfg.codex_path);
     let key = SlotKey {
         account_id: account.id.clone(),
-        fingerprint: format!("codex:{}", path.display()),
+        fingerprint: format!(
+            "codex:{}:blind={}",
+            path.display(),
+            u8::from(options.blind_mode)
+        ),
     };
     let mut lease = match app.pool.acquire(AgentProvider::Codex, &key, thread)? {
         Acquired::Reused(lease) => lease,

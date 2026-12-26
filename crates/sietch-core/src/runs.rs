@@ -134,6 +134,9 @@ impl Backend {
             if active.steer_tx.is_none() {
                 return failed("unsupported");
             }
+            if active.log.blind_mode && !extra_images.is_empty() {
+                return failed("blind_mode");
+            }
             active.log.space_dir.clone()
         };
         let extra_images = codex::validated_images(&space, &extra_images)?;

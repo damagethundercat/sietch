@@ -590,6 +590,7 @@ pub(crate) async fn execute(
         &selection,
         &options.references,
         &options.extra_images,
+        options.blind_mode,
         &user_prompt,
         &app.settings,
         thread.is_some(),
@@ -609,17 +610,28 @@ pub(crate) async fn execute(
     let path = path.to_string_lossy();
     // The pool can fall back to any slot with this key. A Claude process
     // cannot switch conversations, even if every launch flag matches.
+    let privacy = format!("blind={}", u8::from(options.blind_mode));
     let claude_slot_key = |sid: &str| SlotKey {
         account_id: account.id.clone(),
-        fingerprint: json!(["claude", path, b.space_dir, mode, model, effort, fast, sid])
-            .to_string(),
+        fingerprint: json!([
+            "claude",
+            path,
+            b.space_dir,
+            mode,
+            model,
+            effort,
+            fast,
+            sid,
+            privacy
+        ])
+        .to_string(),
     };
     let key = thread
         .as_deref()
         .map(claude_slot_key)
         .unwrap_or_else(|| SlotKey {
             account_id: account.id.clone(),
-            fingerprint: format!("claude:pending:{}", store::id()),
+            fingerprint: format!("claude:pending:{}:{privacy}", store::id()),
         });
     let mut lease = match app
         .pool
