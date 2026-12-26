@@ -1,6 +1,5 @@
 import { Brush, Film, Maximize2, Play, Trash2 } from "lucide-react";
-import { memo, useRef, useState, type MouseEvent, type PointerEvent, type SyntheticEvent } from "react";
-import { mediaSrc } from "../../api";
+import { memo, useEffect, useRef, useState, type MouseEvent, type PointerEvent, type SyntheticEvent } from "react";
 import { artifactCaption, useArtifactSrc } from "../../lib/artifact";
 import type { CanvasArtifact } from "../../types";
 
@@ -20,6 +19,9 @@ const HANDLES: [ResizeHandle, string][] = [
   ["ne", "top-0 right-0 z-20 size-[calc(14px*var(--canvas-chrome,1))] translate-x-1/2 -translate-y-1/2 cursor-nesw-resize"],
   ["sw", "bottom-0 left-0 z-20 size-[calc(14px*var(--canvas-chrome,1))] -translate-x-1/2 translate-y-1/2 cursor-nesw-resize"],
 ];
+
+/** Pointer rest before a poster starts playing, so sweeping over cards creates no decoders. */
+const PLAY_DWELL_MS = 120;
 
 interface Props {
   w?: number;
@@ -75,7 +77,21 @@ export const ArtifactCard = memo(function ArtifactCard({
   // Keyed by source, so a replaced file gets another try.
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const unplayable = isVideo && !staticVideo && failedSrc === src;
-  const poster = staticVideo && a.thumbPath ? mediaSrc(a.thumbPath) : undefined;
+  // Posters share the image thumbnails' failure tracking and repair, which the hook skips for
+  // videos. `onError` is only set while the thumbnail is usable; `src` is the video file otherwise.
+  const posterSrc = useArtifactSrc(isVideo ? { ...a, mediaKind: "image" } : a, false, spaceDir);
+  const poster = isVideo && posterSrc.onError ? posterSrc.src : undefined;
+
+  const canPlay = hovered && !!poster && !staticVideo && !unplayable;
+  const [playVideo, setPlayVideo] = useState(false);
+  useEffect(() => {
+    if (!canPlay) return;
+    const timer = window.setTimeout(() => setPlayVideo(true), PLAY_DWELL_MS);
+    return () => {
+      window.clearTimeout(timer);
+      setPlayVideo(false);
+    };
+  }, [canPlay]);
 
   const stop = (e: PointerEvent | MouseEvent) => e.stopPropagation();
 
@@ -110,12 +126,18 @@ export const ArtifactCard = memo(function ArtifactCard({
               : "border-line shadow-[0_4px_16px_rgba(0,0,0,0.28)]"
         }`}
       >
+        {poster && (
+          <img key={poster} src={poster} alt={artifactCaption(a)} draggable={false} onError={posterSrc.onError}
+            className="pointer-events-none h-full w-full object-contain" />
+        )}
         {staticVideo ? (
-          poster && <img src={poster} alt="" draggable={false}
-            className="pointer-events-none h-full w-full object-contain"
-            onError={(e) => { e.currentTarget.hidden = true; }} key={poster} />
+          !poster && (
+            <div className="pointer-events-none flex h-full w-full items-center justify-center bg-band">
+              <Film size={18} className="text-fg-faint" />
+            </div>
+          )
         ) : unplayable ? (
-          <div className="flex h-full w-full items-center justify-center p-2">
+          <div className="absolute inset-0 flex items-center justify-center p-2">
             <button
               title="크게 보기"
               className="flex max-w-full items-center gap-1.5 rounded-[6px] border-[0.5px] border-line-2 bg-base px-2 py-1 text-[12px] text-fg-muted hover:text-fg"
@@ -127,6 +149,8 @@ export const ArtifactCard = memo(function ArtifactCard({
               <span className="truncate">영상 · 외부 앱에서 재생</span>
             </button>
           </div>
+        ) : poster ? (
+          canPlay && playVideo && <HoverVideo key={src} src={src} onUnplayable={() => setFailedSrc(src)} />
         ) : isVideo ? (
           <video
             src={src}
@@ -227,6 +251,39 @@ export const ArtifactCard = memo(function ArtifactCard({
     </div>
   );
 });
+
+/** Plays over the poster, which stays visible until the first frame is ready. */
+function HoverVideo({ src, onUnplayable }: { src: string; onUnplayable: () => void }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  const [ready, setReady] = useState(false);
+  // A detached element keeps its decoder until collected, so the source is released explicitly.
+  // Setting it here as well lets the effect run twice under StrictMode.
+  useEffect(() => {
+    const video = ref.current;
+    if (!video) return;
+    video.src = src;
+    return () => {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    };
+  }, [src]);
+  return (
+    <video
+      ref={ref}
+      className={`pointer-events-none absolute inset-0 h-full w-full object-contain ${ready ? "" : "opacity-0"}`}
+      autoPlay
+      muted
+      loop
+      playsInline
+      preload="auto"
+      onLoadedData={() => setReady(true)}
+      onError={onUnplayable}
+      // Audio-only decoding raises no error but has no picture either.
+      onLoadedMetadata={(e) => !e.currentTarget.videoWidth && onUnplayable()}
+    />
+  );
+}
 
 function AnnotationInput({ initial, onDone }: { initial: string; onDone: (value: string | null) => void }) {
   const [value, setValue] = useState(initial);

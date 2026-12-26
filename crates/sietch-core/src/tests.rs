@@ -7387,3 +7387,158 @@ async fn fallback_canvas_utf8() {
     }
     server.abort();
 }
+
+#[test]
+fn streaming_mp4_dimensions_faststart_and_moov_at_end() {
+    use std::io::{Seek, SeekFrom, Write};
+    fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [&((body.len() + 8) as u32).to_be_bytes()[..], name, body].concat()
+    }
+    // A 64-bit size includes the 16-byte header.
+    fn wide_atom(name: &[u8; 4], body_len: u64) -> Vec<u8> {
+        [
+            &1u32.to_be_bytes()[..],
+            name,
+            &(body_len + 16).to_be_bytes(),
+        ]
+        .concat()
+    }
+    let mut tkhd = vec![0; 84];
+    tkhd[3] = 1;
+    tkhd[76..80].copy_from_slice(&(2160u32 << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&(3840u32 << 16).to_be_bytes());
+    let hdlr = atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide");
+    let trak = [atom(b"tkhd", &tkhd), atom(b"mdia", &hdlr)].concat();
+    let moov = atom(b"moov", &atom(b"trak", &trak));
+    let ftyp = atom(b"ftyp", b"isom\0\0\0\0");
+    let mdat = atom(b"mdat", &[7; 64]);
+    let to_eof = [&[0; 4][..], b"mdat", &[7; 64]].concat();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("clip.mp4");
+    let expected = ("video/mp4", 2160, 3840);
+    for parts in [
+        [&ftyp, &moov, &mdat],
+        [&ftyp, &mdat, &moov],
+        [&ftyp, &moov, &to_eof],
+    ] {
+        std::fs::write(&path, parts.map(|p| p.as_slice()).concat()).unwrap();
+        assert_eq!(store::media_from_file(&path).unwrap(), expected);
+        assert_eq!(
+            store::media(&std::fs::read(&path).unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    // A large 64-bit `mdat` in front of `moov` is skipped, not read.
+    const BODY: u64 = 100 * 1024 * 1024;
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(&ftyp).unwrap();
+    file.write_all(&wide_atom(b"mdat", BODY)).unwrap();
+    file.seek(SeekFrom::Current(BODY as i64)).unwrap();
+    file.write_all(&moov).unwrap();
+    drop(file);
+    assert_eq!(store::media_from_file(&path).unwrap(), expected);
+
+    // Malformed sizes end the walk instead of looping or overflowing.
+    for bad in [
+        [&2u32.to_be_bytes()[..], b"free", &[0; 16]].concat(),
+        [&1u32.to_be_bytes()[..], b"free", &3u64.to_be_bytes()].concat(),
+        [&1u32.to_be_bytes()[..], b"free", &u64::MAX.to_be_bytes()].concat(),
+        [&1u32.to_be_bytes()[..], b"free"].concat(),
+        atom(b"mdat", &[0; 16]),
+    ] {
+        std::fs::write(&path, [&ftyp[..], &bad].concat()).unwrap();
+        assert!(store::media_from_file(&path).is_err());
+    }
+}
+
+#[test]
+fn streaming_file_commit_and_video_thumbnail() {
+    use std::fs;
+    let (_tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let src = Path::new(&b.scratch_dir).join("clip.mp4");
+
+    // Undecodable video: imported without a poster, and not retried on every open.
+    let broken = b"\0\0\0\x08ftyp\0\0\0\x08mdat\0\0\0\x08moov";
+    fs::write(&src, broken).unwrap();
+    let a = store.file(d, &src, Import::default()).unwrap();
+    assert_eq!(fs::read(&a.file_path).unwrap(), broken);
+    assert!(a.thumb_path.is_none());
+    store.open(Path::new(d), None).unwrap();
+    assert_eq!(wait_for_backfill(&store, d), 0);
+    let fresh = Store::new(Arc::new(|_| {}));
+    for _ in 0..2 {
+        fresh.open(Path::new(d), None).unwrap();
+        assert_eq!(wait_for_backfill(&fresh, d), 1);
+    }
+
+    // Rejected sources leave nothing behind in assets/.
+    let bad = Path::new(&b.scratch_dir).join("bad.mp4");
+    fs::write(&bad, [0; 64]).unwrap();
+    assert!(store.file(d, &bad, Import::default()).is_err());
+    let opt = Import {
+        media_kind: Some(MediaKind::Image),
+        ..Default::default()
+    };
+    assert!(store.file(d, &src, opt).is_err());
+    store.fail_next_write(d);
+    assert!(store.file(d, &src, Import::default()).is_err());
+    assert_eq!(fs::read_dir(&b.assets_dir).unwrap().count(), 1);
+    store.edit(d, false, vec![], vec![a.id]).unwrap();
+
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "testsrc2=size=720x1280:rate=10:duration=0.5"])
+        .args(["-c:v", "mpeg4"])
+        .arg(&src)
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("ffmpeg unavailable, skipping video thumbnails");
+        return;
+    }
+    let check = |thumb: &str| {
+        assert!(thumb.ends_with(".jpg"));
+        assert!(fs::read(thumb).unwrap().starts_with(&[0xff, 0xd8, 0xff]));
+        assert_eq!(image::image_dimensions(thumb).unwrap(), (432, 768));
+    };
+    let a = store.file(d, &src, Import::default()).unwrap();
+    assert_eq!((a.width, a.height), (720, 1280));
+    assert_eq!(fs::read(&a.file_path).unwrap(), fs::read(&src).unwrap());
+    let thumb = a.thumb_path.as_deref().expect("video poster expected");
+    check(thumb);
+    // In-memory commits get one too.
+    let bytes = fs::read(&src).unwrap();
+    let c = store
+        .commit(d, "clip.mp4".into(), bytes, Import::default())
+        .unwrap();
+    check(c.thumb_path.as_deref().unwrap());
+
+    // A board from before video posters gains them when opened.
+    fs::remove_file(thumb).unwrap();
+    store.open(Path::new(d), None).unwrap();
+    wait_for_backfill(&store, d);
+    let board = store.board(d).unwrap();
+    check(board.artifacts[0].thumb_path.as_deref().unwrap());
+    // Corrupt posters are repaired in place.
+    fs::write(thumb, [0x41; 24]).unwrap();
+    assert_eq!(
+        store.repair_thumbnail(d, &a.id).unwrap().as_deref(),
+        Some(thumb)
+    );
+    check(thumb);
+
+    // A clip with a single frame has nothing at 0.1s.
+    let single = Path::new(&b.scratch_dir).join("single.mp4");
+    assert!(std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "testsrc2=size=64x48:rate=25"])
+        .args(["-frames:v", "1", "-c:v", "mpeg4"])
+        .arg(&single)
+        .status()
+        .unwrap()
+        .success());
+    let s = store.file(d, &single, Import::default()).unwrap();
+    let dims = image::image_dimensions(s.thumb_path.unwrap()).unwrap();
+    assert_eq!(dims, (64, 48));
+}
