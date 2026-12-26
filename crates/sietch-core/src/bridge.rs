@@ -538,13 +538,17 @@ async fn context(
                 let section = b.sections.iter().find(|s| {
                     a.x >= s.x && a.y >= s.y && a.x+a.w <= s.x+s.w && a.y+a.h <= s.y+s.h
                 });
-                json!({
+                let mut summary = json!({
                     "id":a.id, "label":a.label, "mediaKind":a.media_kind,
                     "x":a.x, "y":a.y, "w":a.w, "h":a.h, "width":a.width, "height":a.height,
                     "stage":r.and_then(|r|r.stage.as_ref()), "model":r.and_then(|r|r.model.as_ref()),
                     "pluginId":r.and_then(|r|r.plugin_id.as_ref()), "method":r.and_then(|r|r.method.as_ref()),
                     "sectionId":section.map(|s|&s.id)
-                })
+                });
+                if let Some(seconds) = a.duration_secs {
+                    summary["durationSecs"] = json!(seconds);
+                }
+                summary
             }).collect();
             payload["board"] = json!({"id":b.id,"title":b.title,"artifacts":artifacts,"sections":b.sections,"notes":b.notes});
         }
@@ -1161,6 +1165,7 @@ async fn panel_asset(
         "wav" => "audio/wav",
         "m4a" => "audio/mp4",
         "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
         "glsl" | "frag" | "vert" | "wgsl" | "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };

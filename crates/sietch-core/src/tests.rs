@@ -938,15 +938,15 @@ fn agy_legacy_and_roundtrip() {
 #[test]
 fn balanced_sizes() {
     for (x, y) in [(3, 4), (1, 1), (16, 9), (21, 9), (9, 16)] {
-        let (w, h) = store::card_size(x, y, false);
+        let (w, h) = store::card_size(x, y, MediaKind::Image);
         assert!((w / h - x as f64 / y as f64).abs() < 1e-10);
         assert!((w * h - 330. * 330.).abs() < 1e-6);
         if x > y {
             assert!(w > 430. && h > 210.)
         }
     }
-    assert_eq!(store::card_size(0, 0, true), (384., 216.));
-    assert_eq!(store::card_size(0, 1, false), (320., 320.));
+    assert_eq!(store::card_size(0, 0, MediaKind::Video), (384., 216.));
+    assert_eq!(store::card_size(0, 1, MediaKind::Image), (320., 320.));
 }
 #[test]
 fn agy_image_tools() {
@@ -1784,7 +1784,7 @@ fn mp4_track_dimensions_and_rotation() {
         .concat();
         let (_, x, y) = store::media(&file(&tracks)).unwrap();
         assert_eq!((x, y), if rotate { (h, w) } else { (w, h) });
-        let (cw, ch) = store::card_size(x, y, true);
+        let (cw, ch) = store::card_size(x, y, MediaKind::Video);
         assert!((cw / ch - x as f64 / y as f64).abs() < 1e-10);
     }
 }
@@ -7541,4 +7541,127 @@ fn streaming_file_commit_and_video_thumbnail() {
     let s = store.file(d, &single, Import::default()).unwrap();
     let dims = image::image_dimensions(s.thumb_path.unwrap()).unwrap();
     assert_eq!(dims, (64, 48));
+}
+
+#[test]
+fn audio_artifact_commit_and_aliases() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (temp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    // Mono PCM, 8 kHz, 16 bits, 2000 samples.
+    let mut wav = b"RIFF".to_vec();
+    wav.extend(4036u32.to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(8000u32.to_le_bytes());
+    wav.extend(16000u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(4000u32.to_le_bytes());
+    wav.resize(4044, 0);
+    let audio = store
+        .bytes(
+            d,
+            "tone.wav".into(),
+            "audio/wav".into(),
+            STANDARD.encode(&wav),
+            Import {
+                media_kind: Some(MediaKind::Audio),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(audio.duration_secs, Some(0.25));
+    assert_eq!(json!(audio)["durationSecs"], 0.25);
+    assert_eq!(json!(audio)["mediaKind"], "audio");
+    assert!(store
+        .commit(
+            d,
+            "tone.wav".into(),
+            wav,
+            Import {
+                media_kind: Some(MediaKind::Image),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+    fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [&((body.len() + 8) as u32).to_be_bytes()[..], name, body].concat()
+    }
+    let track = |kind: &[u8]| {
+        atom(
+            b"trak",
+            &atom(b"mdia", &atom(b"hdlr", &[&[0; 8][..], kind].concat())),
+        )
+    };
+    let mp4 = |brand: &[u8], tracks: &[u8]| {
+        [
+            atom(b"ftyp", brand),
+            atom(b"mdat", &[]),
+            atom(b"moov", tracks),
+        ]
+        .concat()
+    };
+    let mut artifacts = vec![audio];
+    for (ext, mime, data) in [
+        ("mp3", "audio/mpeg", b"ID3\x04\0\0\0\0\0\0".to_vec()),
+        ("ogg", "audio/ogg", b"OggS".to_vec()),
+        ("flac", "audio/flac", b"fLaC".to_vec()),
+        ("m4a", "audio/mp4", mp4(b"isom", &track(b"soun"))),
+        ("m4a", "audio/mp4", mp4(b"M4A ", &[])),
+    ] {
+        assert_eq!(store::media(&data).unwrap(), (mime, 320, 112));
+        let path = temp.path().join(format!("audio.{ext}"));
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(store::media_from_file(&path).unwrap(), (mime, 320, 112));
+        let a = store.agent_file(d, &path, Import::default(), None).unwrap();
+        assert_eq!(a.mime_type, mime);
+        assert!(a.filename.ends_with(&format!(".{ext}")));
+        artifacts.push(a);
+    }
+    let hinted = store
+        .commit(d, "hint.m4a".into(), mp4(b"isom", &[]), Import::default())
+        .unwrap();
+    artifacts.push(hinted);
+    let mixed = mp4(b"M4A ", &[track(b"soun"), track(b"vide")].concat());
+    assert_eq!(store::media(&mixed).unwrap().0, "video/mp4");
+    let path = temp.path().join("video.m4a");
+    std::fs::write(&path, mixed).unwrap();
+    let video = store.file(d, &path, Import::default()).unwrap();
+    assert!(video.media_kind == MediaKind::Video);
+    assert!(video.filename.ends_with(".mp4"));
+    assert!(json!(video).get("durationSecs").is_none());
+    let files = store.list_workspace_files(d).unwrap();
+    for a in &artifacts {
+        assert!(a.media_kind == MediaKind::Audio);
+        assert_eq!((a.width, a.height, a.w, a.h), (320, 112, 320., 112.));
+        assert!(a.thumb_path.is_none());
+        assert!(files
+            .iter()
+            .any(|f| f.name == a.filename && f.is_media && f.mime_type == a.mime_type));
+    }
+    let selection = SelectionSnapshot {
+        artifact_ids: vec![artifacts[0].id.clone(), video.id, artifacts[1].id.clone()],
+        ..Default::default()
+    };
+    let (prompt, images) = codex::context(
+        &store.board(d).unwrap(),
+        &selection,
+        &[],
+        &[],
+        false,
+        false,
+        "go",
+        &Settings::new(temp.path().into()),
+        false,
+        &Default::default(),
+        None,
+        None,
+        None,
+        AgentProvider::Codex,
+        &mut Default::default(),
+    );
+    assert!(images.is_empty());
+    for key in ["@audio1", "@video1", "@audio2", "durationSecs"] {
+        assert!(prompt.contains(key), "{key}");
+    }
 }
