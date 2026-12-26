@@ -1287,6 +1287,11 @@ fn codex_reasoning_view_image_and_tools_hint() {
     );
     assert!(msg.contains("Local media tools: python="));
     assert!(msg.contains("ffmpeg="));
+    // Agents no longer author prose about how a result was made.
+    for old in ["--summary", "--method", "method", "Korean summary"] {
+        assert!(!msg.contains(old), "{old}");
+    }
+    assert!(msg.contains("--params-json"));
 }
 
 #[test]
@@ -2231,6 +2236,12 @@ fn plugin_stdio_child() {
                 assert_eq!(refs[2]["mediaKind"], "mask");
                 assert_eq!(refs[2]["maskForId"], refs[1]["id"]);
                 std::fs::copy(refs[1]["path"].as_str().unwrap(), dir.join("result.png")).unwrap();
+                if p["params"]["bare"] == true {
+                    send(
+                        json!({"jsonrpc":"2.0","id":q["id"],"result":{"path":"result.png","method":" "}}),
+                    );
+                    continue;
+                }
                 json!({"path":"result.png","mediaKind":"image","model":"draw-v2","metadata":{"nested":{"values":[1,true]}},"label":"Result","method":"Mock process","summary":"Done","checkpoint":"weights","loras":[{"name":"style","strength":0.75}],"seed":99,"steps":8,"cfg":3.5,"params":p["params"],"command":"draw"})
             }
             _ => panic!(),
@@ -2563,6 +2574,20 @@ async fn plugin_bridge_generation_and_prompt() {
         .await
         .unwrap()
         .contains("cancelled"));
+    // Neither the agent nor the plugin describes the work, so the host names the method.
+    let bare: Value = post(
+        "generate",
+        json!({"modelId":"mock_1-a:draw","spaceDir":d,"prompt":"plain","params":{"bare":true},"parentIds":[video.id,image.id,mask.id]}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(bare["recipe"]["method"], "Mock Draw");
+    assert!(bare["recipe"].get("summary").is_none_or(Value::is_null));
     app.plugins.stop_all().await;
 }
 

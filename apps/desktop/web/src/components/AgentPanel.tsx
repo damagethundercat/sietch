@@ -5,7 +5,8 @@ import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef
 import { api, blobToBase64, errorText, mediaSrc } from "../api";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
-import { contextUsage } from "../lib/usage";
+import { compactTokens, contextUsage, pct } from "../lib/usage";
+import { HoverCard, SlimBar, useHoverCard } from "./HoverCard";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 import { Ring } from "./Ring";
 import {
@@ -385,7 +386,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
         className="scroll-thin min-h-0 flex-1 overflow-y-auto px-[16px] py-[16px] [overflow-wrap:anywhere]"
         onScroll={onScroll}
       >
-        <div className="mx-auto flex min-h-full w-full max-w-[1040px] flex-col gap-[16px]">
+        <div className="mx-auto flex min-h-full w-full max-w-[760px] flex-col gap-[16px]">
           {loading && turns.length === 0 ? (
             <div role="status" className="flex flex-1 items-center justify-center gap-2 px-4 text-[13px] text-fg-muted">
               <Loader2 size={14} className="animate-spin" /> 대화 기록을 불러오는 중…
@@ -404,7 +405,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
       <div className="relative shrink-0 px-[12px] pb-[12px]">
         {suggesting && (
           <div className="pointer-events-none absolute inset-x-[12px] bottom-full z-30 mb-1.5">
-            <div id={listId} role="listbox" aria-label={suggestingRefs ? "캔버스 참조" : "스킬"} className="menu pop-in scroll-thin pointer-events-auto mx-auto max-h-[min(264px,40vh)] w-full max-w-[1040px] overflow-y-auto">
+            <div id={listId} role="listbox" aria-label={suggestingRefs ? "캔버스 참조" : "스킬"} className="menu pop-in scroll-thin pointer-events-auto mx-auto max-h-[min(264px,40vh)] w-full max-w-[760px] overflow-y-auto">
               {suggestingRefs ? suggestions.map((r, i) => (
                 <div key={r.id} {...optionProps(i)}>
                   <RefThumb r={r} size={28} spaceDir={board?.spaceDir} />
@@ -422,7 +423,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
             </div>
           </div>
         )}
-        <div ref={composerRef} className="composer mx-auto w-full max-w-[1040px] p-[10px]">
+        <div ref={composerRef} className="composer mx-auto w-full max-w-[760px] p-[10px]">
           {pasteError && (
             <p role="alert" className="flex items-center gap-2 px-2 pb-1.5 text-[12px] text-fg-soft">
               <span className="min-w-0 flex-1 truncate" title={pasteError}>{pasteError}</span>
@@ -538,10 +539,7 @@ export function AgentPanel({ panelButtons, ref, session, sessionId, settings, bo
               accountId={accountId} onAccount={(a) => void session.setAccount(id, a)}
               onFastMode={setFastMode} />}
             <div className="ml-auto flex shrink-0 items-center gap-2 pl-1">
-              <span role="meter" aria-label={context.label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(context.value * 100)}
-                title={context.label} className="context-ring">
-                <Ring value={context.value} size={18} />
-              </span>
+              <ContextRing context={context} />
               {running && (
                 <button className="send-btn" onClick={() => void session.cancelFor(id)} title="중단" aria-label="중단">
                   <Square size={12} fill="currentColor" />
@@ -819,7 +817,7 @@ function RunItems({ items: all, status, children, footer, ...view }: ItemProps &
         return <Steps key={i + status} items={group.steps} running={status === "running" && i === groups.length - 1} spinner={!footer} {...view} />;
       case "artifacts":
         return (
-          <div key={i} className="flex flex-wrap gap-1.5">
+          <div key={i} className="flex flex-wrap gap-2">
             {group.artifacts.map((a, n) => <ArtifactChip key={n} a={a} {...view} />)}
           </div>
         );
@@ -964,6 +962,29 @@ function WorkerRow({ worker: w, onStop, onOpen, onOpenSubagent, ...view }: ItemP
   );
 }
 
+/** How full the context is. Its numbers are in the hover card. */
+function ContextRing({ context }: { context: ReturnType<typeof contextUsage> }) {
+  const { card, trigger } = useHoverCard();
+  const { value, used, size, notes } = context;
+  return (
+    <>
+      <span {...trigger} tabIndex={0} role="meter" aria-label={context.label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(value * 100)}
+        className="context-ring rounded-full">
+        <Ring value={value} size={18} />
+      </span>
+      <HoverCard {...card} side="top" className="w-[208px]">
+        <div className="mb-1.5 flex items-baseline justify-between gap-2">
+          <span className="text-fg-soft">컨텍스트</span>
+          <span className="font-medium text-fg">{pct(value * 100)} 사용</span>
+        </div>
+        <SlimBar value={value * 100} />
+        <div className="mt-1.5">{size ? `${compactTokens(used)} / ${compactTokens(size)} 토큰` : "아직 사용 기록이 없습니다"}</div>
+        {notes.length > 0 && <div className="mt-0.5 text-[11px] text-fg-faint">{notes.join(" · ")}</div>}
+      </HoverCard>
+    </>
+  );
+}
+
 type ItemProps = Pick<Props, "board" | "onFocusArtifact" | "onPreviewFile">;
 type Step = Extract<AssistantItem, { type: "thinking" | "command" }>;
 
@@ -1103,23 +1124,34 @@ function StepRow({ item, board, onPreviewFile }: ItemProps & { item: Step }) {
   );
 }
 
-/** An item the run put on the canvas. */
+const CARD_H = 116;
+
+/** An item the run put on the canvas, as a preview card in its own proportions. */
 function ArtifactChip({ a, board, onFocusArtifact }: ItemProps & { a: CanvasArtifact }) {
   const caption = artifactCaption(a);
-  const method = a.recipe?.method;
+  const { src, onError } = useArtifactSrc(a, false, board?.spaceDir);
+  const mask = a.mediaKind === "mask";
+  const width = Math.round(Math.max(96, Math.min(196, (CARD_H * a.width) / a.height || CARD_H)));
   return (
     <button
       data-artifact-chip
-      className={`flex h-[32px] max-w-[min(300px,100%)] min-w-0 items-center gap-2 rounded-[8px] border-[0.5px] border-line-2 bg-band pr-2.5 pl-[3.5px] text-left transition-colors hover:bg-base ${QUIET_FOCUS}`}
+      className={`group relative max-w-full shrink-0 overflow-hidden rounded-[10px] border-[0.5px] border-line-2 transition-colors hover:border-line-3 ${mask ? "checker" : "bg-layer-1"} ${QUIET_FOCUS}`}
+      style={{ width, height: CARD_H }}
       onClick={() => onFocusArtifact(a.id)}
-      title={["캔버스에서 보기", caption, method].filter(Boolean).join(" · ")}
+      aria-label={`캔버스에서 보기 · ${caption}`}
     >
-      <span className="relative shrink-0">
-        <Thumb a={a} size={24} spaceDir={board?.spaceDir} />
-        {a.mediaKind === "video" && <Play size={10} className="absolute inset-0 m-auto text-white drop-shadow" fill="currentColor" />}
+      {a.mediaKind === "video"
+        ? <video src={src} muted playsInline preload="metadata" className="h-full w-full object-cover" />
+        : <img src={src} onError={onError} alt="" loading="lazy" draggable={false} className={`h-full w-full object-cover ${mask ? "opacity-80" : ""}`} />}
+      {mask && <span className="absolute inset-0 bg-danger/25 mix-blend-multiply" />}
+      {a.mediaKind === "video" && (
+        <span className="absolute inset-0 m-auto flex size-[30px] items-center justify-center rounded-full bg-black/55 text-white">
+          <Play size={13} className="ml-0.5" fill="currentColor" />
+        </span>
+      )}
+      <span className="absolute inset-x-0 bottom-0 bg-linear-to-t from-black/75 to-transparent px-2 pt-5 pb-1.5 text-left text-[11.5px] leading-[15px] text-white/90 group-hover:text-white">
+        <span className="block truncate">{caption}</span>
       </span>
-      <span className="min-w-[40px] truncate text-[12.5px] text-fg">{caption}</span>
-      {method && <span className="min-w-0 shrink-[3] truncate text-[11.5px] text-fg-muted">{method}</span>}
     </button>
   );
 }

@@ -352,7 +352,7 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
           </div>
         )}
         <div className="scroll-thin flex-1 space-y-5 overflow-y-auto p-4">
-          {a.recipe?.summary && <section>
+          {a.recipe?.summary?.trim() && <section>
             <div className="mb-1.5 text-xs text-fg-muted">작업 요약</div>
             <p className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere] select-text">{a.recipe.summary}</p>
           </section>}
@@ -364,7 +364,7 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
           )}
           <section className="space-y-1.5">
             {meta
-              .filter(([, v]) => v)
+              .filter(([, v]) => v?.trim())
               .map(([k, v]) => (
                 <div key={k} className="flex items-baseline gap-3 text-[13px] tabular-nums">
                   <span className="w-[84px] shrink-0 text-fg-muted [overflow-wrap:anywhere]">{k}</span>

@@ -108,11 +108,19 @@ pub(crate) fn method(model: Option<&str>) -> String {
     };
     format!("API · {name}")
 }
+/// The generator's label, or its plugin id when the manifest leaves that blank.
+fn plugin_method(label: String, plugin: &str) -> String {
+    if label.trim().is_empty() {
+        plugin.into()
+    } else {
+        label
+    }
+}
 impl Backend {
     pub(crate) fn generation_method(&self, model: Option<&str>) -> String {
         model
             .and_then(|m| self.plugins.find_generator(m))
-            .map(|(_, _, spec)| spec.label)
+            .map(|(plugin, _, spec)| plugin_method(spec.label, &plugin))
             .unwrap_or_else(|| method(model))
     }
     async fn generate_plugin(
@@ -169,6 +177,7 @@ impl Backend {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
             "Invalid job id"
         );
+        let fallback_method = plugin_method(spec.label, &plugin);
         let (jobs_root, output_dir) = allocate_plugin_job(Path::new(&board.scratch_dir))?;
         let req = plugins::PluginGenerateRequest {
             job_id: job_id.clone(),
@@ -210,7 +219,10 @@ impl Backend {
                 cfg: out.cfg,
                 params: out.params.or(g.params),
                 metadata: out.metadata,
-                method: out.method.or(Some(spec.label)),
+                method: out
+                    .method
+                    .filter(|m| !m.trim().is_empty())
+                    .or(Some(fallback_method)),
                 summary,
                 prompt: Some(g.prompt),
                 aspect_ratio: g.aspect_ratio,

@@ -3,21 +3,74 @@ import type { AgentProvider, AppSettings, ProviderAccountUsage } from "../types"
 import type { QuotaPosition } from "../lib/prefs";
 import { providerKey } from "./AgentControls";
 import { fiveHourWindow, pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
+import { HoverCard, SlimBar, useHoverCard } from "./HoverCard";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 import { Ring } from "./Ring";
 
-function details(name: string, usage: ProviderAccountUsage | undefined) {
+/** Every quota window of one account, or why there is none. */
+function AccountQuota({ usage, label }: { usage?: ProviderAccountUsage; label?: string }) {
   const windows = usage?.status === "available" ? usage.windows : [];
-  if (!windows.length) return `${name} · ${usage?.note || "한도 정보를 확인할 수 없습니다"}`;
-  return [
-    name,
-    ...windows.map((w) => [`${w.label} · 남음 ${pct(w.remainingPct)}`, resetClock(w.resetsAt), resetIn(w.resetsAt)].filter(Boolean).join(" · ")),
-  ].join("\n");
+  return (
+    <div className="space-y-2">
+      {label && <div className="truncate text-[11.5px] text-fg-soft">{label}</div>}
+      {!windows.length && <p className="[overflow-wrap:anywhere]">{usage?.note || "한도 정보를 확인할 수 없습니다"}</p>}
+      {windows.map((w) => {
+        const low = Math.round(w.remainingPct) < 15;
+        const reset = [resetClock(w.resetsAt), resetIn(w.resetsAt)].filter(Boolean).join(" · ");
+        return (
+          <div key={w.id}>
+            <div className="mb-1 flex items-baseline gap-2">
+              <span className="min-w-0 flex-1 truncate">{w.label}</span>
+              <span className={`shrink-0 font-medium ${low ? "text-danger" : "text-fg"}`}>{pct(w.remainingPct)} 남음</span>
+            </div>
+            <SlimBar value={w.remainingPct} low={low} />
+            {reset && <div className="mt-1 text-[11px] text-fg-faint">{reset}</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
-/** Remaining quota of every connected provider, one ring each: its default account. The others are in the tooltip. */
+function QuotaRing({ provider, accounts, rail, loading }: { provider: AgentProvider; accounts: ProviderAccountUsage[]; rail: boolean; loading: boolean }) {
+  const { card, trigger } = useHoverCard();
+  const usage = accounts.at(0);
+  const quota = fiveHourWindow(usage) ?? (usage?.status === "available" ? usage.windows[0] : undefined);
+  const left = quota ? Math.round(Math.max(0, Math.min(100, quota.remainingPct))) : null;
+  const name = providerNames[provider];
+  return (
+    <>
+      <button
+        {...trigger}
+        data-tauri-drag-region="false"
+        aria-label={`${name} 한도 ${left === null ? "확인 불가" : `${left}% 남음`} · 새로고침`}
+        className={`quota-ring ${rail ? "flex-col gap-0.5 px-1 py-1" : "gap-1.5 px-1.5"}`}
+        onClick={() => void refreshUsage(0)}
+      >
+        <Ring value={left === null ? null : left / 100} size={rail ? 26 : 22} low={left !== null && left < 15}>
+          <ProviderLogo provider={provider} size={rail ? 13 : 11} />
+        </Ring>
+        {left ?? "–"}
+      </button>
+      <HoverCard {...card} side={rail ? "right" : "bottom"} className="w-[248px]">
+        <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
+          <ProviderLogo provider={provider} size={14} />
+          {name}
+        </div>
+        <div className="mt-2.5 space-y-3">
+          {accounts.length > 1
+            ? accounts.map((u) => <AccountQuota key={u.accountId} usage={u} label={u.label} />)
+            : <AccountQuota usage={usage} />}
+        </div>
+        <div className="mt-2.5 border-t-[0.5px] border-line pt-2 text-[11px] text-fg-faint">{loading ? "새로고침 중…" : "클릭하여 새로고침"}</div>
+      </HoverCard>
+    </>
+  );
+}
+
+/** Remaining quota of every connected provider, one ring each: its default account. The others are in its hover card. */
 export function QuotaRings({ settings, position }: { settings: AppSettings | null; position: QuotaPosition }) {
-  const { accounts } = useUsage();
+  const { accounts, loading } = useUsage();
   useEffect(() => {
     void refreshUsage(5 * 60_000);
   }, []);
@@ -38,29 +91,7 @@ export function QuotaRings({ settings, position }: { settings: AppSettings | nul
       data-tauri-drag-region="false"
       className={rail ? "flex flex-col items-center gap-1.5 pb-1" : "quota-center flex items-center gap-1"}
     >
-      {providers.map((provider) => {
-        const all = usageOf(provider);
-        const usage = all.at(0);
-        const quota = fiveHourWindow(usage) ?? (usage?.status === "available" ? usage.windows[0] : undefined);
-        const left = quota ? Math.round(Math.max(0, Math.min(100, quota.remainingPct))) : null;
-        const name = providerNames[provider];
-        const title = all.length > 1 ? all.map((u) => details(`${name} · ${u.label}`, u)).join("\n\n") : details(name, usage);
-        return (
-          <button
-            key={provider}
-            data-tauri-drag-region="false"
-            title={title}
-            aria-label={`${providerNames[provider]} 한도 ${left === null ? "확인 불가" : `${left}% 남음`} · 새로고침`}
-            className={`quota-ring ${rail ? "flex-col gap-0.5 px-1 py-1" : "gap-1.5 px-1.5"}`}
-            onClick={() => void refreshUsage(0)}
-          >
-            <Ring value={left === null ? null : left / 100} size={rail ? 26 : 22} low={left !== null && left < 15}>
-              <ProviderLogo provider={provider} size={rail ? 13 : 11} />
-            </Ring>
-            {left ?? "–"}
-          </button>
-        );
-      })}
+      {providers.map((p) => <QuotaRing key={p} provider={p} accounts={usageOf(p)} rail={rail} loading={loading} />)}
     </div>
   );
 }
