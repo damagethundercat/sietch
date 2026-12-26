@@ -821,6 +821,7 @@ export type AgentEvent =
 87. **`save_pasted_image`** `({ spaceDir: string, filename?: string, mimeType: string, bytesBase64: string })` -> `WorkspaceFileEntry` (validates image MIME type and max 16 MiB size, atomically writes to `<spaceDir>/scratch/pasted-<ts>-<id>.<ext>`, and returns its workspace file entry for chat attachment without cluttering the canvas)
 88. **`cleanup_space_caches`** `({ spaceDir: string, options: CacheCleanupOptions })` -> `SpaceStorageSummary` (rechecks SHA-256 duplicates against assets, orphan thumbnails by live artifact ID and whole plugin job trees idle for at least 10 minutes. Skips symlinks and junctions.)
 89. **`compress_space_assets`** `({ spaceDir: string, request: CompressAssetsRequest })` -> `CompressAssetsResult` (WebP quality 92 by default or lossless, MP4 H.265 with H.264 fallback, CRF defaults to 24 and clamps to 18–32. Only smaller outputs replace originals after atomic board persistence. Emits `sietch:board-changed` on each replacement.)
+90. **`diagnose_plugin`** `({ id: string })` -> `PluginInfo` (refreshes `plugin.describe` on the running subprocess, preserves `reloadSeq`, and broadcasts `sietch:plugins-changed`. Falls back to `reload_plugin` for UI-only plugins or when no runtime is running.)
 
 Storage totals include thumbnails. Plugin job bytes and duplicate bytes are subsets of scratch. Duplicate paths are scratch-relative. Candidates are live PNG/BMP/TIFF images ≥ 512 KiB and MP4/MOV/WebM/MKV videos ≥ 3 MiB, largest first, excluding masks. Estimated savings are approximate. Compression counts unique requested IDs, with failures reported separately from skips.
 
@@ -834,7 +835,7 @@ Storage totals include thumbnails. Plugin job bytes and duplicate bytes are subs
 - **`sietch:panel-redock`**: payload `PanelDockEvent` (`{ panelId, instanceId?, over: true, relX, relY }` — emitted when a popped-out panel window is dropped back onto the main window, right before the pop-out closes)
 - **`sietch:space-changed`**: payload `SpaceChangedEvent` (emitted on `broadcast_active_space`)
 - **`sietch:focus-artifact`**: payload `FocusArtifactEvent` (emitted on `broadcast_focus_artifact`)
-- **`sietch:plugins-changed`**: payload `PluginInfo[]` (broadcast whenever plugins are installed, removed, enabled/disabled, configured, reloaded, suspended, or awakened)
+- **`sietch:plugins-changed`**: payload `PluginInfo[]` (broadcast whenever plugins are installed, removed, enabled/disabled, configured, diagnosed, reloaded, suspended, or awakened)
 - **`sietch:plugin-progress`**: payload `PluginProgressEvent` (live generation progress from an active plugin job)
 - **`sietch:plugin-doc-changed`**: payload `PluginDocChangedEvent` (emitted when a file under `<spaceDir>/docs/<pluginId>/` is created or modified on disk or via API)
 - **`sietch:gpu-busy`**: payload `GpuBusyEvent` (emitted when a `gpu-vram` plugin operation acquires or releases GPU ownership)

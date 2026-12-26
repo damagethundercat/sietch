@@ -1684,6 +1684,10 @@ async fn reload_plugin(
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
+async fn diagnose_plugin(app: State<'_, Arc<Backend>>, id: String) -> Result<PluginInfo, String> {
+    app.plugins.diagnose(&id).await.map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn update_plugin_config(
     app: State<'_, Arc<Backend>>,
     plugin_id: String,
@@ -1829,6 +1833,7 @@ pub fn run() {
             remove_plugin,
             set_plugin_enabled,
             reload_plugin,
+            diagnose_plugin,
             update_plugin_config,
             get_plugin_logs,
             run_plugin_action,

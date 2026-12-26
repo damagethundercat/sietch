@@ -2138,6 +2138,7 @@ fn plugin_stdio_child() {
         println!("\n{v}");
         std::io::stdout().flush().unwrap();
     };
+    let mut describe_count = 0;
     let mut held = None;
     for line in std::io::stdin().lock().lines() {
         let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -2170,6 +2171,9 @@ fn plugin_stdio_child() {
                         {"key":"long","label":"Long","kind":"select","options":[{"value":"x".repeat(241),"label":"X"}]},
                         {"key":"file","label":"File","kind":"select","options":[{"value":"/a","label":"A"}]}
                     ]},{"generatorId":"offline","label":"Unavailable","available":false}],"actions":[{"id":"echo","label":"Echo","description":"echo","resourceGroup":std::env::var("SIETCH_TEST_GROUP").ok(),"paramsSchema":[{"key":"message","kind":"text","label":"Message"}]}]});
+                describe_count += 1;
+                description["doctor"][0]["detail"] =
+                    json!(format!("{}:{describe_count}", std::process::id()));
                 if let Ok(data) = std::fs::read("reference-specs.json") {
                     description["generators"] = serde_json::from_slice(&data).unwrap();
                 }
@@ -2672,6 +2676,31 @@ async fn install_probe(host: &plugins::PluginManager, root: &Path, id: &str, idl
         PluginStatus::Running
     );
 }
+#[tokio::test]
+async fn diagnose_refreshes_doctor_without_restarting_plugin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tx, changes) = std::sync::mpsc::channel();
+    let host = plugins::PluginManager::new(
+        tmp.path().into(),
+        Arc::new(move |list| {
+            let _ = tx.send(list);
+        }),
+        Arc::new(|_| {}),
+    );
+    install_probe(&host, tmp.path(), "probe", 0).await;
+    let before = host.info("probe").unwrap();
+    let pid = before.doctor[0].detail.strip_suffix(":1").unwrap();
+    let refreshed = host.diagnose("probe").await.unwrap();
+    assert_eq!(refreshed.doctor[0].detail, format!("{pid}:2"));
+    assert_eq!(refreshed.reload_seq, before.reload_seq);
+    let stored = host.info("probe").unwrap();
+    assert_eq!(stored.doctor[0].detail, refreshed.doctor[0].detail);
+    assert_eq!(stored.reload_seq, before.reload_seq);
+    let broadcast = changes.try_iter().last().unwrap();
+    assert_eq!(broadcast[0].doctor[0].detail, refreshed.doctor[0].detail);
+    host.stop_all().await;
+}
+
 async fn generate_probe(host: &plugins::PluginManager, root: &Path, id: &str) {
     host.generate(
         id,
@@ -4092,7 +4121,8 @@ async fn ui_only_commit_media_snapshot() {
     let info = app.plugins.install(tmp.path()).await.unwrap();
     assert_eq!(info.status, PluginStatus::Running);
     assert!(info.healthy && info.doctor[0].name == "ui-only");
-    app.plugins.reload(MOCK).await.unwrap();
+    let diagnosed = app.plugins.diagnose(MOCK).await.unwrap();
+    assert!(diagnosed.reload_seq > info.reload_seq);
     let session = app.panel_session(MOCK, "view").unwrap();
     let client = reqwest::Client::new();
     let data = std::fs::read(Path::new(&b.scratch_dir).join("sample.png")).unwrap();
