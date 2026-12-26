@@ -601,6 +601,30 @@ async fn get_space_storage_summary(
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
+async fn cleanup_space_caches(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    options: CacheCleanupOptions,
+) -> Result<SpaceStorageSummary, String> {
+    let backend = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.cleanup_space_caches(&space_dir, options))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn compress_space_assets(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    request: CompressAssetsRequest,
+) -> Result<CompressAssetsResult, String> {
+    let backend = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.compress_space_assets(&space_dir, request))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn delete_scratch_paths(
     app: State<'_, Arc<Backend>>,
     space_dir: String,
@@ -1827,6 +1851,8 @@ pub fn run() {
             move_notes,
             delete_notes,
             upsert_note,
+            cleanup_space_caches,
+            compress_space_assets,
             delete_scratch_paths,
             get_space_storage_summary,
             generate_session_title,

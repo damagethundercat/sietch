@@ -369,7 +369,46 @@ export interface ScratchEntry {
   modifiedAt: string;
 }
 
+export interface CompressibleAsset {
+  artifactId: string;
+  filename: string;
+  mediaKind: "image" | "video";
+  sizeBytes: number;
+  width: number;
+  height: number;
+  estimatedSavedBytes: number;
+}
+export interface CacheCleanupOptions {
+  removeDuplicateScratch: boolean;
+  pruneOrphanThumbs: boolean;
+  clearPluginJobs: boolean;
+}
+export interface CompressAssetsRequest {
+  artifactIds: string[];
+  imageMode?: "webp_high" | "webp_lossless";
+  videoCrf?: number;
+}
+export interface CompressAssetsResult {
+  processed: number;
+  compressed: number;
+  skipped: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  savedBytes: number;
+  errors: string[];
+  summary: SpaceStorageSummary;
+}
+
 export interface SpaceStorageSummary {
+  thumbsBytes: number;
+  thumbsCount: number;
+  orphanThumbsBytes: number;
+  orphanThumbsCount: number;
+  pluginJobsBytes: number;
+  pluginJobsCount: number;
+  duplicateScratchPaths: string[];
+  duplicateScratchBytes: number;
+  compressibleAssets: CompressibleAsset[];
   spaceDir: string;
   totalBytes: number;
   assetsBytes: number;
@@ -760,6 +799,10 @@ export type AgentEvent =
 85. **`open_space_folder`** `({ spaceDir: string })` -> `void` (validates that `spaceDir` is a Sietch Space directory and opens it in the OS file manager)
 86. **`steer_agent`** `({ runId: string, prompt: string, extraImages?: string[] })` -> `SteerResult` (injects a mid-turn follow-up message into an active streaming agent run without interrupting it when supported by the provider, Claude `stream-json` stdin or Codex app-server `turn/steer` once a turn starts, excluding the legacy `exec` fallback; emits `user_steered` on delivery, or returns `{ delivered: false, reason: "unsupported" | "not_running" | "closed" }`)
 87. **`save_pasted_image`** `({ spaceDir: string, filename?: string, mimeType: string, bytesBase64: string })` -> `WorkspaceFileEntry` (validates image MIME type and max 16 MiB size, atomically writes to `<spaceDir>/scratch/pasted-<ts>-<id>.<ext>`, and returns its workspace file entry for chat attachment without cluttering the canvas)
+88. **`cleanup_space_caches`** `({ spaceDir: string, options: CacheCleanupOptions })` -> `SpaceStorageSummary` (rechecks SHA-256 duplicates against assets, orphan thumbnails by live artifact ID and whole plugin job trees idle for at least 10 minutes. Skips symlinks and junctions.)
+89. **`compress_space_assets`** `({ spaceDir: string, request: CompressAssetsRequest })` -> `CompressAssetsResult` (WebP quality 92 by default or lossless, MP4 H.265 with H.264 fallback, CRF defaults to 24 and clamps to 18–32. Only smaller outputs replace originals after atomic board persistence. Emits `sietch:board-changed` on each replacement.)
+
+Storage totals include thumbnails. Plugin job bytes and duplicate bytes are subsets of scratch. Duplicate paths are scratch-relative. Candidates are live PNG/BMP/TIFF images ≥ 512 KiB and MP4/MOV/WebM/MKV videos ≥ 3 MiB, largest first, excluding masks. Estimated savings are approximate. Compression counts unique requested IDs, with failures reported separately from skips.
 
 ## Tauri Events (`listen`)
 

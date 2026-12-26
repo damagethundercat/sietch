@@ -1,3 +1,6 @@
+#[path = "storage.rs"]
+mod storage;
+
 use crate::*;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -1580,6 +1583,7 @@ pub fn list_space_skills(space_dir: &str) -> Result<Vec<SpaceSkillEntry>> {
 }
 
 fn storage_root(dir: &str) -> Result<PathBuf> {
+    ensure!(!is_linked_dir(Path::new(dir))?, "Unsafe Space directory");
     let root = PathBuf::from(absolute(Path::new(dir))?);
     let board = root.join("board.json");
     let meta = fs::symlink_metadata(&board)?;
@@ -1668,7 +1672,7 @@ impl Store {
             disk_usage(&root.join("scratch"), Some(&mut scratch_entries))?;
         let (runs_bytes, _) = disk_usage(&root.join("runs"), None)?;
         scratch_entries.sort_by_key(|e| std::cmp::Reverse(e.size_bytes));
-        Ok(SpaceStorageSummary {
+        let mut summary = SpaceStorageSummary {
             space_dir: root.to_string_lossy().into(),
             assets_bytes,
             assets_count,
@@ -1677,7 +1681,10 @@ impl Store {
             runs_bytes,
             total_bytes: assets_bytes + scratch_bytes + runs_bytes,
             scratch_entries,
-        })
+            ..Default::default()
+        };
+        storage::analyze(&root, &mut summary)?;
+        Ok(summary)
     }
 
     pub fn delete_scratch_paths(

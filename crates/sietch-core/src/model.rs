@@ -1053,7 +1053,17 @@ pub struct ScratchEntry {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(default)]
 pub struct SpaceStorageSummary {
+    pub thumbs_bytes: u64,
+    pub thumbs_count: u64,
+    pub orphan_thumbs_bytes: u64,
+    pub orphan_thumbs_count: u64,
+    pub plugin_jobs_bytes: u64,
+    pub plugin_jobs_count: u64,
+    pub duplicate_scratch_paths: Vec<String>,
+    pub duplicate_scratch_bytes: u64,
+    pub compressible_assets: Vec<CompressibleAsset>,
     pub space_dir: String,
     pub total_bytes: u64,
     pub assets_bytes: u64,
@@ -1219,4 +1229,50 @@ pub struct ProviderIsolationStatus {
     pub isolated: bool,
     pub summary: String,
     pub details: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompressibleAsset {
+    pub artifact_id: String,
+    pub filename: String,
+    pub media_kind: MediaKind,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub estimated_saved_bytes: u64,
+}
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CacheCleanupOptions {
+    pub remove_duplicate_scratch: bool,
+    pub prune_orphan_thumbs: bool,
+    pub clear_plugin_jobs: bool,
+}
+#[derive(Default, Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageMode {
+    #[default]
+    WebpHigh,
+    WebpLossless,
+}
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompressAssetsRequest {
+    pub artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub image_mode: ImageMode,
+    pub video_crf: Option<u8>,
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompressAssetsResult {
+    pub processed: u64,
+    pub compressed: u64,
+    pub skipped: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub saved_bytes: u64,
+    pub errors: Vec<String>,
+    pub summary: SpaceStorageSummary,
 }
