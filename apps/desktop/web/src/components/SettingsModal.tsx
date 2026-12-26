@@ -5,6 +5,7 @@ import {
   Pencil, Plug, Plus, Puzzle, RefreshCw, RotateCcw, SlidersHorizontal, Trash2, X, Zap,
 } from "lucide-react";
 import { api, errorText, isTauri, mediaSrc, pickFolder, pickMediaFiles } from "../api";
+import { HarnessSettings } from "./HarnessSettings";
 import { PluginsSettings } from "./PluginsSettings";
 import { SkillsSettings } from "./SkillsSettings";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
@@ -385,12 +386,10 @@ export function SettingsModal({ plugins, spaceDir, initialCategory = "일반", i
                       onRemove={() => void mutate(() => api.deleteAgentProfile(profile.id), "프로필을 삭제했습니다")} />
                   ))}
                 </Card>
-                <Card title="하네스 · 컨텍스트">
-                  <HarnessPrompt value={settings.customHarnessPrompt ?? ""} disabled={locked}
-                    onSave={(customHarnessPrompt) => save({ customHarnessPrompt }, "공통 하네스 지침을 저장했습니다")} />
+                <HarnessSettings settings={settings} plugins={plugins} spaceDir={spaceDir} disabled={locked} save={save} onToast={onToast}>
                   <ContextLimits settings={settings} disabled={locked}
                     onSave={(contextWindowOverrides) => save({ contextWindowOverrides }, "컨텍스트 한도를 저장했습니다")} />
-                </Card>
+                </HarnessSettings>
               </>
             )}
             {category === "단축키" && shortcuts.map(([title, actions, note]) => (
@@ -677,28 +676,6 @@ function AccountForm({ disabled, commit, cancel }: { disabled: boolean; commit: 
         onChange={(event) => setName(event.target.value)} />
       <button className={primary(!!name.trim())} disabled={disabled || !name.trim()}>추가</button>
       <button type="button" className={`${button} btn-ghost`} onClick={cancel}>취소</button>
-    </form>
-  );
-}
-
-/** Instructions every agent gets on top of the built-in ones. */
-function HarnessPrompt({ value, disabled, onSave }: { value: string; disabled: boolean; onSave: (value: string) => Promise<boolean> }) {
-  const [draft, setDraft] = useState<string>();
-  const text = draft ?? value;
-  const dirty = text.trim() !== value;
-  return (
-    <form className="px-4 py-3.5" onSubmit={async (event) => {
-      event.preventDefault();
-      if (dirty && !disabled && await onSave(text.trim())) setDraft(undefined);
-    }}>
-      <div className={label}>공통 하네스 지침</div>
-      <p className={muted}>기본 브리지·안전 코어 외에 모든 에이전트에 공통으로 추가할 작업 지침</p>
-      <textarea rows={4} aria-label="공통 하네스 지침" placeholder="예: 결과 이미지는 항상 16:9로 만들고, 완료 후 한 줄로 요약하세요" maxLength={8000} value={text}
-        className={field + " scroll-thin mt-2.5 block h-auto! w-full resize-y py-2 leading-[19px]"} onChange={(event) => setDraft(event.target.value)} />
-      <div className="mt-2 flex justify-end gap-2">
-        {dirty && <button type="button" className={`${button} btn-ghost`} onClick={() => setDraft(undefined)}>되돌리기</button>}
-        <button className={primary(dirty)} disabled={!dirty || disabled}>저장</button>
-      </div>
     </form>
   );
 }

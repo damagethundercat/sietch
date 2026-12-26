@@ -38,9 +38,44 @@ fn root() -> String {
         .to_string_lossy()
         .into()
 }
+fn default_true() -> bool {
+    true
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessConfig {
+    #[serde(default = "default_true")]
+    pub isolate_cli: bool,
+    #[serde(default = "default_true")]
+    pub include_bridge_guide: bool,
+    #[serde(default = "default_true")]
+    pub include_plugins: bool,
+    #[serde(default = "default_true")]
+    pub include_skills: bool,
+    #[serde(default = "default_true")]
+    pub include_swarm: bool,
+    #[serde(default)]
+    pub core_prompt_override: String,
+    #[serde(default)]
+    pub auto_ai_title: bool,
+}
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            isolate_cli: true,
+            include_bridge_guide: true,
+            include_plugins: true,
+            include_skills: true,
+            include_swarm: true,
+            core_prompt_override: String::new(),
+            auto_ai_title: false,
+        }
+    }
+}
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
+    pub harness: HarnessConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub context_window_overrides: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -76,6 +111,7 @@ impl Default for Config {
             accounts: accounts::seed(),
             agent_profiles: vec![],
             context_window_overrides: Default::default(),
+            harness: Default::default(),
             custom_harness_prompt: String::new(),
             default_profile_id: None,
             auto_failover: true,
@@ -177,6 +213,10 @@ impl Settings {
                 );
             }
             c.context_window_overrides = overrides;
+        }
+        if let Some(mut h) = u.harness {
+            h.core_prompt_override = h.core_prompt_override.trim().chars().take(8000).collect();
+            c.harness = h;
         }
         if let Some(prompt) = u.custom_harness_prompt {
             c.custom_harness_prompt = prompt.trim().chars().take(8000).collect();
@@ -291,6 +331,7 @@ impl Settings {
             accounts: c.accounts,
             agent_profiles: c.agent_profiles,
             context_window_overrides: c.context_window_overrides,
+            harness: c.harness,
             custom_harness_prompt: c.custom_harness_prompt,
             default_profile_id: c.default_profile_id,
             auto_failover: c.auto_failover,

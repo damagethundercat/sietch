@@ -64,7 +64,7 @@ pub struct Backend {
     pub(crate) emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
     pub(crate) runners: tokio::sync::watch::Sender<()>,
     pub(crate) last_context_tokens: Mutex<HashMap<String, u64>>,
-    pub(crate) announced: Mutex<HashMap<String, u64>>,
+    pub(crate) announced: Mutex<HashMap<String, crate::codex::Announcement>>,
     pub(crate) attached: Mutex<HashMap<String, HashSet<String>>>,
     pub(crate) swarm_notify: tokio::sync::Notify,
     pub(crate) workers: Mutex<HashMap<String, Vec<swarm::Worker>>>,
@@ -161,7 +161,7 @@ impl Backend {
             .with_state(app.clone());
         panels::watch(&app);
         app.pool.spawn_reaper(pool::REAP_INTERVAL);
-        tokio::task::spawn_blocking(crate::codex::warm_local_tools);
+
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
@@ -345,6 +345,7 @@ struct ContextQuery {
     #[serde(flatten)]
     target: Target,
     all: Option<String>,
+    full: Option<String>,
 }
 async fn skill_list(
     State(app): State<App>,
@@ -474,12 +475,39 @@ async fn context(
         )
         .filter_map(|id| b.notes.iter().find(|a| a.id == *id))
         .collect();
-    let mut payload = json!({"title":b.title,"spaceDir":b.space_dir,"scratchDir":b.scratch_dir,"assetsDir":b.assets_dir,"selection":s,"selectedArtifacts":arts,"selectedNotes":notes,"artifactCount":b.artifacts.len(),"noteCount":b.notes.len(),"allAvailable":true});
+    let full = matches!(q.full.as_deref(), Some("1" | "true"));
+    let compact = !full && matches!(q.all.as_deref(), Some("1" | "true"));
+    let mut payload = json!({
+        "title": b.title, "spaceDir": b.space_dir, "scratchDir": b.scratch_dir,
+        "assetsDir": b.assets_dir, "selection": s, "selectedNotes": notes,
+        "artifactCount": b.artifacts.len(), "noteCount": b.notes.len(), "allAvailable": true
+    });
+    if !compact {
+        payload["selectedArtifacts"] = json!(arts);
+    }
     if !references.is_empty() {
         payload["references"] = json!(references);
     }
-    if matches!(q.all.as_deref(), Some("1" | "true")) {
-        payload["board"] = json!(b);
+    if full || compact {
+        if full {
+            payload["board"] = json!(b);
+        } else {
+            let artifacts: Vec<_> = b.artifacts.iter().map(|a| {
+                let r = a.recipe.as_ref();
+                // Section membership is geometric in the persisted board.
+                let section = b.sections.iter().find(|s| {
+                    a.x >= s.x && a.y >= s.y && a.x+a.w <= s.x+s.w && a.y+a.h <= s.y+s.h
+                });
+                json!({
+                    "id":a.id, "label":a.label, "mediaKind":a.media_kind,
+                    "x":a.x, "y":a.y, "w":a.w, "h":a.h, "width":a.width, "height":a.height,
+                    "stage":r.and_then(|r|r.stage.as_ref()), "model":r.and_then(|r|r.model.as_ref()),
+                    "pluginId":r.and_then(|r|r.plugin_id.as_ref()), "method":r.and_then(|r|r.method.as_ref()),
+                    "sectionId":section.map(|s|&s.id)
+                })
+            }).collect();
+            payload["board"] = json!({"id":b.id,"title":b.title,"artifacts":artifacts,"sections":b.sections,"notes":b.notes});
+        }
         if blind_mode {
             payload["board"]["assetsDir"] = Value::Null;
         }

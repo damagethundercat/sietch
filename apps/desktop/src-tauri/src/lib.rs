@@ -289,6 +289,20 @@ async fn repair_thumbnail(
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
 }
+type AppState = Arc<Backend>;
+#[tauri::command]
+async fn preview_agent_harness(
+    state: State<'_, AppState>,
+    space_dir: Option<String>,
+    provider: Option<AgentProvider>,
+    profile_id: Option<String>,
+    blind_mode: Option<bool>,
+    resuming: Option<bool>,
+) -> Result<HarnessPreview, String> {
+    state
+        .preview_agent_harness(space_dir, provider, profile_id, blind_mode, resuming)
+        .map_err(|e| e.to_string())
+}
 #[tauri::command]
 async fn get_settings(app: State<'_, Arc<Backend>>) -> Result<AppSettings, String> {
     async { app.settings.get().await }
@@ -1786,6 +1800,7 @@ pub fn run() {
             logout_provider_oauth,
             get_provider_usage,
             repair_thumbnail,
+            preview_agent_harness,
             get_settings,
             update_settings,
             list_spaces,

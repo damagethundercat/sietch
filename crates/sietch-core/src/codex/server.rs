@@ -74,10 +74,10 @@ fn result(msg: &Value) -> Result<&Value> {
 }
 
 impl Server {
-    fn spawn(app: &Backend, path: &str, account: &ProviderAccount) -> Result<Self> {
+    fn spawn(app: &Backend, path: &str, account: &ProviderAccount, isolate: bool) -> Result<Self> {
         let id = id();
         let mut cmd = settings::command(path);
-        account.apply(&mut cmd)?;
+        account.apply_agent(&mut cmd, app.settings.dir(), isolate)?;
         let mut child = cmd
             .args(["app-server", "--stdio"])
             .env(
@@ -242,15 +242,21 @@ pub(super) async fn execute(
     let key = SlotKey {
         account_id: account.id.clone(),
         fingerprint: format!(
-            "codex:{}:blind={}",
+            "codex:{}:blind={}:iso={}",
             path.display(),
-            u8::from(options.blind_mode)
+            u8::from(options.blind_mode),
+            u8::from(cfg.harness.isolate_cli)
         ),
     };
     let mut lease = match app.pool.acquire(AgentProvider::Codex, &key, thread)? {
         Acquired::Reused(lease) => lease,
         Acquired::Vacant(ticket) => {
-            let Ok(server) = Server::spawn(app, &path.to_string_lossy(), account) else {
+            let Ok(server) = Server::spawn(
+                app,
+                &path.to_string_lossy(),
+                account,
+                cfg.harness.isolate_cli,
+            ) else {
                 return Ok(None);
             };
             let mut lease = ticket.fill(Box::new(server));

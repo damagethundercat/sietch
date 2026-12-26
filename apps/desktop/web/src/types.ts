@@ -440,6 +440,51 @@ export interface SpaceSummary {
   updatedAt: string;
 }
 
+/** What Sietch adds to an agent's prompt, and what it keeps the provider CLIs from adding. */
+export interface HarnessConfig {
+  isolateCli: boolean;
+  includeBridgeGuide: boolean;
+  includePlugins: boolean;
+  includeSkills: boolean;
+  includeSwarm: boolean;
+  /** Replaces the built-in core prompt. Empty uses the default. */
+  corePromptOverride: string;
+  autoAiTitle: boolean;
+}
+
+export type HarnessLayerDelivery = "fresh" | "changed" | "on-demand" | "always";
+
+export interface HarnessLayer {
+  id: "core" | "bridge" | "plugins" | "skills" | "swarm" | "custom" | "profile" | "blind";
+  title: string;
+  description: string;
+  enabled: boolean;
+  configurable: boolean;
+  delivery: HarnessLayerDelivery;
+  chars: number;
+  estTokens: number;
+  content: string;
+}
+
+export interface ProviderIsolationStatus {
+  provider: AgentProvider;
+  isolated: boolean;
+  summary: string;
+  details: string[];
+}
+
+export interface HarnessPreview {
+  freshChars: number;
+  freshEstTokens: number;
+  resumedChars: number;
+  resumedEstTokens: number;
+  defaultCorePrompt: string;
+  renderedFresh: string;
+  renderedResumed: string;
+  layers: HarnessLayer[];
+  isolation: ProviderIsolationStatus[];
+}
+
 export interface AppSettings {
   spacesRoot: string;        // Default: D:\Projects\Spaces (win) or ~/Projects/Spaces (mac/linux)
   codexPath: string;         // Default "" (auto-detect `codex` on PATH)
@@ -475,6 +520,7 @@ export interface AppSettings {
   autoFailover: boolean;
   contextWindowOverrides?: Record<string, number>;
   customHarnessPrompt?: string;
+  harness?: HarnessConfig;
 }
 
 export interface SettingsUpdate {
@@ -499,6 +545,7 @@ export interface SettingsUpdate {
   autoFailover?: boolean;
   contextWindowOverrides?: Record<string, number>;
   customHarnessPrompt?: string;
+  harness?: HarnessConfig;
 }
 
 export interface SelectionSnapshot {

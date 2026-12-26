@@ -4,7 +4,7 @@ use std::time::Duration;
 
 pub const USAGE: &str = "\
 Usage: sietch-bridge <command>
-  context [--all]
+  context [--all] [--full]  (--all summarizes the board, --full includes raw recipes)
   tools [id]
   guide <id> [--key K]
   options <id> <field> [--q Q] [--limit N]
@@ -76,7 +76,12 @@ const fn spec(
 
 fn lookup(command: &str) -> Option<Spec> {
     Some(match command {
-        "context" => spec(&[], 0, &[("all", "all", Switch)], &[]),
+        "context" => spec(
+            &[],
+            0,
+            &[("all", "all", Switch), ("full", "full", Switch)],
+            &[],
+        ),
         "tools" => spec(&["id"], 1, &[], &[]),
         "guide" => spec(&["id"], 0, &[("key", "key", Text)], &["id"]),
         "options" => spec(
@@ -368,6 +373,9 @@ fn build(
         if command == "context" && data.contains_key("all") {
             query.push("all=1".to_owned());
         }
+        if command == "context" && data.contains_key("full") {
+            query.push("full=1".to_owned());
+        }
         if let (Some(run), "context" | "swarm status") = (run_id, command) {
             query.push(format!("runId={}", encode(run)));
         }
@@ -418,6 +426,10 @@ mod tests {
         for (args, route) in [
             (&["context"][..], "/context?runId=run"),
             (&["context", "--all"], "/context?all=1&runId=run"),
+            (
+                &["context", "--all", "--full"],
+                "/context?all=1&full=1&runId=run",
+            ),
             (&["tools"], "/tools"),
             (&["tools", ""], "/tools"),
             (&["tools", "panel:a/b"], "/tools/panel%3Aa%2Fb"),

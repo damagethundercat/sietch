@@ -26,6 +26,9 @@ import type {
   CanvasSection,
   ExternalSkillSource,
   GenerateImageArgs,
+  HarnessConfig,
+  HarnessLayer,
+  HarnessPreview,
   ImportBytesArgs,
   MarketplaceCatalog,
   MarketplaceItem,
@@ -72,6 +75,8 @@ export const isTauri: boolean = typeof window !== "undefined" && "__TAURI_INTERN
 export interface SietchApi {
   getSettings(): Promise<AppSettings>;
   updateSettings(update: SettingsUpdate): Promise<AppSettings>;
+  /** Exactly what Sietch adds to an agent's prompt with the current settings. */
+  previewAgentHarness(opts?: HarnessPreviewOptions): Promise<HarnessPreview>;
   listSpaces(): Promise<SpaceSummary[]>;
   createSpace(title: string, customDir?: string): Promise<SpaceBoard>;
   openSpace(spaceDir: string): Promise<SpaceBoard>;
@@ -205,6 +210,17 @@ export interface SietchApi {
   closeTerminal(id: string): Promise<void>;
 }
 
+/** The backend's estimate: a token per four UTF-8 bytes. */
+export const estimateTokens = (text: string) => Math.ceil(new TextEncoder().encode(text).length / 4);
+
+export interface HarnessPreviewOptions {
+  spaceDir?: string;
+  provider?: AgentProvider;
+  profileId?: string;
+  blindMode?: boolean;
+  resuming?: boolean;
+}
+
 export interface SpawnTerminalArgs {
   id?: string;
   cwd: string;
@@ -216,6 +232,10 @@ export interface SpawnTerminalArgs {
 const tauriApi: SietchApi = {
   getSettings: () => invoke("get_settings"),
   updateSettings: (update) => invoke("update_settings", { update }),
+  previewAgentHarness: (opts) => invoke<HarnessPreview>("preview_agent_harness", {
+    spaceDir: opts?.spaceDir ?? null, provider: opts?.provider ?? null, profileId: opts?.profileId ?? null,
+    blindMode: opts?.blindMode ?? null, resuming: opts?.resuming ?? null,
+  }),
   listSpaces: () => invoke("list_spaces"),
   createSpace: (title, customDir) => invoke("create_space", { title, customDir }),
   openSpace: (spaceDir) => invoke("open_space", { spaceDir }),
@@ -584,6 +604,12 @@ const mockSpaceSkills = (): [string, MockSkillFiles][] => [
   ["lookbook-draft", { "notes.txt": "SKILL.md 작성 전\n" }],
 ];
 
+const MOCK_CORE_PROMPT = `You are the creative agent inside Sietch, a visual canvas workspace.
+Work in the Space's scratch folder and put finished results on the canvas.
+Use sietch-bridge for canvas and generation work. It handles auth and runId; never print the token.`;
+const MOCK_BRIDGE_GUIDE = `sietch-bridge generate --prompt "..." --model MODEL | pending | progress | commit <path> | tools [id]
+Before slow work create a pending card, then commit the result to it.`;
+
 class MockBackend {
   media = new Map<string, string>();
   private selections = new Map<string, SelectionSnapshot>();
@@ -643,7 +669,51 @@ class MockBackend {
     ],
     agentProfiles: [],
     autoFailover: true,
+    customHarnessPrompt: "",
+    harness: {
+      isolateCli: true, includeBridgeGuide: true, includePlugins: true, includeSkills: true, includeSwarm: true,
+      corePromptOverride: "", autoAiTitle: false,
+    },
   };
+  /** Mirrors the backend's layers. Swarm shows without profiles too, so its switch can be tried here. */
+  private harnessPreview({ provider, profileId, blindMode }: HarnessPreviewOptions, skills: SkillEntry[]): HarnessPreview {
+    const harness: HarnessConfig = this.settings.harness!;
+    const plugins = [...this.plugins.values()].filter((p) => p.enabled).map((p) => p.id);
+    const usable = skills.filter((s) => s.enabled && s.hasSkillMd);
+    const profile = this.settings.agentProfiles.find((p) => p.id === profileId);
+    const layer = (id: HarnessLayer["id"], title: string, description: string, delivery: HarnessLayer["delivery"],
+      content: string, on = true, configurable = false): HarnessLayer =>
+      ({ id, title, description, delivery, content, configurable, enabled: on && !!content, chars: content.length, estTokens: estimateTokens(content) });
+    const layers = [
+      layer("core", "코어 지침", "Sietch 에이전트의 역할과 기본 규칙", "changed", harness.corePromptOverride || MOCK_CORE_PROMPT, true, true),
+      layer("bridge", "브리지 가이드", "캔버스·생성 명령 사용법", "fresh", MOCK_BRIDGE_GUIDE, harness.includeBridgeGuide, true),
+      layer("plugins", "플러그인", "사용 중인 플러그인 ID 목록", "changed",
+        plugins.length ? `Plugins (details: sietch-bridge tools <id>): ${plugins.join(", ")}` : "", harness.includePlugins, true),
+      layer("skills", "스킬", "스킬 이름만 알리고 본문은 필요할 때 조회", "on-demand",
+        usable.length ? `Skills (read: sietch-bridge skill read <slug>): ${usable.map((s) => s.slug).join(", ")}` : "", harness.includeSkills, true),
+      layer("swarm", "서브에이전트", "작업을 나눠 맡기는 스웜 명령", "fresh",
+        "Subagents: sietch-bridge swarm profiles | spawn --prompt \"...\" | status | wait | stop <workerId>", harness.includeSwarm, true),
+      layer("custom", "추가 지침", "모든 에이전트에 공통으로 더할 작업 지침", "changed", this.settings.customHarnessPrompt ?? "", true, true),
+      layer("profile", "프로필 지침", "선택한 프로필의 역할 지침", "changed", profile?.systemPrompt ?? ""),
+      layer("blind", "블라인드 모드", "캔버스 미디어와 프롬프트 숨김", "always",
+        blindMode ? "BLIND MODE ACTIVE: Do not read or list canvas media, labels or generation prompts." : ""),
+    ];
+    const text = (id: HarnessLayer["id"]) => layers.filter((l) => l.id === id && l.enabled).map((l) => l.content);
+    const renderedFresh = layers.filter((l) => l.enabled).map((l) => l.content).join("\n\n");
+    const renderedResumed = ["Use sietch-bridge with the current SIETCH_RUN_ID.", ...text("blind")].join("\n\n");
+    const on = harness.isolateCli;
+    const inherited = "전역 지침·메모리·스킬·MCP를 CLI 설정 그대로 상속";
+    return {
+      freshChars: renderedFresh.length, freshEstTokens: estimateTokens(renderedFresh),
+      resumedChars: renderedResumed.length, resumedEstTokens: estimateTokens(renderedResumed),
+      defaultCorePrompt: MOCK_CORE_PROMPT, renderedFresh, renderedResumed, layers,
+      isolation: ([
+        { provider: "codex", isolated: on, summary: on ? "격리됨" : "전역 설정 상속", details: on ? ["전역 AGENTS.md 제외", "메모리·외부 스킬 비활성", "사용자 MCP 서버 제외"] : [inherited] },
+        { provider: "claude", isolated: on, summary: on ? "격리됨" : "전역 설정 상속", details: on ? ["전역 CLAUDE.md·메모리 제외", "사용자 스킬 비활성", "사용자 MCP 서버 제외"] : [inherited] },
+        { provider: "antigravity", isolated: true, summary: "기본 격리", details: ["ACP 세션은 Sietch가 전달한 컨텍스트만 사용"] },
+      ] as HarnessPreview["isolation"]).filter((s) => !provider || s.provider === provider),
+    };
+  }
   /** Skills by root folder, then slug. */
   private skillRoots = new Map<string, Map<string, MockSkillFiles>>();
   /** Slugs turned off, by Space. */
@@ -1169,6 +1239,7 @@ class MockBackend {
       s.autoFailover = u.autoFailover ?? s.autoFailover;
       if (u.contextWindowOverrides) s.contextWindowOverrides = { ...u.contextWindowOverrides };
       if (u.customHarnessPrompt !== undefined) s.customHarnessPrompt = u.customHarnessPrompt.trim();
+      if (u.harness) s.harness = { ...u.harness, corePromptOverride: u.harness.corePromptOverride.trim() };
       if (u.defaultProfileId !== undefined) s.defaultProfileId = u.defaultProfileId || undefined;
       if (u.spacesRoot !== undefined) s.spacesRoot = u.spacesRoot;
       if (u.codexPath !== undefined) s.codexPath = u.codexPath;
@@ -1183,6 +1254,7 @@ class MockBackend {
       }
       return structuredClone(s);
     },
+    previewAgentHarness: async (opts = {}) => this.harnessPreview(opts, await this.api.listSkills(opts.spaceDir)),
     listSpaces: async () =>
       [...this.boards.values()]
         .map((b) => ({
@@ -1423,7 +1495,7 @@ class MockBackend {
     },
     generateSessionTitle: async (dir, _provider, prompt) => {
       if (this.board(dir).localOnly) throw new Error("로컬 전용 Space에서는 제목을 생성할 수 없습니다");
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      if (this.settings.harness?.autoAiTitle) await new Promise((resolve) => setTimeout(resolve, 600));
       const words = prompt.replace(/@\w+\S*/g, "").trim().split(/\s+/).filter(Boolean).slice(0, 3).join(" ");
       return `${words || "캔버스"} 작업`;
     },

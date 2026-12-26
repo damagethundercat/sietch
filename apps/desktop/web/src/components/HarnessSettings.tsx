@@ -1,0 +1,222 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ChevronRight, RefreshCw } from "lucide-react";
+import { api, errorText, estimateTokens } from "../api";
+import type { AgentProvider, AppSettings, HarnessConfig, HarnessLayer, HarnessPreview, PluginInfo, ProviderIsolationStatus, SettingsUpdate } from "../types";
+import { HoverCard, useHoverCard } from "./HoverCard";
+import { button, CopyButton, field, heading, pill, quiet, rowButton, rows, Segmented, Switch, type Toast } from "./pluginUi";
+import { ProviderLogo } from "./ProviderLogo";
+
+const DEFAULTS: HarnessConfig = {
+  isolateCli: true, includeBridgeGuide: true, includePlugins: true, includeSkills: true, includeSwarm: true,
+  corePromptOverride: "", autoAiTitle: false,
+};
+const MAX_PROMPT = 8000;
+const deliveries: Record<HarnessLayer["delivery"], string> = { fresh: "첫 턴", changed: "변경 시", "on-demand": "온디맨드", always: "항상" };
+const providerTitles: Record<AgentProvider, string> = { codex: "Codex", claude: "Claude", antigravity: "Antigravity" };
+type Toggle = "includeBridgeGuide" | "includePlugins" | "includeSkills" | "includeSwarm";
+const toggles: Partial<Record<HarnessLayer["id"], Toggle>> = {
+  bridge: "includeBridgeGuide", plugins: "includePlugins", skills: "includeSkills", swarm: "includeSwarm",
+};
+
+const title = "text-[13px] font-medium text-fg";
+const muted = "text-[12px] leading-[18px] text-fg-muted";
+const viewer = "scroll-thin max-h-[260px] overflow-auto rounded-[8px] border-[0.5px] border-line bg-sheet px-3 py-2.5 font-mono text-[11.5px] leading-[18px] whitespace-pre-wrap text-fg-soft select-text [overflow-wrap:anywhere]";
+const num = (n: number) => n.toLocaleString("ko-KR");
+
+type Save = (update: SettingsUpdate, message?: string) => Promise<boolean>;
+
+/** Everything Sietch puts in front of an agent, open to inspect, switch off or rewrite. `children` is the advanced part. */
+export function HarnessSettings({ settings, plugins, spaceDir, disabled, save, onToast, children }: {
+  settings: AppSettings; plugins: PluginInfo[]; spaceDir?: string; disabled: boolean; save: Save; onToast: Toast; children: ReactNode;
+}) {
+  const harness = settings.harness ?? DEFAULTS;
+  const [preview, setPreview] = useState<HarnessPreview | null>(null);
+  const [error, setError] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
+  const [viewing, setViewing] = useState(false);
+  const [open, setOpen] = useState<HarnessLayer["id"] | null>(null);
+  const request = useRef(0);
+
+  // The old preview stays up while the next one loads, and only the newest request may land.
+  useEffect(() => {
+    const id = ++request.current;
+    api.previewAgentHarness({ spaceDir, profileId: settings.defaultProfileId || undefined }).then(
+      (next) => { if (id === request.current) { setPreview(next); setError(undefined); } },
+      (err) => { if (id === request.current) setError(errorText(err)); },
+    );
+    return () => { request.current++; };
+  }, [settings, plugins, spaceDir, attempt]);
+
+  const change = (patch: Partial<HarnessConfig>, message?: string) => save({ harness: { ...harness, ...patch } }, message);
+
+  return (
+    <>
+      <section aria-label="하네스 · 토큰 절약">
+        <h3 className={heading + " mb-2 px-1"}>하네스 · 토큰 절약</h3>
+        <div className={rows}>
+          <div className="px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+              {preview && !error ? (
+                <span data-harness-budget className={pill + " px-2.5! leading-[22px]! tabular-nums"}>
+                  첫 턴 ~{num(preview.freshEstTokens)} 토큰 ({num(preview.freshChars)}자) · 이어쓰기 ~{num(preview.resumedEstTokens)} 토큰 ({num(preview.resumedChars)}자)
+                </span>
+              ) : <span className={muted + " min-w-0 [overflow-wrap:anywhere]"} role="status">{error ? `미리보기를 불러오지 못했습니다: ${error}` : "계산 중…"}</span>}
+              {error
+                ? <button type="button" className={button} onClick={() => setAttempt((n) => n + 1)}><RefreshCw size={13} /> 다시 시도</button>
+                : <button type="button" className={button} disabled={!preview} aria-expanded={viewing} onClick={() => setViewing(!viewing)}>
+                    <ChevronRight size={13} className={"transition-transform " + (viewing ? "rotate-90" : "")} /> 실제 프롬프트 미리보기
+                  </button>}
+            </div>
+            {viewing && preview && !error && <PromptViewer preview={preview} onToast={onToast} />}
+          </div>
+          <SettingRow name="외부 CLI 코딩 설정 격리" on={harness.isolateCli} disabled={disabled}
+            description="Codex·Claude 실행 시 전역 코딩 지침·메모리·외부 스킬·MCP 상속을 차단해 토큰 낭비를 줄입니다"
+            onClick={() => void change({ isolateCli: !harness.isolateCli })}>
+            {!!preview?.isolation.length && !error && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {preview.isolation.map((status) => <IsolationBadge key={status.provider} status={status} />)}
+              </div>
+            )}
+          </SettingRow>
+          <SettingRow name="자동 AI 채팅 제목 생성" on={harness.autoAiTitle} disabled={disabled}
+            description="꺼두면 추가 AI 추론 없이 프롬프트 기반 로컬 제목을 즉시 사용합니다"
+            onClick={() => void change({ autoAiTitle: !harness.autoAiTitle })} />
+        </div>
+      </section>
+
+      {preview && (
+        <section aria-label="하네스 레이어">
+          <h3 className={heading + " mb-2 px-1"}>하네스 레이어</h3>
+          <div className={rows + " overflow-hidden"}>
+            {preview.layers.map((layer) => {
+              const key = toggles[layer.id];
+              return (
+                <LayerRow key={layer.id} layer={layer} open={open === layer.id} onToggle={() => setOpen(open === layer.id ? null : layer.id)}
+                  state={layer.id === "core" ? (harness.corePromptOverride ? "수정됨" : "기본값") : undefined}
+                  control={key && <Switch on={harness[key]} label={layer.title + " 사용"} disabled={disabled}
+                    onClick={() => void change({ [key]: !harness[key] })} />}>
+                  {layer.id === "core" ? (
+                    <PromptEditor label={layer.title} value={harness.corePromptOverride || preview.defaultCorePrompt} fallback={preview.defaultCorePrompt} disabled={disabled}
+                      onSave={(text) => change({ corePromptOverride: text }, text ? `${layer.title} 저장됨` : `${layer.title} 기본값으로 복원됨`)} />
+                  ) : layer.id === "custom" ? (
+                    <PromptEditor label={layer.title} value={settings.customHarnessPrompt ?? ""} disabled={disabled}
+                      placeholder="예: 결과 이미지는 항상 16:9로 만들고, 완료 후 한 줄로 요약하세요"
+                      onSave={(customHarnessPrompt) => save({ customHarnessPrompt }, `${layer.title} 저장됨`)} />
+                  ) : layer.content
+                    ? <pre className={viewer} tabIndex={0} aria-label={layer.title + " 내용"}>{layer.content}</pre>
+                    : <p className={muted}>지금은 전달할 내용이 없습니다.</p>}
+                </LayerRow>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      <details className="group">
+        <summary className={"flex w-fit cursor-pointer list-none items-center gap-1 rounded-md px-1 py-1 text-[12px] text-fg-muted hover:text-fg [&::-webkit-details-marker]:hidden " + quiet}>
+          <ChevronRight size={13} className="transition-transform group-open:rotate-90" />고급 · 모델별 컨텍스트 한도
+        </summary>
+        <div className={rows + " mt-2"}>{children}</div>
+      </details>
+    </>
+  );
+}
+
+function SettingRow({ name, description, on, disabled, onClick, children }: {
+  name: string; description: string; on: boolean; disabled: boolean; onClick: () => void; children?: ReactNode;
+}) {
+  return (
+    <div className="flex items-start justify-between gap-4 px-4 py-3">
+      <div className="min-w-0">
+        <div className={title}>{name}</div>
+        <p className={muted}>{description}</p>
+        {children}
+      </div>
+      <span className="flex h-[20px] items-center"><Switch on={on} label={name} disabled={disabled} onClick={onClick} /></span>
+    </div>
+  );
+}
+
+function IsolationBadge({ status }: { status: ProviderIsolationStatus }) {
+  const { card, trigger } = useHoverCard();
+  return (
+    <>
+      <span tabIndex={0} {...trigger} className={pill + " flex cursor-default items-center gap-1.5 px-2! " + (status.isolated ? "text-fg-soft! " : "") + quiet}>
+        <ProviderLogo provider={status.provider} size={11} />{providerTitles[status.provider]} · {status.summary}
+      </span>
+      <HoverCard {...card} side="top" className="w-[248px]">
+        <div className="font-medium text-fg">{providerTitles[status.provider]} · {status.summary}</div>
+        <ul className="mt-1.5 space-y-1">{status.details.map((detail) => <li key={detail} className="[overflow-wrap:anywhere]">{detail}</li>)}</ul>
+      </HoverCard>
+    </>
+  );
+}
+
+function PromptViewer({ preview, onToast }: { preview: HarnessPreview; onToast: Toast }) {
+  const [turn, setTurn] = useState<"fresh" | "resumed">("fresh");
+  const text = turn === "fresh" ? preview.renderedFresh : preview.renderedResumed;
+  return (
+    <div className="mt-3 space-y-2">
+      <div className="flex items-center justify-between">
+        <Segmented label="미리볼 턴" options={[["fresh", "첫 턴"], ["resumed", "이어쓰기"]]} value={turn} change={setTurn} />
+        <CopyButton key={turn} label="프롬프트 복사" value={text} onToast={onToast} />
+      </div>
+      <pre data-harness-rendered className={viewer} tabIndex={0} aria-label="실제 프롬프트">{text || "전달할 내용이 없습니다."}</pre>
+    </div>
+  );
+}
+
+function LayerRow({ layer, open, onToggle, state, control, children }: {
+  layer: HarnessLayer; open: boolean; onToggle: () => void; state?: string; control?: ReactNode; children: ReactNode;
+}) {
+  return (
+    <div data-layer={layer.id}>
+      <div className="relative flex items-center gap-3 px-4 py-2.5">
+        <button type="button" className={rowButton} aria-expanded={open} aria-label={layer.title + " 내용 보기"} onClick={onToggle} />
+        <div className="pointer-events-none relative min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className={title + " truncate"}>{layer.title}</span>
+            <span className={pill}>{deliveries[layer.delivery]}</span>
+            {state && <span className={pill}>{state}</span>}
+          </div>
+          <p className={muted + " truncate"} title={layer.description}>{layer.description}</p>
+        </div>
+        <span className={pill + " pointer-events-none relative tabular-nums " + (layer.enabled ? "" : "opacity-50")}>
+          {layer.content ? `~${num(layer.estTokens)} 토큰` : "없음"}
+        </span>
+        <span className="relative flex w-8 shrink-0 justify-end">{control}</span>
+        <ChevronRight size={14} aria-hidden className={"pointer-events-none relative shrink-0 text-fg-faint transition-transform " + (open ? "rotate-90" : "")} />
+      </div>
+      {open && <div className="px-4 pb-3.5">{children}</div>}
+    </div>
+  );
+}
+
+/** Edits a prompt. With a `fallback`, saving that text or nothing goes back to the default. */
+function PromptEditor({ label, value, fallback, placeholder, disabled, onSave }: {
+  label: string; value: string; fallback?: string; placeholder?: string; disabled: boolean; onSave: (text: string) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = useState<string>();
+  const text = draft ?? value;
+  const dirty = text.trim() !== value.trim();
+  const commit = async (next: string) => {
+    if (!disabled && await onSave(next === fallback?.trim() ? "" : next)) setDraft(undefined);
+  };
+  return (
+    <form onSubmit={(event) => { event.preventDefault(); if (dirty) void commit(text.trim()); }}>
+      <textarea rows={fallback === undefined ? 4 : 8} aria-label={label} placeholder={placeholder ?? fallback} maxLength={MAX_PROMPT} value={text}
+        className={field + " scroll-thin block h-auto! w-full resize-y py-2 leading-[19px]"} onChange={(event) => setDraft(event.target.value)} />
+      <div className="mt-2 flex items-center gap-2">
+        <span className="mr-auto text-[11.5px] text-fg-muted tabular-nums">
+          {num(text.length)} / {num(MAX_PROMPT)}자 · ~{num(estimateTokens(text))} 토큰
+        </span>
+        {fallback !== undefined && (
+          <button type="button" className={button + " btn-ghost"} disabled={disabled || text.trim() === fallback.trim()}
+            onClick={() => value.trim() === fallback.trim() ? setDraft(undefined) : void commit("")}>기본값 복원</button>
+        )}
+        {fallback === undefined && dirty && <button type="button" className={button + " btn-ghost"} onClick={() => setDraft(undefined)}>되돌리기</button>}
+        <button className={button + (dirty ? " btn-primary" : "")} disabled={!dirty || disabled}>저장</button>
+      </div>
+    </form>
+  );
+}
