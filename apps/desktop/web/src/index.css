@@ -781,6 +781,36 @@ button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }
   letter-spacing: 0.01em;
   white-space: nowrap;
 }
+.lightbox-stage { user-select: none; }
+.lightbox-stage[data-zoomed] { cursor: grab; }
+.lightbox-stage[data-panning] { cursor: grabbing; }
+.lightbox-media { touch-action: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .lightbox-media.is-eased { transition: transform 0.16s ease-out; }
+}
+.lightbox-bar {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  display: flex;
+  gap: 6px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  cursor: default;
+}
+.lightbox-zoom { display: flex; padding: 0 3px; pointer-events: auto; }
+.lightbox-zoom button {
+  display: inline-flex;
+  min-width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  color: var(--mx-text-soft);
+  transition: color 0.12s;
+}
+.lightbox-zoom button:hover { color: var(--mx-text); }
+.lightbox-zoom button[aria-disabled="true"] { color: var(--mx-text-muted); cursor: default; }
+.lightbox-zoom button:focus-visible { outline: 0.5px solid var(--mx-border-strong); outline-offset: -2px; border-radius: 999px; }
 
 /* Markdown tables: crisp hairline grid that scrolls instead of squeezing. */
 .md-table {
