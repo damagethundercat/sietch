@@ -2,6 +2,8 @@ mod catalog;
 mod client;
 mod discovery;
 mod lora;
+mod lora_manager;
+mod prompt_llm;
 mod recipes;
 mod server;
 mod sha256;
@@ -79,8 +81,15 @@ fn notification(
     }
     json!({"jsonrpc":"2.0","method":"plugin.progress","params":params})
 }
+#[cfg(test)]
+thread_local! {
+    static PROGRESS_EVENTS: std::cell::RefCell<Vec<V>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 fn progress(job: &str, stage: &str, percent: Option<f64>, message: &str, preview: Option<&Path>) {
-    send(notification(job, stage, percent, message, preview))
+    let event = notification(job, stage, percent, message, preview);
+    #[cfg(test)]
+    PROGRESS_EVENTS.with(|events| events.borrow_mut().push(event.clone()));
+    send(event)
 }
 fn response(id: V, result: Result<V>, code: i32) -> V {
     match result {

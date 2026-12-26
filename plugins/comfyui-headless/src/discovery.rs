@@ -214,14 +214,15 @@ fn lora_path(root: &Path, name: &str) -> Result<PathBuf> {
 fn preview(root: &Path, name: &str) -> Result<V> {
     use base64::Engine;
     use io::Read;
+    const MAX_PREVIEW: u64 = 4 * 1024 * 1024;
     let file = lora_path(root, name)?;
     if file.is_file() {
         if let Some(path) = sibling(root, &file, IMAGES) {
             let mut data = vec![];
             fs::File::open(&path)?
-                .take(1048577)
+                .take(MAX_PREVIEW + 1)
                 .read_to_end(&mut data)?;
-            if !data.is_empty() && data.len() <= 1048576 {
+            if !data.is_empty() && data.len() as u64 <= MAX_PREVIEW {
                 let mime = mime_guess::from_path(path).first().unwrap();
                 let b64 = base64::engine::general_purpose::STANDARD.encode(data);
                 return Ok(json!({"dataUrl":format!("data:{mime};base64,{b64}")}));

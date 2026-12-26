@@ -207,8 +207,58 @@ summary:hover {
 .field {
   position: relative;
 }
+/* The field carries the frame, so the tools get a row that text never scrolls under. */
+#promptField {
+  display: flex;
+  flex-direction: column;
+  min-height: 156px;
+  overflow: hidden;
+  resize: vertical;
+  border: 0.5px solid var(--border-line-2);
+  border-radius: 9px;
+  background: var(--bg-base);
+}
+#promptField:focus-within {
+  border-color: var(--border-line-3);
+}
 #prompt {
-  min-height: 128px;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 9px 28px 4px 11px;
+  resize: none;
+  border: 0;
+  background: transparent;
+}
+#promptTools {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  /* The corner belongs to the resize grip. */
+  padding: 0 14px 4px 6px;
+}
+#promptTools .icon {
+  width: 24px;
+  height: 24px;
+}
+#promptTools svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.2;
+}
+#promptTools .icon[aria-pressed="true"] {
+  color: var(--color-accent);
+  background: var(--bg-pressed);
+}
+#rewritePrompt[aria-busy="true"] {
+  opacity: 1;
+  color: var(--text-fg);
+  animation: pulse 1.2s ease-in-out infinite alternate;
+}
+@keyframes pulse {
+  to {
+    opacity: 0.35;
+  }
 }
 #negativeField {
   border: 0.5px solid var(--border-line-2);
@@ -234,6 +284,10 @@ summary:hover {
 }
 #promptFoot:not(:has(> :not(:empty):not([hidden]))) {
   display: none;
+}
+#promptFoot {
+  flex-wrap: wrap;
+  row-gap: 4px;
 }
 #promptFoot .count {
   margin-left: auto;
@@ -598,18 +652,45 @@ summary::before {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#ratios,
+#megapixels {
+  display: flex;
+  gap: 2px;
+}
+#ratios {
+  margin-bottom: 4px;
+}
+:is(#ratios, #megapixels) button {
+  flex: 1 1 0;
+  padding: 4px 0;
+  font-size: 11.5px;
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  color: var(--text-fg-muted);
+}
+:is(#ratios, #megapixels) button:hover:enabled {
+  background: var(--bg-hover);
+}
+:is(#ratios, #megapixels) button[aria-pressed="true"] {
+  background: var(--bg-pressed);
+  color: var(--text-fg);
+}
 .ratio {
-  flex: none;
   display: grid;
   place-items: center;
-  width: 14px;
+  height: 18px;
+  margin-bottom: 2px;
 }
 .ratio::before {
   content: "";
   width: var(--w);
   height: var(--h);
-  border: 1px solid var(--text-fg-muted);
+  border: 1px solid currentColor;
   border-radius: 2px;
+}
+[aria-pressed="true"] > .ratio {
+  color: var(--color-accent);
 }
 .custom {
   padding: 5px 4px 3px;
@@ -858,12 +939,15 @@ kbd {
   .layout {
     padding-inline: 24px;
   }
-  #prompt {
-    min-height: clamp(150px, 26vh, 420px);
+  #promptField {
+    min-height: clamp(178px, 26vh, 420px);
   }
 }
 @media (prefers-reduced-motion: reduce) {
   #progress {
     transition: none;
+  }
+  #rewritePrompt[aria-busy="true"] {
+    animation: none;
   }
 }

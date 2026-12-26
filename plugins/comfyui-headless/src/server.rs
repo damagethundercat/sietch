@@ -49,7 +49,7 @@ pub fn preview_method(stats: &V) -> &'static str {
     if preview_flag(stats).is_some() {
         "default"
     } else {
-        "auto"
+        "taesd"
     }
 }
 /// Whether this plugin started the server at `url` and it is still running.
@@ -65,7 +65,7 @@ pub fn preview_note(url: &str, stats: &V) -> String {
     let note = match preview_flag(stats) {
         Some("none") => "Off: the server was started with --preview-method none".into(),
         Some(method) => format!("Set by the server: --preview-method {method}"),
-        None => "Requested per prompt. If none appear, update ComfyUI or start it with --preview-method auto".into(),
+        None => "Requested per prompt (taesd). If none appear, update ComfyUI or start it with --preview-method taesd".into(),
     };
     format!("{source} server. {note}")
 }
@@ -206,7 +206,7 @@ pub(super) fn command(c: &V) -> Result<Command> {
         .iter()
         .any(|a| a == "--preview-method" || a.starts_with("--preview-method="))
     {
-        cmd.args(["--preview-method", "auto"]);
+        cmd.args(["--preview-method", "taesd"]);
     }
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);

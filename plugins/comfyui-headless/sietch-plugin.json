@@ -8,7 +8,8 @@
   "platforms": ["windows", "linux", "macos"],
   "capabilities": ["generate", "action"],
   "panels": [
-    {"id":"studio","title":"로컬 스튜디오","entry":"ui/index.html","minWidth":340,"minHeight":240,"peerPlugins":["local-inference"]}
+    {"id":"studio","title":"로컬 스튜디오","entry":"ui/index.html","minWidth":340,"minHeight":240,"peerPlugins":["local-inference"]},
+    {"id":"loras","title":"로라 매니저","entry":"ui/loras.html","minWidth":340,"minHeight":260}
   ],
   "backend": {
     "type": "stdio-jsonrpc",
@@ -18,12 +19,16 @@
     }
   },
   "settingsSchema": [
+    {"key":"civitaiApiKey","kind":"text","label":"Civitai API 키 (선택)","placeholder":"비워두면 comfyui-lora-manager 설정에서 자동 탐색"},
     {"key":"serverUrl","kind":"text","label":"ComfyUI 서버 URL","defaultValue":"http://127.0.0.1:8188"},
     {"key":"comfyDir","kind":"folder","label":"ComfyUI 폴더"},
     {"key":"pythonPath","kind":"path","label":"Python 실행 파일"},
     {"key":"autoStart","kind":"boolean","label":"필요 시 자동 기동","defaultValue":true},
     {"key":"startupTimeoutSecs","kind":"number","label":"서버 기동 제한 시간 (초)","min":30,"max":600,"defaultValue":240},
     {"key":"tagsPath","kind":"path","label":"태그 CSV (선택)"},
-    {"key":"extraArgs","kind":"text","label":"추가 실행 인자 (선택)","placeholder":"예: --lowvram"}
+    {"key":"extraArgs","kind":"text","label":"추가 실행 인자 (선택)","placeholder":"예: --lowvram"},
+    {"key":"ollamaUrl","kind":"text","label":"Ollama 서버 URL","defaultValue":"http://127.0.0.1:11434","placeholder":"http://127.0.0.1:11434"},
+    {"key":"promptLlmModel","kind":"text","label":"프롬프트 변환 모델 (Ollama)","defaultValue":"huihui_ai/qwen3.5-abliterated:9b","placeholder":"예: huihui_ai/qwen3.5-abliterated:9b"},
+    {"key":"promptLlmMode","kind":"select","label":"프롬프트 변환 VRAM 모드","defaultValue":"gpu-unload","options":[{"value":"gpu-unload","label":"GPU 사용 후 즉시 해제 (권장)"},{"value":"cpu-only","label":"CPU 전용 (ComfyUI VRAM 유지)"}]}
   ]
 }

@@ -1,0 +1,563 @@
+/* Loaded after style.css, which supplies the shared controls. */
+[data-theme="glass-anime"] :is(#top, main),
+[data-theme="liquid-glass"] :is(#top, main) {
+  text-shadow: 0 1px 2px rgb(0 0 0 / 45%);
+}
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"])
+  :is(#top, main)
+  :is(.tag, small, .quiet, .pills button) {
+  color: var(--text-fg-soft);
+}
+:root:is([data-theme="glass-anime"], [data-theme="liquid-glass"]) :is(dialog, .options) {
+  background: linear-gradient(var(--bg-composer), var(--bg-composer)) var(--bg-base);
+}
+button {
+  white-space: nowrap;
+}
+button:focus-visible,
+a:focus-visible {
+  outline: 1px solid var(--border-line-3);
+  outline-offset: 1px;
+}
+.primary {
+  text-shadow: none;
+}
+.spacer {
+  flex: 1;
+}
+.danger {
+  color: var(--color-danger);
+}
+
+/* ---------------------------------------------------------------- top bar */
+#top {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  padding: calc(var(--host-header-inset, 0px) + 6px) 14px 9px;
+  border-bottom: 0.5px solid var(--border-line);
+}
+#tabs {
+  flex: 0 1 168px;
+}
+#query {
+  flex: 1;
+}
+#filter {
+  flex: 0 1 auto;
+  max-width: 45%;
+}
+#filter svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--text-fg-muted);
+  stroke-width: 1.2;
+}
+#filter.active svg {
+  fill: var(--color-accent);
+  stroke: var(--color-accent);
+}
+#filterMenu {
+  min-width: 170px;
+  max-width: calc(100% - 28px);
+}
+#filterMenu small {
+  flex: none;
+}
+#filterMenu .item:not(.current)::after {
+  content: "";
+}
+#filterMenu .item::after {
+  flex: none;
+  width: 12px;
+}
+main {
+  padding: 10px 14px 20px;
+  -webkit-mask-image: none;
+  mask-image: none;
+  scroll-padding-top: 8px;
+}
+
+/* ---------------------------------------------------------------- lists */
+.pills {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  max-height: 77px;
+  overflow: auto;
+}
+.pills button {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 2px 8px;
+  font-size: 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-fg-muted);
+}
+.pills button:hover:enabled {
+  background: var(--bg-hover);
+}
+:root .pills button[aria-pressed="true"] {
+  background: var(--bg-pressed);
+  color: var(--text-fg);
+}
+#listHead {
+  min-height: 26px;
+  margin-bottom: 6px;
+}
+#recipeActions {
+  margin-left: auto;
+  gap: 2px;
+}
+#saveStack {
+  display: flex;
+  justify-content: center;
+  gap: 3px;
+  width: auto;
+  min-width: 26px;
+  padding: 0 5px;
+}
+#saveStack span {
+  font-size: 12px;
+}
+#saveStack span:empty {
+  display: none;
+}
+
+/* ---------------------------------------------------------------- cards */
+#grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
+  gap: 10px;
+}
+#grid.recipes {
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+}
+#grid:empty {
+  display: none;
+}
+.card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 0.5px solid var(--border-line-2);
+  border-radius: 10px;
+  background: var(--control);
+}
+.card:hover {
+  border-color: var(--border-line-3);
+}
+.open {
+  display: block;
+  width: 100%;
+  padding: 0;
+  text-align: left;
+  white-space: normal;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+}
+.open:hover:enabled {
+  background: transparent;
+}
+.open:focus-visible {
+  outline-offset: -2px;
+}
+.art {
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  aspect-ratio: 3 / 4;
+  color: var(--text-fg-muted);
+  background: var(--bg-pressed);
+}
+.art img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.initials {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  opacity: 0.6;
+}
+.cardText {
+  display: grid;
+  gap: 4px;
+  padding: 8px 9px 6px;
+}
+.cardText strong,
+.cut {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cardText strong {
+  font-weight: 550;
+}
+.meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 19px;
+}
+.meta small {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill {
+  flex: 0 1 auto;
+  max-width: 100%;
+  padding: 1px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-fg-soft);
+  border: 0.5px solid var(--border-line-2);
+  border-radius: 5px;
+}
+.pill.danger {
+  flex: none;
+  color: var(--color-danger);
+  border-color: currentColor;
+}
+.cardFoot {
+  display: flex;
+  gap: 5px;
+  margin-top: auto;
+  padding: 0 7px 7px;
+}
+.cardFoot button {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: var(--bg-hover);
+}
+.cardFoot button:hover:enabled {
+  background: var(--bg-pressed);
+}
+.cardFoot .inStudio {
+  color: var(--color-accent);
+}
+.recipe .open {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+}
+.recipe .art {
+  aspect-ratio: auto;
+  min-height: 116px;
+}
+.recipe .cardText {
+  align-content: start;
+}
+.recipe .cardFoot {
+  padding-top: 7px;
+}
+#more {
+  height: 1px;
+}
+#note {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 56px 16px;
+  text-align: center;
+  word-break: keep-all;
+}
+#note .wrap {
+  justify-content: center;
+  margin-top: 10px;
+}
+
+/* ---------------------------------------------------------------- dialogs */
+dialog {
+  width: min(520px, calc(100% - 20px));
+  max-width: none;
+  max-height: calc(100% - 20px);
+  padding: 0;
+  overflow: hidden;
+  color: var(--text-fg);
+  border: 0.5px solid var(--border-line-2);
+  border-radius: 12px;
+  background: var(--bg-composer);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+  box-shadow: var(--shadow);
+}
+dialog::backdrop {
+  background: rgb(0 0 0 / 40%);
+  background: var(--color-scrim);
+}
+dialog article {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 22px);
+}
+.dialogHead {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 10px 10px 16px;
+}
+.dialogHead strong {
+  flex: 1;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.dialogBody {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 14px;
+  padding: 2px 16px 16px;
+}
+.dialogFoot {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+  border-top: 0.5px solid var(--border-line);
+}
+.dialogFoot:not(:has(> :not(:empty))) {
+  display: none;
+}
+/* Pushes the buttons to the right while there is nothing to say. */
+.dialogFoot .state:empty {
+  flex: 0;
+  margin-left: auto;
+}
+dialog .row > button {
+  flex: none;
+}
+.state {
+  flex: 1 1 150px;
+  overflow-wrap: anywhere;
+}
+.state.error {
+  color: var(--color-danger);
+}
+dialog h2 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-fg-muted);
+}
+dialog section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+dialog section + section {
+  padding-top: 14px;
+  border-top: 0.5px solid var(--border-line);
+}
+.sectionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.sectionHead h2 {
+  flex: 1;
+}
+.sectionHead .quiet {
+  margin: 0;
+}
+.summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.summary .art {
+  flex: none;
+  width: 104px;
+  border-radius: 8px;
+}
+.summary > :last-child {
+  flex: 1;
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+}
+.summary small {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+dialog a {
+  font-size: 12px;
+  color: var(--text-fg-soft);
+}
+dialog a:hover {
+  color: var(--text-fg);
+}
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px 8px;
+}
+.formField {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  font-size: 12px;
+  color: var(--text-fg-muted);
+}
+.formField.full {
+  grid-column: 1 / -1;
+}
+.formField :is(input, textarea) {
+  font-size: 13px;
+  color: var(--text-fg);
+}
+.formField button:enabled {
+  color: var(--text-fg);
+}
+.formField textarea {
+  min-height: 48px;
+  padding: 7px 9px;
+}
+.words button {
+  max-width: 100%;
+  padding: 3px 8px;
+  font-size: 12px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.strength {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.strength input[type="number"] {
+  flex: none;
+  width: 58px;
+  padding: 3px 6px;
+  text-align: right;
+}
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+}
+.check:hover:enabled {
+  background: transparent;
+}
+.check::before {
+  content: "";
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  font-size: 10px;
+  line-height: 1;
+  border: 0.5px solid var(--border-line-3);
+  border-radius: 4px;
+  background: var(--bg-base);
+}
+.check[aria-checked="true"]::before {
+  content: "✓";
+  color: var(--color-on-accent);
+  border-color: transparent;
+  background: var(--color-accent);
+}
+.description {
+  margin: 0;
+  max-height: 110px;
+  overflow: auto;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  color: var(--text-fg-soft);
+}
+
+/* Recipe editor rows */
+.loraRows {
+  display: grid;
+  gap: 6px;
+}
+.loraRows > div {
+  display: grid;
+  gap: 4px;
+  padding: 7px 6px 7px 10px;
+  border: 0.5px solid var(--border-line-2);
+  border-radius: 8px;
+  background: var(--control);
+}
+.loraRows .strength {
+  padding-right: 6px;
+}
+
+/* Civitai */
+.dialogResult {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.dialogResult > section {
+  padding-top: 14px;
+  border-top: 0.5px solid var(--border-line);
+}
+.dialogBody > div:empty {
+  display: none;
+}
+.bar {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--border-line-2);
+}
+.bar i {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--color-accent);
+  transition: width 0.18s ease-out;
+}
+.versions {
+  max-height: 104px;
+}
+
+/* Suggestions sit in the top layer, so a dialog cannot clip them. */
+.options {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 4px;
+  overflow: auto;
+  color: var(--text-fg);
+  border: 0.5px solid var(--border-line-2);
+  border-radius: 10px;
+  background: var(--bg-composer);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+  box-shadow: var(--shadow);
+}
+@media (prefers-reduced-motion: reduce) {
+  .bar i {
+    transition: none;
+  }
+}
