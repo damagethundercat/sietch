@@ -199,6 +199,9 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
     if let Some(value) = &checkpoint {
         arg(&mut args, "--checkpoint", value)
     }
+    if let Some(value) = field(p, "videoVae") {
+        arg(&mut args, "--video-vae", value)
+    }
     let baked_matches_preset = checkpoint
         .as_deref()
         .and_then(|cp| catalog::baked_lora_for(paths, &r.config, cp))
