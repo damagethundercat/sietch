@@ -152,6 +152,34 @@ try {
     $allowed = @()
     $query = @()
     switch ($cmd) {
+        'creator' {
+            if ($data.runId) { $query += 'runId=' + [uri]::EscapeDataString($data.runId) }
+            $data = @{}
+            $op = $args[$i++]
+            if ($op -eq 'runtime') {
+                $route = '/creator/runtime'
+                $method = 'GET'
+            } elseif ($op -eq 'install') {
+                if (!$args[$i]) { throw 'Missing path' }
+                $route = '/creator/plugins/install'
+                $data.path = $args[$i++]
+            } elseif ($op -in 'logs','reload','enable') {
+                if (!$args[$i]) { throw 'Missing plugin ID' }
+                $route = '/creator/plugins/' + [uri]::EscapeDataString($args[$i++]) + '/' + $op
+                if ($op -eq 'logs') { $method = 'GET' }
+                if ($op -eq 'enable') {
+                    $data.enabled = $args[$i] -ne '--disable'
+                    if (!$data.enabled) { $i++ }
+                }
+            } else { throw 'Unknown creator command' }
+        }
+        'panel-open' {
+            $route = '/panels/open'
+            $parts = $args[$i++] -split ':', 2
+            if (!$parts[0] -or !$parts[1]) { throw 'Expected plugin:panel' }
+            $data.pluginId = $parts[0]
+            $data.panelId = $parts[1]
+        }
         'skill' {
             $method = 'GET'
             $route = '/skills'
@@ -320,6 +348,15 @@ def main(token):
     parser = SafeParser()
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('context').add_argument('--all', action='store_const', const='1')
+    commands.add_parser('panel-open').add_argument('panel')
+    creator = commands.add_parser('creator').add_subparsers(dest='op', required=True)
+    creator.add_parser('runtime')
+    creator.add_parser('install').add_argument('path')
+    for op in ('logs','reload','enable'):
+        sub = creator.add_parser(op)
+        sub.add_argument('id')
+        if op == 'enable':
+            sub.add_argument('--disable', action='store_false', dest='enabled')
     skill = commands.add_parser('skill').add_subparsers(dest='op', required=True)
     skill.add_parser('list')
     skill.add_parser('read').add_argument('slug')
@@ -400,7 +437,22 @@ def main(token):
     if command not in ('guide','options','tools') and os.getenv('SIETCH_RUN_ID'):
         data['runId'] = os.environ['SIETCH_RUN_ID']
     route = '/' + command
-    if command == 'skill':
+    creator_get = False
+    if command == 'creator':
+        op = data.pop('op')
+        creator_get = op in ('runtime','logs')
+        if op == 'runtime':
+            route = '/creator/runtime'
+        elif op == 'install':
+            route = '/creator/plugins/install'
+        else:
+            route = '/creator/plugins/' + url.quote(data.pop('id'), safe='') + '/' + op
+        if 'runId' in data:
+            route += '?' + url.urlencode({'runId':data.pop('runId')})
+    elif command == 'panel-open':
+        route = '/panels/open'
+        data['pluginId'], data['panelId'] = data.pop('panel').split(':', 1)
+    elif command == 'skill':
         route = '/skills'
         if data.pop('op') == 'read':
             route += '/' + url.quote(data.pop('slug'), safe='')
@@ -436,7 +488,7 @@ def main(token):
         route = '/panels/open'
     elif command == 'progress':
         route = '/pending/' + url.quote(data.pop('id'), safe='') + '/progress'
-    body = None if route.startswith(('/swarm/status?', '/swarm/profiles')) or command in ('skill','tools','context','guide','options') else json.dumps(data, ensure_ascii=False).encode()
+    body = None if creator_get or route.startswith(('/swarm/status?', '/swarm/profiles')) or command in ('skill','tools','context','guide','options') else json.dumps(data, ensure_ascii=False).encode()
     req = http.Request(os.environ['SIETCH_API_URL'].rstrip('/') + route, body,
                        {'Content-Type':'application/json'})
     req.add_unredirected_header('Authorization','Bearer ' + token)

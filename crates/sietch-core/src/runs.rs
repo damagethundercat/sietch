@@ -206,6 +206,14 @@ impl Backend {
             .find(|a| a.log.space_dir == dir && a.pending.contains(pid))
             .map(|a| a.log.run_id.clone())
     }
+    pub(crate) fn creator_active(&self, id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|run| run.log.creator_mode)
+    }
+
     pub(crate) fn begin_run(&self, log: RunLogEntry, cancel: oneshot::Sender<()>) -> Result<()> {
         // Admission and insertion share the lock with parent removal.
         let mut runs = self.runs.lock().unwrap();

@@ -19,6 +19,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod creator;
+
 pub(crate) const SLOT_HEADER: &str = "x-sietch-slot";
 
 /// Run currently served by a resident CLI process, whose environment outlives a turn.
@@ -127,6 +129,7 @@ impl Backend {
             commit_plugin_files(&app.store, plugin, serde_json::from_value(params)?)
         }));
         let router = Router::new()
+            .merge(creator::routes(app.clone()))
             .merge(panels::agent_routes())
             .merge(swarm::routes())
             .route("/tools/{id}/guide", get(tool_guide))
@@ -198,8 +201,42 @@ impl Backend {
         let spec = info.panels.iter().find(|p| p.panel_id == panel)?;
         Some((info.path.into(), PathBuf::from(&spec.entry)))
     }
+    fn widget(&self, plugin: &str, widget: &str, popover: bool) -> Option<(PathBuf, PathBuf, u64)> {
+        let info = self
+            .plugins
+            .info(plugin)
+            .filter(|i| i.enabled && i.supported)?;
+        let spec = info.widgets.iter().find(|w| w.widget_id == widget)?;
+        let entry = if popover {
+            &spec.popover.as_ref()?.entry
+        } else {
+            &spec.entry
+        };
+        Some((info.path.into(), entry.into(), info.reload_seq))
+    }
+
+    pub fn widget_url(&self, plugin: &str, widget: &str, popover: bool) -> Result<String, String> {
+        let (_, entry, seq) = self
+            .widget(plugin, widget, popover)
+            .ok_or("Unavailable widget")?;
+        let kind = if popover { "popover" } else { "widget" };
+        let mut url = self.ui_url(plugin, &format!("{kind}:{widget}"), &entry)?;
+        url.query_pairs_mut()
+            .append_pair("token", &self.ui_nonce)
+            .append_pair("rev", &seq.to_string());
+        Ok(url.into())
+    }
+
     pub fn panel_url(&self, plugin: &str, panel: &str) -> Result<String, String> {
         let (_, entry) = self.panel(plugin, panel).ok_or("Unavailable panel")?;
+        Ok(self.ui_url(plugin, panel, &entry)?.into())
+    }
+    fn ui_url(
+        &self,
+        plugin: &str,
+        panel: &str,
+        entry: &std::path::Path,
+    ) -> Result<reqwest::Url, String> {
         let mut url = reqwest::Url::parse(&self.url).unwrap();
         url.path_segments_mut().unwrap().extend([
             "plugin-ui",
@@ -211,7 +248,7 @@ impl Backend {
                 .and_then(|s| s.to_str())
                 .ok_or("Invalid entry")?,
         ]);
-        Ok(url.into())
+        Ok(url)
     }
     fn notify(&self, run: Option<String>, pid: Option<String>, a: &CanvasArtifact) {
         if let Some(run_id) = run {
@@ -991,6 +1028,7 @@ async fn panel_entry(
 }
 async fn panel_asset(
     State(app): State<App>,
+    uri: axum::http::Uri,
     axum::extract::Path((nonce, plugin, panel, asset)): axum::extract::Path<(
         String,
         String,
@@ -1002,7 +1040,23 @@ async fn panel_asset(
     if nonce != app.ui_nonce || !plugins::safe_asset(&asset) {
         return Err(missing);
     }
-    let (dir, entry) = app.panel(&plugin, &panel).ok_or(missing)?;
+    // A colon cannot occur in a manifest panel ID. Relative assets retain the UI nonce.
+    let (dir, entry) = match panel.split_once(':') {
+        Some((kind @ ("widget" | "popover"), widget)) => {
+            let (dir, entry, _) = app
+                .widget(&plugin, widget, kind == "popover")
+                .ok_or(missing)?;
+            if entry.file_name().and_then(|n| n.to_str()) == Some(asset.as_str()) {
+                let query =
+                    Query::<HashMap<String, String>>::try_from_uri(&uri).map_err(|_| missing)?;
+                if query.get("token") != Some(&app.ui_nonce) {
+                    return Err(missing);
+                }
+            }
+            (dir, entry)
+        }
+        _ => app.panel(&plugin, &panel).ok_or(missing)?,
+    };
     let dir = dir.canonicalize().map_err(|_| missing)?;
     let root = dir
         .join(entry.parent().ok_or(missing)?)

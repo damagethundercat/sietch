@@ -526,6 +526,8 @@ pub struct AgentRunOptions {
     #[serde(default)]
     pub blind_mode: bool,
     #[serde(default)]
+    pub creator_mode: bool,
+    #[serde(default)]
     pub extra_images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_mode: Option<bool>,
@@ -712,6 +714,8 @@ pub struct UsageSnapshot {
 pub struct RunLogEntry {
     #[serde(default)]
     pub blind_mode: bool,
+    #[serde(default)]
+    pub creator_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -883,9 +887,46 @@ pub struct PluginPanelSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_plugins: Vec<String>,
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginWidgetSlot {
+    TopbarLeft,
+    #[default]
+    TopbarRight,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWidgetPopover {
+    pub entry: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWidgetSpec {
+    pub id: String,
+    pub plugin_id: String,
+    pub widget_id: String,
+    pub title: String,
+    pub entry: String,
+    pub slot: PluginWidgetSlot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popover: Option<PluginWidgetPopover>,
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widgets: Vec<PluginWidgetSpec>,
+    #[serde(default)]
+    pub reload_seq: u64,
     #[serde(default)]
     pub panels: Vec<PluginPanelSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

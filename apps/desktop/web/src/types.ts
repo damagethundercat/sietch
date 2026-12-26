@@ -129,8 +129,28 @@ export interface PluginPanelSpec {
   minHeight?: number | null;
   peerPlugins?: string[];
 }
+export type PluginWidgetSlot = "topbar-left" | "topbar-right";
+export interface PluginWidgetPopover {
+  entry: string;
+  width?: number;
+  height?: number;
+}
+export interface PluginWidgetSpec {
+  /** `widget:<pluginId>:<widgetId>` */
+  id: string;
+  pluginId: string;
+  widgetId: string;
+  title: string;
+  entry: string;
+  slot: PluginWidgetSlot;
+  width?: number;
+  popover?: PluginWidgetPopover;
+}
 export interface PluginInfo {
   panels: PluginPanelSpec[];
+  widgets?: PluginWidgetSpec[];
+  /** Grows with every reload, so open panels and widgets know to load again. */
+  reloadSeq?: number;
   resourceGroup?: string;
   idleTimeoutSecs?: number;
   id: string;
@@ -791,6 +811,8 @@ export type AgentEvent =
 
 export interface AgentOptions {
   blindMode?: boolean;
+  /** Lets the agent create, edit and reload plugins. */
+  creatorMode?: boolean;
   provider?: AgentProvider;
   model?: string;
   reasoningEffort?: string;

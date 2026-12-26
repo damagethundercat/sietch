@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronRight, Ellipsis, RefreshCw } from "lucide-react";
 import { api, errorText } from "../api";
-import type { PluginInfo } from "../types";
+import { setWidgetHidden, useHiddenWidgets } from "../lib/prefs";
+import type { PluginInfo, PluginWidgetSpec } from "../types";
 import { Menu } from "./AgentControls";
 import { SchemaFields, schemaDefaults, schemaDiffers, schemaValid, schemaValues, type Values } from "./pluginSchema";
-import { alert, button, CopyButton, EnabledSwitch, heading, iconButton, InfoRow, linkButton, pill, PluginAvatar, rows, statuses, type Run, type Toast } from "./pluginUi";
+import { alert, button, CopyButton, EnabledSwitch, heading, iconButton, InfoRow, linkButton, pill, PluginAvatar, rows, statuses, Switch, type Run, type Toast } from "./pluginUi";
 
 
 export function PluginDetailView({ plugin: p, managed, busy, error, run, onToast, onBack, update, updateVersion, updating, updateError, draft, setDraft }: {
@@ -68,6 +69,7 @@ export function PluginDetailView({ plugin: p, managed, busy, error, run, onToast
     </div>
 
     {p.settingsSchema.length > 0 && <SettingsSection plugin={p} locked={locked} run={run} onToast={onToast} draft={draft} setDraft={setDraft} />}
+    {!!p.widgets?.length && <WidgetSection widgets={p.widgets} />}
     {p.doctor.length > 0 && <DoctorSection plugin={p} busy={busy} locked={locked} reload={reload} />}
 
     <section>
@@ -131,6 +133,23 @@ function SettingsSection({ plugin: p, locked, run, onToast, draft, setDraft }: {
         })}>설정 저장 및 적용</button>
       </div>
     </fieldset>
+  </section>;
+}
+
+function WidgetSection({ widgets }: { widgets: PluginWidgetSpec[] }) {
+  const hidden = useHiddenWidgets();
+  return <section>
+    <h4 className={heading + " mb-2"}>상단바 위젯</h4>
+    <ul className={rows}>
+      {widgets.map(w => {
+        const visible = !hidden.has(w.id);
+        return <li key={w.id} className="flex items-center gap-3 px-4 py-3">
+          <span className="min-w-0 flex-1 truncate text-fg">{w.title}</span>
+          <span className="shrink-0 text-fg-muted">{w.slot === "topbar-left" ? "상단 좌측" : "상단 우측"}</span>
+          <Switch on={visible} label={w.title + " 표시"} title={visible ? "숨기기" : "표시"} onClick={() => setWidgetHidden(w.id, visible)} />
+        </li>;
+      })}
+    </ul>
   </section>;
 }
 

@@ -34,6 +34,8 @@ struct Registration {
 struct Manifest {
     #[serde(default)]
     panels: Vec<Panel>,
+    #[serde(default)]
+    widgets: Vec<Widget>,
     protocol_version: u32,
     id: String,
     name: String,
@@ -65,7 +67,7 @@ enum Executable {
     Single(String),
     Platforms(HashMap<String, String>),
 }
-fn normalize_plugin_dir(path: &Path) -> Result<PathBuf> {
+pub(crate) fn normalize_plugin_dir(path: &Path) -> Result<PathBuf> {
     let dir = fs::canonicalize(path)?;
     #[cfg(windows)]
     if let Some(raw) = dir.to_str() {
@@ -105,6 +107,50 @@ pub(crate) fn safe_asset(path: &str) -> bool {
             .split('/')
             .all(|s| !matches!(s, "" | "." | "..") && !s.ends_with([' ', '.']))
 }
+#[derive(Deserialize)]
+struct Widget {
+    id: String,
+    title: String,
+    entry: String,
+    #[serde(default)]
+    slot: PluginWidgetSlot,
+    width: Option<u32>,
+    popover: Option<PluginWidgetPopover>,
+}
+
+fn widget_specs(plugin: &str, widgets: &[Widget]) -> Result<Vec<PluginWidgetSpec>> {
+    let mut ids = std::collections::HashSet::new();
+    widgets
+        .iter()
+        .map(|w| {
+            ensure!(
+                valid_plugin_id(&w.id) && ids.insert(&w.id),
+                "Invalid or duplicate widget ID"
+            );
+            ensure!(
+                !w.title.trim().is_empty() && safe_asset(&w.entry),
+                "Invalid widget title or entry"
+            );
+            let mut popover = w.popover.clone();
+            if let Some(p) = &mut popover {
+                ensure!(safe_asset(&p.entry), "Invalid widget popover entry");
+                p.width = p.width.map(|v| v.clamp(180, 520));
+                p.height = p.height.map(|v| v.clamp(120, 560));
+            }
+            Ok(PluginWidgetSpec {
+                id: format!("widget:{plugin}:{}", w.id),
+                plugin_id: plugin.into(),
+                widget_id: w.id.clone(),
+                title: w.title.clone(),
+                entry: w.entry.clone(),
+                slot: w.slot,
+                width: w.width.map(|v| v.clamp(28, 360)),
+                popover,
+            })
+        })
+        .collect()
+}
+
 fn panel_specs(plugin: &str, panels: &[Panel]) -> Result<Vec<PluginPanelSpec>> {
     let mut ids = std::collections::HashSet::new();
     panels
@@ -145,9 +191,19 @@ fn panel_specs(plugin: &str, panels: &[Panel]) -> Result<Vec<PluginPanelSpec>> {
 }
 impl Manifest {
     fn read(dir: &Path) -> Result<Self> {
-        let m: Self = serde_json::from_slice(&fs::read(dir.join("sietch-plugin.json"))?)?;
+        let legacy = dir.join("sietch-plugin.json");
+        let path = if legacy.try_exists()? {
+            legacy
+        } else {
+            dir.join("plugin.json")
+        };
+        let m: Self = serde_json::from_slice(&fs::read(path)?)?;
+        widget_specs(&m.id, &m.widgets)?;
         panel_specs(&m.id, &m.panels)?;
-        ensure!(m.protocol_version == 1, "Unsupported plugin protocol");
+        ensure!(
+            matches!(m.protocol_version, 1 | 2),
+            "Unsupported plugin protocol"
+        );
         ensure!(valid_plugin_id(&m.id), "Invalid plugin id");
         ensure!(
             !m.name.trim().is_empty() && !m.version.trim().is_empty(),
@@ -950,6 +1006,7 @@ pub struct PluginManager {
     watcher: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     path: PathBuf,
     entries: Arc<Mutex<BTreeMap<String, Entry>>>,
+    reload_seqs: Arc<Mutex<HashMap<String, u64>>>,
     plugin_locks: Gates,
     registry_lock: Arc<Mutex<()>>,
     executions: Arc<Mutex<HashMap<(String, String), Arc<Execution>>>>,
@@ -976,6 +1033,7 @@ impl PluginManager {
             watcher: Default::default(),
             path: settings_dir.join("plugins.json"),
             entries: Default::default(),
+            reload_seqs: Default::default(),
             plugin_locks: Default::default(),
             registry_lock: Default::default(),
             executions: Default::default(),
@@ -1256,7 +1314,14 @@ impl PluginManager {
     }
     async fn activate(&self, r: Registration) -> PluginInfo {
         let logs = self.detach(&r.id).await;
+        let reload_seq = {
+            let mut seqs = self.reload_seqs.lock().unwrap();
+            let seq = seqs.entry(r.id.clone()).or_default();
+            *seq += 1;
+            *seq
+        };
         let mut info = PluginInfo {
+            reload_seq,
             id: r.id.clone(),
             path: r.path.clone(),
             enabled: r.enabled,
@@ -1273,6 +1338,7 @@ impl PluginManager {
             info.resource_group = m.resource_group.clone();
             info.idle_timeout_secs = m.idle_timeout_secs;
             info.panels = panel_specs(&m.id, &m.panels)?;
+            info.widgets = widget_specs(&m.id, &m.widgets)?;
             info.supported = m.supported();
             info.name = m.name.clone();
             info.version = m.version.clone();

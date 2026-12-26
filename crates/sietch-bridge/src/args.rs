@@ -5,6 +5,8 @@ use std::time::Duration;
 pub const USAGE: &str = "\
 Usage: sietch-bridge <command>
   context [--all] [--full]  (--all summarizes the board, --full includes raw recipes)
+  creator runtime | logs <plugin-id> | install <path> | reload <plugin-id> | enable <plugin-id> [--disable]
+  panel-open <plugin:panel>
   tools [id]
   guide <id> [--key K]
   options <id> <field> [--q Q] [--limit N]
@@ -82,6 +84,11 @@ fn lookup(command: &str) -> Option<Spec> {
             &[("all", "all", Switch), ("full", "full", Switch)],
             &[],
         ),
+        "creator runtime" => spec(&[], 0, &[], &[]),
+        "creator install" => spec(&["path"], 0, &[], &["path"]),
+        "creator logs" | "creator reload" => spec(&["id"], 0, &[], &["id"]),
+        "creator enable" => spec(&["id"], 0, &[("disable", "disable", Switch)], &["id"]),
+        "panel-open" => spec(&["panel"], 0, &[], &["panel"]),
         "tools" => spec(&["id"], 1, &[], &[]),
         "guide" => spec(&["id"], 0, &[("key", "key", Text)], &["id"]),
         "options" => spec(
@@ -249,7 +256,7 @@ fn encode(s: &str) -> String {
 pub fn parse(args: &[String], run_id: Option<&str>) -> Result<Call, String> {
     let mut args = args.iter().cloned();
     let mut command = args.next().ok_or("Missing command")?;
-    if command == "swarm" || command == "skill" {
+    if matches!(command.as_str(), "swarm" | "skill" | "creator") {
         command = format!(
             "{command} {}",
             args.next()
@@ -324,6 +331,31 @@ fn build(
     };
     let mut get = false;
     let mut route = match command {
+        "creator runtime" => {
+            get = true;
+            "/creator/runtime".into()
+        }
+        "creator install" => "/creator/plugins/install".into(),
+        "creator logs" | "creator reload" | "creator enable" => {
+            let op = &command["creator ".len()..];
+            get = op == "logs";
+            let id = take("id");
+            if op == "enable" {
+                let enabled = data.remove("disable").is_none();
+                data.insert("enabled".into(), json!(enabled));
+            }
+            format!("/creator/plugins/{id}/{op}")
+        }
+        "panel-open" => {
+            let panel = data.remove("panel").unwrap();
+            let (plugin, id) = panel
+                .as_str()
+                .and_then(|s| s.split_once(':'))
+                .ok_or("Expected plugin:panel")?;
+            data.insert("pluginId".into(), json!(plugin));
+            data.insert("panelId".into(), json!(id));
+            "/panels/open".into()
+        }
         "skill list" => {
             get = true;
             "/skills".into()
@@ -368,6 +400,14 @@ fn build(
         data = moves;
     }
     let run_id = run_id.filter(|s| !s.is_empty());
+    let run_id = if command.starts_with("creator ") {
+        if let Some(run) = run_id {
+            route.push_str(&format!("?runId={}", encode(run)));
+        }
+        None
+    } else {
+        run_id
+    };
     let body = if get {
         let mut query = vec![];
         if command == "context" && data.contains_key("all") {
@@ -419,6 +459,42 @@ mod tests {
     fn call(args: &[&str]) -> Result<Call, String> {
         let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
         parse(&args, Some("run"))
+    }
+
+    #[test]
+    fn creator_routes() {
+        for (args, path, body) in [
+            (&["creator", "runtime"][..], "runtime", None),
+            (&["creator", "logs", "abc"], "plugins/abc/logs", None),
+            (
+                &["creator", "install", "a b"],
+                "plugins/install",
+                Some(json!({"path":"a b"})),
+            ),
+            (
+                &["creator", "reload", "abc"],
+                "plugins/abc/reload",
+                Some(json!({})),
+            ),
+            (
+                &["creator", "enable", "abc"],
+                "plugins/abc/enable",
+                Some(json!({"enabled":true})),
+            ),
+            (
+                &["creator", "enable", "abc", "--disable"],
+                "plugins/abc/enable",
+                Some(json!({"enabled":false})),
+            ),
+        ] {
+            let req = call(args).unwrap();
+            assert_eq!(req.route, format!("/creator/{path}?runId=run"));
+            assert_eq!(req.body, body);
+        }
+        assert_eq!(
+            call(&["panel-open", "abc:view"]).unwrap().body,
+            call(&["open-panel", "abc", "view"]).unwrap().body
+        );
     }
 
     #[test]

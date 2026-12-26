@@ -111,6 +111,7 @@ export interface SietchApi {
   broadcastFocusArtifact(spaceDir: string, artifactId: string): Promise<void>;
   getPluginPanelUrl(pluginId: string, panelId: string): Promise<string>;
   getPluginPanelSession(pluginId: string, panelId: string): Promise<PluginPanelSessionInfo>;
+  getPluginWidgetUrl(pluginId: string, widgetId: string, popover?: boolean): Promise<string>;
   getPanelStorage(spaceDir: string, pluginId: string, scope?: PanelStorageScope): Promise<Record<string, unknown>>;
   /** A null value deletes the key. */
   setPanelStorage(spaceDir: string, pluginId: string, key: string, value: unknown, scope?: PanelStorageScope): Promise<void>;
@@ -270,6 +271,7 @@ const tauriApi: SietchApi = {
   broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { spaceDir, artifactId }),
   getPluginPanelUrl: (pluginId, panelId) => invoke("get_plugin_panel_url", { pluginId, panelId }),
   getPluginPanelSession: (pluginId, panelId) => invoke("get_plugin_panel_session", { pluginId, panelId }),
+  getPluginWidgetUrl: (pluginId, widgetId, popover) => invoke<string>("get_plugin_widget_url", { pluginId, widgetId, popover: !!popover }),
   getPanelStorage: (spaceDir, pluginId, scope) => invoke("get_panel_storage", { spaceDir, pluginId, scope }),
   setPanelStorage: (spaceDir, pluginId, key, value, scope) =>
     invoke("set_panel_storage", { spaceDir, pluginId, key, value: value ?? null, scope }),
@@ -297,7 +299,7 @@ const tauriApi: SietchApi = {
   runAgent: (spaceDir, prompt, threadId, selection, options) =>
     invoke("run_agent", {
       spaceDir, prompt, threadId, selection,
-      provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode, blindMode: options?.blindMode,
+      provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode, blindMode: options?.blindMode, creatorMode: options?.creatorMode,
       handoffContext: options?.handoffContext, references: options?.references,
       extraImages: options?.extraImages?.length ? options.extraImages : undefined,
       accountId: options?.accountId, profileId: options?.profileId, autoFailover: options?.autoFailover,
@@ -582,6 +584,34 @@ function mockInstalledPlugin(item: MockMarketplaceItem, config: PluginInfo["conf
       .map(id => ({ id, label: id, description: "SD.cpp 미리보기" })) : [],
   };
 }
+
+/** A small widget page for browser previews, or its popover. It speaks the same messages as a real one. */
+const mockWidgetHtml = (popover: boolean) => `<!doctype html><meta charset="utf-8"><style>
+:root{color-scheme:dark}:root[data-theme=light]{color-scheme:light}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{font:11px var(--font-sans,sans-serif);color:var(--color-fg-soft,#ccc)}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+#widget{display:flex;width:100%;height:100%;align-items:center;justify-content:center;gap:6px;padding:0 8px;white-space:nowrap}
+i{width:5px;height:5px;border-radius:50%;background:currentColor}
+main{padding:14px;display:grid;gap:10px;line-height:18px}main button{justify-self:start;padding:3px 8px;border:.5px solid currentColor;border-radius:6px}
+</style>${popover
+  ? '<main><b id="name"></b><span id="space"></span><button id="run">상태 확인</button><output id="out"></output></main>'
+  : '<button id="widget"><i></i><span id="name">…</span></button>'}<script>
+const post = msg => parent.postMessage(msg, location.origin), $ = id => document.getElementById(id);
+addEventListener("message", ({ data }) => {
+  if (data.type === "sietch:context") {
+    document.documentElement.dataset.theme = data.theme;
+    for (const [key, value] of Object.entries(data.cssVars)) document.documentElement.style.setProperty(key, value);
+    $("name").textContent = $("space") ? data.plugin.name : "미리보기 r" + (data.plugin.reloadSeq || 0);
+    if ($("space")) $("space").textContent = data.spaceTitle || "";
+  }
+  if (data.type === "sietch:actionResult") $("out").textContent = data.ok ? JSON.stringify(data.data) : data.error;
+});
+if ($("run")) $("run").onclick = () => post({ type: "sietch:action", id: "status", action: "status" });
+if ($("widget")) $("widget").onclick = () => post({ type: "sietch:widgetTogglePopover" });
+addEventListener("keydown", e => { if (e.key === "Escape") post({ type: "sietch:widgetTogglePopover", open: false }); });
+post({ type: "sietch:ready" });
+<\/script>`;
 
 const mockPrompt = (cwd: string) => `\x1b[36m${cwd.split(/[\\/]/).pop()}\x1b[0m \x1b[90m❯\x1b[0m `;
 
@@ -1145,6 +1175,11 @@ class MockBackend {
         snapshotUrl: at("/plugin-snapshot/mock"),
       };
     },
+    getPluginWidgetUrl: async (pluginId, widgetId, popover = false) => {
+      const widget = this.plugin(pluginId).widgets?.find((w) => w.widgetId === widgetId);
+      if (!widget || (popover && !widget.popover)) throw new Error("사용할 수 없는 위젯입니다.");
+      return URL.createObjectURL(new Blob([mockWidgetHtml(popover)], { type: "text/html" }));
+    },
     getPanelStorage: async (dir, pluginId, scope) => structuredClone(this.panelStorage.get(this.storageKey(dir, pluginId, scope)) ?? {}),
     setPanelStorage: async (dir, pluginId, key, value, scope) => {
       const id = this.storageKey(dir, pluginId, scope);
@@ -1174,7 +1209,11 @@ class MockBackend {
       const id = "preview-" + (path.split(/[\\/]/).filter(Boolean).pop() || "local");
       const options = ["필름", "수채화", "연필"].map(value => ({ value, label: value }));
       return this.savePlugin({
-        id, path, panels: [], name: "로컬 생성기 · " + id, version: "1.0", description: "브라우저 미리보기용 모의 플러그인",
+        id, path, panels: [], widgets: [{
+          id: `widget:${id}:status`, pluginId: id, widgetId: "status", title: "미리보기 상태", entry: "widget.html",
+          slot: "topbar-right", width: 104, popover: { entry: "popover.html", width: 240, height: 160 },
+        }],
+        name: "로컬 생성기 · " + id, version: "1.0", description: "브라우저 미리보기용 모의 플러그인",
         status: "running", supported: true, enabled: true, healthy: true, platforms: [], capabilities: ["generator"],
         config: {}, settingsSchema: [
           { key: "binary", kind: "path", label: "실행 파일" },
@@ -1228,7 +1267,7 @@ class MockBackend {
       this.emit("sietch:plugins-changed", await this.api.listPlugins());
     },
     setPluginEnabled: async (id, enabled) => this.savePlugin({ ...this.plugin(id), enabled, status: enabled ? "running" : "disabled" }),
-    reloadPlugin: async id => this.savePlugin(this.plugin(id)),
+    reloadPlugin: async id => this.savePlugin({ ...this.plugin(id), reloadSeq: (this.plugin(id).reloadSeq ?? 0) + 1 }),
     updatePluginConfig: async (id, config) => this.savePlugin({ ...this.plugin(id), config }),
     getPluginLogs: async id => [this.plugin(id).name + " · " + (this.plugin(id).enabled ? "실행 중" : "비활성")],
     runPluginAction: async (id, action, params = {}) => {

@@ -32,13 +32,48 @@ interface Props {
 let gpuBusyNow = false;
 void onGpuBusy(event => { gpuBusyNow = event.busy; }).catch(() => {});
 
+export function useGpuBusy() {
+  const [busy, setBusy] = useState(gpuBusyNow);
+  useEffect(() => {
+    let live = true;
+    const off = onGpuBusy(event => { if (live) setBusy(event.busy); });
+    setBusy(gpuBusyNow);
+    return () => {
+      live = false;
+      void off.then(stop => stop());
+    };
+  }, []);
+  return busy;
+}
+
+/** The address of a plugin page after `seq` reloads. A blob URL takes no query and is new every time anyway. */
+export function reloadUrl(src: string, seq = 0) {
+  if (!seq || src.startsWith("blob:")) return src;
+  const url = new URL(src);
+  url.searchParams.set("rev", String(seq));
+  return url.href;
+}
+
+/** Repeats an app shortcut that was pressed inside a plugin page. */
+export function forwardShortcut(frame: HTMLIFrameElement | null, msg: Record<string, unknown>) {
+  const palette = (msg.ctrlKey || msg.metaKey) && msg.code === "KeyK";
+  if ((msg.altKey !== true && !palette) || typeof msg.key !== "string") return;
+  const { key } = msg;
+  // Focus inside an iframe is invisible to the dock. Mark this tile focused before the shortcut runs.
+  frame?.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+  setTimeout(() => window.dispatchEvent(new KeyboardEvent("keydown", {
+    key, code: String(msg.code ?? ""), altKey: !!msg.altKey, shiftKey: !!msg.shiftKey, ctrlKey: !!msg.ctrlKey,
+    metaKey: !!msg.metaKey, bubbles: true, cancelable: true,
+  })));
+}
+
 function text(value: unknown, message: string): string {
   if (typeof value !== "string" || !value.trim()) throw new Error(message);
   return value;
 }
 
 // Configuration can hold credentials and local paths.
-function publicPlugin({ config, path, settingsSchema, ...info }: PluginInfo) {
+export function publicPlugin({ config, path, settingsSchema, ...info }: PluginInfo) {
   return info;
 }
 
@@ -68,7 +103,7 @@ function panelArtifacts(ids: string[], board: SpaceBoard, session: PluginPanelSe
 /** A docked tile floats its titlebar over the frame. A pop-out window has its own bar above it. */
 const HEADER_INSET = new URLSearchParams(window.location.search).has("popout") ? "0px" : "34px";
 
-function themeVariables(theme: string) {
+export function themeVariables(theme: string) {
   const style = getComputedStyle(document.documentElement);
   const vars: Record<string, string> = {};
   for (const key of Array.from(style)) {
@@ -100,7 +135,7 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
   const frame = useRef<HTMLIFrameElement>(null);
   const [url, setUrl] = useState("");
   const [session, setSession] = useState<PluginPanelSessionInfo | null>(null);
-  const [gpuBusy, setGpuBusy] = useState(gpuBusyNow);
+  const gpuBusy = useGpuBusy();
   const [shown, setShown] = useState(!document.hidden);
   const [docPath, setDocPath] = useState<string>();
   const activeDocPath = openDoc?.path ?? docPath;
@@ -113,33 +148,31 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
   const artifactDrag = useArtifactDrag();
   const origin = url && new URL(url).origin;
 
+  const reloadSeq = plugin.reloadSeq ?? 0;
+  // Runs again after a plugin reload. The same iframe then loads the new page, so the tile stays as it is.
   useEffect(() => {
     let live = true;
     void api.getPluginPanelSession(plugin.id, panel.panelId).catch(() => null).then(async info => {
       const src = info?.panelUrl ?? await api.getPluginPanelUrl(plugin.id, panel.panelId);
       if (!live) return;
       setSession(info);
-      setUrl(src);
+      setUrl(reloadUrl(src, reloadSeq));
+      setReady(0);
+      setTakesArtifacts(false);
+      setError("");
     }).catch(e => { if (live) setError(errorText(e)); });
     return () => { live = false; };
-  }, [plugin.id, panel.panelId]);
+  }, [plugin.id, panel.panelId, reloadSeq]);
 
   useEffect(() => {
     void api.watchSpaceDocs(board.spaceDir).catch(e => console.warn("Document watcher unavailable:", errorText(e)));
   }, [board.spaceDir]);
 
   useEffect(() => {
-    let live = true;
-    const off = onGpuBusy(event => { if (live) setGpuBusy(event.busy); });
     const sync = () => setShown(!document.hidden);
     sync();
-    setGpuBusy(gpuBusyNow);
     document.addEventListener("visibilitychange", sync);
-    return () => {
-      live = false;
-      document.removeEventListener("visibilitychange", sync);
-      void off.then(stop => stop());
-    };
+    return () => document.removeEventListener("visibilitychange", sync);
   }, []);
 
   useEffect(() => {
@@ -237,18 +270,12 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
         }).catch(e => console.warn("Panel diagnostics failed:", errorText(e)));
         return;
       }
-      if (msg.type === "sietch:keydown") {
-        const palette = (msg.ctrlKey || msg.metaKey) && msg.code === "KeyK";
-        if ((msg.altKey !== true && !palette) || typeof msg.key !== "string") return;
-        // Focus inside an iframe is invisible to the dock. Mark this tile focused before the shortcut runs.
-        frame.current?.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
-        setTimeout(() => window.dispatchEvent(new KeyboardEvent("keydown", {
-          key: msg.key, code: String(msg.code ?? ""), altKey: !!msg.altKey, shiftKey: !!msg.shiftKey, ctrlKey: !!msg.ctrlKey,
-          metaKey: !!msg.metaKey, bubbles: true, cancelable: true,
-        })));
-        return;
-      }
-      const response = { type: "sietch:response", requestId: msg.requestId };
+      if (msg.type === "sietch:keydown") return forwardShortcut(frame.current, msg);
+      const page = frame.current?.src;
+      // A reloaded page counts its requests from the start again, so an answer to the old page must not reach it.
+      const reply = (answer: object) => {
+        if (frame.current?.src === page) source.postMessage({ type: "sietch:response", requestId: msg.requestId, ...answer }, origin);
+      };
       try {
         let result: unknown;
         if (msg.type === "sietch:action") {
@@ -281,7 +308,7 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
             artifact = await generate({ jobId, modelId: target.id + ":" + msg.generatorId, pluginId: target.id,
               prompt: msg.prompt, params: msg.params, referenceIds: msg.referenceIds ?? [] });
           } catch (e) {
-            return source.postMessage({ ...response, ok: false, error: errorText(e), toasted: true }, origin);
+            return reply({ ok: false, error: errorText(e), toasted: true });
           }
           result = { jobId, artifactId: artifact?.id };
         } else if (msg.type === "sietch:storageGet") {
@@ -299,9 +326,9 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
           result = await api.writePluginDoc(board.spaceDir, plugin.id, text(msg.path, "문서 경로를 확인하세요."), msg.content,
             typeof msg.expectedRevision === "string" ? msg.expectedRevision : undefined);
         } else return;
-        source.postMessage({ ...response, ok: true, result }, origin);
+        reply({ ok: true, result });
       } catch (e) {
-        source.postMessage({ ...response, ok: false, error: errorText(e) }, origin);
+        reply({ ok: false, error: errorText(e) });
       }
     }
     window.addEventListener("message", receive);

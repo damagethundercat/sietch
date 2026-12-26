@@ -73,6 +73,7 @@ export interface Chat {
   /** Fast Mode chosen by hand for this conversation. It wins over the profile, and goes when the profile changes. */
   fastMode?: boolean;
   blindMode?: boolean;
+  creatorMode?: boolean;
   id: string;
   title: string;
   /** The user named this conversation, so an automatic title never replaces it. */
@@ -103,6 +104,7 @@ type Action =
   | { kind: "account"; id: string; accountId?: string }
   | { kind: "profile"; id: string; profile: Pick<AgentProfile, "id" | "provider" | "accountId"> | null }
   | { kind: "blind"; id: string; blindMode: boolean }
+  | { kind: "creator"; id: string; creatorMode: boolean }
   | { kind: "fast"; id: string; fastMode: boolean }
   | { kind: "unqueue"; id: string; queueId: string }
   /** The first message in line unless `queueId` names one. */
@@ -479,7 +481,7 @@ function sanitizeLoaded(raw: unknown): State | null {
     const profileId = typeof s.profileId === "string" && s.profileId ? s.profileId : undefined;
     const last = turns.at(-1);
     const plan = last?.role === "assistant" ? last.plan : undefined;
-    sessions.push({ id: s.id, slotOptions: s.slotOptions as Chat["slotOptions"], plan, provider, accountId, profileId, fastMode, blindMode: s.blindMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
+    sessions.push({ id: s.id, slotOptions: s.slotOptions as Chat["slotOptions"], plan, provider, accountId, profileId, fastMode, blindMode: s.blindMode === true, creatorMode: s.creatorMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
   }
   if (!sessions.length) return null;
   const activeSessionId =
@@ -542,7 +544,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
   function snapshotPayload() {
     return {
       activeSessionId: state.activeSessionId,
-      sessions: state.sessions.map(({ id, provider, accountId, profileId, fastMode, blindMode, title, titleCustomized, threadId, turns, lastActiveAt, slotOptions }) => ({
+      sessions: state.sessions.map(({ id, provider, accountId, profileId, fastMode, blindMode, creatorMode, title, titleCustomized, threadId, turns, lastActiveAt, slotOptions }) => ({
         slotOptions,
         id,
         provider,
@@ -550,6 +552,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         profileId,
         fastMode,
         blindMode,
+        creatorMode,
         title,
         titleCustomized,
         threadId,
@@ -714,7 +717,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
     try {
       const { model, reasoningEffort, accessMode, fastMode } = chat.slotOptions ?? {};
       const result = await api.compactAgentThread(dir, threadId, {
-        provider: chat.provider, accountId: chat.accountId, blindMode: chat.blindMode,
+        provider: chat.provider, accountId: chat.accountId, blindMode: chat.blindMode, creatorMode: !!chat.creatorMode,
         model, reasoningEffort, accessMode, fastMode: fastMode ?? chat.fastMode,
       });
       if (!result.compacted) throw new Error("Compaction unconfirmed");
@@ -903,8 +906,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
       for (const saved of loaded.sessions) {
         const live = byId.get(saved.id);
         const { title, titleCustomized } = live?.titleCustomized ? live : saved;
-        merged.push(live ? { ...live, title, titleCustomized, blindMode: live.blindMode ?? saved.blindMode,
-          threadId: live.threadId ?? (live.blindMode === undefined ? saved.threadId : undefined),
+        merged.push(live ? { ...live, title, titleCustomized, blindMode: live.blindMode ?? saved.blindMode, creatorMode: live.creatorMode ?? saved.creatorMode,
+          threadId: live.threadId ?? (live.blindMode === undefined && live.creatorMode === undefined ? saved.threadId : undefined),
           accountId: live.threadId ? live.accountId : saved.accountId, profileId: live.profileId ?? saved.profileId, fastMode: live.fastMode ?? saved.fastMode, turns: mergeTurns(saved.turns, live.turns) } : saved);
         byId.delete(saved.id);
       }
@@ -944,7 +947,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
     }
     if (!current) return;
     const { id, runId } = current;
-    if (current.compacting && ["provider", "account", "profile", "blind", "fast", "sendQueued"].includes(action.kind)) return;
+    if (current.compacting && ["provider", "account", "profile", "blind", "creator", "fast", "sendQueued"].includes(action.kind)) return;
     switch (action.kind) {
       case "compact": return compact(id, "manual");
       case "rename": {
@@ -976,6 +979,11 @@ function createSpaceSessions(dir: string, detached: boolean) {
         if (current.running || !!current.blindMode === action.blindMode) return;
         dirty = true;
         return update({ ...current, blindMode: action.blindMode, threadId: undefined, usage: undefined }, "immediate");
+      case "creator":
+        if (current.running || !!current.creatorMode === action.creatorMode) return;
+        dirty = true;
+        // The guide and the resident process belong to a thread, so the mode always starts a new one.
+        return update({ ...current, creatorMode: action.creatorMode, threadId: undefined, usage: undefined }, "immediate");
       case "fast":
         if (current.running || current.fastMode === action.fastMode) return;
         dirty = true;
@@ -989,7 +997,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const { prompt, selection, refs } = next;
         // After an error the conversation may have moved to another provider, where the old model means nothing.
         const options = next.options.provider === current.provider ? next.options
-          : { references: next.options.references, extraImages: next.options.extraImages, blindMode: next.options.blindMode };
+          : { references: next.options.references, extraImages: next.options.extraImages, blindMode: next.options.blindMode, creatorMode: next.options.creatorMode };
         return dispatch({ kind: "send", id, prompt, selection, refs, options });
       }
       case "interrupt":
@@ -1020,7 +1028,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const { provider, accountId, profileId, fastMode } = current;
         // No thread: the next message hands over the copied turns instead.
         const chat: Chat = {
-          ...create(action.newId, provider), plan: last?.role === "assistant" ? last.plan : undefined, accountId, profileId, fastMode, blindMode: current.blindMode, turns, lastActiveAt: now,
+          ...create(action.newId, provider), plan: last?.role === "assistant" ? last.plan : undefined, accountId, profileId, fastMode, blindMode: current.blindMode, creatorMode: current.creatorMode, turns, lastActiveAt: now,
           title: snippet(title, MAX_TITLE - FORK_SUFFIX.length) + FORK_SUFFIX,
         };
         dirty = true;
@@ -1060,15 +1068,19 @@ function createSpaceSessions(dir: string, detached: boolean) {
         if (current.running || current.compacting) {
           const { prompt, selection, refs, options } = action;
           const message = { prompt, selection, refs, options };
-          // A run that already sees the canvas cannot turn blind, so a blind message waits for the next one.
-          const turnsBlind = options.blindMode && !current.blindMode;
-          if ((current.provider === "claude" || current.provider === "codex") && runId && !urgent.has(id) && !turnsBlind) return steer(id, runId, message);
+          // A run keeps the modes it started with, so a message that turns one on waits for the next run.
+          const turnsMode = (options.blindMode && !current.blindMode) || (options.creatorMode && !current.creatorMode);
+          if ((current.provider === "claude" || current.provider === "codex") && runId && !urgent.has(id) && !turnsMode) return steer(id, runId, message);
           return update({ ...current, queued: [...(current.queued ?? []), { id: nid(), ...message }] });
         }
         const { prompt, selection, refs, options } = action;
         // Switched together with the message, so it can never reach the old thread.
         if (options.blindMode && !current.blindMode) {
           void dispatch({ kind: "blind", id, blindMode: true });
+          return dispatch(action);
+        }
+        if (options.creatorMode && !current.creatorMode) {
+          void dispatch({ kind: "creator", id, creatorMode: true });
           return dispatch(action);
         }
         const user = { id: nid(), role: "user" as const, text: prompt, refs };
@@ -1084,7 +1096,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
           // Without a thread (another provider, or an error before one started) the CLI knows nothing of this chat.
           const handoffContext = current.blindMode ? undefined : options.handoffContext ?? buildHandoff(current.turns);
           const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, {
-            ...options, provider: current.provider, accountId: current.accountId, blindMode: current.blindMode, handoffContext,
+            ...options, provider: current.provider, accountId: current.accountId, blindMode: current.blindMode, creatorMode: !!current.creatorMode, handoffContext,
           });
           if (find(id)?.turns.at(-1)?.id !== reply.id) {
             void api.cancelAgent(runId).catch(() => {});
@@ -1220,6 +1232,7 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     /** No account means the default one. A thread never moves to another account. */
     setAccount: (id: string, accountId?: string) => store.dispatch({ kind: "account", id, accountId }),
     setBlindMode: (id: string, blindMode: boolean) => store.dispatch({ kind: "blind", id, blindMode }),
+    setCreatorMode: (id: string, creatorMode: boolean) => store.dispatch({ kind: "creator", id, creatorMode }),
     /** Overrides the Fast Mode of the current profile, which stays applied. */
     setFastMode: (id: string, fastMode: boolean) => store.dispatch({ kind: "fast", id, fastMode }),
     /** `null` lets go of the current profile. */

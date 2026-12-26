@@ -243,9 +243,10 @@ pub(super) async fn execute(
     let key = SlotKey {
         account_id: account.id.clone(),
         fingerprint: format!(
-            "codex:{}:blind={}:iso={}",
+            "codex:{}:blind={}:creator={}:iso={}",
             path.display(),
             u8::from(options.blind_mode),
+            u8::from(options.creator_mode),
             u8::from(cfg.harness.isolate_cli)
         ),
     };
