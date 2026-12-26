@@ -61,6 +61,38 @@ export function useToggle(key: TogglePref): boolean {
   return useSyncExternalStore(subscribe, () => readToggle(key));
 }
 
+const HIDDEN_WIDGETS_KEY = "sietch.hiddenWidgets";
+let hiddenWidgetsCache: { raw: string | null; value: ReadonlySet<string> } = { raw: null, value: new Set() };
+
+/** Top-bar widgets the user switched off, by widget id. Returns the same object until the stored value changes. */
+function readHiddenWidgets(): ReadonlySet<string> {
+  const raw = localStorage.getItem(HIDDEN_WIDGETS_KEY);
+  if (raw !== hiddenWidgetsCache.raw) {
+    let ids: string[] | undefined;
+    try {
+      ids = strings(JSON.parse(raw ?? "[]"));
+    } catch {
+      /* Damaged value: show everything. */
+    }
+    hiddenWidgetsCache = { raw, value: new Set(ids) };
+  }
+  return hiddenWidgetsCache.value;
+}
+
+export const isWidgetHidden = (id: string) => readHiddenWidgets().has(id);
+
+export function setWidgetHidden(id: string, hidden: boolean) {
+  const ids = new Set(readHiddenWidgets());
+  if (hidden) ids.add(id);
+  else ids.delete(id);
+  localStorage.setItem(HIDDEN_WIDGETS_KEY, JSON.stringify([...ids]));
+  listeners.forEach((fn) => fn());
+}
+
+export function useHiddenWidgets(): ReadonlySet<string> {
+  return useSyncExternalStore(subscribe, readHiddenWidgets);
+}
+
 /** Sidebar grouping only. Space folders on disk never move. */
 export interface SpaceGroup {
   id: string;

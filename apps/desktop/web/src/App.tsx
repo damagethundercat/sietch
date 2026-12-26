@@ -8,6 +8,7 @@ import { Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Plus
 import { isCancelError, isCancelling, trackGenerationEnd, trackGenerationStart, useActivityRunning } from "./lib/activity";
 import { cycleTheme, THEMES, useTheme } from "./lib/theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { TopbarWidgets } from "./components/TopbarWidgets";
 import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
 import { isTerminalId, panelSpecs } from "./lib/tileTree";
 import { isAgentId, useAgentSession } from "./agentSession";
@@ -856,7 +857,7 @@ export default function App() {
               ) : (
                 <span
                   data-tauri-drag-region="false"
-                  className="ml-[calc(0.125rem+4px)] flex min-w-0 rounded-[6px] px-1.5 py-[3px] text-[13px] font-medium text-fg-soft hover:bg-hover"
+                  className="ml-[calc(0.125rem+4px)] flex min-w-0 shrink-[99] rounded-[6px] px-1.5 py-[3px] text-[13px] font-medium text-fg-soft hover:bg-hover"
                   title="더블클릭해서 이름 변경"
                   onDoubleClick={() => setTitleEditing(true)}
                 >
@@ -864,11 +865,13 @@ export default function App() {
                 </span>
               ))}
             {quotaPosition === "topbar" && quota}
+            <TopbarWidgets slot="topbar-left" {...{ plugins, board, theme, toast }} />
           </div>
         )}
         <div className="flex justify-center">{!popout && dock.switcher}</div>
-        <div className="flex h-full justify-end">
-          <div className="flex h-full items-center gap-0.5 pr-1.5">
+        <div className="flex h-full min-w-0 items-center justify-end">
+          {!popout && <TopbarWidgets slot="topbar-right" {...{ plugins, board, theme, toast }} />}
+          <div className="flex h-full shrink-0 items-center gap-0.5 pr-1.5">
             {popout ? (
               <>
                 <button className="agent-picker" onClick={returnPanel}>
@@ -881,7 +884,7 @@ export default function App() {
             )}
           </div>
           {showCaption && (
-            <div className="flex h-full items-stretch">
+            <div className="flex h-full shrink-0 items-stretch">
               <button className="caption-btn" title="최소화" onClick={() => winAction("minimize")}>
                 <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
                   <path d="M0 5.5h10" stroke="currentColor" strokeWidth="1" />

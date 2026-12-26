@@ -232,7 +232,7 @@ impl Mock {
         let key = SlotKey {
             account_id: "antigravity-default".into(),
             fingerprint: format!(
-                "agy:{}:full=false:cwd={}:blind=0",
+                "agy:{}:full=false:cwd={}:blind=0:creator=0",
                 self.path, self.board.space_dir
             ),
         };

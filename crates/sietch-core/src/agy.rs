@@ -696,10 +696,11 @@ pub(crate) async fn execute(
     let key = SlotKey {
         account_id: account.id.clone(),
         fingerprint: format!(
-            "agy:{}:full={full_access}:cwd={}:blind={}",
+            "agy:{}:full={full_access}:cwd={}:blind={}:creator={}",
             path.display(),
             b.space_dir,
-            u8::from(options.blind_mode)
+            u8::from(options.blind_mode),
+            u8::from(options.creator_mode)
         ),
     };
     let mut lease = match app
@@ -789,6 +790,7 @@ pub(crate) async fn execute(
             &options.references,
             &options.extra_images,
             options.blind_mode,
+            options.creator_mode,
             &user_prompt,
             &app.settings,
             resumed,

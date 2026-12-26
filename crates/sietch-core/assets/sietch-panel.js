@@ -123,6 +123,8 @@
       onLifecycle: fn => subscribe("lifecycle", fn),
       onSnapshotRequest: fn => subscribe("snapshotRequest", fn),
       onOpenDoc: fn => subscribe("openDoc", fn),
+      resizeWidget: width => host.postMessage({ type: "sietch:widgetResize", width }, origin),
+      togglePopover: open => host.postMessage({ type: "sietch:widgetTogglePopover", open }, origin),
       action: (action, params) => request("action", { action, params }),
       generate: (generatorId, prompt, { referenceIds, params } = {}) =>
         request("generate", { generatorId, prompt, referenceIds, params }),

@@ -1541,6 +1541,7 @@ async fn run_agent(
     provider: Option<AgentProvider>,
     fast_mode: Option<bool>,
     blind_mode: Option<bool>,
+    creator_mode: Option<bool>,
     access_mode: Option<AgentAccessMode>,
     handoff_context: Option<String>,
     extra_images: Option<Vec<String>>,
@@ -1551,6 +1552,7 @@ async fn run_agent(
 ) -> Result<serde_json::Value, String> {
     let options = AgentRunOptions {
         blind_mode: blind_mode.unwrap_or_default(),
+        creator_mode: creator_mode.unwrap_or_default(),
         extra_images: extra_images.unwrap_or_default(),
         account_id,
         profile_id,
@@ -1580,6 +1582,15 @@ async fn cancel_agent(app: State<'_, Arc<Backend>>, run_id: String) -> Result<()
     .map_err(|e: anyhow::Error| e.to_string())
 }
 
+#[tauri::command]
+fn get_plugin_widget_url(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+    widget_id: String,
+    popover: Option<bool>,
+) -> Result<String, String> {
+    app.widget_url(&plugin_id, &widget_id, popover.unwrap_or_default())
+}
 #[tauri::command]
 fn get_plugin_panel_url(
     app: State<'_, Arc<Backend>>,
@@ -1809,6 +1820,7 @@ pub fn run() {
             watch_space_docs,
             report_panel_diagnostics,
             get_plugin_panel_url,
+            get_plugin_widget_url,
             list_plugins,
             install_plugin,
             list_marketplace_plugins,

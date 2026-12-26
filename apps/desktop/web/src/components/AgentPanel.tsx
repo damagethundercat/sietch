@@ -79,8 +79,14 @@ const PASTE_TYPES = /^image\/(png|jpeg|webp|gif)$/;
 /** Unsent messages by Space and session. They outlive the tile, which remounts when it switches sessions. */
 const savedDrafts = new Map<string, Draft>();
 const MAX_SUGGESTIONS = 40;
-/** `/blind`, `/blind on`, `/blind off` or `/blind <message>`. */
-const BLIND_COMMAND = /^\/blind(?:\s+([\s\S]+))?$/i;
+/** `/blind`, `/blind on`, `/blind off` or `/blind <message>`. The same for `/creator`. */
+const MODE_COMMAND = /^\/(blind|creator)(?:\s+([\s\S]+))?$/i;
+const COMMANDS = {
+  blind: "블라인드 모드 켜기/끄기",
+  creator: "플러그인 제작·수정 (Creator Mode)",
+  compact: "현재 대화의 컨텍스트 압축",
+};
+type Command = keyof typeof COMMANDS;
 
 const SKILLS_STALE_MS = 15_000;
 const NO_SKILLS: SkillEntry[] = [];
@@ -121,7 +127,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
-  const { turns = [], compacting, threadId, plan, running = false, provider = "codex", usage, accountId, profileId, fastMode, blindMode = false, queued = [] } = session.get(id) ?? {};
+  const { turns = [], compacting, threadId, plan, running = false, provider = "codex", usage, accountId, profileId, fastMode, blindMode = false, creatorMode = false, queued = [] } = session.get(id) ?? {};
   // A profile deleted in Settings simply stops applying.
   const savedProfile = settings?.agentProfiles.find((p) => p.id === profileId && p.provider === provider);
   // Fast Mode set by hand wins over the profile and leaves the rest of it alone.
@@ -234,10 +240,11 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   const skillMatches = useMemo(() => (skillText === undefined ? [] : matchSkills(skills, skillText).slice(0, MAX_SUGGESTIONS)), [skills, skillText]);
   // Commands only work at the start of a message.
   const commands = skillToken && !input.slice(0, skillToken.start).trim()
-    ? ["blind", "compact"].filter((name) => name.startsWith(skillToken.text.toLowerCase())) : [];
+    ? (Object.keys(COMMANDS) as Command[]).filter((name) => name.startsWith(skillToken.text.toLowerCase())) : [];
   const commandCount = commands.length;
+  const commandOn = (name: Command) => (name === "blind" && blindMode) || (name === "creator" && creatorMode);
   // A finished `/slug` needs no more suggestions, so Enter sends it.
-  const skillDone = commandCount ? commands.includes(skillText?.toLowerCase() ?? "")
+  const skillDone = commandCount ? commands.some((name) => name === skillText?.toLowerCase())
     : skillMatches.length === 1 && skillMatches[0].slug.toLowerCase() === skillText?.toLowerCase();
   const suggestingSkills = !!skillToken && skillToken.start !== dismissed && commandCount + skillMatches.length > 0 && !skillDone;
   const suggesting = suggestingRefs || suggestingSkills;
@@ -334,20 +341,21 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
       void session.compactFor(id);
       return;
     }
-    const blindCommand = BLIND_COMMAND.exec(input.trim());
-    const argument = blindCommand?.[1];
-    if (blindCommand && (!argument || /^(on|off)$/i.test(argument))) {
-      const on = argument ? argument.toLowerCase() === "on" : !blindMode;
-      // A running agent keeps the canvas access it started with.
-      if (running && on !== blindMode) return setNotice("실행 중에는 블라인드 모드를 바꿀 수 없습니다. 끝난 뒤 다시 시도하세요.");
-      if (on !== blindMode) void session.setBlindMode(id, on);
+    const [, command, argument] = MODE_COMMAND.exec(input.trim()) ?? [];
+    const creatorCommand = command?.toLowerCase() === "creator";
+    if (command && (!argument || /^(on|off)$/i.test(argument))) {
+      const mode = creatorCommand ? creatorMode : blindMode;
+      const on = argument ? argument.toLowerCase() === "on" : !mode;
+      // A running agent keeps the access it started with.
+      if (running && on !== mode) return setNotice(`실행 중에는 ${creatorCommand ? "Creator Mode를" : "블라인드 모드를"} 바꿀 수 없습니다. 끝난 뒤 다시 시도하세요.`);
+      if (on !== mode) void (creatorCommand ? session.setCreatorMode : session.setBlindMode)(id, on);
       setNotice(null);
       setDraft("");
       setCaret(null);
       return;
     }
     const text = argument ?? input.trim();
-    const blind = blindMode || !!blindCommand;
+    const blind = blindMode || (!!command && !creatorCommand);
     const images = blind ? [] : pasted;
     // Only references in use are sent. The rest of the canvas selection stays a suggestion.
     const references = active.map(toRunReference);
@@ -369,6 +377,8 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
       ...(chatSettings ? agentOptions(chatSettings, provider) : { provider }),
       references,
       blindMode: blind || undefined,
+      // Only the command itself turns the mode on. Other messages follow the conversation.
+      creatorMode: creatorCommand || undefined,
       extraImages: images.length ? images.map((p) => p.filePath) : undefined,
       profileId: profile?.id,
       // A profile bound to one account stays on it.
@@ -452,8 +462,8 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
               )) : <>{commands.map((name, i) => (
                 <div key={name} {...optionProps(i)}>
                   <span className="shrink-0 pl-1.5 font-mono text-[12px] text-fg">/{name}</span>
-                  <span className="min-w-0 flex-1 truncate text-fg-muted">{name === "blind" ? "블라인드 모드 켜기/끄기" : "현재 대화의 컨텍스트 압축"}</span>
-                  {name === "blind" && blindMode && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">켜짐</span>}
+                  <span className="min-w-0 flex-1 truncate text-fg-muted">{COMMANDS[name]}</span>
+                  {commandOn(name) && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">켜짐</span>}
                 </div>
               ))}{skillMatches.map((s, i) => (
                 <div key={`${s.scope}:${s.slug}`} {...optionProps(i + commandCount)}>
@@ -471,6 +481,13 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
             <div className="mb-1 flex items-center gap-2 rounded-[7px] border-[0.5px] border-line bg-[#18181b] px-2 py-1 text-[11px] leading-4 text-fg-muted">
               <span className="flex-1">블라인드 모드 · 캔버스 이미지·프롬프트 숨김</span>
               <button disabled={loading || running} onClick={() => void session.setBlindMode(id, false)} className={`shrink-0 rounded px-1 py-0.5 text-fg-soft hover:bg-pressed disabled:opacity-50 ${QUIET_FOCUS}`}>해제</button>
+            </div>
+          )}
+          {creatorMode && (
+            <div className="mb-1 flex items-center gap-2 rounded-[7px] border-[0.5px] border-line bg-band px-2 py-1 text-[11px] leading-4 text-fg-muted">
+              <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-accent" />
+              <span className="min-w-0 flex-1">Creator Mode · 플러그인 생성·수정 및 라이브 리로드 허용</span>
+              <button disabled={loading || running} onClick={() => void session.setCreatorMode(id, false)} className={`shrink-0 rounded px-1 py-0.5 text-fg-soft hover:bg-pressed disabled:opacity-50 ${QUIET_FOCUS}`}>해제</button>
             </div>
           )}
           {compacting && <div role="status" className="px-3 py-1 text-[11px] text-fg-muted">컨텍스트 압축 중…</div>}

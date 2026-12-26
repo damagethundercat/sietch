@@ -1292,6 +1292,7 @@ fn codex_reasoning_view_image_and_tools_hint() {
         &[],
         &[],
         false,
+        false,
         "hi",
         &Settings::new(tmp.path().into()),
         false,
@@ -1813,6 +1814,7 @@ fn resume_context_and_image_calls() {
             &[],
             &[],
             false,
+            false,
             "go",
             &settings,
             resume,
@@ -1834,6 +1836,7 @@ fn resume_context_and_image_calls() {
             &s,
             &[],
             &[],
+            false,
             false,
             "go",
             &settings,
@@ -1884,6 +1887,7 @@ fn resume_context_and_image_calls() {
             &s,
             &[],
             &[],
+            false,
             false,
             "go",
             &settings,
@@ -2060,6 +2064,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
             &s,
             &[],
             &[],
+            false,
             false,
             "retry",
             &app.settings,
@@ -2291,7 +2296,7 @@ async fn plugin_registry_and_lifecycle() {
     for (key, bad) in [
         ("id", json!("")),
         ("id", json!("../bad")),
-        ("protocolVersion", json!(2)),
+        ("protocolVersion", json!(3)),
         ("backend", json!({"type":"http","command":"foo"})),
     ] {
         let mut m = manifest.clone();
@@ -2410,6 +2415,7 @@ async fn plugin_bridge_generation_and_prompt() {
             &[],
             &[],
             false,
+            false,
             "go",
             &app.settings,
             resume,
@@ -2436,6 +2442,7 @@ async fn plugin_bridge_generation_and_prompt() {
             &s,
             &[],
             &[],
+            false,
             false,
             "go",
             &app.settings,
@@ -2775,6 +2782,7 @@ async fn plugin_idle_wakes_for_actions_and_generation() {
             &Default::default(),
             &[],
             &[],
+            false,
             false,
             "go",
             &settings,
@@ -4774,6 +4782,31 @@ async fn helper_routes_and_error_bodies() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     for (args, route, status) in [
+        (
+            vec!["creator", "runtime"],
+            "/creator/runtime?runId=run",
+            200,
+        ),
+        (
+            vec!["creator", "logs", "demo"],
+            "/creator/plugins/demo/logs?runId=run",
+            200,
+        ),
+        (
+            vec!["creator", "install", "my path"],
+            "/creator/plugins/install?runId=run",
+            200,
+        ),
+        (
+            vec!["creator", "reload", "demo"],
+            "/creator/plugins/demo/reload?runId=run",
+            200,
+        ),
+        (
+            vec!["creator", "enable", "demo", "--disable"],
+            "/creator/plugins/demo/enable?runId=run",
+            200,
+        ),
         (vec!["skill", "list"], "/skills", 200),
         (vec!["skill", "read", "demo"], "/skills/demo", 200),
         (vec!["swarm", "profiles"], "/swarm/profiles", 200),
@@ -4849,7 +4882,7 @@ async fn helper_routes_and_error_bodies() {
         };
         let native = tokio::process::Command::new(bin.join(exe));
         let mut commands = vec![native];
-        if cfg!(windows) && matches!(args[0], "swarm" | "skill") {
+        if cfg!(windows) && matches!(args[0], "swarm" | "skill" | "creator") {
             let mut python = tokio::process::Command::new("python");
             python.args(["-c", helper::PYTHON]);
             commands.push(python);
@@ -4881,6 +4914,13 @@ async fn helper_routes_and_error_bodies() {
             assert_eq!(data["guideRev"], "rev42");
             assert_eq!(data["slot"], "slot-1");
             match route {
+                "/creator/plugins/install?runId=run" => {
+                    assert_eq!(data["body"], json!({"path":"my path"}))
+                }
+                "/creator/plugins/demo/enable?runId=run" => {
+                    assert_eq!(data["body"], json!({"enabled":false}))
+                }
+                "/creator/plugins/demo/reload?runId=run" => assert_eq!(data["body"], json!({})),
                 "/swarm/spawn" => assert_eq!(
                     data["body"],
                     json!({"runId":"run","prompt":"test","profile":"abc","artifactIds":["a","b"],"noteIds":["n"]})
@@ -4894,7 +4934,9 @@ async fn helper_routes_and_error_bodies() {
             }
             assert_eq!(
                 data["method"],
-                if status == 200 && !matches!(route, "/swarm/spawn" | "/swarm/wait" | "/swarm/stop")
+                if status == 200
+                    && !(args[0] == "creator" && matches!(args[1], "install" | "reload" | "enable"))
+                    && !matches!(route, "/swarm/spawn" | "/swarm/wait" | "/swarm/stop")
                 {
                     "GET"
                 } else {
@@ -5103,6 +5145,7 @@ fn manifest_prioritizes_explicit_images() {
         &refs,
         &[],
         false,
+        false,
         "go",
         &Settings::new(tmp.path().into()),
         true,
@@ -5231,6 +5274,7 @@ fn profiles_and_role_context() {
             &Default::default(),
             &[],
             &[],
+            false,
             false,
             "go",
             &s,
@@ -5775,6 +5819,7 @@ fn harness_settings_roundtrip_and_compaction() {
             &[],
             &[],
             false,
+            false,
             "go",
             &s,
             resume,
@@ -6159,6 +6204,7 @@ fn skills_progressive_prompt() {
             &[],
             &[],
             false,
+            false,
             prompt,
             &settings,
             resume,
@@ -6224,6 +6270,7 @@ async fn blind_mode_hides_canvas_media_and_prompts_but_preserves_settings() {
             &[],
             std::slice::from_ref(&a.file_path),
             true,
+            false,
             "settings",
             &settings,
             resumed,
@@ -6358,6 +6405,7 @@ async fn harness_preview_and_turn_deltas() {
             &[],
             &[],
             blind,
+            false,
             "go",
             &app.settings,
             resume,
@@ -6777,4 +6825,252 @@ fn storage_ffmpeg_video() {
         .unwrap()
         .status
         .success());
+}
+
+#[test]
+fn creator_guide_is_strictly_opt_in() {
+    let (tmp, _, board, _) = fixture();
+    let settings = Settings::new(tmp.path().into());
+    let mut snapshot = codex::Announcement::default();
+    let mut prompt = |resuming, creator| {
+        codex::context(
+            &board,
+            &SelectionSnapshot::default(),
+            &[],
+            &[],
+            false,
+            creator,
+            "hello",
+            &settings,
+            resuming,
+            &Default::default(),
+            None,
+            None,
+            None,
+            AgentProvider::Codex,
+            &mut snapshot,
+        )
+        .0
+    };
+    assert!(!prompt(false, false).contains("creator runtime"));
+    assert_eq!(prompt(true, false), "hello");
+    let guide = prompt(true, true);
+    for phrase in [
+        "creator runtime",
+        "creator install",
+        "creator reload",
+        "creator logs",
+        "creator enable",
+        "sietch.resizeWidget",
+        "plugin.json",
+        "topbar-left",
+    ] {
+        assert!(guide.contains(phrase));
+    }
+    assert_eq!(prompt(true, false), "hello");
+}
+
+#[tokio::test]
+async fn creator_routes_and_widget_lifecycle() {
+    use std::fs;
+    let (tmp, store, b, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{}/creator", app.url);
+    for (id, creator_mode) in [("ordinary", false), ("author", true)] {
+        app.begin_run(
+            RunLogEntry {
+                run_id: id.into(),
+                space_dir: b.space_dir.clone(),
+                creator_mode,
+                status: "running".into(),
+                ..Default::default()
+            },
+            tokio::sync::oneshot::channel().0,
+        )
+        .unwrap();
+    }
+    let runtime = || client.get(format!("{url}/runtime")).bearer_auth(&app.token);
+    assert_eq!(
+        client
+            .get(format!("{url}/runtime?runId=author"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    for path in [
+        "runtime",
+        "plugins/demo/logs",
+        "plugins/install",
+        "plugins/demo/reload",
+        "plugins/demo/enable",
+    ] {
+        for suffix in ["", "?runId=ordinary", "?runId=unknown"] {
+            let target = format!("{url}/{path}{suffix}");
+            let req = if path == "runtime" || path.ends_with("/logs") {
+                client.get(target)
+            } else {
+                client.post(target)
+            };
+            let res = req.bearer_auth(&app.token).send().await.unwrap();
+            assert_eq!(res.status(), 403);
+            assert_eq!(
+                res.json::<Value>().await.unwrap(),
+                json!({"error":"Creator mode is not active for this run"})
+            );
+        }
+    }
+    let slot = app.bind_slot("slot".into(), "ordinary".into(), b.space_dir.clone());
+    let slot_req = || {
+        runtime()
+            .header("x-sietch-slot", "slot")
+            .header("x-sietch-run-id", "author")
+    };
+    assert_eq!(slot_req().send().await.unwrap().status(), 403);
+    drop(slot);
+    assert_eq!(slot_req().send().await.unwrap().status(), 403);
+    let _slot = app.bind_slot("slot".into(), "author".into(), b.space_dir.clone());
+    let info = runtime()
+        .header("x-sietch-slot", "slot")
+        .query(&[("runId", "ordinary")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(info["sdk"]["version"], 2);
+    let dir = Path::new(info["customPluginsDir"].as_str().unwrap()).join("demo");
+    fs::create_dir(&dir).unwrap();
+    let manifest = dir.join("plugin.json");
+    let widget = json!({"id":"bar","title":"Bar","entry":"ui/main.html","width":1,"popover":{"entry":"detail/pop.html","width":600,"height":3}});
+    let write = |widgets: Value| {
+        fs::write(&manifest,json!({"id":"demo","name":"Demo","protocolVersion":2,"version":"1","backend":{"type":"ui-only"},"widgets":widgets}).to_string()).unwrap()
+    };
+    write(json!([widget, widget]));
+    assert!(app.plugins.install(&dir).await.is_err());
+    for (key, value) in [
+        ("id", json!("a:b")),
+        ("title", json!(" ")),
+        ("slot", json!("unknown")),
+        ("entry", json!("../bad")),
+        ("popover", json!({"entry":"../bad"})),
+    ] {
+        let mut invalid = widget.clone();
+        invalid[key] = value;
+        write(json!([invalid]));
+        assert!(app.plugins.install(&dir).await.is_err());
+    }
+    write(
+        json!([widget,{"id":"left","title":"Left","slot":"topbar-left","entry":"ui/main.html","width":370}]),
+    );
+    for (folder, file) in [("ui", "main.html"), ("detail", "pop.html")] {
+        fs::create_dir(dir.join(folder)).unwrap();
+        fs::write(dir.join(folder).join(file), file).unwrap();
+    }
+    let post = |path: &str, body: Value| {
+        let request = client
+            .post(format!("{url}/plugins/{path}?runId=author"))
+            .bearer_auth(&app.token)
+            .json(&body);
+        async move {
+            let data = request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert!(data.get("config").is_none() && !data.to_string().contains("private-value"));
+            data
+        }
+    };
+    let installed = post("install", json!({"path":dir})).await;
+    assert_eq!(installed["reloadSeq"], 1);
+    let bar = &installed["widgets"][0];
+    assert_eq!(bar["id"], "widget:demo:bar");
+    assert_eq!(bar["slot"], "topbar-right");
+    assert_eq!(bar["width"], 28);
+    assert_eq!(installed["widgets"][1]["width"], 360);
+    assert_eq!(
+        bar["popover"],
+        json!({"entry":"detail/pop.html","width":520,"height":120})
+    );
+    for (popover, file) in [(false, "main.html"), (true, "pop.html")] {
+        let asset = app.widget_url("demo", "bar", popover).unwrap();
+        assert!(asset.ends_with("&rev=1") && !asset.contains(&app.token));
+        let (base, _) = asset.split_once('?').unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}?token=wrong"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            client
+                .get(asset)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            file
+        );
+    }
+    assert!(app.widget_url("demo", "left", true).is_err());
+    assert_eq!(post("demo/reload", json!({})).await["reloadSeq"], 2);
+    app.plugins
+        .update_config("demo", json!({"key":"private-value"}))
+        .await
+        .unwrap();
+    let before = app.plugins.info("demo").unwrap().reload_seq;
+    assert_eq!(
+        post("install", json!({"path":dir})).await["reloadSeq"],
+        before + 1
+    );
+    let data = runtime()
+        .header("x-sietch-run-id", "author")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(data["plugins"][0]["widgets"][0], *bar);
+    assert!(
+        data["plugins"][0].get("config").is_none() && !data.to_string().contains("private-value")
+    );
+    assert_eq!(
+        post("demo/enable", json!({"enabled":false})).await["enabled"],
+        false
+    );
+    assert!(app.widget_url("demo", "bar", false).is_err());
+    post("demo/enable", json!({"enabled":true})).await;
+    fs::write(manifest, "invalid").unwrap();
+    assert!(post("demo/reload", json!({})).await["error"].is_string());
+    let logs = client
+        .get(format!("{url}/plugins/demo/logs?runId=author"))
+        .bearer_auth(&app.token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(logs["pluginId"], "demo");
+    assert!(logs["logs"][0].is_string());
+    app.cancel("author");
+    assert_eq!(slot_req().send().await.unwrap().status(), 403);
 }

@@ -138,7 +138,25 @@ export interface PluginPanelSpec {
   minHeight?: number | null;
   peerPlugins?: string[];
 }
+export type PluginWidgetSlot = "topbar-left" | "topbar-right"
+export interface PluginWidgetPopover {
+  entry: string
+  width?: number
+  height?: number
+}
+export interface PluginWidgetSpec {
+  id: string // widget:<pluginId>:<widgetId>
+  pluginId: string
+  widgetId: string
+  title: string
+  entry: string
+  slot: PluginWidgetSlot
+  width?: number
+  popover?: PluginWidgetPopover
+}
 export interface PluginInfo {
+  widgets?: PluginWidgetSpec[]
+  reloadSeq: number
   panels: PluginPanelSpec[];
   resourceGroup?: string;
   idleTimeoutSecs?: number;
@@ -323,6 +341,7 @@ export interface UsageSnapshot {
 }
 
 export interface RunLogEntry {
+  creatorMode: boolean
   runId: string;
   parentRunId?: string;
   rootRunId?: string;
@@ -727,7 +746,7 @@ export type AgentEvent =
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
     - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
 18a. **`compact_agent_thread`** `({ spaceDir: string, threadId: string, options: { provider: AgentProvider, accountId?: string, model?: string, reasoningEffort?: string, fastMode?: boolean, blindMode?: boolean, accessMode?: AgentAccessMode } })` -> `{ threadId: string, usage: RunLogUsage | null, compacted: boolean }`. Native session maintenance rejects busy threads and creates no run or user message. The client persists a compact divider in sessions.json.
-19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, fastMode?: boolean, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
+19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, fastMode?: boolean, creatorMode?: boolean, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
     - Keep thread IDs scoped to their provider and account. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and per-account `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied, the host injects a bounded prior-conversation handoff block into the initial prompt. When `references` is provided, the host uses its exact ordered aliases (`@image1`, `@video1`, etc.), prioritizes explicit references for image attachment slots, persists them in `RunLogEntry`, and exposes them in `GET /context`. When `autoFailover` is enabled (defaults to `Config.autoFailover`, `true`) and a run fails with `errorKind === "quota"`, the runner automatically switches to the next enabled account of the same provider, emits a visible failover notice, starts a fresh thread with handoff context, and reports the new `accountId`/`threadId`.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
 21. **`open_panel_window`** `({ panelId: string, instanceId?: string, title: string, spaceDir: string, width?: number, height?: number, x?: number, y?: number })` -> `{ windowLabel: string }`
@@ -741,7 +760,7 @@ export type AgentEvent =
 29. **`get_provider_usage`** `()` -> `UsageSnapshot` (reads Codex rollout rate limits, official `agy usage --json`, and persisted Claude `rate_limit_event` snapshot)
 30. **`repair_thumbnail`** `({ spaceDir: string, artifactId: string })` -> `string | null` (removes corrupt cached thumb and regenerates from `assets/` original)
 31. **`list_plugins`** `()` -> `PluginInfo[]`
-32. **`install_plugin`** `({ path: string })` -> `PluginInfo` (validates `sietch-plugin.json`, registers path in `~/.sietch/plugins.json`, starts & describes plugin)
+32. **`install_plugin`** `({ path: string })` -> `PluginInfo` (validates `sietch-plugin.json` or `plugin.json`, registers path in `~/.sietch/plugins.json`, starts & describes plugin)
 33. **`remove_plugin`** `({ pluginId: string })` -> `void` (stops subprocess and removes registration from `~/.sietch/plugins.json`; never deletes local plugin folder)
 34. **`set_plugin_enabled`** `({ pluginId: string, enabled: boolean })` -> `PluginInfo`
 35. **`reload_plugin`** `({ pluginId: string })` -> `PluginInfo` (restarts subprocess and re-runs `plugin.describe`)
@@ -752,6 +771,7 @@ export type AgentEvent =
     - Cancellation prevents dispatch of queued or starting jobs. Running jobs receive `plugin.cancel` and retain their resource group until generation finishes or the worker exits. Cancelling an agent run also cancels its linked plugin jobs.
 
 40. **`get_plugin_panel_url`** `({ pluginId: string, panelId: string })` -> `string` (enabled, supported plugins only)
+40a. **`get_plugin_widget_url`** `({ pluginId: string, widgetId: string, popover?: boolean })` -> `string` (enabled, supported plugins only). The default loads the widget. Passing `true` requires a declared popover. The localhost URL uses the panel asset server with `?token=<ui_nonce>&rev=<reloadSeq>`. The token is scoped to the UI.
 41. **`get_plugin_panel_session`** `({ pluginId: string, panelId: string })` -> `PluginPanelSessionInfo` (enabled, supported plugins only; provides same-origin loopback URLs for panel entry, media reads, binary commits, and snapshots without exposing `$SIETCH_API_TOKEN`)
 42. **`get_panel_storage`** `({ spaceDir: string, pluginId: string, scope?: "space" | "global" })` -> `Record<string, unknown>` (persisted in `<spaceDir>/panel_storage.json` or `~/.sietch/panel_storage.json`)
 43. **`set_panel_storage`** `({ spaceDir: string, pluginId: string, key: string, value: unknown, scope?: "space" | "global" })` -> `void` (atomic write; `value === null` deletes `key`)
@@ -864,6 +884,26 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas, options and doctor checks. Both views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`.
 - Successful actions and imported generations update `<settings_dir>/plugin_usage.json` atomically as `spaceDir -> operationId -> lastUsedUnixSecs`. Legacy plugin-only keys remain readable but do not rank individual operations. Prompts show up to three recent active operations or six cold-start IDs (generators first). Resumed Codex threads receive updates only on a new discovery revision.
 - `POST /plugins/{pluginId}/{action}` (`{ spaceDir?, runId?, params? }`) -> `unknown` (executes a plugin action, stripping top-level management fields from object replies)
+
+### Creator Mode and top-bar widgets
+
+`AgentOptions.creatorMode` (`AgentRunOptions.creator_mode` in Rust) defaults to false. The top-level `run_agent` argument is recorded in the run log. Creator runs receive the built-in guide and use separate resident slots. Ordinary prompts are unchanged.
+
+All Creator endpoints require the bridge Bearer token and an active Creator run. A supplied `X-Sietch-Slot` must resolve to a live binding. Otherwise, callers without a slot supply `X-Sietch-Run-Id` or the `runId` query parameter, in that order. Missing, inactive and ordinary runs return HTTP 403 with `{"error":"Creator mode is not active for this run"}`. The native and fallback helpers pass the run context automatically.
+
+| HTTP | `sietch-bridge creator` arguments | Result |
+| --- | --- | --- |
+| GET `/creator/runtime` | `runtime` | Canonical `customPluginsDir` under settings/plugins/custom, SDK v2 URLs, widget helpers and messages, slots and installed plugins with paths, status, errors, reloadSeq, panels, widgets and capabilities |
+| GET `/creator/plugins/{pluginId}/logs` | `logs <plugin-id>` | `{pluginId, logs}` with up to 200 recent lines |
+| POST `/creator/plugins/install` | `install <path>` | `{path: string}` registers a directory, replacing the same ID and retaining its config |
+| POST `/creator/plugins/{pluginId}/reload` | `reload <plugin-id>` | Re-read manifest and reactivate |
+| POST `/creator/plugins/{pluginId}/enable` | `enable <plugin-id> [--disable]` | `{enabled: boolean}` sets availability |
+
+Mutations return `PluginInfo` with `config` omitted and broadcast `sietch:plugins-changed`. Check `status` and `error` for activation failures. Runtime also omits config. Open a panel with `sietch-bridge panel-open <plugin:panel>`.
+
+Local installs accept `plugin.json` v2 and existing `sietch-plugin.json` manifests (preferred when both exist). Protocol versions 1 and 2 use the same backend transport. Optional manifest `widgets` entries have a unique plugin-local `id` using ASCII letters, digits, hyphens or underscores, a nonblank `title`, a safe relative `entry`, and optional `slot` (default `topbar-right`), `width` (clamped to 28?360 px) and `popover` with its own safe relative entry and optional width (180?520 px) and height (120?560 px). The host derives the full widget ID and omits empty widget lists. Per-plugin `reloadSeq` starts at 1 and increases on each activation including reloads and reinstalls.
+
+Load `/plugin-sdk/v2/sietch-panel.css` and `/plugin-sdk/v2/sietch-panel.js` and call `const sietch = SietchPanel.connect()`. The SDK sends `sietch:widgetResize` with `width` via `sietch.resizeWidget(width)` and `sietch:widgetTogglePopover` with optional `open` via `sietch.togglePopover(open?)`.
 
 ## Stdio Plugin Protocol (`sietch-plugin.json` + JSON-RPC 2.0 NDJSON)
 

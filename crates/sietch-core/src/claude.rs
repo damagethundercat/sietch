@@ -688,8 +688,9 @@ pub(crate) async fn execute(
     // The pool can fall back to any slot with this key. A Claude process
     // cannot switch conversations, even if every launch flag matches.
     let privacy = format!(
-        "blind={}:iso={}",
+        "blind={}:creator={}:iso={}",
         u8::from(options.blind_mode),
+        u8::from(options.creator_mode),
         u8::from(cfg.harness.isolate_cli)
     );
     let claude_slot_key = |sid: &str| SlotKey {
@@ -762,6 +763,7 @@ pub(crate) async fn execute(
         &options.references,
         &options.extra_images,
         options.blind_mode,
+        options.creator_mode,
         &user_prompt,
         &app.settings,
         thread.is_some(),

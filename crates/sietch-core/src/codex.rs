@@ -1041,6 +1041,15 @@ impl Backend {
         })
     }
 }
+const CREATOR_GUIDE: &str = r#"
+Sietch Creator Mode
+Run sietch-bridge creator runtime to inspect installed paths, slots and SDK. Create personal plugins in customPluginsDir/<plugin-id>. Start with plugin.json v2:
+{"protocolVersion":2,"id":"clock","name":"Clock","version":"1.0","backend":{"type":"ui-only"},"panels":[{"id":"view","title":"Clock","entry":"ui/view.html"}],"widgets":[{"id":"time","title":"Time","entry":"ui/time.html","slot":"topbar-right","width":80,"popover":{"entry":"ui/detail.html","width":320,"height":240}}]}
+Keep only needed panels or widgets. Use topbar-left or topbar-right. Popover is optional. For backend calls use {"type":"stdio-jsonrpc","command":"./backend"} and implement plugin.describe.
+Load /plugin-sdk/v2/sietch-panel.css and /plugin-sdk/v2/sietch-panel.js. Use Mixdog Graphite variables --color-fg, --color-fg-muted, --color-base, --color-line-2, --color-accent. Set const sietch = SietchPanel.connect(). Use sietch.resizeWidget(px), sietch.togglePopover() and sietch.action(name, params).
+After every change run sietch-bridge creator install <path> for new plugins or sietch-bridge creator reload <id> for edits. Check status and sietch-bridge creator logs <id> for errors. Use sietch-bridge creator enable <id> [--disable] to change availability. Optionally open panels with sietch-bridge panel-open <plugin:panel>.
+"#;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn context(
     b: &SpaceBoard,
@@ -1048,6 +1057,7 @@ pub(crate) fn context(
     references: &[RunReference],
     extra_images: &[String],
     blind_mode: bool,
+    creator_mode: bool,
     prompt: &str,
     settings: &settings::Settings,
     resuming: bool,
@@ -1138,6 +1148,9 @@ pub(crate) fn context(
         blind_mode,
     );
     let mut msg = render(&layers, resuming, snapshot);
+    if creator_mode {
+        msg.push_str(CREATOR_GUIDE);
+    }
     if !resuming && DELEGATED.try_with(|child| *child).unwrap_or(false) {
         msg.insert_str(0, &format!("{SUBAGENT}\n"));
     }
@@ -1402,6 +1415,7 @@ impl Backend {
         self.begin_run(
             RunLogEntry {
                 blind_mode: options.blind_mode,
+                creator_mode: options.creator_mode,
                 parent_run_id: options.parent_run_id.clone(),
                 root_run_id: options.root_run_id.clone(),
                 title: options.title.clone(),
@@ -1462,6 +1476,7 @@ impl Backend {
                             &options.references,
                             &options.extra_images,
                             options.blind_mode,
+                            options.creator_mode,
                             &prompt,
                             &app.settings,
                             resume.is_some(),

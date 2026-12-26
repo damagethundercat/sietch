@@ -213,7 +213,7 @@ impl Mock {
                 AgentProvider::Codex,
                 &SlotKey {
                     account_id: "codex-default".into(),
-                    fingerprint: format!("codex:{}:blind=0:iso=1", self.path),
+                    fingerprint: format!("codex:{}:blind=0:creator=0:iso=1", self.path),
                 },
                 Some("thread"),
             )
