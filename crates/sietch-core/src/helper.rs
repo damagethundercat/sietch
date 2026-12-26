@@ -139,7 +139,10 @@ exec powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(
         "sietch-bridge.ps1",
         r#"# sietch-bridge v1
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$utf8NoBom = [Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding = $utf8NoBom
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
 $token = $env:SIETCH_API_TOKEN
 if (!$token -or !$env:SIETCH_API_URL) { [Console]::Error.WriteLine('Missing bridge environment'); exit 1 }
 try {
@@ -239,9 +242,10 @@ try {
         }
         'section' {
             $route = '/sections'
-            $allowed = 'title','artifact','id','x','y','w','h','padding','color'
+            $allowed = 'title','artifact','id','x','y','w','h','padding','color','cols','gap'
         }
-        'layout' { $route = '/canvas/move'; $allowed = @('moves-json') }
+        'delete' { $route = '/canvas/delete'; $allowed = 'artifact','note','section' }
+        'layout' { $route = '/canvas/move'; $allowed = 'moves-json','moves-file' }
         'note' { $data.text = $args[$i++] }
         'progress' {
             $route = '/pending/' + [uri]::EscapeDataString($args[$i++]) + '/progress'
@@ -256,6 +260,7 @@ try {
     }
     while ($i -lt $args.Count) {
         $flag = $args[$i++]
+        if ($cmd -eq 'section' -and $flag -eq '--arrange') { $data.arrange = $true; continue }
         if (!$flag.StartsWith('--') -or $i -ge $args.Count) { throw 'Expected --option value' }
         $key = $flag.Substring(2)
         if ($key -notin $allowed) { throw 'Unknown option' }
@@ -266,12 +271,24 @@ try {
             'note' { $data.noteIds = @($data.noteIds + @($value)) }
             'timeout' { $data.timeoutSecs = [int]$value }
             'artifact' { $data.artifactIds = @($data.artifactIds + @($value)) }
-            { $_ -in 'x','y','w','h','padding' } { $data[$key] = [double]$value }
-            'moves-json' {
+            { $_ -in 'x','y','w','h','padding','gap' } { $data[$key] = [double]$value }
+            'cols' {
+                if ($value -notmatch '^[0-9]+$' -or [int]$value -lt 1) { throw 'Expected positive --cols' }
+                $data.cols = [int]$value
+            }
+            { $_ -in 'moves-json','moves-file' } {
+                if ($moves) { throw 'Specify only one moves source' }
+                if ($key -eq 'moves-file') {
+                    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($value)
+                    $value = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
+                }
                 if (!$value.TrimStart().StartsWith('{')) { throw 'Expected moves object' }
                 $moves = ConvertFrom-Json -InputObject $value
                 foreach ($name in 'artifacts','notes','sections') {
-                    if ($moves.PSObject.Properties[$name]) { $data[$name] = $moves.$name }
+                    if ($moves.PSObject.Properties[$name]) {
+                        if ($moves.$name -isnot [array]) { throw 'Expected moves array' }
+                        $data[$name] = $moves.$name
+                    }
                 }
             }
             'model' { $data.modelId = $value }
@@ -282,7 +299,10 @@ try {
                 if (!$value.TrimStart().StartsWith('{')) { throw 'Expected a JSON object for --params-json' }
                 $data.params = ConvertFrom-Json -InputObject $value -ErrorAction Stop
             }
-            'section' { $data.sectionId = $value }
+            'section' {
+                if ($cmd -eq 'delete') { $data.sectionIds = @($data.sectionIds + @($value)) }
+                else { $data.sectionId = $value }
+            }
             'parent' { $data.parentIds = @($data.parentIds + @($value)) }
             'percent' { $data.percent = [double]$value }
             'pending' { $data.pendingId = $value }
@@ -291,7 +311,8 @@ try {
         }
     }
     if ($i -gt $args.Count -or ($cmd -eq 'pending' -and !$data.label)) { throw 'Missing argument' }
-    if ($cmd -eq 'layout' -and !$moves) { throw 'Missing moves object' }
+    if ($cmd -eq 'delete' -and !$data.artifactIds -and !$data.noteIds -and !$data.sectionIds) { throw 'Missing IDs' }
+    if ($cmd -eq 'layout' -and !$data.ContainsKey('artifacts') -and !$data.ContainsKey('notes') -and !$data.ContainsKey('sections')) { throw 'Missing moves object' }
     if ($method -eq 'GET' -and $data.workerIds) { $query += 'ids=' + [uri]::EscapeDataString(($data.workerIds -join ',')) }
     if ($query.Count) { $route += '?' + ($query -join '&') }
     if ($cmd -eq 'generate' -and !$data.prompt) { throw 'Missing prompt' }
@@ -405,9 +426,16 @@ def main(token):
     section.add_argument('--artifact', dest='artifactIds', action='append')
     section.add_argument('--id')
     section.add_argument('--color')
-    for key in ('x','y','w','h','padding'):
+    section.add_argument('--arrange', action='store_true', default=None)
+    section.add_argument('--cols', type=int)
+    for key in ('x','y','w','h','padding','gap'):
         section.add_argument('--' + key, type=float)
-    commands.add_parser('layout').add_argument('--moves-json', required=True, type=json.loads)
+    delete = commands.add_parser('delete')
+    for key in ('artifact','note','section'):
+        delete.add_argument('--' + key, dest=key + 'Ids', action='append')
+    layout = commands.add_parser('layout').add_mutually_exclusive_group(required=True)
+    layout.add_argument('--moves-json', type=json.loads)
+    layout.add_argument('--moves-file')
     progress = commands.add_parser('progress')
     progress.add_argument('id')
     progress.add_argument('--percent', type=float)
@@ -463,14 +491,27 @@ def main(token):
             if 'workerIds' in data:
                 data['ids'] = ','.join(data.pop('workerIds'))
             route += '?' + url.urlencode(data)
+    elif command == 'delete':
+        route = '/canvas/delete'
+        if not any(data.get(k) for k in ('artifactIds','noteIds','sectionIds')):
+            parser.error('Missing IDs')
     elif command == 'section':
+        if data.get('cols', 1) < 1:
+            parser.error('Expected positive --cols')
         route = '/sections'
     elif command == 'layout':
         route = '/canvas/move'
-        moves = data.pop('moves_json')
+        if 'moves_file' in data:
+            with open(data.pop('moves_file'), encoding='utf-8-sig') as source:
+                moves = json.load(source)
+        else:
+            moves = data.pop('moves_json')
         if not isinstance(moves, dict):
             parser.error('Expected moves object')
-        data.update({k:moves[k] for k in ('artifacts','notes','sections') if k in moves})
+        arrays = {k:moves[k] for k in ('artifacts','notes','sections') if k in moves}
+        if not arrays or not all(isinstance(v, list) for v in arrays.values()):
+            parser.error('Expected artifacts, notes, or sections arrays')
+        data.update(arrays)
     elif command == 'context':
         if data:
             route += '?' + url.urlencode(data)

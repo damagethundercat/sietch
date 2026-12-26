@@ -173,7 +173,7 @@ mod tests {
     fn post_chunked_and_redacted() {
         // The token straddles two chunks.
         let (req, ok, out, _) = exchange(
-            &["note", "한글"],
+            &["note", "한글·영상"],
             None,
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n\"hidden-\r\n6\r\ntoken\"\r\n0\r\n\r\n",
         );
@@ -182,7 +182,7 @@ mod tests {
         assert!(req.starts_with("POST /note HTTP/1.1\r\n"));
         assert!(!req.contains("X-Sietch-Slot"));
         let body = req.split_once("\r\n\r\n").unwrap().1;
-        assert_eq!(body, r#"{"runId":"run","text":"한글"}"#);
+        assert_eq!(body, r#"{"runId":"run","text":"한글·영상"}"#);
     }
 
     #[test]

@@ -20,8 +20,9 @@ Usage: sietch-bridge <command>
          [--parent ID]... [--section ID] [--stage draft|final] [--params-json OBJECT]
   note <text>
   section --title T [--artifact ID]... [--id ID] [--x N] [--y N] [--w N] [--h N]
-          [--padding N] [--color C]
-  layout --moves-json JSON
+          [--padding N] [--color C] [--arrange] [--cols N] [--gap N]
+  delete [--artifact ID]... [--note ID]... [--section ID]...
+  layout (--moves-json JSON | --moves-file PATH)
   skill list
   skill read <slug>
   swarm profiles
@@ -172,11 +173,29 @@ fn lookup(command: &str) -> Option<Spec> {
                 ("w", "w", Number),
                 ("h", "h", Number),
                 ("padding", "padding", Number),
+                ("arrange", "arrange", Switch),
+                ("cols", "cols", Int),
+                ("gap", "gap", Number),
                 ("color", "color", Text),
             ],
             &["title"],
         ),
-        "layout" => spec(&[], 0, &[("moves-json", "moves", Json)], &["moves"]),
+        "delete" => spec(
+            &[],
+            0,
+            &[
+                ("artifact", "artifactIds", List),
+                ("note", "noteIds", List),
+                ("section", "sectionIds", List),
+            ],
+            &[],
+        ),
+        "layout" => spec(
+            &[],
+            0,
+            &[("moves-json", "moves", Json), ("moves-file", "moves", Json)],
+            &["moves"],
+        ),
         "skill list" => spec(&[], 0, &[], &[]),
         "skill read" => spec(&["slug"], 0, &[], &["slug"]),
         "swarm profiles" => spec(&[], 0, &[], &[]),
@@ -221,7 +240,16 @@ fn insert(data: &mut Map<String, Value>, flag: &Flag, raw: String) -> Result<(),
             .filter(|n| n.is_finite())
             .ok_or_else(|| format!("Expected a number for --{name}"))?),
         Json => {
-            let value: Value = serde_json::from_str(&raw)
+            if key == "moves" && data.contains_key(key) {
+                return Err("Specify only one moves source".into());
+            }
+            let raw = if name == "moves-file" {
+                std::fs::read_to_string(raw)
+                    .map_err(|e| format!("Cannot read --moves-file: {e}"))?
+            } else {
+                raw
+            };
+            let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
                 .map_err(|e| format!("Invalid JSON for --{name}: {e}"))?;
             if key == "params" && !value.is_object() {
                 return Err(format!("Expected a JSON object for --{name}"));
@@ -295,7 +323,7 @@ pub fn parse(args: &[String], run_id: Option<&str>) -> Result<Call, String> {
             if inline.is_some() {
                 return Err(format!("--{name} takes no value"));
             }
-            data.insert(known.1.into(), json!("1"));
+            data.insert(known.1.into(), json!(true));
             continue;
         }
         let value = inline
@@ -388,7 +416,22 @@ fn build(
         "action" => format!("/plugins/{}/{}", take("plugin"), take("action")),
         "open-panel" => "/panels/open".into(),
         "progress" => format!("/pending/{}/progress", take("id")),
-        "section" => "/sections".into(),
+        "delete" => {
+            if data.is_empty() {
+                return Err("Missing --artifact, --note, or --section".into());
+            }
+            "/canvas/delete".into()
+        }
+        "section" => {
+            if data
+                .get("cols")
+                .and_then(Value::as_i64)
+                .is_some_and(|v| v <= 0)
+            {
+                return Err("Expected positive --cols".into());
+            }
+            "/sections".into()
+        }
         "layout" => "/canvas/move".into(),
         other => format!("/{}", other.replace(' ', "/")),
     };
@@ -397,6 +440,9 @@ fn build(
             return Err("Expected moves object".into());
         };
         moves.retain(|k, _| matches!(k.as_str(), "artifacts" | "notes" | "sections"));
+        if moves.is_empty() || moves.values().any(|v| !v.is_array()) {
+            return Err("Expected artifacts, notes, or sections arrays".into());
+        }
         data = moves;
     }
     let run_id = run_id.filter(|s| !s.is_empty());
@@ -459,6 +505,55 @@ mod tests {
     fn call(args: &[&str]) -> Result<Call, String> {
         let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
         parse(&args, Some("run"))
+    }
+
+    #[test]
+    fn canvas_commands() {
+        let delete = call(&[
+            "delete",
+            "--artifact",
+            "a",
+            "--artifact",
+            "b",
+            "--note",
+            "n",
+            "--section",
+            "s",
+        ])
+        .unwrap();
+        assert_eq!(delete.route, "/canvas/delete");
+        assert_eq!(
+            delete.body.unwrap(),
+            json!({"runId":"run","artifactIds":["a","b"],"noteIds":["n"],"sectionIds":["s"]})
+        );
+        assert!(call(&["delete"]).is_err());
+        let section = call(&[
+            "section",
+            "--title",
+            "정리·영상",
+            "--artifact",
+            "a",
+            "--arrange",
+            "--cols",
+            "2",
+            "--gap",
+            "12.5",
+        ])
+        .unwrap();
+        assert_eq!(
+            section.body.unwrap(),
+            json!({"runId":"run","title":"정리·영상","artifactIds":["a"],"arrange":true,"cols":2,"gap":12.5})
+        );
+        assert!(call(&["section", "--title", "x", "--cols", "0"]).is_err());
+        let path = std::env::temp_dir().join(format!("이동·{}.json", std::process::id()));
+        let moves = json!({"sections":[{"id":"한글·영상","x":1,"y":2}]});
+        std::fs::write(&path, format!("\u{feff}{moves}")).unwrap();
+        let file = path.to_str().unwrap();
+        let layout = call(&["layout", "--moves-file", file]).unwrap();
+        assert!(call(&["layout", "--moves-file", file, "--moves-json", "{}"]).is_err());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(layout.body.unwrap()["sections"], moves["sections"]);
+        assert!(call(&["layout", "--moves-json", "{}"]).is_err());
     }
 
     #[test]

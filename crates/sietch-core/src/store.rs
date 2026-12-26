@@ -470,6 +470,188 @@ impl Store {
         })
     }
 
+    pub fn delete_canvas(
+        &self,
+        d: &str,
+        artifact_ids: &[String],
+        note_ids: &[String],
+        section_ids: &[String],
+    ) -> Result<(usize, usize, usize, u64)> {
+        let mut removed = Vec::new();
+        let (dir, counts) = self.update(d, |b| {
+            let notes = b.notes.len();
+            let sections = b.sections.len();
+            b.notes.retain(|n| !note_ids.contains(&n.id));
+            b.sections.retain(|s| !section_ids.contains(&s.id));
+            b.artifacts.retain(|a| {
+                if artifact_ids.contains(&a.id) {
+                    removed.push((a.id.clone(), Some(a.filename.clone())));
+                    false
+                } else {
+                    true
+                }
+            });
+            for a in &mut b.artifacts {
+                a.parent_ids.retain(|id| !artifact_ids.contains(id));
+                if a.mask_for_id
+                    .as_ref()
+                    .is_some_and(|id| artifact_ids.contains(id))
+                {
+                    a.mask_for_id = None;
+                }
+                for (_, name) in &mut removed {
+                    if name.as_ref() == Some(&a.filename) {
+                        *name = None;
+                    }
+                }
+            }
+            Ok((
+                b.space_dir.clone(),
+                (
+                    removed.len(),
+                    notes - b.notes.len(),
+                    sections - b.sections.len(),
+                    b.seq,
+                ),
+            ))
+        })?;
+        // Only unlink files once the board update has persisted.
+        let session = self.session(&dir);
+        let mut guard = session.lock().unwrap();
+        let assets = Path::new(&dir).join("assets");
+        for (id, name) in removed {
+            remove_thumb(&dir, &id);
+            guard.negative.remove(&id);
+            if let Some(name) = name {
+                // read() validates single-component filenames. Never follow linked assets.
+                let path = assets.join(name);
+                if matches!(is_linked_dir(&assets), Ok(false))
+                    && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !linked(&m))
+                    && contained_file(&assets, &path).is_ok()
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        Ok(counts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn arrange_section(
+        &self,
+        d: &str,
+        id: Option<String>,
+        title: String,
+        artifact_ids: &[String],
+        cols: Option<usize>,
+        gap: Option<f64>,
+        padding: f64,
+        x: Option<f64>,
+        y: Option<f64>,
+        color: Option<String>,
+    ) -> Result<(CanvasSection, usize, u64)> {
+        self.update(d, |b| {
+            let mut available: HashMap<_, _> = b
+                .artifacts
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (a.id.as_str(), i))
+                .collect();
+            let members: Vec<_> = artifact_ids
+                .iter()
+                .filter_map(|id| available.remove(id.as_str()))
+                .collect();
+            let count = members.len();
+            ensure!(count > 0, "No matching artifacts");
+            let pad = padding.clamp(12., 200.);
+            let top_pad = pad.max(44.);
+            let gap = gap.unwrap_or(28.).clamp(8., 160.);
+            let cols = cols
+                .unwrap_or_else(|| {
+                    if count <= 4 {
+                        count
+                    } else {
+                        ((count as f64).sqrt().ceil() as usize).min(5)
+                    }
+                })
+                .clamp(1, count);
+            let mut positions = Vec::with_capacity(count);
+            let (mut grid_w, mut grid_h) = (0_f64, 0_f64);
+            for row in members.chunks(cols) {
+                if !positions.is_empty() {
+                    grid_h += gap;
+                }
+                let (mut left, mut height) = (0., 0_f64);
+                for &i in row {
+                    let a = &b.artifacts[i];
+                    positions.push((i, left, grid_h));
+                    height = height.max(a.h);
+                    left += a.w + gap;
+                }
+                grid_w = grid_w.max(left - gap);
+                grid_h += height;
+            }
+            let w = (grid_w + 2. * pad).max(160.);
+            let h = (grid_h + top_pad + pad).max(120.);
+            let old = b.sections.iter().find(|s| Some(&s.id) == id.as_ref());
+            let (mut sx, mut sy) = old.map_or((80., 80.), |s| (s.x, s.y));
+            if x.is_some() || y.is_some() {
+                sx = x.unwrap_or(sx);
+                sy = y.unwrap_or(sy);
+            } else {
+                let obstacles: Vec<_> = b
+                    .sections
+                    .iter()
+                    .filter(|s| Some(&s.id) != id.as_ref())
+                    .map(|s| (s.x, s.y, s.w, s.h))
+                    .chain(b.notes.iter().map(|n| (n.x, n.y, n.w, n.h)))
+                    .chain(available.values().map(|&i| {
+                        let a = &b.artifacts[i];
+                        (a.x, a.y, a.w, a.h)
+                    }))
+                    .collect();
+                if old.is_none()
+                    || obstacles
+                        .iter()
+                        .any(|&r| rect_overlap((sx, sy, w, h), r, 0.))
+                {
+                    sx = 80.;
+                    sy = 80.;
+                    // Move right until the row fills, then start below its blockers.
+                    let mut bottom = sy;
+                    while let Some(&(ox, oy, ow, oh)) = obstacles
+                        .iter()
+                        .find(|&&r| rect_overlap((sx, sy, w, h), r, 64.))
+                    {
+                        sx = ox + ow + 64.;
+                        bottom = bottom.max(oy + oh + 64.);
+                        if sx + w > 3200. {
+                            sx = 80.;
+                            sy = bottom;
+                        }
+                    }
+                }
+            }
+            for (i, dx, dy) in positions {
+                b.artifacts[i].x = sx + pad + dx;
+                b.artifacts[i].y = sy + top_pad + dy;
+            }
+            let section = Self::put_section(
+                b,
+                Move {
+                    id: id.unwrap_or_default(),
+                    x: sx,
+                    y: sy,
+                    w: Some(w),
+                    h: Some(h),
+                },
+                title,
+                color,
+            );
+            Ok((section, count, b.seq))
+        })
+    }
+
     pub fn section_around(
         &self,
         d: &str,
@@ -1240,6 +1422,19 @@ fn backfill_thumbs(
     }
 }
 
+type Rect = (f64, f64, f64, f64);
+fn rect_overlap((x, y, w, h): Rect, (ox, oy, ow, oh): Rect, gap: f64) -> bool {
+    x < ox + ow + gap && x + w + gap > ox && y < oy + oh + gap && y + h + gap > oy
+}
+
+fn overlaps_section(b: &SpaceBoard, ignore_idx: usize, rect: Rect) -> bool {
+    const SEC_GAP: f64 = 16.;
+    b.sections
+        .iter()
+        .enumerate()
+        .any(|(i, s)| i != ignore_idx && rect_overlap(rect, (s.x, s.y, s.w, s.h), SEC_GAP))
+}
+
 fn place(
     b: &mut SpaceBoard,
     ids: &[String],
@@ -1261,24 +1456,24 @@ fn place(
         let contains = |s: &CanvasSection, x: f64, y: f64| {
             x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h
         };
-        let target = b
+        let explicit_section = b
             .sections
             .iter()
-            .position(|s| Some(s.id.as_str()) == section_id)
-            .or_else(|| {
-                b.sections
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| {
-                        parents
-                            .iter()
-                            .any(|a| contains(s, a.x + a.w / 2., a.y + a.h / 2.))
-                    })
-                    .min_by(|(_, a), (_, b)| (a.w * a.h).total_cmp(&(b.w * b.h)))
-                    .map(|(i, _)| i)
-            });
-        if let Some(i) = target {
-            let s = &mut b.sections[i];
+            .position(|s| Some(s.id.as_str()) == section_id);
+        let inferred_section = || {
+            b.sections
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    parents
+                        .iter()
+                        .any(|a| contains(s, a.x + a.w / 2., a.y + a.h / 2.))
+                })
+                .min_by(|(_, a), (_, b)| (a.w * a.h).total_cmp(&(b.w * b.h)))
+                .map(|(i, _)| i)
+        };
+        if let Some(i) = explicit_section.or_else(inferred_section) {
+            let s = &b.sections[i];
             let left = s.x + PAD;
             let top = s.y + PAD;
             let mut px = left;
@@ -1293,6 +1488,7 @@ fn place(
                     }
                 }
             }
+            let right = px;
             if px + w + PAD > s.x + s.w {
                 px = left;
                 py = bottom;
@@ -1308,11 +1504,35 @@ fn place(
                     py = cy + ch + PAD;
                 }
             }
-            s.w = s.w.max(px + w + PAD - s.x);
-            s.h = s.h.max(py + h + PAD - s.y);
-            return Ok((px, py));
+            let fit = |x, y| {
+                let nw = s.w.max(x + w + PAD - s.x);
+                let nh = s.h.max(y + h + PAD - s.y);
+                (!overlaps_section(b, i, (s.x, s.y, nw, nh))
+                    && !overlaps_section(b, i, (x, y, w, h)))
+                .then_some((x, y, nw, nh))
+            };
+            let candidate = fit(px, py).or_else(|| {
+                explicit_section?;
+                let mut rx = right;
+                while let Some(&(cx, _, cw, _)) = cards
+                    .iter()
+                    .find(|&&r| rect_overlap((rx, top, w, h), r, 0.))
+                {
+                    rx = cx + cw + PAD;
+                }
+                fit(rx, top)
+            });
+            if let Some((x, y, nw, nh)) = candidate {
+                b.sections[i].w = nw;
+                b.sections[i].h = nh;
+                return Ok((x, y));
+            }
         }
-        cards.extend(b.sections.iter().map(|s| (s.x, s.y, s.w, s.h)));
+        cards.extend(
+            b.sections
+                .iter()
+                .map(|s| (s.x - PAD, s.y - PAD, s.w + 2. * PAD, s.h + 2. * PAD)),
+        );
     }
     let anchor = if parents.is_empty() {
         let mut best: Option<(f64, f64)> = None;
