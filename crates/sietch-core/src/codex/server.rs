@@ -475,6 +475,11 @@ impl Turn<'_> {
     fn notify(&mut self, method: &str, p: &Value) {
         let run_id = self.run.to_owned();
         match method {
+            "turn/plan/updated" => {
+                if let Some(steps) = codex_plan(p) {
+                    self.app.emit_event(PlanUpdated { run_id, steps });
+                }
+            }
             "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta" => {
@@ -653,4 +658,16 @@ fn approval_modes() {
         assert_eq!(decision("fileChange", ""), auto || mode == AcceptEdits);
         assert_eq!(decision("another", ""), auto);
     }
+}
+
+fn codex_plan(params: &Value) -> Option<Vec<PlanStep>> {
+    PlanStep::snapshot(&params["plan"], &["step", "title", "content"])
+}
+
+#[test]
+fn plan_notification() {
+    let steps = codex_plan(&json!({"plan":[{"step":"read","status":"inProgress"},{"content":"test","status":"failed"}]})).unwrap();
+    assert_eq!(steps[0].status, PlanStepStatus::InProgress);
+    assert_eq!(steps[1].status, PlanStepStatus::Failed);
+    assert!(codex_plan(&json!({"plan":[]})).unwrap().is_empty());
 }

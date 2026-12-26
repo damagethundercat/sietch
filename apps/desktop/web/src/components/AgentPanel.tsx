@@ -1,3 +1,4 @@
+import { AgentPlanPill } from "./AgentPlanPill";
 import { MarkdownView } from "./MarkdownView";
 import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
 import { ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
@@ -120,7 +121,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
-  const { turns = [], running = false, provider = "codex", usage, accountId, profileId, fastMode, blindMode = false, queued = [] } = session.get(id) ?? {};
+  const { turns = [], plan, running = false, provider = "codex", usage, accountId, profileId, fastMode, blindMode = false, queued = [] } = session.get(id) ?? {};
   // A profile deleted in Settings simply stops applying.
   const savedProfile = settings?.agentProfiles.find((p) => p.id === profileId && p.provider === provider);
   // Fast Mode set by hand wins over the profile and leaves the rest of it alone.
@@ -454,6 +455,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
             </div>
           </div>
         )}
+        {!!plan?.length && <AgentPlanPill key={id} steps={plan} />}
         <div ref={composerRef} className="composer mx-auto w-full max-w-[760px] p-[10px]">
           {blindMode && (
             <div className="mb-1 flex items-center gap-2 rounded-[7px] border-[0.5px] border-line bg-[#18181b] px-2 py-1 text-[11px] leading-4 text-fg-muted">
@@ -1024,7 +1026,7 @@ function ContextRing({ context }: { context: ReturnType<typeof contextUsage> }) 
 }
 
 type ItemProps = Pick<Props, "board" | "onFocusArtifact" | "onPreviewFile">;
-type Step = Extract<AssistantItem, { type: "thinking" | "command" }>;
+type Step = Extract<AssistantItem, { type: "thinking" | "command" | "plan" }>;
 
 type PlainItem = Exclude<AssistantItem, Step | { type: "artifact" }>;
 
@@ -1033,7 +1035,7 @@ function groupItems(items: AssistantItem[]) {
   const groups: (PlainItem | { type: "steps"; steps: Step[] } | { type: "artifacts"; artifacts: CanvasArtifact[] })[] = [];
   for (const item of items) {
     const last = groups.at(-1);
-    if (item.type === "command" || item.type === "thinking") {
+    if (item.type === "command" || item.type === "thinking" || item.type === "plan") {
       if (last?.type === "steps") last.steps.push(item);
       else groups.push({ type: "steps", steps: [item] });
     } else if (item.type === "artifact") {
@@ -1084,9 +1086,11 @@ function Steps({ items, running, spinner, ...view }: ItemProps & { items: Step[]
   const [open, setOpen] = useState(false);
   const last = items[items.length - 1];
   const commands = items.flatMap((item) => (item.type === "command" ? { command: item.command, failed: stepFailed(item) } : []));
+  const thoughts = items.filter((item) => item.type === "thinking").length;
   const summary = running
-    ? `작업 중 · ${last.type === "thinking" ? "생각 · " + last.text.trim().replace(/\s+/g, " ") : liveStep(last.command)}`
-    : summarizeSteps(commands, items.length - commands.length);
+    ? last.type === "plan" ? last.text
+    : `작업 중 · ${last.type === "thinking" ? "생각 · " + last.text.trim().replace(/\s+/g, " ") : liveStep(last.command)}`
+    : commands.length || thoughts ? summarizeSteps(commands, thoughts) : "작업 목록 업데이트";
   return (
     <div data-steps>
       <button
@@ -1100,14 +1104,16 @@ function Steps({ items, running, spinner, ...view }: ItemProps & { items: Step[]
       </button>
       {open && (
         <div className="mt-1.5 divide-y-[0.5px] divide-line overflow-hidden rounded-[10px] border-[0.5px] border-line bg-band/55">
-          {items.map((item, i) => <StepRow key={i} item={item} {...view} />)}
+          {items.map((item, i) => item.type === "plan"
+            ? <div key={i} title={item.text} className="truncate px-3 py-1 text-[12px] text-fg-muted">{item.text}</div>
+            : <StepRow key={i} item={item} {...view} />)}
         </div>
       )}
     </div>
   );
 }
 
-function StepRow({ item, board, onPreviewFile }: ItemProps & { item: Step }) {
+function StepRow({ item, board, onPreviewFile }: ItemProps & { item: Exclude<Step, { type: "plan" }> }) {
   const spaceDir = board?.spaceDir;
   // A running step may name files it has yet to write.
   const source = item.type === "command" && !item.running ? `${item.command}\n${item.output ?? ""}` : "";

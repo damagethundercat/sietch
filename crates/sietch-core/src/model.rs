@@ -298,6 +298,58 @@ pub struct Import {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipe: Option<ArtifactRecipe>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Skipped,
+    Failed,
+}
+
+impl PlanStepStatus {
+    pub(crate) fn parse(value: &serde_json::Value) -> Option<Self> {
+        match value.as_str()? {
+            "pending" => Some(Self::Pending),
+            "inProgress" | "in_progress" => Some(Self::InProgress),
+            "completed" | "done" => Some(Self::Completed),
+            "skipped" => Some(Self::Skipped),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub title: String,
+    pub status: PlanStepStatus,
+}
+
+impl PlanStep {
+    pub(crate) fn snapshot(entries: &serde_json::Value, keys: &[&str]) -> Option<Vec<Self>> {
+        let entries = entries.as_array()?;
+        let steps: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| {
+                let title = keys.iter().find_map(|key| {
+                    entry[*key]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })?;
+                Some(Self {
+                    title: title.into(),
+                    status: PlanStepStatus::parse(&entry["status"])
+                        .unwrap_or(PlanStepStatus::Pending),
+                })
+            })
+            .collect();
+        (entries.is_empty() || !steps.is_empty()).then_some(steps)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -305,6 +357,10 @@ pub struct Import {
     rename_all_fields = "camelCase"
 )]
 pub enum AgentEvent {
+    PlanUpdated {
+        run_id: String,
+        steps: Vec<PlanStep>,
+    },
     #[serde(rename = "user_steered")]
     UserSteered {
         run_id: String,
@@ -686,6 +742,8 @@ pub struct RunLogEntry {
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Vec<PlanStep>>,
     pub thinking: Vec<String>,
     pub commands: Vec<RunLogCommand>,
     pub committed_artifact_ids: Vec<String>,

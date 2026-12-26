@@ -100,6 +100,10 @@ pub(crate) fn update(
             .map(str::to_owned)
     };
     Some(match u["sessionUpdate"].as_str()? {
+        "plan" => PlanUpdated {
+            run_id,
+            steps: PlanStep::snapshot(&u["entries"], &["content", "title"])?,
+        },
         "agent_thought_chunk" => Thinking {
             delta: None,
             run_id,
@@ -819,4 +823,13 @@ pub(crate) async fn execute(
     } else {
         Err(anyhow::anyhow!("{error}: {}", detail.trim()))
     }
+}
+
+#[test]
+fn plan_update() {
+    let event = update("r",&json!({"sessionUpdate":"plan","entries":[{"content":"read","status":"done"},{"title":"test","status":"skipped"}]}),&mut HashMap::new()).unwrap();
+    assert_eq!(
+        serde_json::to_value(event).unwrap(),
+        json!({"kind":"plan_updated","runId":"r","steps":[{"title":"read","status":"completed"},{"title":"test","status":"skipped"}]})
+    );
 }
