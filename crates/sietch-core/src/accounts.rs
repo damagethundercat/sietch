@@ -18,6 +18,9 @@ fn global_skill_exclusions_are_per_file() {
     let config = isolated_codex_config(dir.path()).unwrap();
     assert!(config.contains(&serde_json::to_string(&skill).unwrap()));
     assert!(config.contains("enabled = false") && !config.contains("do not import"));
+    assert!(config.contains("[sandbox_workspace_write]\nnetwork_access = true"));
+    #[cfg(windows)]
+    assert!(config.contains("[windows]\nsandbox = \"unelevated\""));
 }
 fn prefix(provider: AgentProvider) -> &'static str {
     match provider {
@@ -93,9 +96,13 @@ impl Config {
 // On Windows Codex also discovers the OS profile's .agents tree independently
 // of CODEX_HOME, HOME and USERPROFILE. Directory exclusions do not match skills.
 fn isolated_codex_config(profile: &Path) -> Result<String> {
+    // Enable workspace-write localhost bridge access and Windows unelevated sandbox
+    // so Codex does not downgrade Auto/AcceptEdits threads to readOnly when isolated.
     let mut config = String::from(
-        "project_doc_max_bytes = 0\n[memories]\nuse_memories = false\n[features]\napps = false\nplugins = false\n",
+        "project_doc_max_bytes = 0\n[memories]\nuse_memories = false\n[features]\napps = false\nplugins = false\n[sandbox_workspace_write]\nnetwork_access = true\n",
     );
+    #[cfg(windows)]
+    config.push_str("[windows]\nsandbox = \"unelevated\"\n");
     let root = profile.join(".agents").join("skills");
     if !root.try_exists()? {
         return Ok(config);
