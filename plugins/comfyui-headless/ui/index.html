@@ -41,7 +41,6 @@
         </div>
         <div id="promptFoot" class="line">
           <button id="addNegative" class="quiet" hidden>+ 네거티브</button>
-          <small id="promptCount" class="count"></small>
         </div>
         <div id="negativeField" class="field" hidden>
           <div class="line">
@@ -61,7 +60,7 @@
         <div id="modelRow" class="line" hidden>
           <span id="modelThumb" class="thumb" hidden></span>
           <span class="combo"
-            ><input id="checkpoint" aria-label="모델" /><small id="modelFolder"></small
+            ><button id="checkpoint" aria-haspopup="listbox" aria-controls="options" aria-expanded="false"></button><small id="modelFolder"></small
           ></span>
         </div>
         <div id="loraRow" class="line" hidden>
@@ -134,7 +133,13 @@
       <div id="results"></div>
     </div>
     <div id="suggest" class="popup" role="listbox" hidden></div>
-    <div id="options" class="popup" role="listbox" hidden></div>
+    <div id="comboPop" class="popup" hidden>
+      <div id="modelFilters" hidden>
+        <input id="modelSearch" placeholder="모델 검색" aria-label="모델 검색" />
+        <div id="modelTabs" class="filters"></div>
+      </div>
+      <div id="options" role="listbox"></div>
+    </div>
     <input id="file" type="file" accept=".json,.png,application/json,image/png" hidden />
 
     <dialog id="detail" aria-labelledby="detailTitle">

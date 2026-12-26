@@ -763,10 +763,8 @@ function drawPromptStyle() {
   $("prompt").placeholder = tagged
     ? "1girl, solo, …"
     : "장면 설명";
-  for (const [id, text] of [["prompt", form.prompt], ["negative", form.negative]]) {
-    const total = tagged ? tokens(text).length : 0;
-    $(id + "Count").textContent = total ? total + " 태그" : "";
-  }
+  const total = tagged ? tokens(form.negative).length : 0;
+  $("negativeCount").textContent = total ? total + " 태그" : "";
 }
 function updateActions() {
   drawRewrite();
@@ -918,7 +916,8 @@ function restoreSelection(artifactId) {
   const { fromSd, name, target } = sourceRecipe(source);
   const pick = (key) => source[key] ?? meta?.[key] ?? params?.[key];
   const skipped = new Set();
-  const changes = {};
+  // Preserve the current seed mode even when the card switches recipes.
+  const changes = { seed: form.seed, randomSeed: form.randomSeed };
   closeCombo();
   closePopup();
   hideTags();
@@ -930,17 +929,13 @@ function restoreSelection(artifactId) {
     else skipped.add(label);
   };
   assign("prompt", pick("prompt"), caps.hasPrompt, "프롬프트");
-  const seed = pick("seed");
-  if (seed != null && seed !== -1) {
-    assign("seed", Number(seed), caps.hasSeed && Number.isSafeInteger(Number(seed)) && seed >= 0, "시드");
-    if ("seed" in changes) changes.randomSeed = false;
-  }
   if (!target) {
-    if ("prompt" in changes) forgetRewrite();
-    if (Object.keys(changes).length) set(changes);
-    const loaded = ["prompt" in changes && "프롬프트", "seed" in changes && "시드"].filter(Boolean);
+    if ("prompt" in changes) {
+      forgetRewrite();
+      set(changes);
+    }
     toast((name ? "‘" + name + "’ 레시피가 없어 " : "레시피 정보가 없어 ") +
-      (loaded.length ? loaded.join("와 ") + "만 불러왔습니다" : "설정을 불러오지 못했습니다"));
+      ("prompt" in changes ? "프롬프트만 불러왔습니다" : "설정을 불러오지 못했습니다"));
     return;
   }
   const batch = Number(pick("batchCount") ?? 1);
@@ -1104,8 +1099,10 @@ $("seed").onclick = () => {
     menuItem("무작위", () => set({ randomSeed: true }), { current: form.randomSeed }),
   ];
   if (lastSeed != null) rows.push(fixed("직전 시드", lastSeed));
-  const picked = context.selection?.[0]?.recipe?.seed;
-  if (Number.isSafeInteger(picked) && picked >= 0) rows.push(fixed("선택 카드 시드", picked));
+  const source = context.selection?.[0]?.recipe;
+  const raw = source?.seed ?? source?.metadata?.seed ?? source?.params?.seed;
+  const picked = typeof raw === "string" && raw.trim() ? Number(raw) : raw;
+  if (Number.isSafeInteger(picked) && picked >= 0) rows.push(fixed("선택 카드 시드 사용", picked));
   $("seedChoices").replaceChildren(...rows);
   $("seedValue").value = form.randomSeed ? "" : form.seed;
   openPopup($("seedPop"), $("seed"), 230);
@@ -1340,7 +1337,9 @@ function drawExposed() {
 // ------------------------------------------------------------------ comboboxes
 // The value only changes when an option is picked or Enter confirms text that
 // matches nothing (samplers of custom nodes may be missing from the list).
+const comboPop = $("comboPop");
 const options = $("options");
+const comboInput = (id) => $(id === "checkpoint" ? "modelSearch" : id);
 const combos = {};
 let combo = null;
 function setIndex(box, index) {
@@ -1349,8 +1348,7 @@ function setIndex(box, index) {
   index = (index + rows.length) % rows.length;
   rows.forEach((row, i) => row.setAttribute("aria-selected", String(i === index)));
   const row = rows[index];
-  const header = box.querySelector(".modelFilters")?.offsetHeight || 0;
-  if (row.offsetTop < box.scrollTop + header) box.scrollTop = row.offsetTop - header - 4;
+  if (row.offsetTop < box.scrollTop) box.scrollTop = row.offsetTop - 4;
   else if (row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight)
     box.scrollTop = row.offsetTop + row.offsetHeight - box.clientHeight + 4;
   return index;
@@ -1358,16 +1356,18 @@ function setIndex(box, index) {
 function drawCombos() {
   for (const [id, { label }] of Object.entries(combos)) {
     const value = id === "upscaleModel" ? upscaling().upscaleModel : form[id];
-    if (combo?.id !== id) put($(id), value ? label(value) : "");
+    if (id === "checkpoint") $(id).textContent = value ? label(value) : "모델 선택";
+    else if (combo?.id !== id) put($(id), value ? label(value) : "");
   }
 }
 function closeCombo(value) {
   if (!combo) return;
   const { id } = combo;
   combo = null;
-  options.hidden = true;
+  comboPop.hidden = true;
+  comboInput(id).setAttribute("aria-expanded", "false");
   $(id).setAttribute("aria-expanded", "false");
-  $(id).removeAttribute("aria-activedescendant");
+  comboInput(id).removeAttribute("aria-activedescendant");
   options.replaceChildren();
   if (value && value !== form[id]) set({ [id]: value });
   else drawCombos();
@@ -1375,8 +1375,8 @@ function closeCombo(value) {
 function moveCombo(index) {
   combo.index = setIndex(options, index);
   if (combo.index >= 0)
-    $(combo.id).setAttribute("aria-activedescendant", "option" + combo.index);
-  else $(combo.id).removeAttribute("aria-activedescendant");
+    comboInput(combo.id).setAttribute("aria-activedescendant", "option" + combo.index);
+  else comboInput(combo.id).removeAttribute("aria-activedescendant");
 }
 /** The path below its category folder, which is all ComfyUI names contain. */
 const modelPath = (name) =>
@@ -1407,14 +1407,15 @@ function openCombo(id, query, showAll = combo?.id === id && combo.showAll) {
   const all = list();
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   let candidates = current && !all.includes(current) ? [current, ...all] : all;
-  let bar;
+  $("modelFilters").hidden = id !== "checkpoint";
   if (id === "checkpoint") {
+    const bar = $("modelTabs");
+    bar.replaceChildren();
     const affinity = recipeAffinity();
     if (all.some((name) => affinity(modelPath(name)))) {
       const ranked = candidates.map((name) => ({ name, score: affinity(modelPath(name)) }));
       ranked.sort((a, b) => b.score - a.score);
       candidates = ranked.filter(({ score }) => showAll || score).map(({ name }) => name);
-      bar = el("div", null, "filters modelFilters");
       segments(bar, [[false, "추천"], [true, "전체"]], showAll,
         (value) => openCombo(id, query, value));
     }
@@ -1439,15 +1440,16 @@ function openCombo(id, query, showAll = combo?.id === id && combo.showAll) {
     }),
   );
   if (!names.length) options.append(el("div", "검색 결과 없음", "note"));
-  if (bar) options.prepend(bar);
-  options.hidden = false;
+  comboPop.hidden = false;
+  comboInput(id).setAttribute("aria-expanded", "true");
   $(id).setAttribute("aria-expanded", "true");
-  placePopup(options, $(id));
+  placePopup(comboPop, $(id));
+  if (id === "checkpoint") comboInput(id).focus({ preventScroll: true });
   moveCombo(query ? 0 : Math.max(0, names.indexOf(current)));
 }
 function bindCombo(id, { free, ...source }) {
   combos[id] = { label: (name) => name, ...source };
-  const input = $(id);
+  const input = comboInput(id);
   for (const [key, value] of Object.entries({
     role: "combobox",
     "aria-autocomplete": "list",
@@ -1457,14 +1459,34 @@ function bindCombo(id, { free, ...source }) {
     spellcheck: "false",
   }))
     input.setAttribute(key, value);
-  input.onfocus = () => input.select();
-  input.onmouseup = (event) => {
-    if (event.button === 0) event.preventDefault();
-  };
-  input.onclick = () => {
-    input.select();
-    if (combo?.id !== id) openCombo(id, "");
-  };
+  if (id === "checkpoint") {
+    const trigger = $(id);
+    trigger.onmousedown = (e) => e.preventDefault();
+    trigger.onclick = () => {
+      if (combo?.id === id) {
+        closeCombo();
+        trigger.focus();
+      } else {
+        input.value = "";
+        openCombo(id, "");
+      }
+    };
+    trigger.onkeydown = (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        trigger.click();
+      }
+    };
+  } else {
+    input.onfocus = () => input.select();
+    input.onmouseup = (event) => {
+      if (event.button === 0) event.preventDefault();
+    };
+    input.onclick = () => {
+      input.select();
+      if (combo?.id !== id) openCombo(id, "");
+    };
+  }
   input.oninput = () => openCombo(id, input.value.trim());
   input.onblur = () => {
     if (combo?.id === id) closeCombo();
@@ -1479,14 +1501,16 @@ function bindCombo(id, { free, ...source }) {
     } else if (active && e.key === "Enter") {
       e.preventDefault();
       closeCombo(combo.names[combo.index] ?? (free ? input.value.trim() : undefined));
+      if (id === "checkpoint") $(id).focus();
     } else if (active && e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
       closeCombo();
+      if (id === "checkpoint") $(id).focus();
     }
   };
 }
-options.onmousedown = (e) => e.preventDefault();
+$("modelTabs").onmousedown = options.onmousedown = (e) => e.preventDefault();
 bindCombo("sampler", { list: () => nodeOptions.samplers, free: true });
 bindCombo("scheduler", { list: () => nodeOptions.schedulers, free: true });
 bindCombo("upscaleModel", {
@@ -1549,6 +1573,11 @@ const loraMeta = new Map();
 let openLora = null;
 // The catalog with previews, triggers and Civitai details covers ComfyUI only.
 const loraInfo = (name) => ({ ...(isSd() ? null : loraMeta.get(name)), name });
+function rememberStack() {
+  markEdited();
+  remember();
+  publishStack();
+}
 function drawStack() {
   const embedded = recipe.embeddedLoras || [];
   $("loraRow").hidden = !caps.hasLoraHook && !embedded.length;
@@ -1562,15 +1591,47 @@ function drawStack() {
   const chips = !caps.hasLoraHook
     ? []
     : form.loras.map((lora) => {
-        const chip = button("", () => {
+        const chip = el("div", null, "chip" + (lora.enabled ? "" : " off"));
+        const toggle = button("", () => {
+          lora.enabled = !lora.enabled;
+          pressed(toggle, lora.enabled);
+          chip.classList.toggle("off", !lora.enabled);
+          rememberStack();
+          drawLoraEditor();
+        });
+        toggle.title = lora.name + " · 클릭으로 켜기/끄기 · 휠로 강도 조절 · 우클릭으로 편집";
+        pressed(toggle, lora.enabled);
+        const weight = el("small", lora.strength.toFixed(2));
+        toggle.append(el("span", describeModel(lora.name).label), weight);
+        toggle.oncontextmenu = (e) => {
+          e.preventDefault();
           openLora = openLora === lora.name ? null : lora.name;
           drawStack();
-        });
-        chip.className = "chip" + (lora.enabled ? "" : " off");
-        chip.title = lora.name;
-        chip.setAttribute("aria-expanded", String(openLora === lora.name));
-        chip.append(el("span", describeModel(lora.name).label));
-        if (lora.strength !== 1) chip.append(el("small", String(lora.strength)));
+        };
+        chip.classList.toggle("editing", openLora === lora.name);
+        chip.addEventListener("wheel", (e) => {
+          const delta = e.deltaY || (e.shiftKey && e.deltaX);
+          if (!delta || e.ctrlKey || e.metaKey) return;
+          e.preventDefault();
+          const next = lora.strength - Math.sign(delta) * (e.shiftKey ? 0.1 : 0.05);
+          const strength = Math.max(-5, Math.min(5, Number(next.toFixed(2))));
+          if (strength === lora.strength) return;
+          // Keep the hovered element mounted throughout a wheel gesture.
+          lora.strength = strength;
+          weight.textContent = strength.toFixed(2);
+          rememberStack();
+          if (openLora === lora.name) {
+            editing = undefined;
+            drawLoraEditor();
+          }
+        }, { passive: false });
+        const remove = button("×", (e) => {
+          e.stopPropagation();
+          if (openLora === lora.name) openLora = null;
+          set({ loras: form.loras.filter((l) => l !== lora) });
+        }, lora.name + " 제거");
+        remove.className = "removeLora";
+        chip.append(toggle, remove);
         return chip;
       });
   $("stack").replaceChildren(...fixed, ...chips);
@@ -1953,7 +2014,7 @@ function generationParams() {
     // Runs one prompt per image, so no batch_size binding is needed.
     batchCount: form.batch,
     // Always explicit: leaving it out would bring the recipe's own stack back.
-    loras: caps.hasLoraHook ? clone(form.loras) : [],
+    loras: caps.hasLoraHook ? clone(form.loras.filter((l) => l.enabled)) : [],
   };
   if (caps.hasNegative) params.negativePrompt = form.negative;
   if (caps.hasSize)
@@ -2569,7 +2630,7 @@ function followAnchor() {
   if (rect.bottom < view.top || rect.top > view.bottom) {
     closeCombo();
     closePopup();
-  } else if (combo) placePopup(options, anchor);
+  } else if (combo) placePopup(comboPop, anchor);
   else placePopup(popup.box, anchor, popup.width);
 }
 main.addEventListener("scroll", followAnchor);
