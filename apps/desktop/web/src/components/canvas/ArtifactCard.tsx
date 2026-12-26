@@ -1,5 +1,6 @@
 import { Brush, Film, Maximize2, Play, Trash2 } from "lucide-react";
 import { memo, useRef, useState, type MouseEvent, type PointerEvent, type SyntheticEvent } from "react";
+import { mediaSrc } from "../../api";
 import { artifactCaption, useArtifactSrc } from "../../lib/artifact";
 import type { CanvasArtifact } from "../../types";
 
@@ -24,6 +25,7 @@ interface Props {
   w?: number;
   h?: number;
   preferFullRes?: boolean;
+  staticVideo?: boolean;
   /** Enables background repair of corrupt cached thumbnails. */
   spaceDir?: string;
   onResizeStart?: (e: PointerEvent<HTMLDivElement>, id: string, handle: ResizeHandle) => void;
@@ -49,6 +51,7 @@ export const ArtifactCard = memo(function ArtifactCard({
   w = a.w,
   h = a.h,
   preferFullRes = false,
+  staticVideo = false,
   spaceDir,
   onResizeStart,
   x,
@@ -71,7 +74,8 @@ export const ArtifactCard = memo(function ArtifactCard({
   const { src, onError } = useArtifactSrc(a, preferFullRes, spaceDir);
   // Keyed by source, so a replaced file gets another try.
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const unplayable = isVideo && failedSrc === src;
+  const unplayable = isVideo && !staticVideo && failedSrc === src;
+  const poster = staticVideo && a.thumbPath ? mediaSrc(a.thumbPath) : undefined;
 
   const stop = (e: PointerEvent | MouseEvent) => e.stopPropagation();
 
@@ -106,7 +110,11 @@ export const ArtifactCard = memo(function ArtifactCard({
               : "border-line shadow-[0_4px_16px_rgba(0,0,0,0.28)]"
         }`}
       >
-        {unplayable ? (
+        {staticVideo ? (
+          poster && <img src={poster} alt="" draggable={false}
+            className="pointer-events-none h-full w-full object-contain"
+            onError={(e) => { e.currentTarget.hidden = true; }} key={poster} />
+        ) : unplayable ? (
           <div className="flex h-full w-full items-center justify-center p-2">
             <button
               title="크게 보기"
@@ -123,6 +131,7 @@ export const ArtifactCard = memo(function ArtifactCard({
           <video
             src={src}
             className="pointer-events-none h-full w-full object-contain"
+            autoPlay={hovered}
             muted
             loop
             playsInline

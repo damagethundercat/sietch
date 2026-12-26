@@ -248,6 +248,10 @@ export const useActivity = () => useSyncExternalStore(subscribe, () => state);
 /** Rerenders only when the first job starts or the last one ends. */
 export const useActivityRunning = () => useSyncExternalStore(subscribe, () => state.jobs.length > 0);
 
+/** Across all Spaces, including agent jobs before their first plugin progress event. */
+export const useLocalGenerationActive = () =>
+  useSyncExternalStore(subscribe, () => state.gpu.busy || state.jobs.some((job) => job.source === "local"));
+
 /** Ids of jobs being cancelled (pending ids for an agent's own work), joined with spaces so the value only changes when the set does. */
 export const useCancellingJobs = () =>
   useSyncExternalStore(subscribe, () => state.jobs.flatMap((j) => (j.cancelling ? [j.jobId ?? j.id] : [])).join(" "));
