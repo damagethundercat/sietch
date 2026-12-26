@@ -126,6 +126,7 @@ export interface SietchApi {
   installPlugin(path: string): Promise<PluginInfo>;
   removePlugin(pluginId: string): Promise<void>;
   setPluginEnabled(pluginId: string, enabled: boolean): Promise<PluginInfo>;
+  diagnosePlugin(id: string): Promise<PluginInfo>;
   reloadPlugin(pluginId: string): Promise<PluginInfo>;
   updatePluginConfig(pluginId: string, config: Record<string, unknown>): Promise<PluginInfo>;
   getPluginLogs(pluginId: string): Promise<string[]>;
@@ -286,6 +287,7 @@ const tauriApi: SietchApi = {
   installPlugin: (path) => invoke("install_plugin", { path }),
   removePlugin: (pluginId) => invoke("remove_plugin", { pluginId }),
   setPluginEnabled: (pluginId, enabled) => invoke("set_plugin_enabled", { pluginId, enabled }),
+  diagnosePlugin: (id) => invoke("diagnose_plugin", { id }),
   reloadPlugin: (pluginId) => invoke("reload_plugin", { pluginId }),
   updatePluginConfig: (pluginId, config) => invoke("update_plugin_config", { pluginId, config }),
   getPluginLogs: (pluginId) => invoke("get_plugin_logs", { pluginId }),
@@ -1267,6 +1269,13 @@ class MockBackend {
       this.emit("sietch:plugins-changed", await this.api.listPlugins());
     },
     setPluginEnabled: async (id, enabled) => this.savePlugin({ ...this.plugin(id), enabled, status: enabled ? "running" : "disabled" }),
+    diagnosePlugin: async id => {
+      const plugin = this.plugin(id);
+      if (plugin.status !== "running" || plugin.doctor.some(check => check.name === "ui-only")) {
+        return this.api.reloadPlugin(id);
+      }
+      return this.savePlugin({ ...plugin });
+    },
     reloadPlugin: async id => this.savePlugin({ ...this.plugin(id), reloadSeq: (this.plugin(id).reloadSeq ?? 0) + 1 }),
     updatePluginConfig: async (id, config) => this.savePlugin({ ...this.plugin(id), config }),
     getPluginLogs: async id => [this.plugin(id).name + " · " + (this.plugin(id).enabled ? "실행 중" : "비활성")],

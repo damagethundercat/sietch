@@ -62,7 +62,13 @@ fn schema(key: &str, label: &str) -> V {
 
 pub fn describe(bridge: &Bridge, port: u16, token: Option<&str>, error: Option<String>) -> V {
     let ready = error.is_none();
-    let connected = bridge.connected();
+    let extension_status = if !ready {
+        "브리지 미실행"
+    } else if bridge.connected() {
+        "연결됨"
+    } else {
+        "대기 중 (Chrome 확장 연결 시 자동 연동)"
+    };
     json!({
         "healthy":ready,"idleTimeoutSecs":0,"generators":[],
         "actions":[
@@ -73,7 +79,7 @@ pub fn describe(bridge: &Bridge, port: u16, token: Option<&str>, error: Option<S
         "doctor":[
             {"name":"Bridge","ok":ready,"detail":format!("http://127.0.0.1:{port} — {}",error.as_deref().unwrap_or("수신 중"))},
             {"name":"Pairing token","ok":token.is_some(),"detail":token.map(|t|format!("토큰: {t} (Chrome 확장 팝업에 붙여넣기)")).unwrap_or_else(||"토큰 생성 실패".into())},
-            {"name":"Chrome extension","ok":connected,"detail":if connected{"연결됨"}else{"대기 중 — Chrome 확장 팝업에서 토큰을 입력하세요"}}
+            {"name":"Chrome extension","ok":ready,"detail":extension_status}
         ]
     })
 }

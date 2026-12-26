@@ -208,9 +208,20 @@ async fn doctor_reports_bind_failure_and_recovers() {
     assert_eq!(failed["healthy"], false);
     assert_eq!(failed["doctor"][0]["ok"], false);
     assert_eq!(failed["doctor"][1]["ok"], true);
+    assert_eq!(failed["doctor"][2]["ok"], false);
+    assert_eq!(failed["doctor"][2]["detail"], "브리지 미실행");
     drop(listener);
     let ready = f.server.describe(&f.shared, &config).await;
     assert_eq!(ready["healthy"], true);
+    assert_eq!(ready["doctor"][2]["ok"], true);
+    assert_eq!(
+        ready["doctor"][2]["detail"],
+        "대기 중 (Chrome 확장 연결 시 자동 연동)"
+    );
+    f.shared.lock().unwrap().seen = Some(Utc::now());
+    let connected = f.server.describe(&f.shared, &config).await;
+    assert_eq!(connected["doctor"][2]["ok"], true);
+    assert_eq!(connected["doctor"][2]["detail"], "연결됨");
     let token = f.shared.lock().unwrap().token.clone();
     assert!(ready["doctor"][1]["detail"]
         .as_str()

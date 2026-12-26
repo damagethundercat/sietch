@@ -123,7 +123,15 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     let url = server::base(c);
     let stats = server::stats(url);
     let online = stats.is_some();
-    let available = online || (dir.is_some() && python.is_some());
+    // Building the command validates the managed URL, arguments and installation without spawning.
+    let available = online || (c["autoStart"] != false && server::command(c).is_ok());
+    let server_status = if online {
+        "실행 중"
+    } else if available {
+        "대기 중 (생성 시 자동 시작)"
+    } else {
+        "연결 불가"
+    };
     let store = recipes::load(&path);
     let healthy = available && store.is_ok();
     let check = |name: &str, ok: bool, detail: String| json!({"name":name,"ok":ok,"detail":detail});
@@ -136,7 +144,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         check("ComfyUI", dir.is_some(), location(&dir)),
         check("modelsDir", models.is_some(), location(&models)),
         check("Python", python.is_some(), location(&python)),
-        check("Server", online, url.into()),
+        check("Server", available, format!("{url} · {server_status}")),
         check(
             "Live preview",
             true,

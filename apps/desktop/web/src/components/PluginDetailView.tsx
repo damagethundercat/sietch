@@ -31,7 +31,14 @@ export function PluginDetailView({ plugin: p, managed, busy, error, run, onToast
   const backButton = useRef<HTMLButtonElement>(null);
   useEffect(() => backButton.current?.focus({ preventScroll: true }), []);
   const locked = busy || !!updating;
+  const diagnosed = useRef(false);
+  useEffect(() => {
+    if (diagnosed.current || !p.enabled || p.status !== "running" || p.doctor.some(check => check.name === "ui-only")) return;
+    diagnosed.current = true;
+    void api.diagnosePlugin(p.id).catch(() => {});
+  }, [p.id, p.enabled, p.status, p.doctor]);
   const reload = () => void run(() => api.reloadPlugin(p.id));
+  const diagnose = () => void run(() => api.diagnosePlugin(p.id));
 
   return <div className="min-w-0 space-y-6">
     <div className="space-y-3">
@@ -46,7 +53,7 @@ export function PluginDetailView({ plugin: p, managed, busy, error, run, onToast
         </div>
         <EnabledSwitch plugin={p} busy={locked} run={run} />
         <Menu below align="right" title={p.name + " 작업"} className={iconButton} trigger={<Ellipsis size={16} />}>
-          <button type="button" className="menu-item disabled:opacity-40" disabled={locked} onClick={reload}>리로드</button>
+          <button type="button" className="menu-item disabled:opacity-40" disabled={locked} onClick={reload}>다시 불러오기</button>
           {update && <button type="button" className="menu-item disabled:opacity-40" disabled={locked} onClick={update}>업데이트</button>}
           <div className="menu-sep" />
           <button type="button" className="menu-item disabled:opacity-40" disabled={locked} onClick={() => setRemoving(true)}>제거</button>
@@ -70,7 +77,7 @@ export function PluginDetailView({ plugin: p, managed, busy, error, run, onToast
 
     {p.settingsSchema.length > 0 && <SettingsSection plugin={p} locked={locked} run={run} onToast={onToast} draft={draft} setDraft={setDraft} />}
     {!!p.widgets?.length && <WidgetSection widgets={p.widgets} />}
-    {p.doctor.length > 0 && <DoctorSection plugin={p} busy={busy} locked={locked} reload={reload} />}
+    {p.doctor.length > 0 && <DoctorSection plugin={p} busy={busy} locked={locked} diagnose={diagnose} />}
 
     <section>
       <h4 className={heading + " mb-2"}>제공 기능 및 정보</h4>
@@ -153,13 +160,13 @@ function WidgetSection({ widgets }: { widgets: PluginWidgetSpec[] }) {
   </section>;
 }
 
-function DoctorSection({ plugin: p, busy, locked, reload }: { plugin: PluginInfo; busy: boolean; locked: boolean; reload: () => void }) {
+function DoctorSection({ plugin: p, busy, locked, diagnose }: { plugin: PluginInfo; busy: boolean; locked: boolean; diagnose: () => void }) {
   const failing = p.doctor.filter(d => !d.ok).length;
   return <section>
     <div className="mb-2 flex items-center gap-2">
       <h4 className={heading}>환경 진단</h4>
       <span className={pill}>{failing ? `확인 필요 ${failing}건` : `정상 ${p.doctor.length}/${p.doctor.length}`}</span>
-      <button className={linkButton + " ml-auto px-1 disabled:opacity-45"} disabled={locked} onClick={reload}>
+      <button className={linkButton + " ml-auto px-1 disabled:opacity-45"} disabled={locked} onClick={diagnose}>
         <RefreshCw size={12} className={busy ? "animate-spin motion-reduce:animate-none" : ""} />다시 진단
       </button>
     </div>

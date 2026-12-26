@@ -1506,6 +1506,42 @@ impl PluginManager {
     pub async fn reload(&self, id: &str) -> Result<PluginInfo> {
         self.update(id, None, None).await
     }
+    pub async fn diagnose(&self, id: &str) -> Result<PluginInfo> {
+        let lock = gate(&self.plugin_locks, id).lock_owned().await;
+        if let Ok((runtime, info)) = self.running(id) {
+            return self.refresh_description(&runtime, info).await;
+        }
+        // Reload takes the same lifecycle lock. UI-only entries have no runtime.
+        drop(lock);
+        self.reload(id).await
+    }
+    async fn refresh_description(
+        &self,
+        runtime: &Arc<Runtime>,
+        mut info: PluginInfo,
+    ) -> Result<PluginInfo> {
+        let m = Manifest::read(Path::new(&info.path))?;
+        ensure!(m.id == info.id, "Manifest id changed");
+        info.settings_schema = m.settings_schema.clone();
+        info.resource_group = m.resource_group.clone();
+        info.idle_timeout_secs = m.idle_timeout_secs;
+        Self::describe(runtime, &mut info, &m).await?;
+        {
+            let mut entries = self.entries.lock().unwrap();
+            let entry = entries
+                .get_mut(&info.id)
+                .filter(|e| {
+                    e.info.status == PluginStatus::Running
+                        && e.runtime
+                            .as_ref()
+                            .is_some_and(|rt| Arc::ptr_eq(rt, runtime))
+                })
+                .context("Plugin changed during refresh")?;
+            entry.info = info.clone();
+        }
+        self.changed();
+        Ok(info)
+    }
     pub async fn update_config(&self, id: &str, config: Value) -> Result<PluginInfo> {
         self.update(id, None, Some(config)).await
     }
@@ -1704,18 +1740,7 @@ impl PluginManager {
             let result = job.0.call("plugin.action", args, None).await?;
             drop(_guard);
             if result.get("refreshDescribe").and_then(Value::as_bool) == Some(true) {
-                let m = Manifest::read(Path::new(&info.path))?;
-                let mut refreshed = info;
-                Self::describe(&job.0, &mut refreshed, &m).await?;
-                {
-                    let mut entries = manager.entries.lock().unwrap();
-                    let entry = entries
-                        .get_mut(&id)
-                        .filter(|e| e.runtime.as_ref().is_some_and(|rt| Arc::ptr_eq(rt, &job.0)))
-                        .context("Plugin changed during refresh")?;
-                    entry.info = refreshed;
-                }
-                manager.changed();
+                manager.refresh_description(&job.0, info).await?;
             }
             if let Some(dir) = space_dir {
                 manager.record_usage(&dir, &format!("{id}.{action}"));

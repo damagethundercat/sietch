@@ -1476,6 +1476,34 @@ fn preview_frames() {
 }
 
 #[test]
+fn doctor_distinguishes_managed_standby_from_unreachable_servers() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut c = studio_config(tmp.path())?;
+    c["pythonPath"] = json!(std::env::current_exe()?);
+    let check = |config: &V, ok: bool, status: &str| -> Result<()> {
+        let report = catalog::query(config, "doctor", &V::Null)?;
+        assert_eq!(report["healthy"], ok);
+        let server = report["doctor"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == "Server")
+            .unwrap();
+        assert_eq!(server["ok"], ok);
+        assert!(server["detail"].as_str().unwrap().ends_with(status));
+        Ok(())
+    };
+    check(&c, false, "연결 불가")?;
+    c["autoStart"] = json!(true);
+    check(&c, true, "대기 중 (생성 시 자동 시작)")?;
+    c["serverUrl"] = json!("http://127.0.0.2:1");
+    check(&c, false, "연결 불가")?;
+    c["serverUrl"] = json!("http://localhost:1");
+    c["pythonPath"] = json!(tmp.path().join("missing"));
+    check(&c, false, "연결 불가")
+}
+
+#[test]
 fn doctor_reports_models_dir() -> Result<()> {
     let tmp = tempdir()?;
     let c = studio_config(tmp.path())?;
@@ -1523,6 +1551,9 @@ fn preview_method_follows_server_flags() -> Result<()> {
     let note = status["livePreview"].as_str().unwrap();
     assert!(note.starts_with("External server. Requested per prompt"));
     let checks = doctor["doctor"].as_array().unwrap();
+    assert!(checks.iter().any(|v| v["name"] == "Server"
+        && v["ok"] == true
+        && v["detail"].as_str().unwrap().ends_with("실행 중")));
     assert!(checks
         .iter()
         .any(|v| v["name"] == "Live preview" && v["detail"] == note));
