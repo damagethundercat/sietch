@@ -801,7 +801,7 @@ function openLora(item) {
   const state = stateLine();
   const file = el("small"),
     badges = box("wrap"),
-    link = el("a", "Civitai에서 보기 ↗");
+    link = el("a", "Civitai ↗");
   Object.assign(link, { target: "_blank", rel: "noopener noreferrer" });
   const fetchInfo = button(
     "Civitai 조회",
@@ -830,6 +830,13 @@ function openLora(item) {
       changes.trainedWords = readWords();
     return changes;
   };
+  const tools = $("loraTools").content.cloneNode(true);
+  const [editPanel, filePanel] = tools.querySelectorAll("details");
+  const hint = editPanel.querySelector("small");
+  const updateHint = () => {
+    hint.textContent = Object.keys(edits()).length ? "수정됨" : "저장됨";
+  };
+  editPanel.addEventListener("input", updateHint);
   const wordActions = [
     button("모두 복사", () => copy(readWords().join(", ")), { cls: "quiet" }),
     button("프롬프트에 넣기", () => sendToStudio({ triggerWords: readWords() }), { cls: "quiet" }),
@@ -847,7 +854,8 @@ function openLora(item) {
   let heading;
   const drawFile = () => {
     if (heading) heading.textContent = item.title;
-    file.textContent = item.name;
+    updateHint();
+    file.title = file.textContent = item.name;
     badges.replaceChildren(
       ...[item.baseModel, item.civitai?.versionName, formatSize(item.sizeBytes)]
         .filter(Boolean)
@@ -927,6 +935,16 @@ function openLora(item) {
   );
   const withButton = (input, node) => box("row", comboShellIfNeeded(input), node);
 
+  editPanel.append(section(null,
+    box("fields", field("제목", title), field("베이스 모델", base),
+      field("트리거워드", words, true), field("메모", notes, true)),
+    save, description,
+  ));
+  filePanel.append(section(null,
+    box("fields", labelled("폴더 이동", withButton(folder, move)),
+      labelled("이름 변경", withButton(rename, renameButton))),
+    remove,
+  ));
   drawWords();
   drawFile();
   heading = fillDialog(
@@ -935,17 +953,10 @@ function openLora(item) {
     item.title,
     [
       box("summary", artwork("lora", item), box("", badges, file, link, fetchInfo)),
-      section(null, strength, include),
-      section(["트리거워드", ...wordActions], wordChips, description),
-      section(
-        ["정보 편집", save],
-        box("fields", field("제목", title), field("베이스 모델", base), field("트리거워드", words, true), field("메모", notes, true)),
-      ),
-      section(
-        ["파일 관리"],
-        box("fields", labelled("폴더 이동", withButton(folder, move)), labelled("이름 변경", withButton(rename, renameButton))),
-        remove,
-      ),
+      box("quickControls", strength, include),
+      section(["트리거워드", ...wordActions], wordChips),
+      editPanel,
+      filePanel,
     ],
     [state, add],
   );

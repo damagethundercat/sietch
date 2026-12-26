@@ -20,6 +20,7 @@
         <button id="recipe" class="drop" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">
           <span id="title"></span>
         </button>
+        <div id="restoreNotice" class="line" role="status" hidden></div>
         <div id="promptField" class="field">
           <textarea id="prompt" rows="6" aria-label="프롬프트"></textarea>
           <button id="promptClear" class="clear" aria-label="프롬프트 지우기" title="지우기">×</button>
@@ -91,11 +92,22 @@
         </details>
       </div>
     </main>
+    <section id="queuePanel" aria-label="생성 큐" hidden>
+      <div class="line">
+        <button id="queueToggle" class="quiet" aria-expanded="true" aria-controls="waiting"></button>
+        <button id="resumeQueue" title="새로고침 전에 대기하던 작업 계속" hidden>큐 재개</button>
+        <button id="clearQueue" class="quiet">대기 비우기</button>
+      </div>
+      <div class="line" id="activeRow">
+        <div id="activeSummary" class="job"></div>
+        <button id="cancel">중단</button>
+      </div>
+      <div class="track"><div id="progress"></div></div>
+      <div id="waiting"></div>
+    </section>
     <footer hidden>
-      <div class="track" hidden><div id="progress"></div></div>
       <span id="stage" role="status"></span>
-      <button id="cancel" hidden>취소</button
-      ><button id="generate" disabled>생성 <kbd id="shortcut">Ctrl ↵</kbd></button>
+      <button id="generate" disabled><span id="generateLabel">생성</span> <kbd id="shortcut">Ctrl ↵</kbd></button>
     </footer>
 
     <div id="menu" class="popup" role="menu" hidden></div>

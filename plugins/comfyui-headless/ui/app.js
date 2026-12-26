@@ -66,7 +66,7 @@ let context,
   busy = false,
   cancelled = false,
   activeJob,
-  activeJobPluginId,
+  hostJobId,
   lastSeed = null;
 let recipes = [],
   recipe,
@@ -75,7 +75,15 @@ let recipes = [],
   wanted,
   synced = false,
   revision = 0;
-const excluded = new Set();
+const queue = [];
+const ownGeneratedIds = new Map();
+const seenCardIds = new Set();
+let pinnedRefs = [],
+  lastAutoLoadedId,
+  dirtySinceGenerate = false,
+  submission = 0,
+  pruneTimer;
+
 
 // One document per Space. The panel port changes on every app start, so
 // localStorage alone only survives reloads within a single session.
@@ -228,7 +236,12 @@ function remember() {
   };
   touchStudio();
 }
+function markEdited() {
+  dirtySinceGenerate = true;
+  $("restoreNotice").hidden = true;
+}
 function set(changes) {
+  markEdited();
   Object.assign(form, changes);
   remember();
   draw();
@@ -295,8 +308,9 @@ function sdParams() {
 }
 /** Loads the engine behind the current recipe before the first run needs it. */
 function warm() {
+  if (busy) return;
   if (!isSd()) return action("warm_server").catch(() => {});
-  if (!shown || document.hidden || busy || context.gpuBusy || !peerPlugin()) return;
+  if (!shown || document.hidden || context.gpuBusy || !peerPlugin()) return;
   peerAction(PEER, "warm_server", { profile: recipe.name }).catch(() => {});
 }
 
@@ -336,6 +350,7 @@ function show(next, changed) {
 }
 function switchTo(next) {
   if (!next) return;
+  markEdited();
   remember();
   studio.recipe = next.key;
   touchStudio();
@@ -754,65 +769,142 @@ function drawPromptStyle() {
 }
 function updateActions() {
   drawRewrite();
-  $("generate").disabled = busy || rewriting || !recipe;
-  $("generate").hidden = busy;
-  $("cancel").hidden = !busy;
-  document.querySelector(".track").hidden = !busy;
+  $("generate").disabled = rewriting || !recipe;
+  $("generateLabel").textContent = queue.length ? `큐에 추가 (${queue.length})` : busy ? "큐에 추가" : "생성";
 }
 function acceptsReferences() {
   return caps.hasImage || caps.hasMask ||
     Object.keys(recipe?.bindings || {}).some((key) => /^(image|mask)\d*$/.test(key));
 }
+function pin(refs) {
+  pinnedRefs = refs;
+  studio.pinnedRefs = refs;
+  touchStudio();
+  references();
+}
 function references() {
   drawRewrite();
-  const selection = context.selection || [];
-  $("refs").hidden = !selection.length;
-  $("refs").replaceChildren(
-    ...selection.map((a, i) => {
-      if (!acceptsReferences()) {
-        const label = el("span", "@" + (i + 1) + " " + (a.label || a.mediaKind), "selection");
-        label.title = "이미지 참조를 지원하지 않는 레시피";
-        return label;
-      }
-      const included = !excluded.has(a.id);
-      const chip = button(
-        "@" + (i + 1) + " " + (a.label || a.mediaKind),
-        () => {
-          if (included) excluded.add(a.id);
-          else excluded.delete(a.id);
-          references();
-        },
-        `참조 ${included ? "제외" : "포함"} · ${a.width}×${a.height}`,
-      );
-      pressed(chip, included);
-      return chip;
-    }),
-  );
-  if (!selection[0]?.recipe) return;
-  const restore = button("설정 불러오기", () => restoreSelection(), "첫 번째 카드의 생성 설정 불러오기");
-  restore.id = "restore";
-  restore.className = "quiet";
-  $("refs").append(restore);
+  const strip = $("refs");
+  strip.hidden = !recipe || !acceptsReferences();
+  if (strip.hidden) return;
+  strip.replaceChildren(el("small", "참조 (snapref)"));
+  for (const ref of pinnedRefs) {
+    const chip = el("span", null, "line selection");
+    chip.append(el("span", ref.label), button("×", () =>
+      pin(pinnedRefs.filter((r) => r !== ref)), ref.label + " 참조 제거"));
+    strip.append(chip);
+  }
+  const candidates = (context.selection || []).filter((a) =>
+    ["image", "video"].includes(a.mediaKind) && !pinnedRefs.some((r) => r.id === a.id));
+  if (candidates.length)
+    strip.append(button("+ 선택 카드 참조", () => pin([...pinnedRefs,
+      ...candidates.map(({ id, label, mediaKind }) => ({ id, label: label || mediaKind, mediaKind })),
+    ])));
+  if (pinnedRefs.length) {
+    const clear = button("비우기", () => pin([]));
+    clear.className = "quiet";
+    strip.append(clear);
+  }
+}
+// The v2 host usually sends only selection. Deselecting a pin is not deletion.
+function schedulePrune() {
+  clearTimeout(pruneTimer);
+  if (!pinnedRefs.length) return;
+  if (context.board?.artifacts || context.artifacts) pruneRefs();
+  else pruneTimer = setTimeout(pruneRefs, 200);
+}
+async function pruneRefs() {
+  const refs = pinnedRefs;
+  if (!refs.length) return;
+  const board = context.board?.artifacts ?? context.artifacts;
+  const root = context.urls?.mediaBaseUrl;
+  const space = encodeURIComponent(context.spaceDir);
+  const missing = await Promise.all(refs.map(async ({ id }) => {
+    if (Array.isArray(board)) return !board.some((a) => a.id === id);
+    if (!root) return false;
+    try {
+      const url = root + "/" + encodeURIComponent(id) + "?space=" + space;
+      return (await fetch(url, { method: "HEAD" })).status === 404;
+    } catch {
+      return false;
+    }
+  }));
+  if (refs === pinnedRefs && missing.some(Boolean)) pin(refs.filter((_, i) => !missing[i]));
+}
+function sourceRecipe(source) {
+  const meta = source.metadata || {};
+  const params = source.params || {};
+  const plugin = source.pluginId || meta.pluginId;
+  const fromSd = plugin === PEER || /(^|:)sd-cpp$/.test(source.model || "");
+  const name = fromSd ? params.profile || meta.profile : meta.recipe || params.recipe;
+  const generator = source.generatorId || meta.generatorId;
+  if (fromSd && generator && generator !== "sd-cpp") return { fromSd, name };
+  const target = name && recipes.find((r) =>
+    r.name === name && isSd(r) === fromSd && (!plugin || plugin === r.pluginId));
+  return { fromSd, name, target };
+}
+function notice(text, label, action) {
+  const bar = $("restoreNotice");
+  bar.hidden = false;
+  const control = button(label, action);
+  control.className = "quiet";
+  bar.replaceChildren(el("small", text), control);
 }
 function applyPendingRestore() {
+  if (!ready || !recipe) return;
+  const selected = context.selection || [];
+  const card = selected[0];
   const id = pendingRestoreArtifactId;
-  if (!id || !ready || !recipe || !context.selection?.some((a) => a.id === id && a.recipe)) return;
-  pendingRestoreArtifactId = undefined;
-  restoreSelection(id);
+  if (id && selected.some((a) => a.id === id && a.recipe)) {
+    pendingRestoreArtifactId = undefined;
+    lastAutoLoadedId = card?.id;
+    restoreSelection(id);
+    return;
+  }
+  if (lastAutoLoadedId === card?.id) return;
+  $("restoreNotice").hidden = true;
+  const target = card?.recipe && sourceRecipe(card.recipe).target;
+  if (!target) {
+    lastAutoLoadedId = undefined;
+    return;
+  }
+  lastAutoLoadedId = card.id;
+  // Canvas selection may arrive before the generate response identifies the output.
+  const recent = ownGeneratedIds.get(card.id);
+  ownGeneratedIds.delete(card.id);
+  const own = recent && Date.now() - recent.completedAt < 30000 ? recent.number : null;
+  const running = activeJob?.sent && activeJob.payload;
+  const matches = running && !seenCardIds.has(card.id) && (card.recipe.jobId
+    ? card.recipe.jobId === hostJobId
+    : target.key === activeJob.key && (card.recipe.prompt === running.prompt ||
+        (card.recipe.prompt == null && card.recipe.seed === running.params.seed)));
+  const number = own ?? (matches ? activeJob.number : null);
+  if (number != null && (dirtySinceGenerate || number !== submission)) {
+    notice("작성 중인 설정 유지", "설정 불러오기", () => restoreSelection(card.id));
+    return;
+  }
+  const previous = { key: recipe.key, form: clone(form), rewrite: lastRewrite(), negativeOpen };
+  restoreSelection(card.id);
+  notice("선택 카드 설정 반영됨", "이전으로", () => {
+    const target = recipes.find((r) => r.key === previous.key);
+    if (!target) return toast("이전 레시피를 찾을 수 없습니다");
+    if (recipe !== target) switchTo(target);
+    if (previous.rewrite) (studio.rewrites ??= {})[target.key] = previous.rewrite;
+    else forgetRewrite();
+    negativeOpen = previous.negativeOpen;
+    set(previous.form);
+    drawExposed();
+    hydrate();
+  });
 }
 
 function restoreSelection(artifactId) {
-  const selection = context?.selection || [];
-  const card = selection.find((a) => a.id === artifactId) || selection[0];
+  const card = context.selection.find((a) => a.id === artifactId);
   const source = card?.recipe;
   if (!source || !recipe) return;
   const meta = source.metadata || {};
   const params = source.params || {};
-  const fromSd =
-    source.pluginId === PEER || meta.pluginId === PEER || /(^|:)sd-cpp$/.test(source.model || "");
-  const name = fromSd ? params.profile || meta.profile : meta.recipe || params.recipe;
-  const target =
-    name && recipes.find((r) => r.key === (fromSd ? "sdcpp:" + name : name));
+  const { fromSd, name, target } = sourceRecipe(source);
   const pick = (key) => source[key] ?? meta?.[key] ?? params?.[key];
   const skipped = new Set();
   const changes = {};
@@ -840,6 +932,8 @@ function restoreSelection(artifactId) {
       (loaded.length ? loaded.join("와 ") + "만 불러왔습니다" : "설정을 불러오지 못했습니다"));
     return;
   }
+  const batch = Number(pick("batchCount") ?? 1);
+  if (Number.isInteger(batch) && batch >= 1 && batch <= 8) changes.batch = batch;
   const negative = String(pick("negativePrompt") ?? pick("negative") ?? "");
   negativeOpen = caps.hasNegative && !!negative.trim();
   if (caps.hasNegative || negative) assign("negative", negative, caps.hasNegative, "네거티브");
@@ -852,7 +946,10 @@ function restoreSelection(artifactId) {
   }
   for (const key of SAMPLING) {
     const value = pick(key);
-    if (value == null || value === "") continue;
+    if (value == null || value === "") {
+      if (hasField(key)) changes[key] = base[key];
+      continue;
+    }
     const numeric = key === "steps" || key === "cfg";
     assign(key, numeric ? Number(value) : String(value),
       hasField(key) && (!numeric || Number.isFinite(Number(value))), key);
@@ -1723,7 +1820,7 @@ function forgetRewrite(key = recipe?.key) {
 const visionCards = () =>
   (context?.selection || []).filter(
     (a) =>
-      a.mediaKind === "image" && a.mediaUrl && !(acceptsReferences() && excluded.has(a.id)),
+      a.mediaKind === "image" && a.mediaUrl,
   );
 function drawRewrite() {
   const available = !!recipe && caps.hasPrompt;
@@ -1778,26 +1875,30 @@ function promptGuide() {
   if (!guide || typeof guide === "string") return guide || undefined;
   return typeof guide.content === "string" ? guide.content : JSON.stringify(guide);
 }
-/** Replaces the prompt, or throws and leaves it alone. */
-async function rewrite() {
-  const { key } = recipe;
-  const { spaceDir } = context;
-  const original = form.prompt;
+function rewriteSnapshot() {
   const params = {
-    prompt: original,
+    prompt: form.prompt,
     promptStyle: isTagPrompt() ? "tags" : "natural",
     promptGuide: promptGuide(),
   };
   // Profile names can match an unrelated ComfyUI recipe.
   if (!isSd()) params.recipe = recipe.name;
+  const cards = rewriteVision ? visionCards().slice(0, 2).map(({ mediaUrl }) => ({ mediaUrl })) : [];
+  return { params, cards };
+}
+async function rewrittenPrompt({ params, cards }) {
+  if (cards.length) params.images = await Promise.all(cards.map(visionImage));
+  const { prompt } = await action("rewrite_prompt", params);
+  return prompt;
+}
+async function rewrite() {
+  const { key } = recipe;
+  const { spaceDir } = context;
+  const original = form.prompt;
   rewriting = true;
   updateActions();
   try {
-    if (rewriteVision) {
-      const images = await Promise.all(visionCards().slice(0, 2).map(visionImage));
-      if (images.length) params.images = images;
-    }
-    const { prompt } = await action("rewrite_prompt", params);
+    const prompt = await rewrittenPrompt(rewriteSnapshot());
     if (context.spaceDir !== spaceDir || recipe?.key !== key || form.prompt !== original)
       throw Error("프롬프트나 레시피가 바뀌어 변환을 취소했습니다");
     studio.rewrites = { ...studio.rewrites, [key]: { original, rewritten: prompt } };
@@ -1854,67 +1955,166 @@ function generationParams() {
   params.overrides = JSON.stringify({ ...overrides, ...exposedValues() });
   return params;
 }
-async function generate() {
-  if (!recipe || busy || rewriting || detail.open) return;
+// A reloaded frame cannot receive the previous frame's pending response.
+// Save only unsent entries, and never replay an in-flight host request.
+const queueKey = () => JSON.stringify(["studio-waiting", context.spaceDir]);
+window.addEventListener("pagehide", () => {
+  if (!ready) return;
+  try {
+    sessionStorage.setItem(queueKey(), JSON.stringify({ queue, lastAutoLoadedId }));
+  } catch {}
+});
+function recoverQueue() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(queueKey()));
+    if (!Array.isArray(saved?.queue)) return;
+    sessionStorage.removeItem(queueKey());
+    lastAutoLoadedId = saved.lastAutoLoadedId;
+    for (const job of saved.queue) {
+      if (job?.spaceDir !== context.spaceDir || !job.payload?.params) continue;
+      job.number = ++submission;
+      queue.push(job);
+    }
+  } catch {}
+  drawQueue();
+}
+function jobSummary(job) {
+  const { prompt, params } = job.payload;
+  const name = el("span", job.name);
+  const preview = el("span", prompt.trim() || "—");
+  preview.title = prompt;
+  name.title = job.name;
+  const info = el("small", params.seed + " · ×" + params.batchCount);
+  info.title = "시드 " + params.seed + " · 배치 " + params.batchCount;
+  return [name, preview, info];
+}
+function drawQueue() {
+  updateActions();
+  $("queuePanel").hidden = !activeJob && !queue.length;
+  $("resumeQueue").hidden = !!activeJob;
+  $("resumeQueue").disabled = !!context.gpuBusy;
+  $("activeRow").hidden = document.querySelector(".track").hidden = !activeJob;
+  $("queueToggle").textContent = "생성 큐 · 대기 " + queue.length;
+  $("queueToggle").setAttribute("aria-expanded", String(!$("waiting").hidden));
+  $("clearQueue").hidden = !queue.length;
+  $("activeSummary").replaceChildren(...(activeJob ? jobSummary(activeJob) : []));
+  $("waiting").replaceChildren(...queue.map((job, i) => {
+    const row = el("div", null, "line");
+    const description = el("div", null, "job");
+    description.append(...jobSummary(job));
+    row.append(el("small", "#" + (i + 1)), description, button("×", () => {
+      const index = queue.indexOf(job);
+      if (index >= 0) queue.splice(index, 1);
+      drawQueue();
+    }, "대기 " + (i + 1) + " 제거"));
+    return row;
+  }));
+}
+$("resumeQueue").onclick = () => {
+  if (!busy && queue.length && !context.gpuBusy) drainQueue();
+};
+$("queueToggle").onclick = () => {
+  $("waiting").hidden = !$("waiting").hidden;
+  drawQueue();
+};
+$("clearQueue").onclick = () => {
+  queue.length = 0;
+  drawQueue();
+};
+function generate() {
+  if (!recipe || rewriting || detail.open) return;
   closeCombo();
   closePopup();
   hideTags();
-  const { engine, pluginId } = recipe;
   try {
-    busy = true;
-    cancelled = false;
-    updateActions();
-    $("cancel").disabled = true;
-    $("progress").style.width = "0%";
-    if (
-      studio.autoRewrite === true && caps.hasPrompt &&
-      form.prompt.trim() && form.prompt !== lastRewrite()?.rewritten
-    ) {
-      setStage(REWRITING);
-      await rewrite();
-    }
-    // Read after the rewrite, which leaves the other settings editable.
     const params = isSd() ? { profile: recipe.name, ...sdParams() } : generationParams();
-    activeJobPluginId = pluginId;
-    setStage("생성 준비 중…");
-    const result = await request("generate", {
-      pluginId,
-      generatorId: engine === "sdcpp" ? "sd-cpp" : "workflow",
-      prompt: form.prompt,
-      referenceIds: (acceptsReferences() ? context.selection || [] : [])
-        .filter((a) => !excluded.has(a.id))
-        .map((a) => a.id),
-      params,
+    if (form.randomSeed) params.seed = crypto.getRandomValues(new Uint32Array(1))[0] >>> 1;
+    const auto = studio.autoRewrite && caps.hasPrompt && form.prompt.trim() &&
+      form.prompt !== lastRewrite()?.rewritten;
+    const paused = !busy && queue.length > 0;
+    queue.push({
+      key: recipe.key,
+      name: recipe.name,
+      spaceDir: context.spaceDir,
+      number: ++submission,
+      rewrite: auto ? rewriteSnapshot() : null,
+      payload: {
+        pluginId: recipe.pluginId,
+        generatorId: isSd() ? "sd-cpp" : "workflow",
+        prompt: form.prompt,
+        referenceIds: acceptsReferences() ? pinnedRefs.map((r) => r.id) : [],
+        params,
+      },
     });
-    setLast(result?.seed ?? params.seed);
-    setStage();
+    dirtySinceGenerate = false;
+    $("restoreNotice").hidden = true;
+    if (busy || paused) drawQueue();
+    else drainQueue();
   } catch (e) {
-    if (cancelled) setStage();
-    else report(e);
+    report(e);
+  }
+}
+async function drainQueue() {
+  busy = true;
+  try {
+    while (queue.length) {
+      const job = queue.shift();
+      activeJob = job;
+      const { payload, spaceDir } = job;
+      hostJobId = null;
+      cancelled = false;
+      $("cancel").disabled = false;
+      $("progress").style.width = "0%";
+      drawQueue();
+      try {
+        if (job.rewrite) {
+          setStage(REWRITING);
+          payload.prompt = await rewrittenPrompt(job.rewrite);
+          if (cancelled || context.spaceDir !== spaceDir) continue;
+          drawQueue();
+        }
+        setStage("생성 준비 중…");
+        job.sent = true;
+        const result = await request("generate", payload);
+        if (context.spaceDir !== spaceDir) continue;
+        if (result?.artifactId && result.artifactId !== lastAutoLoadedId) {
+          ownGeneratedIds.set(result.artifactId, { number: job.number, completedAt: Date.now() });
+          if (ownGeneratedIds.size > 64) ownGeneratedIds.delete(ownGeneratedIds.keys().next().value);
+        }
+        setLast(result?.seed ?? payload.params.seed);
+        setStage();
+      } catch (e) {
+        if (!cancelled) report(e);
+      } finally {
+        if (cancelled) setStage();
+      }
+    }
   } finally {
     busy = false;
-    activeJob = activeJobPluginId = null;
-    updateActions();
-    // The run may have started ComfyUI, even if it failed.
-    if (!isSd()) loadNodeOptions();
+    activeJob = hostJobId = null;
+    drawQueue();
+    if (recipe && !isSd()) loadNodeOptions();
   }
 }
 $("generate").onclick = generate;
-$("cancel").onclick = async () => {
-  const jobId = activeJob;
-  if (!jobId) return;
+async function cancelCurrent() {
+  const job = activeJob;
+  if (!job) return;
   $("cancel").disabled = cancelled = true;
   setStage("취소 중…");
+  // A rewrite has no host job yet. Wait for it to settle before draining the next entry.
+  if (!hostJobId) return;
   try {
-    await request("cancel", { pluginId: activeJobPluginId, jobId });
+    await request("cancel", { pluginId: job.payload.pluginId, jobId: hostJobId });
   } catch (e) {
-    if (activeJob === jobId) {
+    if (activeJob === job) {
       cancelled = false;
       report(e);
       $("cancel").disabled = false;
     }
   }
-};
+}
+$("cancel").onclick = cancelCurrent;
 if (/Mac/.test(navigator.platform)) $("shortcut").textContent = "⌘ ↵";
 document.addEventListener("keydown", (e) => {
   if (detail.open) return;
@@ -1954,14 +2154,14 @@ function applyTheme({ theme, cssVars }) {
 document.addEventListener("visibilitychange", () => {
   if (synced && !document.hidden) warm();
 });
-function onProgress({ percent, stage, message, jobId }) {
-  if (!busy || !jobId || (activeJob && jobId !== activeJob)) return;
+function onProgress({ percent, stage, message, jobId, pluginId }) {
+  if (!activeJob?.sent || pluginId !== activeJob.payload.pluginId || !jobId) return;
   // Only the originating frame receives queued. Later progress is broadcast.
-  if (!activeJob && stage !== "queued") return;
-  if (!activeJob) {
-    activeJob = jobId;
-    $("cancel").disabled = false;
-  }
+  if (!hostJobId) {
+    if (stage !== "queued") return;
+    hostJobId = jobId;
+    if (cancelled) cancelCurrent();
+  } else if (jobId !== hostJobId) return;
   if (stage === "seed") return setLast(Number(message));
   const amount = Number.isFinite(percent)
     ? Math.round(Math.max(0, Math.min(100, percent))) + "%"
@@ -1980,12 +2180,19 @@ function onContext(data) {
   const reload =
     changed || !same(context.plugin, data.plugin) || !same(context.peers, data.peers);
   context = data;
+  $("resumeQueue").disabled = !!data.gpuBusy;
   applyTheme(data);
   if (reload) loadLlmStatus();
   if (changed) {
     clearTimeout(saveTimer);
     saveTimer = undefined;
-    excluded.clear();
+    pinnedRefs = [];
+    ownGeneratedIds.clear();
+    seenCardIds.clear();
+    queue.length = 0;
+    lastAutoLoadedId = undefined;
+    dirtySinceGenerate = false;
+    $("restoreNotice").hidden = true;
     detail.close();
     lastSeed = null;
     ready = synced = false;
@@ -1993,12 +2200,17 @@ function onContext(data) {
     loadStudio(data.spaceDir).then((saved) => {
       if (context.spaceDir !== data.spaceDir) return;
       studio = saved;
+      pinnedRefs = Array.isArray(studio.pinnedRefs) ? studio.pinnedRefs : [];
+      recoverQueue();
+      schedulePrune();
       ready = true;
       refresh();
     });
   } else if (reload && ready) refresh();
   references();
+  schedulePrune();
   applyPendingRestore();
+  for (const card of data.selection || []) seenCardIds.add(card.id);
   consumePendingApply();
 }
 window.addEventListener("message", ({ source, origin, data }) => {
