@@ -84,6 +84,16 @@ fn inspect(c: &V, p: &V) -> Result<V> {
 pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     let path = recipes::store_path(c);
     match action {
+        "lora_manager_info"
+        | "list_lora_library"
+        | "update_lora_metadata"
+        | "manage_lora"
+        | "civitai_lookup"
+        | "civitai_download"
+        | "list_lora_recipes"
+        | "save_lora_recipe"
+        | "delete_lora_recipe"
+        | "lora_recipe_preview" => return lora_manager::query(c, action, p),
         "list_sampling_options" => return Ok(client::sampling_options(server::base(c))),
         "lora_detail" | "list_loras" | "lora_preview" | "list_models" | "list_workflows" => {
             return discovery::local(c, action, p)
@@ -91,6 +101,8 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         "warm_server" => return Ok(server::warm(c)),
         "start_server" | "stop_server" | "free_vram" => return server::lifecycle(c, action),
         "search_tags" => return tags::search(c, p),
+        "rewrite_prompt" => return prompt_llm::rewrite(c, p),
+        "prompt_llm_status" => return Ok(prompt_llm::status(c, p)),
         "import_workflow" => return recipes::import(c, p),
         "import_last_run" => return recipes::last_run(c),
         "create_starter_recipe" => return recipes::starter(c, p),
@@ -198,7 +210,19 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         .collect::<Vec<_>>();
     let filters = json!([{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","min":1,"max":200,"label":"개수"}]);
     let name_field = json!({"key":"name","kind":"text","label":"Name","required":true});
-    let actions = json!([
+    let mut manager_actions = json!([
+    {"id":"lora_manager_info","label":"로라 매니저 정보","description":"List folders and Civitai credential status"},
+    {"id":"list_lora_library","label":"로라 라이브러리","description":"Search local metadata by query, folder and baseModel with limit and offset","paramsSchema":[{"key":"query","kind":"text","label":"query"},{"key":"folder","kind":"text","label":"folder"},{"key":"baseModel","kind":"text","label":"baseModel"},{"key":"limit","kind":"number","label":"limit"},{"key":"offset","kind":"number","label":"offset"}]},
+    {"id":"update_lora_metadata","label":"로라 정보 수정","description":"Edit title, notes, trainedWords or baseModel by relative name","paramsSchema":[{"key":"name","kind":"text","label":"name","required":true},{"key":"title","kind":"text","label":"title"},{"key":"notes","kind":"text","label":"notes"},{"key":"trainedWords","kind":"text","label":"trainedWords"},{"key":"baseModel","kind":"text","label":"baseModel"}]},
+    {"id":"manage_lora","label":"로라 파일 관리","description":"Move to targetFolder, rename to newName or delete with sidecars","paramsSchema":[{"key":"op","kind":"text","label":"op","required":true},{"key":"name","kind":"text","label":"name","required":true},{"key":"targetFolder","kind":"text","label":"targetFolder"},{"key":"newName","kind":"text","label":"newName"}]},
+    {"id":"civitai_lookup","label":"Civitai 조회","description":"Find versions and local installations","paramsSchema":[{"key":"urlOrId","kind":"text","label":"URL / ID","required":true}]},
+    {"id":"civitai_download","label":"Civitai 다운로드","description":"Download version to folder with optional fileName and jobId","paramsSchema":[{"key":"versionId","kind":"number","label":"versionId","required":true},{"key":"folder","kind":"text","label":"folder"},{"key":"fileName","kind":"text","label":"fileName"},{"key":"overwrite","kind":"boolean","label":"overwrite"},{"key":"jobId","kind":"text","label":"jobId"}]},
+    {"id":"list_lora_recipes","label":"로라 레시피","description":"Search recipes by query and baseModel","paramsSchema":[{"key":"query","kind":"text","label":"query"},{"key":"baseModel","kind":"text","label":"baseModel"}]},
+    {"id":"lora_recipe_preview","label":"로라 레시피 미리보기","description":"Read recipe preview by id","paramsSchema":[{"key":"id","kind":"text","label":"id","required":true}]},
+    {"id":"save_lora_recipe","label":"로라 레시피 저장","description":"Save title, loras, prompts, tags and optional previewBase64 by id","paramsSchema":[{"key":"id","kind":"text","label":"id"},{"key":"title","kind":"text","label":"title","required":true},{"key":"baseModel","kind":"text","label":"baseModel"},{"key":"tags","kind":"text","label":"tags"},{"key":"prompt","kind":"text","label":"prompt"},{"key":"negativePrompt","kind":"text","label":"negativePrompt"},{"key":"loras","kind":"text","label":"LoRAs JSON","required":true},{"key":"previewBase64","kind":"text","label":"previewBase64"},{"key":"clearPreview","kind":"boolean","label":"clearPreview"}]},
+    {"id":"delete_lora_recipe","label":"로라 레시피 삭제","description":"Delete recipe and preview by id","paramsSchema":[{"key":"id","kind":"text","label":"id","required":true}]},
+    ]);
+    let mut actions = json!([
     {"id":"get_recipe","label":"Get recipe","description":"Read the full saved recipe","paramsSchema":[name_field]},
     {"id":"set_active_recipe","label":"Select Space recipe","description":"Persist the recipe used for this Space","paramsSchema":[{"key":"spaceDir","kind":"path","label":"Space directory","required":true},{"key":"recipe","kind":"text","label":"Recipe name","required":true}]},
     {"id":"update_recipe_defaults","label":"Update defaults","description":"Merge a JSON object into saved defaults","paramsSchema":[name_field,{"key":"defaults","kind":"text","label":"Defaults JSON","required":true}]},
@@ -213,6 +237,8 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     {"id":"start_server","resourceGroup":"gpu-vram","label":"서버 시작","description":"Start local ComfyUI"},
     {"id":"stop_server","label":"서버 중지","description":"Stop managed server or unload external models"},
     {"id":"free_vram","label":"VRAM 해제","description":"Unload models without stopping"},
+    {"id":"rewrite_prompt","resourceGroup":"gpu-vram","label":"프롬프트 변환","description":"Rewrite or translate a draft with a local Ollama model, following the recipe's promptStyle and promptGuide. Explicit promptStyle and promptGuide win over the recipe","paramsSchema":[{"key":"prompt","kind":"text","label":"프롬프트","required":true},{"key":"recipe","kind":"text","label":"Recipe name"},{"key":"promptStyle","kind":"select","label":"Prompt style","options":[{"label":"Natural","value":"natural"},{"label":"Tags","value":"tags"}]},{"key":"promptGuide","kind":"text","label":"Prompt guide"},{"key":"mode","kind":"select","label":"VRAM mode","options":[{"label":"GPU, unload afterwards","value":"gpu-unload"},{"label":"CPU only","value":"cpu-only"}]},{"key":"model","kind":"text","label":"Ollama model"},{"key":"images","kind":"text","label":"Base64 images JSON array (up to 4)"}]},
+    {"id":"prompt_llm_status","label":"프롬프트 변환 상태","description":"Probe Ollama, the configured model and its vision support without loading it"},
     {"id":"lora_preview","label":"LoRA 미리보기","description":"Read sibling thumbnail","paramsSchema":[{"key":"name","kind":"text","label":"LoRA","required":true}]},
     {"id":"search_tags","label":"태그 검색","description":"Search offline tag CSV","paramsSchema":[{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","max":50,"min":1,"defaultValue":20}]},
     {"id":"list_models","label":"모델 목록","description":"Search local models","paramsSchema":filters},
@@ -227,6 +253,10 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     {"id":"inspect_nodes","label":"노드 검색","resourceGroup":"gpu-vram","description":"Search class names, display names, categories and descriptions by query, or request schemas by exact class name or names array","paramsSchema":[{"key":"exact","kind":"text","label":"Class name"},{"key":"names","kind":"text","label":"Class names JSON array"},{"key":"query","kind":"text","label":"검색"},{"key":"limit","kind":"number","label":"개수","min":1,"max":100,"defaultValue":20}]},
     {"id":"import_workflow","label":"워크플로 가져오기","description":"Read API graph or summarize active UI nodes","paramsSchema":[{"key":"path","kind":"path","label":"JSON or PNG"},{"key":"content","kind":"text","label":"JSON content"},{"key":"base64Png","kind":"text","label":"Base64 PNG"},{"key":"filename","kind":"text","label":"Source filename"}]}
     ]);
+    actions
+        .as_array_mut()
+        .unwrap()
+        .append(manager_actions.as_array_mut().unwrap());
     let schema = json!([
     {"key":"recipe","kind":"select","required":true,"label":"레시피","options":options,"defaultValue":store.default},
     {"key":"loras","kind":"loras","label":"LoRA","options":loras},

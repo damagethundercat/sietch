@@ -319,7 +319,7 @@ fn run_mock(mode: &'static str) -> Result<()> {
             assert_eq!(data["client_id"], "job");
             assert_eq!(
                 data["extra_data"],
-                json!({"sietch":true,"preview_method":"auto"})
+                json!({"sietch":true,"preview_method":"taesd"})
             );
             assert_eq!(data["prompt"]["3"]["inputs"]["model"], json!(["4", 0]));
             assert_eq!(data["prompt"]["1"]["inputs"]["image"], "uploaded.png");
@@ -461,7 +461,7 @@ fn managed_command() -> Result<()> {
             "--disable-auto-launch",
             "--lowvram",
             "--preview-method",
-            "auto"
+            "taesd"
         ]
     );
     for extra in ["--preview-method latent2rgb", "--preview-method=none"] {
@@ -507,7 +507,7 @@ fn lora_catalog_and_studio() -> Result<()> {
     let d = catalog::query(&c, "describe", &V::Null)?;
     assert_eq!(
         d["panels"],
-        json!([{"id":"studio","title":"로컬 스튜디오","entry":"ui/index.html","minWidth":340,"minHeight":240,"peerPlugins":["local-inference"]}])
+        json!([{"id":"studio","title":"로컬 스튜디오","entry":"ui/index.html","minWidth":340,"minHeight":240,"peerPlugins":["local-inference"]},{"id":"loras","title":"로라 매니저","entry":"ui/loras.html","minWidth":340,"minHeight":260}])
     );
     let schema = d["generators"][0]["paramsSchema"].as_array().unwrap();
     assert_eq!(
@@ -690,7 +690,10 @@ fn sidecar_and_preview_boundary() -> Result<()> {
     assert!(preview(&json!("../test.pt")).is_err());
     assert!(preview(&json!("group\\..\\test.pt")).is_err());
     assert!(preview(&json!(model)).is_err());
-    fs::write(model.with_extension("preview.jpg"), vec![0; 1048577])?;
+    let image = fs::File::create(model.with_extension("preview.jpg"))?;
+    image.set_len(4 * 1024 * 1024)?;
+    assert!(preview(&item["name"])?["dataUrl"].is_string());
+    image.set_len(4 * 1024 * 1024 + 1)?;
     assert!(preview(&item["name"])?["dataUrl"].is_null());
     let outside = dir.join("outside.png");
     fs::write(&outside, "data")?;
@@ -1494,8 +1497,8 @@ fn doctor_reports_models_dir() -> Result<()> {
 fn preview_method_follows_server_flags() -> Result<()> {
     let stats = |args: V| json!({"system":{"argv":args}});
     for (args, method, note) in [
-        (json!(["main.py"]), "auto", "Requested per prompt"),
-        (V::Null, "auto", "Requested per prompt"),
+        (json!(["main.py"]), "taesd", "Requested per prompt"),
+        (V::Null, "taesd", "Requested per prompt"),
         (
             json!(["main.py", "--preview-method", "taesd"]),
             "default",
@@ -1747,4 +1750,1113 @@ fn executing_node_phases() {
     ] {
         assert_eq!(client::node_phase(class), (stage, label));
     }
+}
+
+type Seen = Arc<Mutex<Vec<(String, String)>>>;
+/// Answers one request per entry and records the route and body of each in a shared order.
+fn mock_llm(
+    seen: &Seen,
+    responses: Vec<(&'static str, &'static str, V)>,
+) -> Result<(String, thread::JoinHandle<Result<()>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let seen = seen.clone();
+    let worker = thread::spawn(move || {
+        for (route, status, data) in responses {
+            let stream = listener.accept()?.0;
+            // Held while answering, so the next server cannot record its request first.
+            let mut seen = seen.lock().unwrap();
+            let request = http_status(stream, route, status, &data.to_string())?;
+            let body = request.split_once("\r\n\r\n").unwrap().1.to_owned();
+            seen.push((route.into(), body));
+        }
+        Ok(())
+    });
+    Ok((url, worker))
+}
+fn reply(content: &str) -> V {
+    json!({"message":{"role":"assistant","content":content}})
+}
+/// Runs one CPU-only rewrite and returns its result with the request sent to Ollama.
+fn rewrite_once(mut config: V, params: V, status: &'static str, body: V) -> Result<(Result<V>, V)> {
+    let seen = Seen::default();
+    let (url, ollama) = mock_llm(&seen, vec![("POST /api/chat", status, body)])?;
+    // The trailing slash must not end up in the path.
+    config["ollamaUrl"] = json!(url + "/");
+    config["promptLlmMode"] = json!("cpu-only");
+    let result = catalog::query(&config, "rewrite_prompt", &params);
+    ollama.join().unwrap()?;
+    let sent = serde_json::from_str(&seen.lock().unwrap()[0].1)?;
+    Ok((result, sent))
+}
+
+#[test]
+fn rewrite_releases_comfy_before_ollama() -> Result<()> {
+    let _guard = NETWORK.lock().unwrap();
+    let seen = Seen::default();
+    let (comfy_url, comfy) = mock_llm(&seen, vec![("POST /free", "200 OK", json!({}))])?;
+    let (url, ollama) = mock_llm(
+        &seen,
+        vec![("POST /api/chat", "200 OK", reply("a red fox"))],
+    )?;
+    let config = json!({"serverUrl":comfy_url,"ollamaUrl":url});
+    let result = catalog::query(&config, "rewrite_prompt", &json!({"prompt":"붉은 여우"}))?;
+    comfy.join().unwrap()?;
+    ollama.join().unwrap()?;
+    let model = "huihui_ai/qwen3.5-abliterated:9b";
+    assert_eq!(
+        result,
+        json!({"prompt":"a red fox","originalPrompt":"붉은 여우","model":model,"mode":"gpu-unload","usedVision":false})
+    );
+    let seen = seen.lock().unwrap();
+    let routes: Vec<_> = seen.iter().map(|(route, _)| route.as_str()).collect();
+    assert_eq!(routes, ["POST /free", "POST /api/chat"]);
+    let free: V = serde_json::from_str(&seen[0].1)?;
+    assert_eq!(free, json!({"unload_models":true,"free_memory":true}));
+    let sent: V = serde_json::from_str(&seen[1].1)?;
+    assert_eq!(sent["model"], model);
+    assert_eq!(sent["think"], false);
+    assert_eq!(sent["stream"], false);
+    assert_eq!(sent["keep_alive"], 0);
+    assert_eq!(sent["options"], json!({"temperature":0.4}));
+    assert_eq!(
+        sent["messages"][1],
+        json!({"role":"user","content":"붉은 여우"})
+    );
+    Ok(())
+}
+
+#[test]
+fn rewrite_ignores_comfy_failures() -> Result<()> {
+    let _guard = NETWORK.lock().unwrap();
+    let seen = Seen::default();
+    let (comfy_url, comfy) = mock_llm(&seen, vec![("POST /free", "503 Error", json!({}))])?;
+    let (url, ollama) = mock_llm(&seen, vec![("POST /api/chat", "200 OK", reply("fox"))])?;
+    let config = json!({"serverUrl":comfy_url,"ollamaUrl":url});
+    let result = catalog::query(&config, "rewrite_prompt", &json!({"prompt":"여우"}))?;
+    assert_eq!(result["prompt"], "fox");
+    comfy.join().unwrap()?;
+    ollama.join().unwrap()
+}
+
+#[test]
+fn rewrite_on_cpu_keeps_comfy_loaded() -> Result<()> {
+    let _guard = NETWORK.lock().unwrap();
+    let comfy = TcpListener::bind("127.0.0.1:0")?;
+    comfy.set_nonblocking(true)?;
+    let config = json!({"serverUrl":format!("http://{}",comfy.local_addr()?)});
+    server::remember(&config);
+    let params = json!({"prompt":"여우","model":"other:4b"});
+    let (result, sent) = rewrite_once(config, params, "200 OK", reply("fox"))?;
+    assert_eq!(result?["mode"], "cpu-only");
+    assert_eq!(sent["model"], "other:4b");
+    assert_eq!(sent["options"], json!({"temperature":0.4,"num_gpu":0}));
+    assert_eq!(
+        comfy.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
+fn rewrite_follows_recipe_style_and_guide() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("store");
+    let mut raw = sample("booru");
+    raw["promptStyle"] = json!("tags");
+    raw["promptGuide"] = json!({"summary":"short","content":"Start with quality tags."});
+    recipes::action(&path, "save_recipe", &raw)?;
+    raw = sample("prose");
+    raw["promptStyle"] = json!("natural");
+    recipes::action(&path, "save_recipe", &raw)?;
+    let system = |mut params: V| -> Result<String> {
+        params["prompt"] = json!("여우");
+        let config = json!({"recipesPath":path});
+        let (result, sent) = rewrite_once(config, params, "200 OK", reply("fox"))?;
+        result?;
+        Ok(sent["messages"][0]["content"].as_str().unwrap().to_owned())
+    };
+    let guide = "Follow this recipe-specific prompt guide:\n";
+    let (tags, natural) = ("comma-separated English", "natural English");
+
+    let text = system(json!({"recipe":"booru"}))?;
+    assert!(text.contains(tags) && !text.contains(natural));
+    assert!(text.ends_with(&format!("\n\n{guide}Start with quality tags.")));
+    let text = system(json!({"recipe":"prose"}))?;
+    assert!(text.contains(natural) && !text.contains(tags) && !text.contains(guide));
+    // Explicit values win, and stand in for recipes this plugin does not know.
+    let text = system(json!({"recipe":"booru","promptStyle":"natural","promptGuide":"One shot."}))?;
+    assert!(text.contains(natural) && text.ends_with(&format!("{guide}One shot.")));
+    let text = system(
+        json!({"recipe":"gone","promptStyle":"tags","promptGuide":{"summary":"s","content":"Full."}}),
+    )?;
+    assert!(text.contains(tags) && text.ends_with(&format!("{guide}Full.")));
+    let text = system(json!({"promptGuide":{"example":"free form"}}))?;
+    assert!(text.contains(natural) && text.contains(r#"{"example":"free form"}"#));
+    Ok(())
+}
+
+#[test]
+fn rewrite_forwards_bare_images() -> Result<()> {
+    let list = json!([
+        "data:image/png;base64,AAAA",
+        "",
+        "  BBBB ",
+        "data:image/jpeg;base64,",
+        "C",
+        "D",
+        "E"
+    ]);
+    for images in [list.clone(), json!(list.to_string())] {
+        let params = json!({"prompt":"여우","images":images});
+        let (result, sent) = rewrite_once(json!({}), params, "200 OK", reply("fox"))?;
+        assert_eq!(result?["usedVision"], true);
+        assert_eq!(
+            sent["messages"][1]["images"],
+            json!(["AAAA", "BBBB", "C", "D"])
+        );
+        let system = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Reference image(s) are attached"));
+    }
+    for images in [json!([" "]), json!("[]"), json!("")] {
+        let params = json!({"prompt":"여우","images":images});
+        let (result, sent) = rewrite_once(json!({}), params, "200 OK", reply("fox"))?;
+        assert_eq!(result?["usedVision"], false);
+        assert!(sent["messages"][1].get("images").is_none());
+        let system = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(!system.contains("Reference image"));
+    }
+    Ok(())
+}
+
+#[test]
+fn rewrite_cleans_answers_and_explains_errors() -> Result<()> {
+    let run = |params: V, status, body| -> Result<Result<V>> {
+        Ok(rewrite_once(json!({}), params, status, body)?.0)
+    };
+    let draft = json!({"prompt":"여우"});
+    let messy = reply("<think>\nplan\n</think>\n```text\na red fox\n```\n");
+    assert_eq!(run(draft.clone(), "200 OK", messy)??["prompt"], "a red fox");
+    let error = |params: &V, status, body| -> Result<String> {
+        Ok(format!(
+            "{:#}",
+            run(params.clone(), status, body)?.unwrap_err()
+        ))
+    };
+    assert!(error(&draft, "200 OK", reply("<think>x</think>"))?.contains("빈 프롬프트"));
+    let missing = error(&draft, "404 Not Found", json!({"error":"model not found"}))?;
+    assert!(missing.contains("qwen3.5") && missing.contains("없습니다"));
+    let failed = error(&draft, "500 Error", json!({"error":"out of memory"}))?;
+    assert_eq!(failed, "Ollama 요청에 실패했습니다 (out of memory)");
+    let blind = error(
+        &json!({"prompt":"여우","images":["AAAA"]}),
+        "400 Bad Request",
+        json!({"error":"no image support"}),
+    )?;
+    assert!(blind.contains("비전") && blind.contains("no image support"));
+
+    let call = |config: V, params: V| {
+        let result = catalog::query(&config, "rewrite_prompt", &params);
+        format!("{:#}", result.unwrap_err())
+    };
+    let offline = json!({"ollamaUrl":"http://127.0.0.1:1","promptLlmMode":"cpu-only"});
+    assert_eq!(
+        call(offline.clone(), draft.clone()),
+        "Ollama 서버에 연결할 수 없습니다 (http://127.0.0.1:1)"
+    );
+    // Rejected before anything is unloaded.
+    assert!(call(json!({"ollamaUrl":"ftp://host"}), draft.clone()).contains("ftp://host"));
+    assert!(call(json!({}), json!({"prompt":" "})).contains("프롬프트"));
+    assert!(call(json!({}), json!({"prompt":"a","mode":"turbo"})).contains("mode"));
+    assert!(call(json!({}), json!({"prompt":"a","promptStyle":"haiku"})).contains("promptStyle"));
+    Ok(())
+}
+
+#[test]
+fn prompt_llm_status_reports_vision() -> Result<()> {
+    let tags = json!({"models":[{"name":"eye:latest"},{"name":"other:4b"}]});
+    let probe = |model: &str, responses| -> Result<V> {
+        let (url, ollama) = mock_llm(&Seen::default(), responses)?;
+        let config = json!({"ollamaUrl":url,"promptLlmModel":model});
+        let status = catalog::query(&config, "prompt_llm_status", &V::Null)?;
+        ollama.join().unwrap()?;
+        Ok(status)
+    };
+    for (details, vision) in [
+        (json!({"capabilities":["completion","Vision"]}), true),
+        (json!({"capabilities":["completion"]}), false),
+        (json!({"model_info":{"x.vision.block_count":2}}), true),
+        (json!({"model_info":{"x.block_count":2}}), false),
+    ] {
+        let status = probe(
+            "eye",
+            vec![
+                ("GET /api/tags", "200 OK", tags.clone()),
+                ("POST /api/show", "200 OK", details),
+            ],
+        )?;
+        assert_eq!(status["available"], true);
+        assert_eq!(status["modelInstalled"], true);
+        assert_eq!(status["supportsVision"], vision);
+        assert_eq!(status["mode"], "gpu-unload");
+        assert_eq!(status["installedModels"], json!(["eye:latest", "other:4b"]));
+        assert!(status.get("error").is_none());
+    }
+    // An unknown model is not looked up.
+    let status = probe("other", vec![("GET /api/tags", "200 OK", tags.clone())])?;
+    assert_eq!(status["available"], true);
+    assert_eq!(status["modelInstalled"], false);
+    let status = probe(
+        "eye",
+        vec![
+            ("GET /api/tags", "200 OK", tags),
+            ("POST /api/show", "500 Error", json!({})),
+        ],
+    )?;
+    assert_eq!(status["modelInstalled"], true);
+    assert!(status["error"].is_string());
+    Ok(())
+}
+
+#[test]
+fn prompt_llm_status_survives_offline() -> Result<()> {
+    for url in ["http://127.0.0.1:1", "not a url"] {
+        let config = json!({"ollamaUrl":url,"promptLlmModel":"eye","promptLlmMode":"cpu-only"});
+        let mut status = catalog::query(&config, "prompt_llm_status", &V::Null)?;
+        let error = status["error"].take();
+        assert!(error.as_str().unwrap().contains(url));
+        assert_eq!(
+            status,
+            json!({"available":false,"ollamaUrl":url,"model":"eye","modelInstalled":false,"supportsVision":false,"mode":"cpu-only","installedModels":[],"error":null})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn prompt_llm_declarations() -> Result<()> {
+    let config =
+        json!({"serverUrl":"http://127.0.0.1:1","recipesPath":tempdir()?.path().join("store")});
+    let described = catalog::query(&config, "describe", &V::Null)?;
+    let actions = described["actions"].as_array().unwrap();
+    let find = |id: &str| actions.iter().find(|a| a["id"] == id).unwrap();
+    assert_eq!(find("rewrite_prompt")["resourceGroup"], "gpu-vram");
+    // Probing must never evict whoever owns the GPU.
+    assert!(find("prompt_llm_status").get("resourceGroup").is_none());
+    let settings = described["settingsSchema"].as_array().unwrap();
+    for key in ["ollamaUrl", "promptLlmModel", "promptLlmMode"] {
+        assert!(settings.iter().any(|s| s["key"] == key), "{key}");
+    }
+    Ok(())
+}
+
+fn manager_fixture() -> Result<(tempfile::TempDir, V, PathBuf)> {
+    let tmp = tempdir()?;
+    let c = studio_config(tmp.path())?;
+    let root = tmp.path().join("models/loras");
+    fs::create_dir_all(root.join("Anima"))?;
+    fs::create_dir_all(root.join("recipes"))?;
+    fs::write(root.join("recipes/ignored.pt"), "")?;
+    fs::write(root.join("root.pt"), "")?;
+    fs::write(
+        root.join("root.civitai.info"),
+        json!({"modelId":41,"id":45,"name":"other","baseModel":"XL","model":{"name":"Root model"}})
+            .to_string(),
+    )?;
+    fs::write(root.join("Anima/foo.safetensors"), "data")?;
+    fs::write(root.join("Anima/foo.metadata.json"),json!({"model_name":"Clouds","base_model":"Anima","sha256":"ABCD","notes":"summer","preview_url":"old","from_civitai":true,"custom":123,"civitai":{"id":42,"modelId":12,"name":"v1","trainedWords":["sky"],"unknown":true}}).to_string())?;
+    fs::write(root.join("Anima/foo.preview.png"), "preview")?;
+    Ok((tmp, c, root))
+}
+#[test]
+fn manager_keys_and_actions() -> Result<()> {
+    let (tmp, mut c, _) = manager_fixture()?;
+    let dir = tmp.path();
+    let file = dir.join("custom_nodes/comfyui-lora-manager/settings.json");
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&file, r#"{"civitai_api_key":" local-secret "}"#)?;
+    let resolve = |v: &V, env| lora_manager::resolve_key(v, dir, env, None);
+    assert_eq!(
+        resolve(&c, Some(" ")),
+        (Some("local-secret".into()), "lora-manager")
+    );
+    assert_eq!(
+        resolve(&c, Some(" env-secret ")),
+        (Some("env-secret".into()), "env")
+    );
+    c["civitaiApiKey"] = json!(" plugin-secret ");
+    assert_eq!(
+        resolve(&c, Some("env-secret")),
+        (Some("plugin-secret".into()), "plugin")
+    );
+    let info = catalog::query(&c, "lora_manager_info", &json!({}))?;
+    assert_eq!(info["folders"], json!(["", "Anima"]));
+    assert_eq!(info["apiKeySource"], "plugin");
+    assert_eq!(info["hasApiKey"], true);
+    let describe = catalog::query(&c, "describe", &json!({}))?;
+    for v in [&info, &describe] {
+        assert!(!v.to_string().contains("-secret"));
+    }
+    assert_eq!(describe["panels"][1]["id"], "loras");
+    for id in [
+        "lora_manager_info",
+        "list_lora_library",
+        "update_lora_metadata",
+        "manage_lora",
+        "civitai_lookup",
+        "civitai_download",
+        "list_lora_recipes",
+        "lora_recipe_preview",
+        "save_lora_recipe",
+        "delete_lora_recipe",
+    ] {
+        let action = describe["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == id)
+            .unwrap();
+        assert!(action.get("resourceGroup").is_none());
+    }
+    Ok(())
+}
+#[test]
+fn manager_library_and_edit() -> Result<()> {
+    let (_tmp, c, root) = manager_fixture()?;
+    let list = |p| catalog::query(&c, "list_lora_library", &p);
+    let all = list(json!({"folder":"__all__","limit":0}))?;
+    assert_eq!(all["total"], 2);
+    assert_eq!(all["items"].as_array().unwrap().len(), 1);
+    assert_eq!(all["baseModels"], json!(["Anima", "XL"]));
+    assert_eq!(
+        list(json!({"offset":1}))?["items"][0]["title"],
+        "Root model"
+    );
+    assert_eq!(list(json!({"folder":""}))?["total"], 1);
+    assert_eq!(
+        list(json!({"folder":"Anima","baseModel":"XL"}))?["total"],
+        0
+    );
+    for q in ["CLOUD", "Foo", "SKY", "suMM", "anima"] {
+        let found = list(json!({"folder":"Anima","baseModel":"anima","query":q}))?;
+        let i = &found["items"][0];
+        assert_eq!(i["sizeBytes"], 4);
+        assert_eq!(i["hasPreview"], true);
+        assert_eq!(
+            i["civitai"]["url"],
+            "https://civitai.com/models/12?modelVersionId=42"
+        );
+    }
+    let updated = catalog::query(
+        &c,
+        "update_lora_metadata",
+        &json!({"name":"Anima/foo.safetensors","title":"Blue","baseModel":"SD","notes":"winter","trainedWords":" one, two ,"}),
+    )?;
+    assert_eq!(updated["item"]["trainedWords"], json!(["one", "two"]));
+    let m: V = serde_json::from_slice(&fs::read(root.join("Anima/foo.metadata.json"))?)?;
+    assert_eq!(m["model_name"], "Blue");
+    assert_eq!(m["base_model"], "SD");
+    assert_eq!(m["notes"], "winter");
+    assert_eq!(m["custom"], 123);
+    assert_eq!(m["sha256"], "ABCD");
+    assert_eq!(m["preview_url"], "old");
+    assert_eq!(m["civitai"]["unknown"], true);
+    Ok(())
+}
+#[test]
+fn manager_move_rename_delete() -> Result<()> {
+    let (_tmp, c, root) = manager_fixture()?;
+    let name = "Anima/foo.safetensors";
+    let run = |p| catalog::query(&c, "manage_lora", &p);
+    assert!(run(json!({"op":"move","name":name,"targetFolder":"recipes"})).is_err());
+    for bad in ["../x", "/x", "C:/x", "x:y", r"..\x", "a/../../b", "foo/.. "] {
+        assert!(run(json!({"op":"move","name":name,"targetFolder":bad})).is_err());
+        assert!(run(json!({"op":"rename","name":name,"newName":bad})).is_err());
+        assert!(run(json!({"op":"delete","name":format!("{bad}/foo.pt")})).is_err());
+    }
+    for ext in [
+        "json",
+        "txt",
+        "civitai.info",
+        "jpeg",
+        "png",
+        "jpg",
+        "webp",
+        "preview.jpg",
+        "preview.webp",
+    ] {
+        fs::write(root.join(format!("Anima/foo.{ext}")), ext)?;
+    }
+    fs::write(root.join("foo.txt"), "collision")?;
+    assert!(run(json!({"op":"move","name":name,"targetFolder":""})).is_err());
+    assert!(root.join(name).is_file());
+    let moved = run(json!({"op":"move","name":name,"targetFolder":r"new\sub"}))?;
+    assert_eq!(moved["newName"], "new/sub/foo.safetensors");
+    let renamed = run(json!({"op":"rename","name":moved["newName"],"newName":"bar.pt"}))?;
+    assert_eq!(renamed["newName"], "new/sub/bar.safetensors");
+    let m: V = serde_json::from_slice(&fs::read(root.join("new/sub/bar.metadata.json"))?)?;
+    assert_eq!(m["file_name"], "bar");
+    assert!(m["file_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("/new/sub/bar.safetensors"));
+    assert!(m["preview_url"].as_str().unwrap().contains("/new/sub/bar."));
+    let result = run(json!({"op":"delete","name":renamed["newName"]}))?;
+    assert_eq!(result["deleted"].as_array().unwrap().len(), 12);
+    assert_eq!(fs::read_dir(root.join("new/sub"))?.count(), 0);
+    Ok(())
+}
+#[test]
+fn manager_recipes() -> Result<()> {
+    let (_tmp, c, root) = manager_fixture()?;
+    let run = |action, p| catalog::query(&c, action, &p);
+    let stack = json!([{"localPath":r"Anima\foo.safetensors","strength":0.6},{"fileName":"root","modelVersionId":45,"hash":"abcd"},{"fileName":"foo","modelVersionId":45},{"fileName":"FOO.safetensors"},{"fileName":"lost","exclude":true}]);
+    let result = run(
+        "save_lora_recipe",
+        json!({"title":"Cloud test","tags":["summer"],"baseModel":"Anima","prompt":"a","negativePrompt":"b","loras":stack,"previewBase64":"data:image/png;base64,YWJj"}),
+    )?;
+    let recipe = &result["recipe"];
+    let id = recipe["id"].as_str().unwrap();
+    let path = root.join(format!("recipes/{id}.recipe.json"));
+    let mut raw: V = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(
+        raw["gen_params"],
+        json!({"prompt":"a","negative_prompt":"b"})
+    );
+    assert_eq!(
+        raw["loras"][0],
+        json!({"file_name":"foo","hash":"ABCD","strength":0.6,"modelVersionId":42,"modelName":"Clouds","modelVersionName":"v1","isDeleted":false,"exclude":false})
+    );
+    // Compare after the same JSON round trip as disk storage for fractional timestamps.
+    let persisted: V = serde_json::from_slice(&serde_json::to_vec(recipe)?)?;
+    for q in ["test", "SUMMER", "clouds", "LOST"] {
+        let list = run("list_lora_recipes", json!({"query":q,"baseModel":"anima"}))?;
+        assert_eq!(list["items"][0], persisted);
+    }
+    let items = &recipe["loras"];
+    for i in [0, 1, 3] {
+        assert_eq!(items[i]["localPath"], "Anima/foo.safetensors");
+    }
+    assert_eq!(items[2]["localPath"], "root.pt");
+    assert_eq!(items[4]["missing"], true);
+    let p = json!({"id":id});
+    assert_eq!(
+        run("lora_recipe_preview", p.clone())?["dataUrl"],
+        "data:image/png;base64,YWJj"
+    );
+    raw["other"] = json!(42);
+    fs::write(&path, raw.to_string())?;
+    run(
+        "save_lora_recipe",
+        json!({"id":id,"title":"updated","loras":stack}),
+    )?;
+    let after: V = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(after["created_date"], raw["created_date"]);
+    assert_eq!(after["other"], 42);
+    assert_eq!(after["file_path"], raw["file_path"]);
+    for ext in ["jpg", "jpeg", "webp"] {
+        fs::write(root.join(format!("recipes/{id}.{ext}")), "old")?;
+    }
+    let cleared = run(
+        "save_lora_recipe",
+        json!({"id":id,"title":"updated","loras":stack,"clearPreview":true,"previewBase64":null}),
+    )?;
+    assert_eq!(cleared["recipe"]["hasPreview"], false);
+    assert_eq!(
+        serde_json::from_slice::<V>(&fs::read(&path)?)?["file_path"],
+        ""
+    );
+    assert!(run("lora_recipe_preview", p.clone())?["dataUrl"].is_null());
+    for ext in ["jpg", "jpeg", "webp", "png"] {
+        assert!(!root.join(format!("recipes/{id}.{ext}")).exists());
+    }
+    run(
+        "save_lora_recipe",
+        json!({"id":id,"title":"updated","loras":stack,"clearPreview":true,"previewBase64":"YWJj"}),
+    )?;
+    assert_eq!(
+        run("lora_recipe_preview", p.clone())?["dataUrl"],
+        "data:image/jpeg;base64,YWJj"
+    );
+    for action in [
+        "save_lora_recipe",
+        "delete_lora_recipe",
+        "lora_recipe_preview",
+    ] {
+        assert!(run(action, json!({"id":"../bad","title":"x","loras":stack})).is_err());
+    }
+    run("delete_lora_recipe", p.clone())?;
+    assert!(!path.exists());
+    assert_eq!(run("lora_recipe_preview", p)?["dataUrl"], V::Null);
+    Ok(())
+}
+
+#[test]
+fn manager_civitai_thumbnail_urls() {
+    use lora_manager::civitai_thumb_url;
+    for host in ["image.civitai.com", "image.civitai.red"] {
+        let base = format!("https://{host}/account/image-id");
+        let original = format!("{base}/original=true/photo%20one.png?token=abc&x=2");
+        let resized = format!("{base}/width=450/photo%20one.png?token=abc&x=2");
+        assert_eq!(civitai_thumb_url(&original, false), resized);
+        assert_eq!(civitai_thumb_url(&resized, false), resized);
+        for ext in ["mp4", "webm"] {
+            let video = format!("{base}/original=true/clip.v1.{ext}?x=2");
+            assert_eq!(
+                civitai_thumb_url(&video, true),
+                format!("{base}/anim=false,transcode=true,width=450/clip.v1.jpeg?x=2")
+            );
+        }
+    }
+    for url in [
+        "http://127.0.0.1:9000/original=true/photo.jpg",
+        "https://image.civitai.com.example.org/original=true/video.mp4",
+        "https://civitai.com/original=true/a.png",
+    ] {
+        assert_eq!(civitai_thumb_url(url, false), url);
+        assert_eq!(civitai_thumb_url(url, true), url);
+    }
+}
+
+#[test]
+fn manager_civitai_preview_priority() {
+    use lora_manager::preview_url;
+    let base = "https://image.civitai.red/files/id";
+    let original = format!("{base}/original=true/photo.png");
+    let thumb = format!("{base}/width=450/photo.png");
+    let frame = format!("{base}/anim=false,transcode=true,width=450/clip.jpeg");
+    for video in [
+        json!({"url":format!("{base}/original=true/clip.MP4")}),
+        json!({"url":format!("{base}/original=true/clip.webm")}),
+        json!({"type":"Video","url":format!("{base}/original=true/clip")}),
+    ] {
+        let only = json!({"images":[video]});
+        let preview = preview_url(&only).unwrap();
+        assert_eq!(preview.candidates().collect::<Vec<_>>(), [frame.as_str()]);
+        let mixed = json!({"images":[video,{"url":original}]});
+        let preview = preview_url(&mixed).unwrap();
+        assert_eq!(
+            preview.candidates().collect::<Vec<_>>(),
+            [thumb.as_str(), original.as_str()]
+        );
+    }
+    let mock = json!({"images":[{"url":"http://127.0.0.1:9000/preview.webp"}]});
+    assert_eq!(preview_url(&mock).unwrap().candidates().count(), 1);
+    assert!(preview_url(&json!({"images":[]})).is_none());
+}
+
+#[test]
+fn manager_civitai_preview_format() {
+    use lora_manager::image_extension;
+    let url = "https://image.civitai.com/id/width=450/photo.png?token=x";
+    assert!(image_extension(url, b"  <html>error</html>").is_none());
+    assert_eq!(
+        image_extension(url, b"\xff\xd8\xff\xe0").as_deref(),
+        Some("jpeg")
+    );
+    assert_eq!(
+        image_extension(url, b"RIFF1234WEBP").as_deref(),
+        Some("webp")
+    );
+    assert_eq!(
+        image_extension(
+            "https://image.civitai.red/id/frame.jpeg",
+            b"\x89PNG\r\n\x1a\n"
+        )
+        .as_deref(),
+        Some("png")
+    );
+    assert_eq!(
+        image_extension("https://image.civitai.red/id/frame.jpeg?token=x", b"image").as_deref(),
+        Some("jpeg")
+    );
+}
+
+#[test]
+fn manager_civitai_sites() -> Result<()> {
+    use lora_manager::{authorize_asset, parse_id, preferred_site};
+    use url::Url;
+
+    for host in [
+        "civitai.red",
+        "www.civitai.red",
+        "civitai.com",
+        "www.civitai.com",
+    ] {
+        let site = if host.ends_with(".red") {
+            "https://civitai.red"
+        } else {
+            "https://civitai.com"
+        };
+        for (path, expected) in [
+            ("models/12", (Some(12), None)),
+            ("models/12/slug?modelVersionId=42", (Some(12), Some(42))),
+            ("api/download/models/42?format=SafeTensor", (None, Some(42))),
+        ] {
+            let url = format!("https://{host}/{path}");
+            assert_eq!(parse_id(&url)?, expected);
+            assert_eq!(preferred_site(&json!({"urlOrId":url})), site);
+            assert!(authorize_asset(&Url::parse(&url)?)?);
+        }
+    }
+    assert_eq!(
+        preferred_site(&json!({"urlOrId":"version:42"})),
+        "https://civitai.com"
+    );
+    assert_eq!(
+        preferred_site(&json!({"versionId":42,"site":"https://civitai.red"})),
+        "https://civitai.red"
+    );
+    for host in [
+        "image.civitai.red",
+        "cdn.civitai.com",
+        "files.www.civitai.red",
+    ] {
+        let url = format!("https://{host}/models/12");
+        assert!(parse_id(&url).is_err());
+        assert!(!authorize_asset(&Url::parse(&url)?)?);
+    }
+    for origin in [
+        "http://civitai.red",
+        "https://civitai.red:8443",
+        "https://civitai.red.example.org",
+        "https://fakecivitai.red",
+        "https://civitai.com@evil.example",
+    ] {
+        let url = format!("{origin}/models/12");
+        assert!(parse_id(&url).is_err());
+        assert!(!authorize_asset(&Url::parse(&url)?).unwrap_or(false));
+    }
+    Ok(())
+}
+
+#[test]
+fn manager_civitai_fallback() -> Result<()> {
+    use lora_manager::with_red_fallback;
+    for path in [
+        "api/v1/models/12",
+        "api/v1/model-versions/42",
+        "api/download/models/42?type=Model&name=a%20b",
+    ] {
+        let first = format!("https://www.civitai.com/{path}");
+        let mut attempted = vec![];
+        let response = with_red_fallback(&first, |url| {
+            attempted.push(url.to_owned());
+            ensure!(url != first, "mock 404");
+            Ok("success")
+        })?;
+        assert_eq!(response, "success");
+        assert_eq!(attempted, [first, format!("https://civitai.red/{path}")]);
+    }
+    for url in [
+        "https://civitai.red/models/12",
+        "https://cdn.civitai.com/file",
+        "http://127.0.0.1:1234/api/v1/models/12",
+        "https://civitai.com.example.org/file",
+    ] {
+        let mut attempts = 0;
+        let result: Result<()> = with_red_fallback(url, |_| {
+            attempts += 1;
+            bail!("mock error")
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+    let url = "https://civitai.com/api/v1/models/12";
+    assert_eq!(
+        with_red_fallback(url, |endpoint| Ok(endpoint.to_owned()))?,
+        url
+    );
+    Ok(())
+}
+
+#[test]
+fn manager_civitai() -> Result<()> {
+    use lora_manager::parse_id;
+    for link in [
+        "12",
+        "https://civitai.com/models/12",
+        "https://civitai.com/models/12/slug",
+    ] {
+        assert_eq!(parse_id(link)?, (Some(12), None));
+    }
+    assert_eq!(
+        parse_id("https://civitai.com/models/12/slug?modelVersionId=42")?,
+        (Some(12), Some(42))
+    );
+    for link in ["version:42", "https://civitai.com/api/download/models/42"] {
+        assert_eq!(parse_id(link)?, (None, Some(42)));
+    }
+    assert!(parse_id("https://example.com/models/12").is_err());
+    let (_tmp, mut c, root) = manager_fixture()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let secret = "test-only-credential";
+    c["civitaiApiKey"] = json!(secret);
+    c["civitaiApiBase"] = json!(base);
+    let version = json!({"id":42,"modelId":12,"name":"v1","baseModel":"Anima","trainedWords":["sky"],"images":[{"type":"video","url":format!("{base}/video.mp4")},{"url":format!("{base}/thumb.webp")}],
+ "files":[{"name":"other.pt"},{"primary":true,"name":"foo.safetensors","sizeKB":1,"hashes":{"SHA256":"abcd"},"downloadUrl":format!("{base}/file")}]});
+    let mut other = version.clone();
+    other["id"] = json!(45);
+    other["files"][1]["hashes"]["SHA256"] = json!("different");
+    let model = json!({"id":12,"name":"Clouds","type":"LORA","description":"Example","modelVersions":[version,other]});
+    let mock = thread::spawn(move || -> Result<()> {
+        let v = version.to_string();
+        let m = model.to_string();
+        let oversized = "x".repeat(1536 * 1024 + 1);
+        for (route, body) in [
+            ("/api/v1/model-versions/42", v.as_str()),
+            ("/api/v1/models/12", m.as_str()),
+            ("/thumb.webp", "image"),
+            ("/api/v1/models/12", &m),
+            ("/thumb.webp", &oversized),
+            ("/api/v1/models/12", &m),
+            ("/thumb.webp", ""),
+            ("/api/v1/model-versions/42", &v),
+            ("/api/v1/models/12", &m),
+            ("/file", "weights"),
+            ("/thumb.webp", "image"),
+            ("/api/v1/model-versions/42", &v),
+            ("/api/v1/models/12", &m),
+            ("/api/v1/model-versions/42", &v),
+            ("/api/v1/models/12", &m),
+            ("/file", "replacement"),
+            ("/thumb.webp", "image"),
+            ("/api/v1/model-versions/42", &v),
+            ("/api/v1/models/12", &m),
+            ("/file", ""),
+        ] {
+            let request = http(listener.accept()?.0, "GET ", body)?;
+            ensure!(
+                request.starts_with(&format!("GET {route} ")),
+                "Unexpected mock route"
+            );
+            ensure!(
+                request.contains(&format!("Authorization: Bearer {secret}")),
+                "Missing authorization"
+            );
+        }
+        Ok(())
+    });
+    let lookup = catalog::query(&c, "civitai_lookup", &json!({"urlOrId":"version:42"}))?;
+    assert_eq!(lookup["selectedVersionId"], 42);
+    assert_eq!(
+        lookup["versions"][0]["previewUrl"],
+        format!("{base}/thumb.webp")
+    );
+    assert_eq!(
+        lookup["versions"][0]["previewDataUrl"],
+        "data:image/webp;base64,aW1hZ2U="
+    );
+    assert!(lookup["versions"][1].get("previewDataUrl").is_none());
+    for host in ["civitai.com", "www.civitai.red"] {
+        let without_image = catalog::query(
+            &c,
+            "civitai_lookup",
+            &json!({"urlOrId":format!("https://{host}/models/12?modelVersionId=45")}),
+        )?;
+        assert_eq!(without_image["site"], base);
+        assert_eq!(without_image["selectedVersionId"], 45);
+        assert_eq!(
+            without_image["versions"][1]["previewUrl"],
+            format!("{base}/thumb.webp")
+        );
+        assert!(without_image["versions"][1]["previewDataUrl"].is_null());
+    }
+    assert_eq!(
+        lookup["versions"][0]["installedPath"],
+        "Anima/foo.safetensors"
+    );
+    assert_eq!(lookup["versions"][1]["installedPath"], "root.pt");
+    assert_eq!(lookup["versions"][0]["sizeBytes"], 1024);
+    let download = |name| {
+        catalog::query(
+            &c,
+            "civitai_download",
+            &json!({"versionId":42,"folder":"new","fileName":name,"jobId":"test-job"}),
+        )
+    };
+    let response = download("new")?;
+    let name = "new/new.safetensors";
+    assert_eq!(response["name"], name);
+    assert_eq!(fs::read(root.join(name))?, b"weights");
+    assert_eq!(fs::read(root.join("new/new.webp"))?, b"image");
+    let raw = fs::read_to_string(root.join("new/new.metadata.json"))?;
+    let meta: V = serde_json::from_str(&raw)?;
+    assert_eq!(meta["model_name"], "Clouds");
+    assert_eq!(meta["file_name"], "new");
+    assert_eq!(meta["sha256"], "abcd");
+    assert_eq!(meta["from_civitai"], true);
+    assert_eq!(meta["civitai"]["id"], 42);
+    assert!(download("new").is_err());
+    assert_eq!(fs::read(root.join(name))?, b"weights");
+    catalog::query(
+        &c,
+        "civitai_download",
+        &json!({"versionId":42,"folder":"new","fileName":"new","overwrite":true,"jobId":"replace"}),
+    )?;
+    assert_eq!(fs::read(root.join(name))?, b"replacement");
+    assert!(!root.join("new/new.safetensors.part").exists());
+    let failure = download("bad").unwrap_err();
+    assert!(!root.join("new/bad.safetensors.part").exists());
+    assert!(!root.join("new/bad.safetensors").exists());
+    mock.join().unwrap()?;
+    PROGRESS_EVENTS.with(|events| {
+        let events = events.borrow();
+        assert!(events
+            .iter()
+            .any(|e| e["params"]["stage"] == "loras_changed" && e["params"]["message"] == name));
+        assert!(events
+            .iter()
+            .any(|e| e["params"]["jobId"] == "test-job" && e["params"]["percent"] == 100.0));
+        for job in ["test-job", "replace"] {
+            assert!(events.windows(2).any(|pair| {
+                let [before, after] = [&pair[0]["params"], &pair[1]["params"]];
+                before["jobId"] == job
+                    && before["stage"] == "civitai_download"
+                    && before["percent"] == 100.0
+                    && after["jobId"] == job
+                    && after["stage"] == "done"
+                    && after["percent"] == 100.0
+                    && after["message"] == name
+            }));
+        }
+        for path in [name, "new/bad.safetensors"] {
+            assert!(events.iter().any(|e| e["params"]["jobId"] == "test-job"
+                && e["params"]["stage"] == "error"
+                && e["params"]["message"] == path));
+        }
+        assert!(!format!("{events:?}{failure:#}{lookup}{raw}{response}").contains(secret));
+    });
+    Ok(())
+}
+#[test]
+fn manager_symlink_escape() -> Result<()> {
+    let (tmp, c, root) = manager_fixture()?;
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside)?;
+    fs::write(outside.join("escape.pt"), "data")?;
+    let link = root.join("unsafe");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link)?;
+    #[cfg(windows)]
+    if let Err(err) = std::os::windows::fs::symlink_dir(&outside, &link) {
+        if err.raw_os_error() == Some(1314) {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    assert!(catalog::query(
+        &c,
+        "manage_lora",
+        &json!({"op":"delete","name":"unsafe/escape.pt"})
+    )
+    .is_err());
+    assert!(catalog::query(
+        &c,
+        "manage_lora",
+        &json!({"op":"move","name":"root.pt","targetFolder":"unsafe"})
+    )
+    .is_err());
+    assert!(outside.join("escape.pt").exists());
+    assert_eq!(
+        catalog::query(&c, "list_lora_library", &json!({}))?["total"],
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn manager_preview_limits_and_paths() -> Result<()> {
+    let (tmp, c, root) = manager_fixture()?;
+    let dir = root.join("recipes");
+    let preview = || catalog::query(&c, "lora_recipe_preview", &json!({"id":"sample"}));
+    let recipe = dir.join("sample.recipe.json");
+    let write_path = |file: &Path| fs::write(&recipe, json!({"file_path":file}).to_string());
+    let outside = tmp.path().join("photo.png");
+    fs::write(&outside, "abc")?;
+    write_path(&outside)?;
+    assert!(preview()?["dataUrl"].is_null());
+    write_path(Path::new("../../../photo.png"))?;
+    assert!(preview()?["dataUrl"].is_null());
+    fs::create_dir(dir.join("images"))?;
+    let inside = dir.join("images/thumb.webp");
+    fs::write(&inside, "abc")?;
+    write_path(&inside)?;
+    assert_eq!(preview()?["dataUrl"], "data:image/webp;base64,YWJj");
+    fs::File::create(&inside)?.set_len(2 * 1024 * 1024 + 1)?;
+    assert!(preview()?["dataUrl"].is_null());
+    let invalid = json!({"id":"other","title":"test","loras":[{"fileName":"lost"}],"previewBase64":"A".repeat(5_592_408)});
+    assert!(catalog::query(&c, "save_lora_recipe", &invalid).is_err());
+    assert!(!dir.join("other.jpg").exists());
+    assert!(!dir.join("other.recipe.json").exists());
+    Ok(())
+}
+
+fn reference_recipe() -> V {
+    let mut raw = studio_raw();
+    raw["refHook"] = json!({
+        "model":["1",0], "classType":"ReferenceFilter",
+        "imageInputs":["image_1","image_2"], "maskInputs":["mask_1","mask_2"],
+        "extraNodes":{"helper":{"class_type":"Helper","inputs":{"source":["1",0]}}},
+        "inputs":{"aux":["$extra:helper",2],"existing":["1",1],"gain":0.1,"fixed":true},
+        "paramMap":{"refStrength":"gain","refMode":"mode","unset":"fixed"}
+    });
+    raw["defaults"] = json!({"refStrength":0.4,"refMode":"balanced"});
+    raw["exposedControls"] = json!([{"id":"refStrength","type":"range"}]);
+    raw
+}
+
+#[test]
+fn reference_hook_inactive() -> Result<()> {
+    let raw = reference_recipe();
+    let recipe: recipes::Recipe = serde_json::from_value(raw.clone())?;
+    for refs in [
+        V::Null,
+        json!({}),
+        json!({"mask":"mask.png","video":"clip.mp4"}),
+    ] {
+        let (graph, _, settings) = recipes::prepare_run(
+            &recipe,
+            "",
+            &json!({"image":"not-uploaded.png","overrides":{"refStrength":0.8}}),
+            &refs,
+            0,
+        )?;
+        assert_eq!(graph, raw["workflow"]);
+        assert!(settings.get("refStrength").is_none() && settings.get("refMode").is_none());
+    }
+    assert!(recipes::prepare_run(
+        &recipe,
+        "",
+        &json!({"overrides":{"unknown":1}}),
+        &V::Null,
+        0
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn reference_hook_images_and_controls() -> Result<()> {
+    let mut raw = reference_recipe();
+    raw["workflow"]["consumer"] = json!({"class_type":"Other","inputs":{"base":["1",0]}});
+    let recipe = serde_json::from_value(raw)?;
+    let (graph, _, settings) = recipes::prepare_run(
+        &recipe,
+        "",
+        &json!({"overrides":{"refStrength":0.8,"unset":null}}),
+        &json!({"image":"first.png","image2":"second.png","image3":"ignored.png"}),
+        1,
+    )?;
+    assert_eq!(graph.as_object().unwrap().len(), 7);
+    let link = &graph["2"]["inputs"]["model"];
+    assert_eq!(link[1], 0);
+    assert_eq!(graph["consumer"]["inputs"]["base"], *link);
+    let filter = &graph[link[0].as_str().unwrap()];
+    assert_eq!(filter["class_type"], "ReferenceFilter");
+    let inputs = &filter["inputs"];
+    assert_eq!(inputs["model"], json!(["1", 0]));
+    assert_eq!(inputs["existing"], json!(["1", 1]));
+    assert_eq!(inputs["aux"][1], 2);
+    let helper = &graph[inputs["aux"][0].as_str().unwrap()];
+    assert_eq!(helper["class_type"], "Helper");
+    assert_eq!(helper["inputs"]["source"], json!(["1", 0]));
+    for (index, file) in [(1, "first.png"), (2, "second.png")] {
+        let image = &inputs[format!("image_{index}")];
+        assert_eq!(image[1], 0);
+        assert_eq!(inputs[format!("mask_{index}")], json!([image[0], 1]));
+        assert_eq!(
+            graph[image[0].as_str().unwrap()],
+            json!({"class_type":"LoadImage","inputs":{"image":file}})
+        );
+    }
+    assert_eq!(inputs["gain"], 0.8);
+    assert_eq!(inputs["mode"], "balanced");
+    assert_eq!(inputs["fixed"], true);
+    assert_eq!(settings["refStrength"], 0.8);
+    assert_eq!(settings["refMode"], "balanced");
+    assert!(settings.get("unset").is_none());
+    Ok(())
+}
+
+#[test]
+fn reference_hook_follows_loras() -> Result<()> {
+    let mut raw = reference_recipe();
+    raw["loraHook"] = json!({"model":["1",0]});
+    raw["refHook"]["modelInput"] = json!("upstream");
+    raw["refHook"]["modelOutput"] = json!(3);
+    let recipe = serde_json::from_value(raw)?;
+    let (graph, _) = recipes::apply_bindings(
+        &recipe,
+        "",
+        &json!({"loras":[{"name":"example.pt","strength":0.75}]}),
+        &json!({"image":"only.png"}),
+        1,
+    )?;
+    let link = &graph["2"]["inputs"]["model"];
+    assert_eq!(link[1], 3);
+    let filter = &graph[link[0].as_str().unwrap()];
+    assert_eq!(filter["class_type"], "ReferenceFilter");
+    assert!(filter["inputs"].get("image_2").is_none());
+    assert_eq!(filter["inputs"]["gain"], 0.4);
+    let lora = &graph[filter["inputs"]["upstream"][0].as_str().unwrap()];
+    assert_eq!(lora["class_type"], "LoraLoaderModelOnly");
+    assert_eq!(lora["inputs"]["model"], json!(["1", 0]));
+    Ok(())
+}
+
+#[test]
+fn reference_hook_capabilities_and_validation() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut c = studio_config(tmp.path())?;
+    let raw = reference_recipe();
+    catalog::query(&c, "save_recipe", &json!({"recipe":raw}))?;
+    let list = catalog::query(&c, "list_recipes", &json!({}))?;
+    let entry = &list["recipes"][0];
+    assert_eq!(entry["capabilities"]["hasImage"], true);
+    assert_eq!(entry["capabilities"]["hasMask"], false);
+    let saved = catalog::query(&c, "get_recipe", &json!({"name":"custom"}))?;
+    assert_eq!(entry["refHook"], saved["recipe"]["refHook"]);
+    assert_eq!(entry["refHook"]["classType"], "ReferenceFilter");
+    assert_eq!(entry["refHook"]["modelInput"], "model");
+    assert_eq!(entry["refHook"]["modelOutput"], 0);
+    let mut info = studio_info();
+    info["Helper"] = json!({});
+    info["ReferenceFilter"] = json!({});
+    let server = mock_studio(
+        &mut c,
+        vec![
+            ("GET /object_info ", studio_info()),
+            ("GET /object_info ", info),
+        ],
+    )?;
+    let validate = |r: &V, server: bool| {
+        catalog::query(
+            &c,
+            "validate_recipe",
+            &json!({"recipe":r,"checkServer":server}),
+        )
+    };
+    assert_eq!(
+        validate(&raw, true)?["missingNodes"],
+        json!(["Helper", "ReferenceFilter"])
+    );
+    let valid = validate(&raw, true)?;
+    assert_eq!(valid["ok"], true, "{valid}");
+    server.join().unwrap()?;
+    for (key, value) in [
+        ("model", json!(["absent", 0])),
+        ("classType", json!(" ")),
+        ("imageInputs", json!([])),
+        ("inputs", json!({"aux":["$extra:missing",0]})),
+    ] {
+        let mut bad = raw.clone();
+        bad["refHook"][key] = value;
+        let report = validate(&bad, false)?;
+        assert!(error_text(&report).contains("refHook"), "{report}");
+        let recipe = serde_json::from_value(bad)?;
+        assert!(recipes::prepare_run(&recipe, "", &V::Null, &json!({"image":"a.png"}), 0).is_err());
+    }
+    Ok(())
 }

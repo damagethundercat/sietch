@@ -31,7 +31,7 @@ fn read_store(path: &Path) -> Result<Store> {
 }
 
 #[cfg(windows)]
-fn replace(tmp: &Path, path: &Path) -> io::Result<()> {
+pub(super) fn replace(tmp: &Path, path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -53,7 +53,7 @@ fn replace(tmp: &Path, path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn replace(tmp: &Path, path: &Path) -> io::Result<()> {
+pub(super) fn replace(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
@@ -156,6 +156,8 @@ pub struct Recipe {
     workflow: V,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lora_hook: Option<LoraHook>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_hook: Option<RefHook>,
     bindings: BTreeMap<String, Binding>,
     #[serde(default)]
     pub defaults: serde_json::Map<String, V>,
@@ -380,7 +382,13 @@ pub(super) fn prepare_run(
         v => v.clone(),
     };
     for (k, v) in overrides.as_object().context("Expected overrides object")? {
-        ensure!(r.bindings.contains_key(k), "Unknown binding {k}");
+        ensure!(
+            r.bindings.contains_key(k)
+                || r.ref_hook
+                    .as_ref()
+                    .is_some_and(|h| h.param_map.contains_key(k)),
+            "Unknown binding {k}"
+        );
         ensure!(k != "seed", "Use params.seed for seed");
         // Never let a workflow override undo the per-prompt batch size.
         if k != "batchCount" {
@@ -410,14 +418,21 @@ pub(super) fn prepare_run(
     }
     upscale::apply(r, &mut graph, &values)?;
     let loras = effective_loras(r, params)?;
-    if !loras.is_empty() {
-        splice(&mut graph, r.lora_hook.clone(), &loras)?
+    // Detect base loaders before optional helper nodes can make them ambiguous.
+    let lora_hook = match (&r.lora_hook, loras.is_empty()) {
+        (_, true) => None,
+        (Some(hook), false) => Some(hook.clone()),
+        (None, false) => Some(detect(&graph)?),
+    };
+    splice_ref(&mut graph, r.ref_hook.as_ref(), refs, &values)?;
+    if let Some(hook) = lora_hook {
+        splice(&mut graph, hook, &loras)?
     }
-    let settings = run_settings(r, &graph, &values);
+    let settings = run_settings(r, &graph, &values, refs);
     Ok((graph, loras, settings))
 }
 
-fn run_settings(r: &Recipe, graph: &V, values: &V) -> V {
+fn run_settings(r: &Recipe, graph: &V, values: &V, refs: &V) -> V {
     let mode = match field(values, "upscaleMode") {
         Some("model") => "model",
         Some("off") => "off",
@@ -456,6 +471,17 @@ fn run_settings(r: &Recipe, graph: &V, values: &V) -> V {
             .or_else(|| values["upscaleScale"].as_f64())
         {
             out["upscaleTargetScale"] = json!(scale);
+        }
+    }
+    if let Some(hook) = r
+        .ref_hook
+        .as_ref()
+        .filter(|h| h.images(refs).next().is_some())
+    {
+        for key in hook.param_map.keys() {
+            if !values[key].is_null() && out.get(key).is_none() {
+                out[key] = values[key].clone();
+            }
         }
     }
     out
@@ -675,11 +701,154 @@ fn detect(graph: &V) -> Result<LoraHook> {
     })
 }
 
-fn splice(graph: &mut V, hook: Option<LoraHook>, stack: &[LoraSpec]) -> Result<()> {
-    let hook = match hook {
-        Some(h) => h,
-        None => detect(graph)?,
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefHook {
+    pub model: (String, u32),
+    pub class_type: String,
+    #[serde(default = "default_model_input")]
+    pub model_input: String,
+    #[serde(default)]
+    pub model_output: u32,
+    pub image_inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_nodes: BTreeMap<String, V>,
+    #[serde(default)]
+    pub inputs: serde_json::Map<String, V>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_map: BTreeMap<String, String>,
+}
+
+fn default_model_input() -> String {
+    "model".into()
+}
+
+impl RefHook {
+    fn images<'a>(&self, refs: &'a V) -> impl Iterator<Item = (usize, &'a str)> {
+        let count = if refs.as_object().is_none_or(|obj| obj.is_empty()) {
+            0
+        } else {
+            self.image_inputs.len()
+        };
+        (0..count).filter_map(move |i| {
+            let file = if i == 0 {
+                field(refs, "image")
+            } else {
+                field(refs, &format!("image{}", i + 1))
+            };
+            file.map(|name| (i, name))
+        })
+    }
+}
+
+fn node_ids(nodes: &serde_json::Map<String, V>) -> impl FnMut() -> Result<String> {
+    let mut next = nodes
+        .keys()
+        .filter_map(|s| s.parse::<u64>().ok())
+        .max()
+        .unwrap_or_default();
+    move || {
+        next = next.checked_add(1).context("No free numeric node IDs")?;
+        Ok(next.to_string())
+    }
+}
+
+fn extra_alias(input: &V) -> Option<&str> {
+    let [source, _] = input.as_array()?.as_slice() else {
+        return None;
     };
+    source.as_str()?.strip_prefix("$extra:")
+}
+
+fn resolve_extras(
+    inputs: &mut serde_json::Map<String, V>,
+    ids: &BTreeMap<String, String>,
+) -> Result<()> {
+    for value in inputs.values_mut() {
+        if let Some(alias) = extra_alias(value) {
+            let id = ids
+                .get(alias)
+                .with_context(|| format!("Unknown refHook extra node {alias}"))?;
+            value[0] = json!(id);
+        }
+    }
+    Ok(())
+}
+
+fn splice_ref(graph: &mut V, hook: Option<&RefHook>, refs: &V, values: &V) -> Result<()> {
+    let Some(hook) = hook else { return Ok(()) };
+    ensure!(
+        !hook.image_inputs.is_empty() || field(refs, "image").is_none(),
+        "Empty refHook imageInputs"
+    );
+    let mut images = hook.images(refs).peekable();
+    if images.peek().is_none() {
+        return Ok(());
+    }
+    validation::check_ref_hook(graph, hook)?;
+
+    let nodes = graph.as_object_mut().context("Expected API graph")?;
+    let mut allocate = node_ids(nodes);
+    let mut pending = Vec::new();
+    let mut ids = BTreeMap::new();
+    for alias in hook.extra_nodes.keys() {
+        ids.insert(alias.clone(), allocate()?);
+    }
+    for (alias, node) in &hook.extra_nodes {
+        let mut helper = node.clone();
+        if helper["inputs"].is_null() {
+            helper["inputs"] = json!({});
+        }
+        resolve_extras(
+            helper["inputs"]
+                .as_object_mut()
+                .context("Invalid refHook helper inputs")?,
+            &ids,
+        )?;
+        pending.push((ids[alias].clone(), helper));
+    }
+    let mut inputs = hook.inputs.clone();
+    resolve_extras(&mut inputs, &ids)?;
+    for (key, input) in &hook.param_map {
+        if !values[key].is_null() {
+            inputs.insert(input.clone(), values[key].clone());
+        }
+    }
+    let original = json!(hook.model);
+    inputs.insert(hook.model_input.clone(), original.clone());
+    for (i, file) in images {
+        let id = allocate()?;
+        inputs.insert(hook.image_inputs[i].clone(), json!([id, 0]));
+        if let Some(mask) = hook.mask_inputs.get(i) {
+            inputs.insert(mask.clone(), json!([id, 1]));
+        }
+        pending.push((
+            id,
+            json!({"class_type":"LoadImage","inputs":{"image":file}}),
+        ));
+    }
+    let id = allocate()?;
+    let patched = json!([id, hook.model_output]);
+    // Rewire only the existing consumers. The new nodes still need the original link.
+    for node in nodes.values_mut() {
+        for input in node["inputs"]
+            .as_object_mut()
+            .context("Invalid node inputs")?
+            .values_mut()
+        {
+            if *input == original {
+                *input = patched.clone();
+            }
+        }
+    }
+    nodes.extend(pending);
+    nodes.insert(id, json!({"class_type":hook.class_type,"inputs":inputs}));
+    Ok(())
+}
+
+fn splice(graph: &mut V, hook: LoraHook, stack: &[LoraSpec]) -> Result<()> {
     ensure!(
         hook.clip.as_ref() != Some(&hook.model),
         "Identical model and clip hooks"
@@ -691,19 +860,14 @@ fn splice(graph: &mut V, hook: Option<LoraHook>, stack: &[LoraSpec]) -> Result<(
         );
     }
     let nodes = graph.as_object_mut().unwrap();
-    let mut next = nodes
-        .keys()
-        .filter_map(|s| s.parse::<u64>().ok())
-        .max()
-        .unwrap_or_default();
+    let mut allocate = node_ids(nodes);
     let original = json!(hook.model);
     let original_clip = hook.clip.map(|c| json!(c));
     let mut model = original.clone();
     let mut clip = original_clip.clone();
     let mut chain = vec![];
     for lora in stack {
-        next = next.checked_add(1).context("No free numeric node IDs")?;
-        let id = next.to_string();
+        let id = allocate()?;
         let mut inputs =
             json!({"model":model,"lora_name":lora.name,"strength_model":lora.strength});
         let class = if let Some(source) = clip.take() {
@@ -774,7 +938,7 @@ fn list_entry(recipe: &Recipe) -> V {
     let found = sockets(recipe);
     let has = |key: &str| recipe.bindings.contains_key(key) || found.contains_key(key);
     let (up, can) = upscale::capabilities(recipe);
-    entry["capabilities"] = json!({"hasPrompt":has("prompt"),"hasNegative":has("negativePrompt"),"hasSize":has("width")&&has("height"),"hasBatch":has("batchCount"),"hasSeed":has("seed"),"hasCheckpoint":has("checkpoint"),"hasSteps":has("steps"),"hasCfg":has("cfg"),"hasSampler":has("sampler"),"hasScheduler":has("scheduler"),"hasUpscale":up,"canModelUpscale":can,"hasLoraHook":recipe.lora_hook.is_some()|| (recipe.workflow.is_object() && detect(&recipe.workflow).is_ok())});
+    entry["capabilities"] = json!({"hasImage":has("image")||recipe.ref_hook.is_some(),"hasMask":has("mask"),"hasPrompt":has("prompt"),"hasNegative":has("negativePrompt"),"hasSize":has("width")&&has("height"),"hasBatch":has("batchCount"),"hasSeed":has("seed"),"hasCheckpoint":has("checkpoint"),"hasSteps":has("steps"),"hasCfg":has("cfg"),"hasSampler":has("sampler"),"hasScheduler":has("scheduler"),"hasUpscale":up,"canModelUpscale":can,"hasLoraHook":recipe.lora_hook.is_some()|| (recipe.workflow.is_object() && detect(&recipe.workflow).is_ok())});
     entry["embeddedLoras"] = json!(names);
     entry["defaultLoras"] = recipe.defaults.get("loras").cloned().unwrap_or(json!([]));
     entry

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>로라 매니저</title>
+    <link rel="stylesheet" href="/plugin-sdk/v2/sietch-panel.css" />
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="loras.css" />
+    <script defer src="loras.js"></script>
+  </head>
+  <body>
+    <header id="top">
+      <div class="row">
+        <div id="tabs" class="segments" role="group" aria-label="보기">
+          <button data-tab="library" aria-pressed="true">라이브러리</button>
+          <button data-tab="recipes" aria-pressed="false">레시피</button>
+        </div>
+        <span class="spacer"></span>
+        <button id="openCivitai" class="icon" title="Civitai에서 LoRA 받기" aria-label="Civitai에서 LoRA 받기">
+          <svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" /></svg>
+        </button>
+        <button id="reload" class="icon" title="새로고침" aria-label="새로고침">
+          <svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5V5h-2.5" /></svg>
+        </button>
+      </div>
+      <div class="row">
+        <input id="query" type="search" autocomplete="off" spellcheck="false" />
+        <button id="filter" class="drop" aria-haspopup="menu" aria-expanded="false" aria-controls="filterMenu">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11L9.5 8.4v4l-3 1.2V8.4z" stroke-linejoin="round" /></svg>
+          <span></span>
+        </button>
+      </div>
+    </header>
+    <main id="scroll">
+      <div id="listHead" class="row">
+        <small id="total" role="status"></small>
+        <div id="recipeActions" class="row" hidden>
+          <button id="saveStack" class="icon" disabled>
+            <svg viewBox="0 0 16 16"><path d="M8 2v7M5.2 6.4 8 9.2l2.8-2.8M2.5 10v2.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V10" stroke-linejoin="round" /></svg>
+            <span></span>
+          </button>
+          <button id="newRecipe" class="icon" title="새 레시피" aria-label="새 레시피">
+            <svg viewBox="0 0 16 16"><path d="M9 2.5H4a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-6zM9 2.5v4h4M8 8.3v3.4M6.3 10h3.4" stroke-linejoin="round" /></svg>
+          </button>
+        </div>
+      </div>
+      <div id="grid"></div>
+      <div id="note" hidden>
+        <strong></strong>
+        <small></small>
+        <div class="wrap"></div>
+      </div>
+      <div id="more" aria-hidden="true"></div>
+    </main>
+
+    <div id="filterMenu" class="popup" role="menu" aria-label="모델" hidden></div>
+
+    <dialog id="loraDialog" aria-labelledby="loraTitle"><article></article></dialog>
+    <dialog id="recipeDialog" aria-labelledby="recipeTitle"><article></article></dialog>
+    <dialog id="civitaiDialog" aria-labelledby="civitaiTitle"><article></article></dialog>
+  </body>
+</html>

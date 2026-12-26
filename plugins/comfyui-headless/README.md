@@ -50,6 +50,18 @@ Other keys include `negativePrompt`, `width`, `height`, `batchCount` (1–8), `i
 
 Run `cargo test` for isolated store and loopback HTTP/WS tests. They require no installed server or GPU.
 
+## Prompt rewriting
+
+`rewrite_prompt` rewrites or translates a draft with a local [Ollama](https://ollama.com) model. The style and guide come from `promptStyle` and `promptGuide` in the request, then from the saved `recipe`, then default to `natural`. Up to four base64 `images` can be attached for vision models. It returns `prompt`, `originalPrompt`, `model`, `mode` and `usedVision`.
+
+- `ollamaUrl` accepts plain HTTP servers. The build has no TLS.
+- `promptLlmModel` must already be installed (`ollama pull <model>`).
+- `promptLlmMode` `gpu-unload` asks ComfyUI to release its models first and unloads the Ollama model right after the answer. `cpu-only` leaves ComfyUI loaded and runs Ollama without GPU layers. Requests can override both with `mode` and `model`.
+
+`prompt_llm_status` reports whether Ollama is reachable, the model is installed and it supports vision. It never loads a model and never fails when Ollama is offline.
+
+In the Studio, `변환` rewrites the prompt and `원본` restores the draft. `자동` rewrites a changed prompt before each generation. `이미지 참고` also sends up to two selected canvas images and is off by default.
+
 ## Studio and LoRAs
 
 The Local Studio panel (`studio`) uses the host for all actions and generation. It lists saved recipes and, when the `local-inference` plugin is enabled, that plugin's `sd-cpp` profiles in the same picker. Profiles run through `local-inference:sd-cpp` and keep their own drafts, models, LoRAs and samplers. Saving defaults updates the profile and leaves the settings Studio does not show untouched. Canvas images are sent to a profile only if it sets `referenceMode`.

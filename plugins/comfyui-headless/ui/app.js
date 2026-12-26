@@ -378,13 +378,14 @@ async function refresh() {
       synced = true;
       return;
     }
-    if (!busy) setStage(failure?.message, !!failure);
+    if (!busy && !rewriting) setStage(failure?.message, !!failure);
     const target = find(wanted);
     if (target) {
       wanted = undefined;
       synced = true;
       switchTo(target);
       applyPendingRestore();
+      consumePendingApply();
       return;
     }
     // The saved choice comes first: its engine may have become available only now.
@@ -397,6 +398,7 @@ async function refresh() {
     synced = true;
     loadNodeOptions();
     applyPendingRestore();
+    consumePendingApply();
   } catch (e) {
     if (version === revision) report(e);
   }
@@ -419,9 +421,7 @@ function validationSummary(v) {
 }
 async function saveImported(data) {
   if (data.format !== "api") {
-    const message =
-      data.message ||
-      "UI 포맷 워크플로입니다. ComfyUI에서 한 번 실행한 뒤 방금 실행을 가져오세요.";
+    const message = "API 형식 워크플로가 아닙니다";
     setStage(message);
     $("emptyHint").textContent = message;
     toast(message);
@@ -457,14 +457,6 @@ async function run(label, task) {
     report(e);
   }
 }
-const importLastRun = () =>
-  run("방금 실행 가져오는 중…", async () => {
-    const data = await action("import_last_run").catch((e) => {
-      // Keep the sentence and drop the transport details behind it.
-      throw Error(e.message.split(": ")[0]);
-    });
-    await saveImported(data);
-  });
 function readFile(file, method) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -486,15 +478,6 @@ $("file").onchange = () => {
     await saveImported(await action("import_workflow", params));
   });
 };
-const openComfy = () =>
-  run("ComfyUI 확인 중…", async () => {
-    const { url, running } = await action("comfyui_url", { ensureRunning: true });
-    if (!running) return toast("ComfyUI를 시작하고 있습니다. 잠시 후 다시 열어 주세요.");
-    if (!/^https?:\/\//i.test(url)) throw Error("ComfyUI 주소를 확인하세요");
-    const link = el("a");
-    Object.assign(link, { href: url, target: "_blank", rel: "noopener noreferrer" });
-    link.click();
-  });
 const saveDefaults = () =>
   run("기본값 저장 중…", async () => {
     if (isSd()) {
@@ -529,7 +512,7 @@ const saveDefaults = () =>
     await defaultsSaved();
   });
 async function defaultsSaved() {
-  toast("현재 설정을 기본값으로 저장했습니다");
+  toast("기본값으로 저장했습니다");
   await refresh();
   // The saved values are the new baseline, so the draft no longer pins them.
   remember();
@@ -538,6 +521,7 @@ const deleteRecipe = (name) =>
   run("레시피 삭제 중…", async () => {
     await action("delete_recipe", { name });
     delete studio.drafts[name];
+    forgetRewrite(name);
     if (recipe?.key === name) recipe = undefined;
     touchStudio();
     toast(`‘${name}’ 레시피를 삭제했습니다`);
@@ -562,46 +546,36 @@ function menuItem(label, onclick, options) {
   return node;
 }
 function openMenu(anchor) {
-  const rows = [
-    menuItem("방금 ComfyUI 실행 가져오기", importLastRun),
-    menuItem("워크플로 파일 가져오기", () => $("file").click(), { note: "JSON / PNG" }),
-  ];
-  if (recipe) {
-    const name = recipe.name;
-    const remove = item("레시피 삭제", () => {
-      const row = el("div", null, "row custom");
-      const no = button("취소", () => closePopup(true));
-      const yes = button("삭제", () => {
-        closePopup();
-        deleteRecipe(name);
-      });
-      yes.className = "item danger";
-      yes.style.width = "auto";
-      row.append(el("small", "이 레시피를 삭제할까요?", "name"), no, yes);
-      remove.replaceWith(row);
-      no.focus();
+  const { name } = recipe;
+  const remove = item("레시피 삭제", () => {
+    const row = el("div", null, "row custom");
+    const no = button("취소", () => closePopup(true));
+    const yes = button("삭제", () => {
+      closePopup();
+      deleteRecipe(name);
     });
-    const mixed = new Set(recipes.map((r) => r.engine)).size > 1;
-    const family = (r) =>
-      r.name.toLowerCase().includes((r.family || "").toLowerCase()) ? "" : r.family;
-    rows.unshift(
-      ...recipes.map((r) =>
-        menuItem(r.name, () => r !== recipe && switchTo(r), {
-          current: r === recipe,
-          note: mixed ? (isSd(r) ? "SD.cpp" : "ComfyUI") : family(r),
-          title: r.description || r.name,
-        }),
-      ),
-      el("hr"),
-    );
-    rows.push(
-      menuItem("현재 설정을 기본값으로 저장", saveDefaults),
-      menuItem("ComfyUI 웹 열기 ↗", openComfy),
-      ...(isSd() ? [] : [remove]),
-    );
-  } else rows.push(menuItem("ComfyUI 웹 열기 ↗", openComfy));
-  $("menu").replaceChildren(...rows);
-  openPopup($("menu"), anchor, recipe ? undefined : 250);
+    yes.className = "item danger";
+    yes.style.width = "auto";
+    row.append(el("small", "삭제할까요?", "name"), no, yes);
+    remove.replaceWith(row);
+    no.focus();
+  });
+  const mixed = new Set(recipes.map((r) => r.engine)).size > 1;
+  const family = (r) =>
+    r.name.toLowerCase().includes((r.family || "").toLowerCase()) ? "" : r.family;
+  $("menu").replaceChildren(
+    ...recipes.map((r) =>
+      menuItem(r.name, () => r !== recipe && switchTo(r), {
+        current: r === recipe,
+        note: mixed ? (isSd(r) ? "SD.cpp" : "ComfyUI") : family(r),
+        title: r.description || r.name,
+      }),
+    ),
+    el("hr"),
+    menuItem("기본값으로 저장", saveDefaults, { title: "현재 설정을 이 레시피의 기본값으로 저장" }),
+    ...(isSd() ? [] : [remove]),
+  );
+  openPopup($("menu"), anchor);
 }
 $("recipe").onclick = () => openMenu($("recipe"));
 
@@ -623,19 +597,16 @@ async function drawEmpty() {
   const ok = (name) => !!health?.doctor?.find((check) => check.name === name)?.ok;
   if (health && !ok("ComfyUI") && !ok("Server"))
     return present(
-      "ComfyUI 경로를 찾지 못했습니다",
-      "플러그인 설정에서 ComfyUI 폴더를 지정하세요",
+      "ComfyUI를 찾지 못했습니다",
+      "플러그인 설정에서 폴더를 지정하세요",
       button("다시 확인", refresh),
     );
   // An offline scan mixes in diffusion models, which the starter graph cannot load.
   const checkpoints =
     options?.source === "live" ? options.models : local?.checkpoints;
-  const from = (label) => {
-    const node = button(label, () => openMenu(node));
-    return node;
-  };
+  const pickFile = button("워크플로 열기", () => $("file").click(), "워크플로 열기 (JSON / PNG)");
   if (count(checkpoints)) {
-    const start = button("스타터 레시피 만들기", async () => {
+    const start = button("스타터 만들기", async () => {
       start.disabled = true;
       await run("스타터 레시피 만드는 중…", async () => {
         const data = await action("create_starter_recipe");
@@ -646,20 +617,14 @@ async function drawEmpty() {
     });
     start.className = "primary";
     present(
-      "첫 레시피를 만들어 보세요",
-      "설치된 체크포인트로 바로 시작할 수 있습니다",
+      "레시피 없음",
+      "",
       start,
-      from("ComfyUI에서 가져오기"),
+      pickFile,
     );
   } else {
-    const open = from("워크플로 가져오기");
-    open.className = "primary";
-    present(
-      "워크플로를 가져오세요",
-      "방금 실행한 작업이나 PNG · JSON 파일을 쓸 수 있습니다",
-      open,
-      button("ComfyUI 웹 열기", openComfy),
-    );
+    pickFile.className = "primary";
+    present("레시피 없음", "", pickFile, button("다시 확인", refresh));
   }
 }
 
@@ -733,11 +698,12 @@ function put(input, value) {
 }
 function draw() {
   updateActions();
+  publishStack();
   if (!recipe) return;
   $("title").textContent = recipe.name;
   put($("prompt"), form.prompt);
   put($("negative"), form.negative);
-  document.querySelector(".field").hidden = !caps.hasPrompt;
+  $("promptField").hidden = !caps.hasPrompt;
   const negative = caps.hasNegative && (negativeOpen || !!form.negative);
   $("negativeField").hidden = !negative;
   $("addNegative").hidden = !caps.hasNegative || negative;
@@ -747,8 +713,7 @@ function draw() {
   $("negativeClear").title = clearLabel;
   $("negativeClear").setAttribute("aria-label", clearLabel);
 
-  $("size").hidden = !caps.hasSize;
-  $("size").firstElementChild.textContent = (form.width ?? "–") + "×" + (form.height ?? "–");
+  drawSize();
   $("batch").firstElementChild.textContent = "×" + form.batch;
   $("seed").hidden = !caps.hasSeed;
   $("seed").firstElementChild.textContent = form.randomSeed ? "무작위" : form.seed;
@@ -766,7 +731,7 @@ function draw() {
     caps.hasSteps && form.steps,
     caps.hasCfg && form.cfg != null && "CFG " + form.cfg,
     (caps.hasUpscale || caps.canModelUpscale) &&
-      { workflow: "워크플로우 업스케일", model: "모델 업스케일", off: "업스케일 끔" }[upscale.upscaleMode],
+      { workflow: "업스케일", model: "업스케일" }[upscale.upscaleMode],
   ]
     .filter(Boolean)
     .join(" · ");
@@ -780,15 +745,16 @@ function drawPromptStyle() {
   const tagged = isTagPrompt();
   if (!tagged) hideTags();
   $("prompt").placeholder = tagged
-    ? "태그 입력 (예: 1girl, solo, …)"
-    : "장면이나 이미지를 자연어로 설명하세요";
+    ? "1girl, solo, …"
+    : "장면 설명";
   for (const [id, text] of [["prompt", form.prompt], ["negative", form.negative]]) {
     const total = tagged ? tokens(text).length : 0;
     $(id + "Count").textContent = total ? total + " 태그" : "";
   }
 }
 function updateActions() {
-  $("generate").disabled = busy || !recipe;
+  drawRewrite();
+  $("generate").disabled = busy || rewriting || !recipe;
   $("generate").hidden = busy;
   $("cancel").hidden = !busy;
   document.querySelector(".track").hidden = !busy;
@@ -798,13 +764,14 @@ function acceptsReferences() {
     Object.keys(recipe?.bindings || {}).some((key) => /^(image|mask)\d*$/.test(key));
 }
 function references() {
+  drawRewrite();
   const selection = context.selection || [];
   $("refs").hidden = !selection.length;
   $("refs").replaceChildren(
     ...selection.map((a, i) => {
       if (!acceptsReferences()) {
         const label = el("span", "@" + (i + 1) + " " + (a.label || a.mediaKind), "selection");
-        label.title = "선택한 카드 · 이 레시피에는 이미지 참조가 없습니다";
+        label.title = "이미지 참조를 지원하지 않는 레시피";
         return label;
       }
       const included = !excluded.has(a.id);
@@ -866,6 +833,7 @@ function restoreSelection(artifactId) {
     if ("seed" in changes) changes.randomSeed = false;
   }
   if (!target) {
+    if ("prompt" in changes) forgetRewrite();
     if (Object.keys(changes).length) set(changes);
     const loaded = ["prompt" in changes && "프롬프트", "seed" in changes && "시드"].filter(Boolean);
     toast((name ? "‘" + name + "’ 레시피가 없어 " : "레시피 정보가 없어 ") +
@@ -919,6 +887,7 @@ function restoreSelection(artifactId) {
       skipped.add("추가 설정");
     }
   }
+  if ("prompt" in changes) forgetRewrite();
   set(changes);
   drawExposed();
   hydrate();
@@ -941,38 +910,77 @@ bindNumber("height", "height", { min: 1, max: 16384 });
 bindNumber("steps", "steps", { min: 1 });
 bindNumber("cfg", "cfg", { integer: false });
 bindNumber("seedValue", "seed", { max: Number.MAX_SAFE_INTEGER }, { randomSeed: false });
-const SIZES = [
-  [1024, 1024],
-  [832, 1216],
-  [1216, 832],
-  [896, 1152],
-  [1152, 896],
-];
-$("size").onclick = () => {
-  const sizes = [...(recipe.sizes?.length ? recipe.sizes : SIZES)];
-  if (base.width && base.height && !sizes.some(([w, h]) => w === base.width && h === base.height))
-    sizes.unshift([base.width, base.height]);
-  $("sizes").replaceChildren(
-    ...sizes.map(([w, h]) => {
-      const row = menuItem(w + "×" + h, () => set({ width: w, height: h }), {
-        current: w === form.width && h === form.height,
-      });
-      const shape = el("i", null, "ratio");
-      shape.style.setProperty("--w", Math.round((12 * w) / Math.max(w, h)) + "px");
-      shape.style.setProperty("--h", Math.round((12 * h) / Math.max(w, h)) + "px");
-      row.prepend(shape);
-      return row;
+const RATIOS = ["1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9"];
+const MEGAPIXELS = [0.5, 1, 1.5, 2, 3, 4];
+/** Both edges come from the area, so swapping the ratio swaps the size exactly. */
+function sizeFor(rw, rh, mp) {
+  const step = isSd() ? 64 : 16;
+  const edge = (a, b) =>
+    Math.max(step, Math.round(Math.sqrt((mp * 1024 * 1024 * a) / b) / step) * step);
+  return { width: edge(rw, rh), height: edge(rh, rw) };
+}
+const ratioOf = (label) => label.split(":").map(Number);
+/** The pills that describe the current size. Either is undefined when none comes close. */
+function sizeMatch() {
+  const { width, height } = form;
+  if (!(width > 0 && height > 0)) return {};
+  // Coarse steps can move a size far from its nominal ratio, so exact pairs come first.
+  for (const ratio of RATIOS)
+    for (const mp of MEGAPIXELS)
+      if (same(sizeFor(...ratioOf(ratio), mp), { width, height })) return { ratio, mp };
+  const close = (value, target) => Math.abs(value / target - 1) <= 0.04;
+  return {
+    ratio: RATIOS.find((label) => {
+      const [w, h] = ratioOf(label);
+      return close(width / height, w / h);
     }),
-  );
-  put($("width"), form.width);
-  put($("height"), form.height);
-  openPopup($("sizePop"), $("size"), 210);
+    mp: MEGAPIXELS.find((mp) => close((width * height) / 1024 ** 2, mp)),
+  };
+}
+function pickSize({ ratio, mp }) {
+  const now = sizeMatch();
+  const sized = form.width > 0 && form.height > 0;
+  const area = sized ? (form.width * form.height) / 1024 ** 2 : 1;
+  // A size typed by hand keeps its own proportions, or moves to the nearest area.
+  const shape = ratio ?? now.ratio;
+  const [w, h] = shape ? ratioOf(shape) : sized ? [form.width, form.height] : [1, 1];
+  const nearest = MEGAPIXELS.reduce((a, b) => (Math.abs(b - area) < Math.abs(a - area) ? b : a));
+  set(sizeFor(w, h, mp ?? now.mp ?? nearest));
+}
+for (const ratio of RATIOS) {
+  const [w, h] = ratioOf(ratio);
+  const node = button("", () => pickSize({ ratio }));
+  const shape = el("i", null, "ratio");
+  shape.style.setProperty("--w", Math.round((14 * w) / Math.max(w, h)) + "px");
+  shape.style.setProperty("--h", Math.round((14 * h) / Math.max(w, h)) + "px");
+  node.dataset.value = ratio;
+  node.append(shape, ratio);
+  $("ratios").append(node);
+}
+for (const mp of MEGAPIXELS) {
+  const node = button(mp + "MP", () => pickSize({ mp }));
+  node.dataset.value = mp;
+  $("megapixels").append(node);
+}
+function drawSize() {
+  $("size").hidden = !caps.hasSize;
+  const { ratio, mp } = sizeMatch();
+  const pixels = (form.width ?? "–") + "×" + (form.height ?? "–");
+  $("size").firstElementChild.textContent = ratio && mp ? `${ratio} · ${mp}MP` : pixels;
+  $("size").title = pixels;
+  $("size").setAttribute("aria-label", "해상도 " + pixels);
+  for (const node of $("ratios").children) pressed(node, node.dataset.value === ratio);
+  for (const node of $("megapixels").children) pressed(node, node.dataset.value === String(mp));
+  for (const id of ["width", "height"])
+    if (document.activeElement !== $(id)) put($(id), form[id]);
+}
+$("size").onclick = () => {
+  if (!openPopup($("sizePop"), $("size"), 296)) return;
+  // A field left empty while typing starts over from the current size.
+  for (const id of ["width", "height"]) put($(id), form[id]);
+  ($("ratios").querySelector("[aria-pressed=true]") || $("ratios").firstElementChild).focus();
 };
-$("swap").onclick = () => {
-  set({ width: form.height, height: form.width });
-  put($("width"), form.width);
-  put($("height"), form.height);
-};
+$("swap").onclick = () => set({ width: form.height, height: form.width });
 $("batch").onclick = () => {
   $("batchPop").replaceChildren(
     ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) =>
@@ -1299,7 +1307,7 @@ function openCombo(id, query, showAll = combo?.id === id && combo.showAll) {
       ranked.sort((a, b) => b.score - a.score);
       candidates = ranked.filter(({ score }) => showAll || score).map(({ name }) => name);
       bar = el("div", null, "filters modelFilters");
-      segments(bar, [[false, "현재 레시피 폴더"], [true, "전체"]], showAll,
+      segments(bar, [[false, "추천"], [true, "전체"]], showAll,
         (value) => openCombo(id, query, value));
     }
   }
@@ -1581,7 +1589,7 @@ for (const key of Object.keys(filters)) {
 function renderFilters(data) {
   for (const [key, list, label] of [
     ["folder", data.folders, "전체"],
-    ["baseModel", data.baseModels, "모든 기반 모델"],
+    ["baseModel", data.baseModels, "전체"],
   ]) {
     const bar = $(key);
     const left = bar.scrollLeft;
@@ -1700,6 +1708,131 @@ $("addLora").onclick = () => {
   search(0);
 };
 
+// ------------------------------------------------------------------ prompt rewriting
+//
+// `studio.rewrites` keeps the last { original, rewritten } pair of each recipe. The
+// original backs the undo button. The rewritten text stops a second automatic rewrite.
+let rewriting = false,
+  rewriteVision = false,
+  llmStatus = null,
+  llmVersion = 0;
+const lastRewrite = () => studio.rewrites?.[recipe?.key];
+function forgetRewrite(key = recipe?.key) {
+  if (studio.rewrites) delete studio.rewrites[key];
+}
+const visionCards = () =>
+  (context?.selection || []).filter(
+    (a) =>
+      a.mediaKind === "image" && a.mediaUrl && !(acceptsReferences() && excluded.has(a.id)),
+  );
+function drawRewrite() {
+  const available = !!recipe && caps.hasPrompt;
+  const idle = !busy && !rewriting;
+  $("rewritePrompt").hidden = $("autoRewrite").hidden = !available;
+  $("rewritePrompt").disabled = !idle || !form.prompt?.trim();
+  $("rewritePrompt").setAttribute("aria-busy", String(rewriting));
+  $("rewriteUndo").hidden = !available || !lastRewrite();
+  $("rewriteUndo").disabled = !idle;
+  pressed($("autoRewrite"), studio.autoRewrite === true);
+  // A failed probe says nothing about the model, so only a real answer disables this.
+  const blind = !!llmStatus?.modelInstalled && !llmStatus.supportsVision && !llmStatus.error;
+  if (blind) rewriteVision = false;
+  $("rewriteVision").hidden = !available || !visionCards().length;
+  $("rewriteVision").disabled = blind;
+  $("rewriteVision").title = blind
+    ? "현재 모델은 이미지를 지원하지 않습니다"
+    : "선택한 이미지 참고 (최대 2장)";
+  pressed($("rewriteVision"), rewriteVision);
+}
+async function loadLlmStatus() {
+  const version = ++llmVersion;
+  const status = await action("prompt_llm_status").catch(() => null);
+  if (version !== llmVersion) return;
+  llmStatus = status;
+  drawRewrite();
+}
+/** Bare base64 JPEG, at most 1024px on the longest edge. */
+async function visionImage({ mediaUrl }) {
+  try {
+    const response = await fetch(mediaUrl);
+    if (!response.ok) throw Error("HTTP " + response.status);
+    const bitmap = await createImageBitmap(await response.blob());
+    const scale = Math.min(1, 1024 / Math.max(bitmap.width, bitmap.height));
+    const canvas = el("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const draw = canvas.getContext("2d");
+    // JPEG has no alpha and would turn transparent areas black.
+    draw.fillStyle = "#fff";
+    draw.fillRect(0, 0, canvas.width, canvas.height);
+    draw.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    return canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+  } catch (e) {
+    console.warn("Reference image was not read:", e.message);
+    throw Error("참고할 이미지를 읽지 못했습니다");
+  }
+}
+function promptGuide() {
+  const guide = isSd() ? recipe.profile.promptGuide : recipe.promptGuide;
+  if (!guide || typeof guide === "string") return guide || undefined;
+  return typeof guide.content === "string" ? guide.content : JSON.stringify(guide);
+}
+/** Replaces the prompt, or throws and leaves it alone. */
+async function rewrite() {
+  const { key } = recipe;
+  const { spaceDir } = context;
+  const original = form.prompt;
+  const params = {
+    prompt: original,
+    promptStyle: isTagPrompt() ? "tags" : "natural",
+    promptGuide: promptGuide(),
+  };
+  // Profile names can match an unrelated ComfyUI recipe.
+  if (!isSd()) params.recipe = recipe.name;
+  rewriting = true;
+  updateActions();
+  try {
+    if (rewriteVision) {
+      const images = await Promise.all(visionCards().slice(0, 2).map(visionImage));
+      if (images.length) params.images = images;
+    }
+    const { prompt } = await action("rewrite_prompt", params);
+    if (context.spaceDir !== spaceDir || recipe?.key !== key || form.prompt !== original)
+      throw Error("프롬프트나 레시피가 바뀌어 변환을 취소했습니다");
+    studio.rewrites = { ...studio.rewrites, [key]: { original, rewritten: prompt } };
+    set({ prompt });
+  } finally {
+    rewriting = false;
+    // The host does not announce setting changes, so the model may be another one by now.
+    loadLlmStatus();
+    updateActions();
+  }
+}
+const REWRITING = "프롬프트 변환 중…";
+$("rewritePrompt").onclick = () => {
+  if (!recipe || busy || rewriting || !form.prompt.trim()) return;
+  hideTags();
+  run(REWRITING, rewrite);
+};
+$("rewriteUndo").onclick = () => {
+  const last = lastRewrite();
+  if (!last || busy || rewriting) return;
+  hideTags();
+  forgetRewrite();
+  set({ prompt: last.original });
+  $("prompt").focus();
+};
+$("autoRewrite").onclick = () => {
+  studio.autoRewrite = studio.autoRewrite !== true;
+  touchStudio();
+  drawRewrite();
+};
+$("rewriteVision").onclick = () => {
+  rewriteVision = !rewriteVision;
+  drawRewrite();
+};
+
 // ------------------------------------------------------------------ generation
 function generationParams() {
   const params = {
@@ -1722,19 +1855,27 @@ function generationParams() {
   return params;
 }
 async function generate() {
-  if (!recipe || busy || detail.open) return;
+  if (!recipe || busy || rewriting || detail.open) return;
   closeCombo();
   closePopup();
   hideTags();
   const { engine, pluginId } = recipe;
   try {
-    const params = isSd() ? { profile: recipe.name, ...sdParams() } : generationParams();
-    activeJobPluginId = pluginId;
     busy = true;
     cancelled = false;
     updateActions();
     $("cancel").disabled = true;
     $("progress").style.width = "0%";
+    if (
+      studio.autoRewrite === true && caps.hasPrompt &&
+      form.prompt.trim() && form.prompt !== lastRewrite()?.rewritten
+    ) {
+      setStage(REWRITING);
+      await rewrite();
+    }
+    // Read after the rewrite, which leaves the other settings editable.
+    const params = isSd() ? { profile: recipe.name, ...sdParams() } : generationParams();
+    activeJobPluginId = pluginId;
     setStage("생성 준비 중…");
     const result = await request("generate", {
       pluginId,
@@ -1840,6 +1981,7 @@ function onContext(data) {
     changed || !same(context.plugin, data.plugin) || !same(context.peers, data.peers);
   context = data;
   applyTheme(data);
+  if (reload) loadLlmStatus();
   if (changed) {
     clearTimeout(saveTimer);
     saveTimer = undefined;
@@ -1857,6 +1999,7 @@ function onContext(data) {
   } else if (reload && ready) refresh();
   references();
   applyPendingRestore();
+  consumePendingApply();
 }
 window.addEventListener("message", ({ source, origin, data }) => {
   if (source !== window.parent || !data) return;
@@ -1880,10 +2023,14 @@ window.addEventListener("message", ({ source, origin, data }) => {
     // The host repeats this message on GPU changes. Only a reveal matters.
     const revealed = data.visible && !shown;
     shown = !!data.visible;
+    if (revealed) loadLlmStatus();
+    if (data.visible) consumePendingApply();
     if (revealed && ready && !busy) refresh();
   } else if (data.type === "sietch:progress") {
     // Recipes saved by the agent arrive without a job.
     if (data.event?.stage === "recipes_changed") ready && refresh();
+    else if (data.event?.stage === "loras_changed" && data.event.pluginId === COMFY)
+      forgetLoras();
     else if ([COMFY, PEER].includes(data.event?.pluginId)) onProgress(data.event);
   }
 });
@@ -1996,10 +2143,10 @@ async function loadDetail(fetchCivitai) {
   if (data) merge(data);
   const failed = !data || !!data.civitaiError;
   $("detailState").textContent = failed
-    ? "Civitai에 연결하지 못했어요"
+    ? "Civitai 연결 실패"
     : data.civitai
       ? ""
-      : "Civitai에 등록되지 않은 파일이에요";
+      : "Civitai에 없는 파일";
   $("detailFetch").hidden = !failed || context.localOnly;
 }
 function openDetail(item) {
@@ -2022,8 +2169,11 @@ const tokens = (s) =>
     .split(",")
     .map((t) => t.trim())
     .filter(Boolean);
-const readPrompts = () =>
+const readPrompts = () => {
+  // An emptied prompt starts over, so the old draft no longer belongs to it.
+  if (!$("prompt").value.trim()) forgetRewrite();
   set({ prompt: $("prompt").value, negative: $("negative").value });
+};
 function insert(input, start, end, text) {
   // The prompt cannot take focus behind the modal, so edit it directly there.
   const focusable = !$("detail").open;
@@ -2071,16 +2221,38 @@ function hideTags() {
 function selectTag(i) {
   highlight = setIndex(suggest, i);
 }
+/** Commas and line breaks both end a tag. */
+const tagStart = (text, pos) =>
+  Math.max(text.lastIndexOf(",", pos - 1), text.lastIndexOf("\n", pos - 1), -1) + 1;
+/**
+ * The edit that completes the tag at `pos` with `name`. Behind the caret it only replaces
+ * words that belong to `name`. Anything else is a following tag and stays.
+ */
+function completion(text, pos, name) {
+  const start = pos ? tagStart(text, pos) : 0;
+  const typed = text.slice(start, pos);
+  const from = start + typed.length - typed.trimStart().length;
+  const stop = pos + text.slice(pos).search(/[,\n]|$/);
+  const squash = (s) => s.toLowerCase().replace(/[\s_\\]/g, "");
+  const target = squash(name);
+  let to = pos;
+  for (const word of text.slice(pos, stop).matchAll(/\S+/g)) {
+    const end = pos + word.index + word[0].length;
+    if (!target.includes(squash(text.slice(from, end)))) break;
+    to = end;
+  }
+  const blanks = (at) => at + text.slice(at).search(/[^ \t]|$/);
+  to = blanks(to);
+  if (text[to] === ",") to = blanks(to + 1);
+  return { from, to, insert: name + (text[to] === "\n" ? "," : ", ") };
+}
 function autocomplete(input) {
   hideTags();
   if (!isTagPrompt()) return;
   const v = tagVersion,
     text = input.value,
     pos = input.selectionStart;
-  const start = text.slice(0, pos).lastIndexOf(",") + 1;
-  const end = text.indexOf(",", pos);
-  const raw = text.slice(start, pos);
-  const query = raw.trim();
+  const query = text.slice(pos ? tagStart(text, pos) : 0, pos).trim();
   if (!query || input.selectionEnd !== pos) return;
   tagTimer = setTimeout(async () => {
     try {
@@ -2099,12 +2271,10 @@ function autocomplete(input) {
           const b = item(
             t.name,
             () => {
-              const a = start + raw.length - raw.trimStart().length;
-              const to =
-                end < 0
-                  ? text.length
-                  : end + 1 + text.slice(end + 1).search(/\S|$/);
-              insert(input, a, to, t.name + ", ");
+              // Something else may have rewritten the prompt while the list was open.
+              if (input.value !== text) return hideTags();
+              const edit = completion(text, pos, t.name);
+              insert(input, edit.from, edit.to, edit.insert);
             },
             { note: compact.format(t.postCount), title: t.description || t.name },
           );
@@ -2173,4 +2343,135 @@ function followAnchor() {
 }
 main.addEventListener("scroll", followAnchor);
 window.addEventListener("resize", followAnchor);
+
+// ------------------------------------------------------------------ LoRA Manager sync
+//
+// Both panels share an origin. localStorage keeps the last message for a panel that opens
+// later, and the channel wakes one that is already open.
+const syncChannel =
+  typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("sietch:comfyui-headless") : null;
+const stackKey = (spaceDir) => "sietch.comfyui.studioStack:" + spaceDir;
+const applyKey = (spaceDir) => "sietch.comfyui.pendingApply:" + spaceDir;
+let publishedStack;
+function publishStack() {
+  // Before the first recipe loads, an empty stack would wipe the last snapshot.
+  if (!ready || !context?.spaceDir) return;
+  const loras = recipe && caps.hasLoraHook ? form.loras.filter((l) => l.enabled) : [];
+  const stack = {
+    spaceDir: context.spaceDir,
+    recipeName: recipe?.name ?? "",
+    engine: recipe?.engine ?? "",
+    baseModel: loras.map((l) => loraInfo(l.name).baseModel).find(Boolean) ?? "",
+    loras: loras.map(({ name, strength }) => ({ name, strength })),
+    prompt: (recipe && form.prompt) || "",
+    negative: (recipe && form.negative) || "",
+  };
+  if (same(stack, publishedStack)) return;
+  publishedStack = stack;
+  const payload = { updatedAt: Date.now(), ...stack };
+  try {
+    localStorage.setItem(stackKey(stack.spaceDir), JSON.stringify(payload));
+  } catch {}
+  syncChannel?.postMessage({ type: "studio_stack", ...payload });
+}
+
+const appliedIds = new Set();
+let applying = Promise.resolve();
+function storedApply() {
+  try {
+    return JSON.parse(localStorage.getItem(applyKey(context.spaceDir)));
+  } catch {
+    return null;
+  }
+}
+/** The manager joins paths with "/", but ComfyUI only accepts its own spelling on Windows. */
+async function nativeLora({ name, strength }) {
+  const known = [...form.loras.map((l) => l.name), ...loraMeta.keys()].find((n) => samePath(n, name));
+  if (known) return { name: known, strength };
+  const query = slash(name).split("/").pop();
+  const data = await action("list_loras", { query, limit: 200 }).catch(() => null);
+  const entry = data?.items?.find((l) => samePath(l.name, name));
+  if (entry) loraMeta.set(entry.name, entry);
+  return { name: entry?.name ?? name, strength };
+}
+function consumePendingApply(message) {
+  applying = applying
+    .then(async () => {
+      if (message) await applyLoras(message);
+      if (context?.spaceDir) await applyLoras(storedApply());
+    })
+    .catch((e) => console.warn("LoRA apply failed:", e.message));
+}
+async function applyLoras(payload) {
+  // Left in storage until a recipe is ready to take it.
+  if (!payload?.id || !ready || !recipe || payload.spaceDir !== context.spaceDir) return;
+  const finish = () => {
+    appliedIds.add(payload.id);
+    if (storedApply()?.id === payload.id) localStorage.removeItem(applyKey(payload.spaceDir));
+  };
+  if (appliedIds.has(payload.id)) return finish();
+  const replace = payload.mode === "replace";
+  const incoming = cleanLoras(payload.loras);
+  const blocked = () => (incoming.length || replace) && (isSd() || !caps.hasLoraHook);
+  const resolved = blocked() ? [] : await Promise.all(incoming.map(nativeLora));
+  // The Space or recipe may have changed while the names were looked up.
+  if (!ready || !recipe || payload.spaceDir !== context.spaceDir) return;
+  finish();
+  if (blocked())
+    return toast(
+      isSd()
+        ? "SD.cpp 레시피에는 로라 매니저의 LoRA를 적용할 수 없습니다"
+        : `‘${recipe.name}’ 레시피는 LoRA를 지원하지 않습니다`,
+    );
+  const changes = {};
+  if (incoming.length || replace) {
+    const loras = replace ? [] : clone(form.loras);
+    for (const lora of cleanLoras(resolved)) {
+      const existing = loras.find((l) => samePath(l.name, lora.name));
+      if (existing) Object.assign(existing, { strength: lora.strength, enabled: true });
+      else loras.push(lora);
+    }
+    changes.loras = loras;
+  }
+  let added = 0;
+  if (caps.hasPrompt && Array.isArray(payload.triggerWords)) {
+    const used = new Set(tokens(form.prompt).map(normalize));
+    const missing = payload.triggerWords
+      .filter((word) => typeof word === "string")
+      .flatMap(tokens)
+      .filter((word) => !used.has(normalize(word)) && used.add(normalize(word)));
+    added = missing.length;
+    if (added)
+      changes.prompt = [form.prompt.replace(/[,\s]+$/, ""), ...missing].filter(Boolean).join(", ");
+  }
+  if (Object.keys(changes).length) set(changes);
+  hydrate();
+  const count = incoming.length;
+  toast(
+    !count && !replace
+      ? added
+        ? `트리거워드 ${added}개를 프롬프트에 넣었습니다`
+        : "트리거워드가 이미 프롬프트에 있습니다"
+      : payload.label
+        ? replace
+          ? `‘${payload.label}’ 레시피 LoRA ${count}개를 스튜디오에 적용했습니다`
+          : `‘${payload.label}’ LoRA ${count}개를 스튜디오에 추가했습니다`
+        : `LoRA ${count}개를 스튜디오에 ${replace ? "적용" : "추가"}했습니다`,
+  );
+}
+if (syncChannel)
+  syncChannel.onmessage = ({ data }) => {
+    if (data?.type === "apply_loras") consumePendingApply(data);
+  };
+window.addEventListener("storage", (e) => {
+  if (context?.spaceDir && e.newValue && e.key === applyKey(context.spaceDir)) consumePendingApply();
+});
+/** LoRA files were added, moved, edited or deleted. */
+function forgetLoras() {
+  for (const key of previews.keys()) if (key.startsWith("lora:")) previews.delete(key);
+  loraMeta.clear();
+  if (!ready) return;
+  if (popup?.box === $("loraPop")) search(0);
+  hydrate();
+}
 send({ type: "sietch:ready" });

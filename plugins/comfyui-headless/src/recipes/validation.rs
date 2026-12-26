@@ -72,6 +72,40 @@ fn range_error(spec: &V, value: &V) -> Option<String> {
     }
 }
 
+pub(super) fn check_ref_hook(graph: &V, hook: &RefHook) -> Result<()> {
+    ensure!(
+        graph.get(&hook.model.0).is_some(),
+        "Unknown refHook model node {}",
+        hook.model.0
+    );
+    ensure!(
+        !hook.class_type.trim().is_empty(),
+        "Empty refHook classType"
+    );
+    ensure!(!hook.image_inputs.is_empty(), "Empty refHook imageInputs");
+    for (alias, node) in &hook.extra_nodes {
+        ensure!(
+            field(node, "class_type").is_some()
+                && (node["inputs"].is_null() || node["inputs"].is_object()),
+            "Invalid refHook extra node {alias}"
+        );
+    }
+    let helpers = hook
+        .extra_nodes
+        .values()
+        .filter_map(|n| n["inputs"].as_object())
+        .flat_map(|m| m.values());
+    for value in hook.inputs.values().chain(helpers) {
+        if let Some(alias) = extra_alias(value) {
+            ensure!(
+                hook.extra_nodes.contains_key(alias),
+                "Unknown refHook extra node {alias}"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(c: &V, p: &V) -> Result<V> {
     let raw = match json_param(&p["recipe"]) {
         Ok(raw) => raw,
@@ -250,7 +284,9 @@ pub fn validate(c: &V, p: &V) -> Result<V> {
     }
     for control in raw["exposedControls"].as_array().into_iter().flatten() {
         let key = field(control, "id").unwrap_or_default();
-        if key.is_empty() || raw["bindings"].get(key).is_none() {
+        if key.is_empty()
+            || (raw["bindings"].get(key).is_none() && raw["refHook"]["paramMap"].get(key).is_none())
+        {
             report.errors.push(format!("Unbound control {key}"));
         }
         if !matches!(field(control, "type"), Some("range" | "toggle" | "select")) {
@@ -275,6 +311,22 @@ pub fn validate(c: &V, p: &V) -> Result<V> {
             if r.output_hook.is_some() {
                 if let Err(e) = upscale::edges(&r, &r.workflow) {
                     report.errors.push(e.to_string());
+                }
+            }
+            if let Some(hook) = &r.ref_hook {
+                if let Err(e) = check_ref_hook(&r.workflow, hook) {
+                    report.errors.push(e.to_string());
+                }
+                if let Some(info) = &info {
+                    let helpers = hook
+                        .extra_nodes
+                        .values()
+                        .filter_map(|node| field(node, "class_type"));
+                    for class in std::iter::once(hook.class_type.as_str()).chain(helpers) {
+                        if info.get(class).is_none() {
+                            report.missing_nodes.insert(class.into());
+                        }
+                    }
                 }
             }
             if let Some(hook) = r.lora_hook {
