@@ -281,6 +281,8 @@ struct Stream {
     thread: Option<String>,
     model: Option<String>,
     titles: HashMap<String, String>,
+    plan_calls: HashMap<String, Value>,
+    tasks: Vec<(String, PlanStep)>,
     streamed_text: bool,
     ever_streamed_text: bool,
     latest: Option<u64>,
@@ -290,6 +292,54 @@ struct Stream {
 }
 
 impl Stream {
+    // TaskCreate assigns the real task ID in the result, which can arrive out of order.
+    fn task_result(
+        &mut self,
+        input: &Value,
+        result: &Value,
+        content: &Value,
+    ) -> Option<Vec<PlanStep>> {
+        let subject = input["subject"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(id) = input["taskId"].as_str() {
+            if input["status"] == "deleted" {
+                self.tasks.retain(|(key, _)| key != id);
+            } else if let Some((_, step)) = self.tasks.iter_mut().find(|(key, _)| key == id) {
+                if let Some(title) = subject {
+                    step.title = title.into();
+                }
+                if let Some(status) = PlanStepStatus::parse(&input["status"]) {
+                    step.status = status;
+                }
+            } else {
+                self.tasks.push((
+                    id.into(),
+                    PlanStep {
+                        title: subject?.into(),
+                        status: PlanStepStatus::parse(&input["status"])
+                            .unwrap_or(PlanStepStatus::Pending),
+                    },
+                ));
+            }
+        } else {
+            let text = output(content).unwrap_or_default();
+            let id = result["task"]["id"]
+                .as_str()
+                .or_else(|| content["task"]["id"].as_str())
+                .or_else(|| text.split_once("Task #")?.1.split_whitespace().next())?;
+            self.tasks.push((
+                id.into(),
+                PlanStep {
+                    title: subject?.into(),
+                    status: PlanStepStatus::Pending,
+                },
+            ));
+        }
+        Some(self.tasks.iter().map(|(_, step)| step.clone()).collect())
+    }
+
     fn line(
         &mut self,
         line: &str,
@@ -388,6 +438,23 @@ impl Stream {
                             let Some(id) = block["id"].as_str() else {
                                 continue;
                             };
+                            match block["name"].as_str() {
+                                Some("TodoWrite") => {
+                                    self.plan_calls.insert(id.into(), Value::Null);
+                                    if let Some(steps) = PlanStep::snapshot(
+                                        &block["input"]["todos"],
+                                        &["content", "subject"],
+                                    ) {
+                                        emit(PlanUpdated { run_id, steps });
+                                    }
+                                    continue;
+                                }
+                                Some("TaskCreate" | "TaskUpdate") => {
+                                    self.plan_calls.insert(id.into(), block["input"].clone());
+                                    continue;
+                                }
+                                _ => {}
+                            }
                             let command = title(block);
                             self.titles.insert(id.into(), command.clone());
                             emit(CommandStart {
@@ -400,6 +467,18 @@ impl Stream {
                             let Some(id) = block["tool_use_id"].as_str() else {
                                 continue;
                             };
+                            if let Some(input) = self.plan_calls.remove(id) {
+                                if !input.is_null() && block["is_error"] != true {
+                                    if let Some(steps) = self.task_result(
+                                        &input,
+                                        &v["tool_use_result"],
+                                        &block["content"],
+                                    ) {
+                                        emit(PlanUpdated { run_id, steps });
+                                    }
+                                }
+                                continue;
+                            }
                             let command = self.titles.remove(id).unwrap_or_else(|| "Tool".into());
                             emit(CommandEnd {
                                 run_id,
@@ -1188,4 +1267,51 @@ for turn, line in enumerate(sys.stdin, 1):
         assert_eq!(v[1]["source"]["media_type"], "image/png");
         assert_eq!(v[1]["source"]["type"], "base64");
     }
+}
+
+#[test]
+fn checklist_tools_only_emit_snapshots() {
+    let mut stream = Stream::default();
+    let mut events = Vec::new();
+    for (name, input, result) in [
+        (
+            "TodoWrite",
+            json!({"todos":[{"content":"read","status":"in_progress"}]}),
+            "ok",
+        ),
+        (
+            "TaskCreate",
+            json!({"subject":"test"}),
+            "Task #7 created successfully: test",
+        ),
+        (
+            "TaskCreate",
+            json!({"subject":"ship"}),
+            "Task #9 created successfully: ship",
+        ),
+        (
+            "TaskUpdate",
+            json!({"taskId":"7","status":"completed"}),
+            "ok",
+        ),
+        ("TaskUpdate", json!({"taskId":"9","status":"deleted"}), "ok"),
+    ] {
+        for line in [
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"call","name":name,"input":input}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call","content":result}]}}),
+        ] {
+            stream
+                .line(&line.to_string(), "secret", "r", |event| {
+                    events.push(serde_json::to_value(event).unwrap())
+                })
+                .unwrap();
+        }
+    }
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0]["steps"][0]["status"], "in_progress");
+    assert_eq!(events[3]["steps"][1]["title"], "ship");
+    assert_eq!(
+        events[4]["steps"],
+        json!([{"title":"test","status":"completed"}])
+    );
 }

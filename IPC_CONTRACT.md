@@ -343,6 +343,7 @@ export interface RunLogEntry {
   status: "running" | "done" | "error" | "cancelled";
   startedAt: string;
   finishedAt?: string;
+  plan?: PlanStep[];
   thinking: string[];
   commands: RunLogCommand[];
   committedArtifactIds: string[];
@@ -601,7 +602,11 @@ export interface TerminalExitEvent {
   exitCode?: number;
 }
 
+export type PlanStepStatus = "pending" | "in_progress" | "completed" | "skipped" | "failed";
+export interface PlanStep { title: string; status: PlanStepStatus }
+
 export type AgentEvent =
+  | { kind: "plan_updated"; runId: string; steps: PlanStep[] }
   | {
       kind: "started";
       runId: string;

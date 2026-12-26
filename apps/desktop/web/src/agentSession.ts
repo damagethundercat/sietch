@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { api, errorText } from "./api";
-import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, CanvasArtifact, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
+import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, PlanStep, PlanStepStatus, CanvasArtifact, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
   index: number; // 1-based position among the references of this prompt
@@ -15,6 +15,7 @@ export interface TurnRef {
 
 export type AssistantItem =
   | { type: "text"; text: string; streaming: boolean }
+  | { type: "plan"; text: string }
   | { type: "thinking"; text: string }
   | { type: "command"; id: string; command: string; running: boolean; exitCode?: number; output?: string }
   | { type: "artifact"; artifact: CanvasArtifact }
@@ -44,7 +45,7 @@ export interface SubagentRun {
 export type Turn =
   | { id: string; role: "user"; text: string; refs: TurnRef[] }
   | {
-      id: string; role: "assistant"; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error"; subagents?: SubagentRun[];
+      id: string; role: "assistant"; plan?: PlanStep[]; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error"; subagents?: SubagentRun[];
       /** ISO times. Missing in chats saved before turns were timed. */
       startedAt?: string;
       finishedAt?: string;
@@ -60,6 +61,7 @@ export interface QueuedMessage {
 }
 
 export interface Chat {
+  plan?: PlanStep[];
   provider: AgentProvider;
   /** Account the thread belongs to. Missing means the default account. */
   accountId?: string;
@@ -170,6 +172,16 @@ const CANCELLED = /^(?:사용자가 )?중단했습니다\.?$|^취소되었습니
 const isCancelled = (e: { message: string; errorKind?: string }) =>
   e.errorKind ? e.errorKind === "cancelled" : CANCELLED.test(e.message.trim());
 
+const planLabels: Record<PlanStepStatus, string> = {
+  pending: "대기", in_progress: "진행 중", completed: "완료", skipped: "건너뜀", failed: "실패",
+};
+
+function sanitizePlan(raw: unknown): PlanStep[] | undefined {
+  if (!Array.isArray(raw)) return;
+  return raw.filter((step) => typeof step?.title === "string" && step.title.trim()
+    && typeof step.status === "string" && Object.hasOwn(planLabels, step.status));
+}
+
 /** Events of the lead run. Subagent events go through `applyWorkerEvent` and never reach the chat. */
 function applyEvent(chat: Chat, e: AgentEvent) {
   const turn = chat.turns.at(-1);
@@ -177,6 +189,18 @@ function applyEvent(chat: Chat, e: AgentEvent) {
   const next: Assistant = { ...turn, items: applyItems(turn.items, e) };
   chat.turns = [...chat.turns.slice(0, -1), next];
   switch (e.kind) {
+    case "plan_updated": {
+      const previous = [...(turn.plan ?? [])];
+      next.plan = chat.plan = e.steps;
+      for (const step of e.steps) {
+        const index = previous.findIndex((old) => old.title === step.title);
+        const old = index < 0 ? undefined : previous.splice(index, 1)[0];
+        if (old?.status === step.status) continue;
+        const label = old ? planLabels[step.status] : "+ 추가됨";
+        next.items.push({ type: "plan", text: label + " " + step.title });
+      }
+      break;
+    }
     case "started":
       next.startedAt ??= new Date().toISOString();
       if (e.accountId) {
@@ -324,6 +348,8 @@ function sanitizeItem(raw: unknown): AssistantItem | null {
   switch (it.type) {
     case "text":
       return typeof it.text === "string" ? { type: "text", text: it.text, streaming: false } : null;
+    case "plan":
+      return typeof it.text === "string" ? { type: "plan", text: it.text } : null;
     case "thinking":
       return typeof it.text === "string" ? { type: "thinking", text: it.text } : null;
     case "command":
@@ -412,7 +438,7 @@ function sanitizeTurn(raw: unknown): Turn | null {
     }
     const subagents = Array.isArray(t.subagents) ? t.subagents.map(sanitizeSubagent).filter((x): x is SubagentRun => x !== null) : [];
     return {
-      id, role: "assistant", runId: typeof t.runId === "string" ? t.runId : null, items, status,
+      id, role: "assistant", plan: sanitizePlan(t.plan), runId: typeof t.runId === "string" ? t.runId : null, items, status,
       ...(subagents.length > 0 && { subagents }),
       ...(startedAt && { startedAt, finishedAt }),
     };
@@ -440,7 +466,9 @@ function sanitizeLoaded(raw: unknown): State | null {
     const accountId = typeof s.accountId === "string" && s.accountId ? s.accountId : undefined;
     const fastMode = typeof s.fastMode === "boolean" ? s.fastMode : undefined;
     const profileId = typeof s.profileId === "string" && s.profileId ? s.profileId : undefined;
-    sessions.push({ id: s.id, provider, accountId, profileId, fastMode, blindMode: s.blindMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
+    const last = turns.at(-1);
+    const plan = last?.role === "assistant" ? last.plan : undefined;
+    sessions.push({ id: s.id, plan, provider, accountId, profileId, fastMode, blindMode: s.blindMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
   }
   if (!sessions.length) return null;
   const activeSessionId =
@@ -913,7 +941,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const { provider, accountId, profileId, fastMode } = current;
         // No thread: the next message hands over the copied turns instead.
         const chat: Chat = {
-          ...create(action.newId, provider), accountId, profileId, fastMode, blindMode: current.blindMode, turns, lastActiveAt: now,
+          ...create(action.newId, provider), plan: last?.role === "assistant" ? last.plan : undefined, accountId, profileId, fastMode, blindMode: current.blindMode, turns, lastActiveAt: now,
           title: snippet(title, MAX_TITLE - FORK_SUFFIX.length) + FORK_SUFFIX,
         };
         dirty = true;
@@ -970,7 +998,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         pending++;
         dirty = true;
         untouched.delete(id);
-        update({ ...current, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
+        update({ ...current, plan: undefined, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
         try {
           // Without a thread (another provider, or an error before one started) the CLI knows nothing of this chat.
           const handoffContext = current.blindMode ? undefined : options.handoffContext ?? buildHandoff(current.turns);

@@ -474,6 +474,7 @@ impl Backend {
         use AgentEvent::*;
         let id = match &event {
             UserSteered { run_id, .. }
+            | PlanUpdated { run_id, .. }
             | Started { run_id, .. }
             | Thread { run_id, .. }
             | Thinking { run_id, .. }
@@ -502,6 +503,12 @@ impl Backend {
             } => {
                 *account_id = log.account_id.clone();
                 log.thread_id = Some(thread_id.clone());
+            }
+            PlanUpdated { steps, .. } => {
+                for step in steps.iter_mut() {
+                    step.title = step.title.replace(&self.token, "[redacted]");
+                }
+                log.plan = Some(steps.clone());
             }
             Thinking { text, delta, .. } => {
                 if !active.thinking {
