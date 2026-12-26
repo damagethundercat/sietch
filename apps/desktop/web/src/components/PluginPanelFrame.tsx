@@ -238,11 +238,12 @@ export function PluginPanelFrame({ panel, plugin, plugins, board, selection, the
         return;
       }
       if (msg.type === "sietch:keydown") {
-        if (msg.altKey !== true || typeof msg.key !== "string") return;
+        const palette = (msg.ctrlKey || msg.metaKey) && msg.code === "KeyK";
+        if ((msg.altKey !== true && !palette) || typeof msg.key !== "string") return;
         // Focus inside an iframe is invisible to the dock. Mark this tile focused before the shortcut runs.
         frame.current?.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
         setTimeout(() => window.dispatchEvent(new KeyboardEvent("keydown", {
-          key: msg.key, code: String(msg.code ?? ""), altKey: true, shiftKey: !!msg.shiftKey, ctrlKey: !!msg.ctrlKey,
+          key: msg.key, code: String(msg.code ?? ""), altKey: !!msg.altKey, shiftKey: !!msg.shiftKey, ctrlKey: !!msg.ctrlKey,
           metaKey: !!msg.metaKey, bubbles: true, cancelable: true,
         })));
         return;

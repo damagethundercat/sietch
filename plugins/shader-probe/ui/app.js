@@ -904,9 +904,13 @@ window.addEventListener("message", ({ source: from, origin, data }) => {
 });
 
 window.addEventListener("keydown", (e) => {
-  if (!e.altKey || e.isComposing || e.repeat || e.target === code) return;
+  // The scratchpad (Alt+S, Alt+Shift+S) and the command palette (Ctrl/Cmd+K) also open while typing.
+  const anywhere =
+    (e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyS") ||
+    ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === "KeyK");
+  if (e.repeat || (!anywhere && (!e.altKey || e.isComposing || e.target === code))) return;
   // Alt+Left would otherwise navigate the frame back.
-  if (e.key.startsWith("Arrow") || /^(KeyZ|Digit[1-9]|Backquote)$/.test(e.code)) e.preventDefault();
+  if (anywhere || e.key.startsWith("Arrow") || /^(KeyZ|Digit[1-9]|Backquote)$/.test(e.code)) e.preventDefault();
   const { key, code: physical, altKey, shiftKey, ctrlKey, metaKey } = e;
   send({ type: "sietch:keydown", key, code: physical, altKey, shiftKey, ctrlKey, metaKey });
 });
