@@ -548,7 +548,8 @@ pub(crate) fn disclosure(global_root: &Path, space: &str, prompt: &str, resuming
     if resuming && tokens().next().is_none() {
         return String::new();
     }
-    let available: Vec<_> = list(global_root, Some(space))
+    let scope = (!space.is_empty()).then_some(space);
+    let available: Vec<_> = list(global_root, scope)
         .unwrap_or_default()
         .into_iter()
         .filter(|e| e.enabled && e.has_skill_md)
@@ -556,14 +557,23 @@ pub(crate) fn disclosure(global_root: &Path, space: &str, prompt: &str, resuming
     let mut out = String::new();
     if !resuming && !available.is_empty() {
         out.push_str("\nAvailable skills (deferred — read full instructions only when relevant via `sietch-bridge skill read <slug>`):\n");
-        for e in &available {
-            out.push_str(&format!(
+        for (i, e) in available.iter().enumerate() {
+            let line = format!(
                 "- {}: {}\n",
                 e.slug,
                 e.description.as_ref().unwrap_or(&e.name)
-            ));
+            );
+            if i >= 30 || out.len() + line.len() > 4000 {
+                out.push_str(&format!(
+                    "+{} more via sietch-bridge skill list\n",
+                    available.len() - i
+                ));
+                break;
+            }
+            out.push_str(&line);
         }
     }
+    let budget = out.len() + 24 * 1024;
     let mut seen = BTreeSet::new();
     for token in tokens() {
         let id = token
@@ -585,7 +595,7 @@ pub(crate) fn disclosure(global_root: &Path, space: &str, prompt: &str, resuming
         if seen.contains(&e.slug) {
             continue;
         }
-        if let Ok(mut d) = read(global_root, Some(space), Some(e.scope), &e.slug) {
+        if let Ok(mut d) = read(global_root, scope, Some(e.scope), &e.slug) {
             if seen.is_empty() {
                 out.push_str("\nInvoked skills:\n");
             }
@@ -595,6 +605,10 @@ pub(crate) fn disclosure(global_root: &Path, space: &str, prompt: &str, resuming
                 "\nSkill: {} (directory: {})\n{}\n",
                 e.slug, e.path, d.content
             ));
+            if out.len() >= budget {
+                out.truncate(out.floor_char_boundary(budget));
+                break;
+            }
             if seen.len() == 5 {
                 break;
             }
@@ -708,7 +722,8 @@ mod tests {
             "/s0 /s1 /s2 /s3 /s4 /s5",
             true,
         );
-        assert_eq!(out.matches("Skill: ").count(), 5);
+        assert_eq!(out.matches("Skill: ").count(), 2);
+        assert!(out.len() <= 24 * 1024);
         assert!(!out.contains("Skill: s5"));
         assert!(out.matches('\u{AC00}').count() < 5 * 16384 / 3);
         Ok(())

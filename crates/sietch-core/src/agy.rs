@@ -738,7 +738,8 @@ pub(crate) async fn execute(
         } else {
             Default::default()
         };
-        let (revision, summary) = app.tool_context(&b.space_dir, resumed.then_some(sid.as_str()));
+        let (mut snapshot, summary) =
+            app.tool_context(&b.space_dir, resumed.then_some(sid.as_str()));
         let (input, images) = codex::context(
             &b,
             &selection,
@@ -753,6 +754,7 @@ pub(crate) async fn execute(
             options.handoff_context.as_deref(),
             system_prompt,
             AgentProvider::Antigravity,
+            &mut snapshot,
         );
         app.emit_event(AgentEvent::Thread {
             account_id: None,
@@ -770,7 +772,7 @@ pub(crate) async fn execute(
         client.usage = None;
         let params = json!({"sessionId":sid,"prompt":prompt});
         let request = client.server.send("session/prompt", params).await?;
-        Ok::<_, anyhow::Error>((sid, revision, request))
+        Ok::<_, anyhow::Error>((sid, snapshot, request))
     };
     // Interrupting the setup can leave a half-written request behind, so that retires the slot.
     let started = tokio::select! {
@@ -779,10 +781,10 @@ pub(crate) async fn execute(
         started = start => started.map_err(Some),
     };
     let outcome = match started {
-        Ok((sid, revision, request)) => client
+        Ok((sid, snapshot, request)) => client
             .finish_prompt(request, &sid, rx)
             .await
-            .map(|reply| reply.map(|reply| (sid, revision, reply))),
+            .map(|reply| reply.map(|reply| (sid, snapshot, reply))),
         Err(error) => Err(error.unwrap_or_else(|| anyhow::anyhow!(CANCELLED))),
     };
     let mut usage = client.usage.take();
@@ -790,7 +792,7 @@ pub(crate) async fn execute(
     let error = match outcome {
         Ok(reply) => {
             app.pool.release(lease).await;
-            let (sid, revision, reply) = reply.context(CANCELLED)?;
+            let (sid, snapshot, reply) = reply.context(CANCELLED)?;
             record_usage(&mut usage, &reply);
             if let Some(counts) = &mut usage {
                 counts.context_tokens.get_or_insert(counts.total_tokens);
@@ -798,7 +800,7 @@ pub(crate) async fn execute(
                     codex::estimate_context_window("antigravity", Some(model))
                 });
             }
-            app.announced.lock().unwrap().insert(sid.clone(), revision);
+            app.announced.lock().unwrap().insert(sid.clone(), snapshot);
             return Ok((Some(sid), usage));
         }
         Err(error) => error,

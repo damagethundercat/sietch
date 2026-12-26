@@ -390,6 +390,21 @@ async fn bridge_roundtrip() {
         .await
         .unwrap();
     assert!(full["board"]["artifacts"].is_array());
+    assert!(full.get("selectedArtifacts").is_none());
+    let card = &full["board"]["artifacts"][0];
+    assert_eq!(card["id"], a.id);
+    assert!(card.get("recipe").is_none() && card.get("filePath").is_none());
+    let raw = context()
+        .bearer_auth(&app.token)
+        .query(&[("runId", "run"), ("all", "1"), ("full", "1")])
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(raw["board"]["artifacts"][0]["filePath"], a.file_path);
+    assert!(raw["board"]["artifacts"][0]["recipe"].is_object());
     assert_eq!(full["selection"]["artifactIds"], json!([]));
     assert_eq!(full["selectedNotes"], json!([]));
     assert_eq!(ctx["selectedArtifacts"][0]["id"], a.id);
@@ -1285,14 +1300,15 @@ fn codex_reasoning_view_image_and_tools_hint() {
         None,
         None,
         AgentProvider::Codex,
+        &mut Default::default(),
     );
-    assert!(msg.contains("Local media tools: python="));
-    assert!(msg.contains("ffmpeg="));
+    assert!(msg.contains("sietch-bridge --help"));
+    assert!(!msg.contains("Local media tools:"));
     // Agents no longer author prose about how a result was made.
     for old in ["--summary", "--method", "method", "Korean summary"] {
         assert!(!msg.contains(old), "{old}");
     }
-    assert!(msg.contains("--params-json"));
+    assert!(!msg.contains("--params-json"));
 }
 
 #[test]
@@ -1805,11 +1821,12 @@ fn resume_context_and_image_calls() {
             None,
             None,
             AgentProvider::Codex,
+            &mut Default::default(),
         )
     };
     let (full, images) = ctx(false);
     assert_eq!(images.len(), 1);
-    assert!(full.contains("sietch-bridge progress") && full.contains("sietch-bridge open-panel"));
+    assert!(full.contains("pending") && full.contains("progress"));
     let handoff = "한".repeat(4001);
     let with_handoff = |resume| {
         codex::context(
@@ -1826,6 +1843,7 @@ fn resume_context_and_image_calls() {
             Some(&handoff),
             None,
             AgentProvider::Codex,
+            &mut Default::default(),
         )
         .0
     };
@@ -1837,8 +1855,8 @@ fn resume_context_and_image_calls() {
             && short.contains(r#""previouslyAttached":true"#)
             && short.contains(r#""attached":false"#)
     );
-    assert_eq!(short.split("\n\n").next().unwrap().lines().count(), 2);
-    assert!(short.contains("runId") && !short.contains("Invoke-RestMethod"));
+    assert!(!short.contains("Selected notes: []"));
+    assert!(!short.contains("runId") && !short.contains("Invoke-RestMethod"));
     let modified = std::fs::metadata(&a.file_path).unwrap().modified().unwrap();
     let mut bytes = std::fs::read(&a.file_path).unwrap();
     bytes[10] ^= 1;
@@ -1875,12 +1893,9 @@ fn resume_context_and_image_calls() {
             None,
             None,
             provider,
+            &mut Default::default(),
         );
-        assert!(
-            images.is_empty()
-                && msg.contains(r#""attached":false"#)
-                && msg.contains("Use sietch-bridge for")
-        );
+        assert!(images.is_empty() && msg.contains(r#""attached":false"#) && msg.contains("tools"));
     }
     for phase in ["item.started", "item.updated", "item.completed"] {
         for call in [
@@ -2054,6 +2069,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
             None,
             None,
             AgentProvider::Codex,
+            &mut Default::default(),
         )
         .1
     };
@@ -2387,7 +2403,8 @@ async fn plugin_bridge_generation_and_prompt() {
     let s = SelectionSnapshot::default();
     let keys = Default::default();
     let prompt = |resume: bool| {
-        codex::context(
+        let (mut snapshot, summary) = app.tool_context(&b.space_dir, resume.then_some("thread"));
+        let msg = codex::context(
             &b,
             &s,
             &[],
@@ -2397,14 +2414,20 @@ async fn plugin_bridge_generation_and_prompt() {
             &app.settings,
             resume,
             &keys,
-            app.tool_context(&b.space_dir, resume.then_some("thread"))
-                .1
-                .as_deref(),
+            summary.as_deref(),
             None,
             None,
             AgentProvider::Codex,
+            &mut snapshot,
         )
-        .0
+        .0;
+        if resume {
+            app.announced
+                .lock()
+                .unwrap()
+                .insert("thread".into(), snapshot);
+        }
+        msg
     };
     assert_eq!(
         prompt(false),
@@ -2421,7 +2444,8 @@ async fn plugin_bridge_generation_and_prompt() {
             None,
             None,
             None,
-            AgentProvider::Codex
+            AgentProvider::Codex,
+            &mut Default::default(),
         )
         .0
     );
@@ -2430,10 +2454,6 @@ async fn plugin_bridge_generation_and_prompt() {
     assert!(prompt(false).contains("Tools: mock_1-a:draw"));
     assert!(prompt(false).contains("mock_1-a.echo"));
     assert!(prompt(true).contains("Tools:"));
-    app.announced
-        .lock()
-        .unwrap()
-        .insert("thread".into(), app.plugins.revision());
     assert!(!prompt(true).contains("Tools:"));
     let (cancel, _rx) = tokio::sync::oneshot::channel();
     app.begin_run(
@@ -2747,6 +2767,28 @@ async fn plugin_idle_wakes_for_actions_and_generation() {
     let tmp = tempfile::tempdir().unwrap();
     let host = test_manager(tmp.path());
     install_probe(&host, tmp.path(), "a", 1).await;
+    let settings = Settings::new(tmp.path().into());
+    let mut snapshot = codex::Announcement::default();
+    let mut turn = |resume| {
+        codex::context(
+            &Default::default(),
+            &Default::default(),
+            &[],
+            &[],
+            false,
+            "go",
+            &settings,
+            resume,
+            &Default::default(),
+            host.prompt_summary().as_deref(),
+            None,
+            None,
+            AgentProvider::Codex,
+            &mut snapshot,
+        )
+        .0
+    };
+    assert!(turn(false).contains("a.echo"));
     for action in [true, false] {
         tokio::time::timeout(Duration::from_secs(6), async {
             while host.list()[0].status != PluginStatus::Idle {
@@ -2765,6 +2807,7 @@ async fn plugin_idle_wakes_for_actions_and_generation() {
             generate_probe(&host, tmp.path(), "a").await;
         }
         assert_eq!(host.list()[0].status, PluginStatus::Running);
+        assert_eq!(turn(true), "go");
     }
     host.stop_all().await;
 }
@@ -2882,20 +2925,12 @@ async fn plugin_tool_discovery() {
     assert_eq!(get("tools/mock_1-a:offline").await.unwrap().status(), 404);
     assert!(!app.plugins.prompt_summary().unwrap().contains("offline"));
     let thread = "existing".to_string();
-    app.announced
-        .lock()
-        .unwrap()
-        .insert(thread.clone(), app.plugins.revision());
-    assert!(app.tool_context(&b.space_dir, Some(&thread)).1.is_none());
+    let before = app.tool_context(&b.space_dir, Some(&thread)).1;
     app.plugins
         .update_config(MOCK, json!({"key":"secret-sentinel"}))
         .await
         .unwrap();
-    assert!(app
-        .tool_context(&b.space_dir, Some(&thread))
-        .1
-        .unwrap()
-        .contains("Tools:"));
+    assert_eq!(before, app.tool_context(&b.space_dir, Some(&thread)).1);
     let info = &app.plugins.list()[0];
     assert!(info.path.contains("private-install-sentinel"));
     assert_eq!(info.config["key"], "secret-sentinel");
@@ -3253,6 +3288,27 @@ async fn local_only_persists_and_blocks_external_requests() {
     assert!(store.open(Path::new(d), None).unwrap().local_only);
     let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
         .await
+        .unwrap();
+    assert_eq!(
+        title::generate(
+            &app,
+            d,
+            AgentProvider::Claude,
+            "@image1 /paint  hello   https://example.com world!",
+            None
+        )
+        .await
+        .unwrap(),
+        "hello world"
+    );
+    app.settings
+        .update(SettingsUpdate {
+            harness: Some(settings::HarnessConfig {
+                auto_ai_title: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
         .unwrap();
     assert_eq!(
         title::generate(&app, d, AgentProvider::Claude, "hello", None)
@@ -4659,7 +4715,10 @@ async fn sharp_drop_clears_thread_state() {
         .await
         .unwrap();
     for (run, count) in [("before", 40000), ("after", 19999)] {
-        app.announced.lock().unwrap().insert("sid".into(), 1);
+        app.announced
+            .lock()
+            .unwrap()
+            .insert("sid".into(), Default::default());
         app.attached
             .lock()
             .unwrap()
@@ -5041,6 +5100,7 @@ fn manifest_prioritizes_explicit_images() {
         None,
         None,
         AgentProvider::Claude,
+        &mut Default::default(),
     );
     assert_eq!(
         images,
@@ -5050,7 +5110,7 @@ fn manifest_prioritizes_explicit_images() {
         msg.split_once("Selected artifacts: ")
             .unwrap()
             .1
-            .split_once(". Selected notes")
+            .split_once('\n')
             .unwrap()
             .0,
     )
@@ -5169,8 +5229,9 @@ fn profiles_and_role_context() {
             None,
             p.system_prompt.as_deref(),
             p.provider,
+            &mut Default::default(),
         );
-        assert_eq!(msg.contains("Role instructions:\nWrite clearly\n"), !resume);
+        assert!(msg.contains("Role instructions:\nWrite clearly\n"));
     }
     s.update(SettingsUpdate {
         default_profile_id: Some(p.id.clone()),
@@ -5290,9 +5351,23 @@ echo '{"type":"turn.completed"}'
             _ => {}
         }
     }
+    assert!(!Path::new(&home).join("home").exists());
     assert_eq!(
-        std::fs::read_to_string(Path::new(&home).join("home")).unwrap(),
-        home
+        std::fs::read_to_string(
+            app.settings
+                .dir()
+                .join("runtime")
+                .join("codex-isolated")
+                .join(&backup.id)
+                .join("home")
+        )
+        .unwrap(),
+        app.settings
+            .dir()
+            .join("runtime")
+            .join("codex-isolated")
+            .join(&backup.id)
+            .to_string_lossy()
     );
     assert_eq!(
         runs::get(&b.space_dir, &id).unwrap().account_id,
@@ -5680,7 +5755,7 @@ fn harness_settings_roundtrip_and_compaction() {
     assert_eq!(cfg.custom_harness_prompt, "w".repeat(8000));
     for (resume, summary, expected) in [
         (false, None, true),
-        (true, None, false),
+        (true, None, true),
         (true, Some("restored"), true),
     ] {
         let (msg, _) = codex::context(
@@ -5697,11 +5772,12 @@ fn harness_settings_roundtrip_and_compaction() {
             None,
             Some("role"),
             AgentProvider::Codex,
+            &mut Default::default(),
         );
         assert_eq!(
             msg.contains(&format!(
                 "Custom workspace instructions:\n{}\n",
-                "w".repeat(4000)
+                "w".repeat(8000)
             )),
             expected
         );
@@ -6080,6 +6156,7 @@ fn skills_progressive_prompt() {
             None,
             None,
             AgentProvider::Codex,
+            &mut Default::default(),
         )
         .0
     };
@@ -6144,6 +6221,7 @@ async fn blind_mode_hides_canvas_media_and_prompts_but_preserves_settings() {
             Some("secret handoff"),
             None,
             AgentProvider::Codex,
+            &mut Default::default(),
         );
         assert!(images.is_empty());
         assert!(prompt.contains("BLIND MODE ACTIVE:"));
@@ -6177,7 +6255,7 @@ async fn blind_mode_hides_canvas_media_and_prompts_but_preserves_settings() {
     )
     .unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    for suffix in ["", "&all=1", "&all=true"] {
+    for suffix in ["", "&all=1", "&all=1&full=1", "&all=true&full=true"] {
         let ctx = client
             .get(format!("{}/context?runId=blind{suffix}", app.url))
             .bearer_auth(&app.token)
@@ -6192,6 +6270,12 @@ async fn blind_mode_hides_canvas_media_and_prompts_but_preserves_settings() {
         assert_eq!(ctx["blindMode"], true);
         assert_eq!(ctx.get("assetsDir"), Some(&Value::Null));
         assert!(!ctx.to_string().contains("secret"));
+        if suffix == "&all=1" {
+            assert!(ctx.get("selectedArtifacts").is_none());
+            assert_eq!(ctx["board"]["artifacts"][0]["model"], "model-a");
+            assert!(ctx["board"]["artifacts"][0].get("recipe").is_none());
+            continue;
+        }
         let selected = &ctx["selectedArtifacts"][0];
         assert_eq!(selected["filePath"], "");
         assert_eq!(selected["label"], "");
@@ -6213,4 +6297,177 @@ async fn blind_mode_hides_canvas_media_and_prompts_but_preserves_settings() {
         app.store.board(&b.space_dir).unwrap().artifacts[0].file_path,
         a.file_path
     );
+}
+
+#[tokio::test]
+async fn harness_preview_and_turn_deltas() {
+    let (tmp, store, mut board, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let preview = |blind| {
+        app.preview_agent_harness(
+            Some(board.space_dir.clone()),
+            Some(AgentProvider::Codex),
+            None,
+            Some(blind),
+            None,
+        )
+        .unwrap()
+    };
+    let p = preview(false);
+    assert_eq!(p.layers.len(), 8);
+    assert_eq!(
+        p.isolation.iter().map(|i| i.isolated).collect::<Vec<_>>(),
+        [true, true, false]
+    );
+    assert_eq!(p.fresh_chars, p.rendered_fresh.chars().count());
+    assert!((450..=700).contains(&p.fresh_chars));
+    assert_eq!(p.fresh_est_tokens, p.rendered_fresh.len().div_ceil(4));
+    assert_eq!((p.resumed_chars, p.resumed_est_tokens), (0, 0));
+    assert!(preview(true).rendered_resumed.contains("BLIND MODE ACTIVE"));
+    assert!(p.layers.iter().all(
+        |l| l.chars == l.content.chars().count() && l.est_tokens == l.content.len().div_ceil(4)
+    ));
+    board.artifacts.push(CanvasArtifact {
+        id: "image".into(),
+        label: Some("hidden".into()),
+        ..Default::default()
+    });
+    board.notes.push(CanvasNote {
+        id: "note".into(),
+        text: "abc".into(),
+        ..Default::default()
+    });
+    let mut snapshot = codex::Announcement::default();
+    let mut turn = |resume, selection: &SelectionSnapshot, role: Option<&str>, blind| {
+        codex::context(
+            &board,
+            selection,
+            &[],
+            &[],
+            blind,
+            "go",
+            &app.settings,
+            resume,
+            &Default::default(),
+            None,
+            None,
+            role,
+            AgentProvider::Codex,
+            &mut snapshot,
+        )
+        .0
+    };
+    let empty = SelectionSnapshot::default();
+    assert_eq!(
+        turn(false, &empty, None, false),
+        format!("{}\nUser request:\ngo", p.rendered_fresh)
+    );
+    let warm = turn(true, &empty, None, false);
+    assert_eq!(warm, "go");
+    assert!(!warm.contains("SIETCH_RUN_ID"));
+    let selected = SelectionSnapshot {
+        artifact_ids: vec!["image".into()],
+        note_ids: vec!["note".into()],
+    };
+    let change = turn(true, &selected, None, false);
+    assert!(change.contains("Selected artifacts:") && change.contains("Selected notes:"));
+    assert_eq!(turn(true, &selected, None, false), "go");
+    let clear = turn(true, &empty, None, false);
+    assert!(
+        clear.contains("Selected artifacts: cleared") && clear.contains("Selected notes: cleared")
+    );
+    assert!(turn(true, &empty, Some("Writer"), false).contains("Writer"));
+    assert_eq!(turn(true, &empty, Some("Writer"), false), "go");
+    assert_eq!(
+        turn(true, &empty, Some("Editor"), false),
+        "Role instructions:\nEditor\n\nUser request:\ngo"
+    );
+    app.settings
+        .update(SettingsUpdate {
+            custom_harness_prompt: Some("한".repeat(8001)),
+            ..Default::default()
+        })
+        .unwrap();
+    let updated = turn(true, &empty, Some("Editor"), false);
+    assert_eq!(updated.matches('한').count(), 8000);
+    assert!(!updated.contains("Editor"));
+    app.settings
+        .update(SettingsUpdate {
+            harness: Some(settings::HarnessConfig {
+                core_prompt_override: "  revised  ".into(),
+                include_bridge_guide: false,
+                isolate_cli: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        turn(true, &empty, Some("Editor"), false),
+        "revised\n\nUser request:\ngo"
+    );
+    assert_eq!(turn(true, &empty, Some("Editor"), false), "go");
+    let blind = turn(true, &selected, None, true);
+    assert!(blind.contains("BLIND MODE ACTIVE") && !blind.contains("\"label\""));
+    assert!(turn(true, &selected, None, true).contains("BLIND MODE ACTIVE"));
+    assert!(preview(false).isolation.iter().all(|i| !i.isolated));
+    assert!(!preview(false).rendered_fresh.contains("--help"));
+}
+
+#[test]
+fn isolated_cli_uses_only_account_auth_and_preserves_source() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("source");
+    fs::create_dir(&src).unwrap();
+    for file in ["config.toml", "AGENTS.md", "auth.json"] {
+        fs::write(src.join(file), file).unwrap();
+    }
+    let mut a = settings::Config::default()
+        .default_account(AgentProvider::Codex)
+        .clone();
+    a.config_dir = Some(src.to_string_lossy().into());
+    let mut cmd = tokio::process::Command::new("unused");
+    a.apply_agent(&mut cmd, tmp.path(), true).unwrap();
+    let home = tmp.path().join("runtime/codex-isolated").join(&a.id);
+    assert_eq!(
+        fs::read_to_string(home.join("auth.json")).unwrap(),
+        "auth.json"
+    );
+    assert!(!home.join("AGENTS.md").exists());
+    let cfg = fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(
+        cfg.contains("project_doc_max_bytes = 0")
+            && cfg.contains("use_memories = false")
+            && !cfg.contains("mcp_servers")
+    );
+    assert_eq!(
+        fs::read_to_string(src.join("config.toml")).unwrap(),
+        "config.toml"
+    );
+    fs::write(src.join("auth.json"), "updated").unwrap();
+    a.apply_agent(&mut cmd, tmp.path(), true).unwrap();
+    assert_eq!(
+        fs::read_to_string(home.join("auth.json")).unwrap(),
+        "updated"
+    );
+    fs::remove_file(src.join("auth.json")).unwrap();
+    a.apply_agent(&mut cmd, tmp.path(), true).unwrap();
+    assert!(!home.join("auth.json").exists());
+    let mut args = vec![];
+    claude::isolate_args(&mut args, true);
+    assert!(args.windows(2).any(|w| w == ["--setting-sources", ""]));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--mcp-config", r#"{"mcpServers":{}}"#]));
+    for flag in ["--strict-mcp-config", "--disable-slash-commands"] {
+        assert!(args.iter().any(|a| a == flag));
+    }
+    assert!(!args.iter().any(|a| a == "--bare"));
+    let settings: Value = serde_json::from_str(&args[1]).unwrap();
+    assert_eq!(settings["disableAllHooks"], true);
+    assert_eq!(settings["fastMode"], true);
+    assert_eq!(settings["claudeMdExcludes"], json!(["**/*"]));
 }

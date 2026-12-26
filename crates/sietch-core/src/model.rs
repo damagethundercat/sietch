@@ -125,6 +125,8 @@ pub struct SpaceSummary {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub harness: crate::settings::HarnessConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub context_window_overrides: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -185,6 +187,8 @@ pub struct AppSettings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
+    #[serde(default)]
+    pub harness: Option<crate::settings::HarnessConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_overrides: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1120,4 +1124,39 @@ pub struct ExternalSkillSource {
     pub label: String,
     pub path: String,
     pub skill_count: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPreview {
+    pub fresh_chars: usize,
+    pub fresh_est_tokens: usize,
+    pub resumed_chars: usize,
+    pub resumed_est_tokens: usize,
+    pub default_core_prompt: String,
+    pub rendered_fresh: String,
+    pub rendered_resumed: String,
+    pub layers: Vec<HarnessLayer>,
+    pub isolation: Vec<ProviderIsolationStatus>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessLayer {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub enabled: bool,
+    pub configurable: bool,
+    pub delivery: String,
+    pub chars: usize,
+    pub est_tokens: usize,
+    pub content: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderIsolationStatus {
+    pub provider: AgentProvider,
+    pub isolated: bool,
+    pub summary: String,
+    pub details: Vec<String>,
 }

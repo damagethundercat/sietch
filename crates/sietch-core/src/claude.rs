@@ -123,6 +123,26 @@ fn args(
     Ok(args)
 }
 
+pub(crate) fn isolate_args(argv: &mut Vec<String>, fast: bool) {
+    let settings =
+        json!({"fastMode":fast,"disableAllHooks":true,"claudeMdExcludes":["**/*"]}).to_string();
+    if let Some(i) = argv.iter().position(|a| a == "--settings") {
+        argv[i + 1] = settings;
+    } else {
+        argv.extend(["--settings".into(), settings]);
+    }
+    argv.extend(
+        [
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--setting-sources",
+            "",
+            "--disable-slash-commands",
+        ]
+        .map(String::from),
+    );
+}
 fn usage(u: &Value) -> RunLogUsage {
     let count = |key: &str| u[key].as_u64().unwrap_or_default();
     let cached_input_tokens = count("cache_read_input_tokens");
@@ -579,12 +599,15 @@ pub(crate) async fn execute(
 
     let model = if model.is_empty() { "opus" } else { model };
     let fast = options.fast_mode.unwrap_or(cfg.claude_fast_mode);
-    let argv = args(mode, model, effort, thread.as_deref(), fast)?;
+    let mut argv = args(mode, model, effort, thread.as_deref(), fast)?;
+    if cfg.harness.isolate_cli {
+        isolate_args(&mut argv, fast);
+    }
     let previous = thread
         .as_ref()
         .and_then(|id| app.attached.lock().unwrap().get(id).cloned())
         .unwrap_or_default();
-    let (revision, summary) = app.tool_context(&b.space_dir, thread.as_deref());
+    let (mut snapshot, summary) = app.tool_context(&b.space_dir, thread.as_deref());
     let (input, images) = codex::context(
         &b,
         &selection,
@@ -599,6 +622,7 @@ pub(crate) async fn execute(
         options.handoff_context.as_deref(),
         system_prompt,
         AgentProvider::Claude,
+        &mut snapshot,
     );
     let (content, keys) = blocks(codex::mode_prompt(mode, input), images).await?;
     {
@@ -610,7 +634,11 @@ pub(crate) async fn execute(
     let path = path.to_string_lossy();
     // The pool can fall back to any slot with this key. A Claude process
     // cannot switch conversations, even if every launch flag matches.
-    let privacy = format!("blind={}", u8::from(options.blind_mode));
+    let privacy = format!(
+        "blind={}:iso={}",
+        u8::from(options.blind_mode),
+        u8::from(cfg.harness.isolate_cli)
+    );
     let claude_slot_key = |sid: &str| SlotKey {
         account_id: account.id.clone(),
         fingerprint: json!([
@@ -743,7 +771,7 @@ pub(crate) async fn execute(
         if stream.compacted {
             app.mark_compacted(sid);
         } else {
-            app.announced.lock().unwrap().insert(sid.clone(), revision);
+            app.announced.lock().unwrap().insert(sid.clone(), snapshot);
         }
         slot.thread = Some(sid.clone());
         lease.set_key(claude_slot_key(sid));

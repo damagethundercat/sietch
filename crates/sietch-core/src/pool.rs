@@ -476,12 +476,13 @@ impl Backend {
         let old = self.settings.config()?;
         self.settings.update(update)?;
         let new = self.settings.config()?;
+        let isolation_changed = old.harness.isolate_cli != new.harness.isolate_cli;
         for (provider, old, new) in [
             (AgentProvider::Codex, old.codex_path, new.codex_path),
             (AgentProvider::Antigravity, old.agy_path, new.agy_path),
             (AgentProvider::Claude, old.claude_path, new.claude_path),
         ] {
-            if old != new {
+            if old != new || (isolation_changed && provider != AgentProvider::Antigravity) {
                 self.pool.invalidate_provider(provider).await;
             }
         }

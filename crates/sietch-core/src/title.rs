@@ -58,6 +58,22 @@ pub async fn generate(
     response_snippet: Option<&str>,
 ) -> Result<String> {
     use AgentProvider::*;
+    if !app.settings.config()?.harness.auto_ai_title {
+        let text = prompt
+            .split_whitespace()
+            .filter(|w| !w.starts_with(['@', '/']) && !w.contains("://") && !w.starts_with("www."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let title = text.chars().take(36).collect::<String>();
+        let title =
+            title.trim_end_matches(|ch: char| ch.is_whitespace() || ch.is_ascii_punctuation());
+        return Ok(if title.is_empty() {
+            "새 대화"
+        } else {
+            title
+        }
+        .into());
+    }
     ensure!(
         !app.store.board(space_dir)?.local_only,
         "로컬 전용 Space에서는 자동 제목 생성을 사용할 수 없습니다"
@@ -93,7 +109,12 @@ pub async fn generate(
         .iter()
         .find(|a| a.provider == provider && a.is_default == Some(true))
         .context("Missing default account")?
-        .apply(&mut cmd)?;
+        .apply_agent(&mut cmd, app.settings.dir(), cfg.harness.isolate_cli)?;
+    if provider == Claude && cfg.harness.isolate_cli {
+        let mut argv = vec![];
+        crate::claude::isolate_args(&mut argv, false);
+        cmd.args(argv);
+    }
     match provider {
         Claude => cmd
             .args([

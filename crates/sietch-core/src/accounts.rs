@@ -3,6 +3,22 @@ use anyhow::ensure;
 use uuid::Uuid;
 use AgentProvider::*;
 
+#[test]
+fn global_skill_exclusions_are_per_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill = dir
+        .path()
+        .join(".agents")
+        .join("skills")
+        .join("collection")
+        .join("sample")
+        .join("SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, "do not import this text").unwrap();
+    let config = isolated_codex_config(dir.path()).unwrap();
+    assert!(config.contains(&serde_json::to_string(&skill).unwrap()));
+    assert!(config.contains("enabled = false") && !config.contains("do not import"));
+}
 fn prefix(provider: AgentProvider) -> &'static str {
     match provider {
         Codex => "codex",
@@ -74,12 +90,90 @@ impl Config {
             .context("Unknown account")
     }
 }
+// On Windows Codex also discovers the OS profile's .agents tree independently
+// of CODEX_HOME, HOME and USERPROFILE. Directory exclusions do not match skills.
+fn isolated_codex_config(profile: &Path) -> Result<String> {
+    let mut config = String::from(
+        "project_doc_max_bytes = 0\n[memories]\nuse_memories = false\n[features]\napps = false\nplugins = false\n",
+    );
+    let root = profile.join(".agents").join("skills");
+    if !root.try_exists()? {
+        return Ok(config);
+    }
+    let mut dirs = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(dir) = dirs.pop() {
+        if !seen.insert(fs::canonicalize(&dir)?) {
+            continue;
+        }
+        ensure!(seen.len() <= 4096, "Too many external skill directories");
+        let skill = dir.join("SKILL.md");
+        if skill.is_file() {
+            let path = serde_json::to_string(&skill)?;
+            config.push_str(&format!(
+                "[[skills.config]]\npath = {path}\nenabled = false\n"
+            ));
+            continue;
+        }
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(config)
+}
+
 impl ProviderAccount {
     pub(crate) fn codex_home(&self) -> Option<PathBuf> {
         self.config_dir
             .as_ref()
             .map(PathBuf::from)
             .or_else(codex_home)
+    }
+    pub(crate) fn apply_agent(&self, cmd: &mut Command, root: &Path, isolate: bool) -> Result<()> {
+        if !isolate || self.provider != Codex {
+            return self.apply(cmd);
+        }
+        scrub(cmd);
+        let src = self.codex_home().context("Missing Codex home")?;
+        ensure!(
+            !self.id.is_empty()
+                && self
+                    .id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+            "Invalid account key"
+        );
+        let mut home = root.to_owned();
+        for part in ["runtime", "codex-isolated", &self.id] {
+            home.push(part);
+            fs::create_dir_all(&home)?;
+            let meta = fs::symlink_metadata(&home)?;
+            ensure!(meta.is_dir() && !meta.is_symlink(), "Unsafe isolated home");
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(meta.file_attributes() & 0x400 == 0, "Unsafe isolated home");
+            }
+        }
+        ensure!(
+            src.canonicalize().ok() != Some(home.canonicalize()?),
+            "Account points to isolated home"
+        );
+        let auth = home.join("auth.json");
+        match fs::read(src.join("auth.json")) {
+            Ok(data) => atomic(&auth, &data)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => remove_file(auth)?,
+            Err(e) => return Err(e.into()),
+        }
+        let config = isolated_codex_config(&env::home_dir().context("Missing user home")?)?;
+        atomic(&home.join("config.toml"), config.as_bytes())?;
+        cmd.env("CODEX_HOME", &home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home);
+        Ok(())
     }
     pub(crate) fn apply(&self, cmd: &mut Command) -> Result<()> {
         scrub(cmd);
