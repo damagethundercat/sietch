@@ -1,10 +1,10 @@
 import { ModalSurface } from "./ModalSurface";
-import { Brush, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, FolderOpen, PanelsTopLeft, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Brush, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, FolderOpen, Minus, PanelsTopLeft, Plus, X } from "lucide-react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { api, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact, PluginPanelSpec } from "../types";
 import { artifactCaption } from "../lib/artifact";
-import { fieldLabel, paramRows } from "../lib/recipeParams";
+import { recipeSheet, type ParamRow } from "../lib/recipeParams";
 
 /** Prefer the recorded panel, then the producer's own panels, then declared peers. */
 export function recipePanel(artifact: CanvasArtifact, panels: ReadonlyMap<string, PluginPanelSpec>): { tileId: string; docPath?: string } | null {
@@ -25,23 +25,164 @@ export function recipePanel(artifact: CanvasArtifact, panels: ReadonlyMap<string
   return { tileId, docPath: typeof docPath === "string" && docPath ? docPath : undefined };
 }
 
-const META_LABELS: Record<string, string> = {
-  recipe: "레시피",
-  sampler: "샘플러",
-  scheduler: "스케줄러",
-  batchCount: "배치 수",
-  outputCount: "출력 수",
-  docPath: "문서",
-  engine: "엔진",
-  samples: "샘플 수",
-  negativePrompt: "네거티브",
-  upscaleMode: "업스케일",
-  upscaleModel: "업스케일러",
-  upscaleTargetScale: "업스케일 배율",
-};
-const UPSCALE_MODES: Record<string, string> = { off: "끔", workflow: "워크플로우", model: "모델" };
-/** Bookkeeping that means nothing to a reader. */
-const META_HIDDEN = new Set(["promptId", "batchIndex", "pluginId", "panelId", "genWidth", "genHeight"]);
+const FIT = { scale: 1, x: 0, y: 0 };
+const MAX_SCALE = 12;
+const KEY_STEP = 1.25;
+/** Pointer travel that turns a press into a pan. */
+const DRAG_SLOP = 4;
+/** Height of the native video control strip, in unscaled pixels. */
+const VIDEO_CONTROLS = 80;
+
+/**
+ * Zoom and pan for the media on a lightbox stage. The view belongs to `id`, so another item always starts fitted.
+ * Offsets are measured from the stage centre, where the media sits.
+ */
+function useZoomPan(id: string, enabled: boolean, onClose: () => void) {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [state, setState] = useState({ ...FIT, id, eased: false });
+  const [panning, setPanning] = useState(false);
+  const press = useRef<{ pointer: number; x: number; y: number; backdrop: boolean } | null>(null);
+  const moved = useRef(false);
+  const view = enabled && state.id === id ? state : { ...FIT, id, eased: false };
+  const zoomed = view.scale > 1;
+
+  const update = (next: (view: typeof FIT) => typeof FIT, eased = false) => setState((prev) => {
+    const v = next(prev.id === id ? prev : FIT);
+    const stage = stageRef.current;
+    const media = stage?.querySelector<HTMLElement>(".lightbox-media");
+    if (v.scale === 1 || !stage || !media) return { ...FIT, id, eased };
+    // Always leave a corner within reach.
+    const limit = (offset: number, size: number, room: number) => {
+      const max = Math.max(0, (size * v.scale + room) / 2 - 64);
+      return Math.min(max, Math.max(-max, offset));
+    };
+    return { id, eased, scale: v.scale, x: limit(v.x, media.offsetWidth, stage.clientWidth), y: limit(v.y, media.offsetHeight, stage.clientHeight) };
+  });
+  /** Zooms by a factor, keeping the given client point (or the stage centre) in place. */
+  const zoomBy = (factor: number, at?: { clientX: number; clientY: number }, eased = false) => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const px = at ? at.clientX - rect.left - rect.width / 2 : 0;
+    const py = at ? at.clientY - rect.top - rect.height / 2 : 0;
+    update((v) => {
+      const scale = Math.min(MAX_SCALE, v.scale * factor);
+      // Snap only on the way out, or slow trackpad scrolling could never leave 100%.
+      if (scale <= 1 || (factor < 1 && scale <= 1.01)) return FIT;
+      const k = scale / v.scale;
+      return { scale, x: px - (px - v.x) * k, y: py - (py - v.y) * k };
+    }, eased);
+  };
+  const reset = () => update(() => FIT, true);
+
+  const actions = useRef({ zoomBy, reset });
+  actions.current = { zoomBy, reset };
+  useEffect(() => {
+    press.current = null;
+    setPanning(false);
+    const stage = stageRef.current;
+    if (!enabled || !stage) return;
+    // React's wheel listener is passive, which would let a trackpad pinch zoom the whole window.
+    const onWheel = (e: WheelEvent) => {
+      if (document.fullscreenElement) return;
+      e.preventDefault();
+      if (e.deltaY) actions.current.zoomBy(Math.exp(-e.deltaY / 500), e);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey || e.ctrlKey || e.metaKey || document.fullscreenElement) return;
+      if ((e.target as HTMLElement | null)?.closest?.("input, textarea, select, [contenteditable='true']")) return;
+      if (e.key === "+" || e.key === "=") actions.current.zoomBy(KEY_STEP, undefined, true);
+      else if (e.key === "-") actions.current.zoomBy(1 / KEY_STEP, undefined, true);
+      else if (e.key === "0") actions.current.reset();
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      stage.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [id, enabled]);
+
+  const release = () => {
+    press.current = null;
+    setPanning(false);
+  };
+  const stageProps = {
+    ref: stageRef,
+    "data-zoomed": zoomed || undefined,
+    "data-panning": panning || undefined,
+    onPointerDownCapture: () => { moved.current = false; },
+    onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => {
+      const backdrop = e.target === e.currentTarget;
+      if (!zoomed) {
+        if (backdrop) onClose();
+        return;
+      }
+      const media = e.target as HTMLElement;
+      if (e.button !== 0 || !(backdrop || media.classList.contains("lightbox-media"))) return;
+      if (media instanceof HTMLVideoElement && (media.getBoundingClientRect().bottom - e.clientY) / view.scale < VIDEO_CONTROLS) return;
+      press.current = { pointer: e.pointerId, x: e.clientX, y: e.clientY, backdrop };
+    },
+    onPointerMove: (e: ReactPointerEvent<HTMLDivElement>) => {
+      const p = press.current;
+      if (p?.pointer !== e.pointerId) return;
+      if (!e.buttons) return release();
+      const dx = e.clientX - p.x;
+      const dy = e.clientY - p.y;
+      if (!moved.current) {
+        if (Math.hypot(dx, dy) < DRAG_SLOP) return;
+        // Captured only now, so a plain click still reaches the video. After it, the release clicks the stage instead.
+        moved.current = true;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setPanning(true);
+      }
+      p.x = e.clientX;
+      p.y = e.clientY;
+      update((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
+    },
+    onPointerUp: () => {
+      const backdrop = press.current?.backdrop;
+      release();
+      // Kept for the click that follows.
+      if (backdrop) press.current = { pointer: -1, x: 0, y: 0, backdrop };
+    },
+    onPointerCancel: release,
+    onClickCapture: (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (!moved.current) return;
+      moved.current = false;
+      press.current = null;
+      e.preventDefault();
+      e.stopPropagation();
+    },
+    onClick: (e: ReactMouseEvent<HTMLDivElement>) => {
+      const backdrop = press.current?.backdrop;
+      press.current = null;
+      if (backdrop && e.target === e.currentTarget) onClose();
+    },
+    onDoubleClick: (e: ReactMouseEvent<HTMLDivElement>) => {
+      // A video keeps its native double-click.
+      if (!enabled || !(e.target instanceof HTMLImageElement)) return;
+      if (zoomed) reset();
+      else zoomBy(2.5, e, true);
+    },
+  };
+  const mediaStyle = zoomed || view.eased ? { transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` } : undefined;
+  return { scale: view.scale, stageProps, mediaStyle, mediaClass: `lightbox-media ${view.eased ? "is-eased" : ""}`, zoomBy, reset };
+}
+
+function ZoomPill({ scale, zoomBy, reset }: Pick<ReturnType<typeof useZoomPan>, "scale" | "zoomBy" | "reset">) {
+  const zoomed = scale > 1;
+  const button = { type: "button", tabIndex: -1, onMouseDown: (e: ReactMouseEvent) => e.preventDefault() } as const;
+  return (
+    <div role="group" aria-label="확대/축소" className="lightbox-index lightbox-zoom" onPointerDown={(e) => e.stopPropagation()}>
+      <button {...button} aria-label="축소" title="축소 (-)" aria-disabled={!zoomed} onClick={() => zoomBy(1 / KEY_STEP, undefined, true)}><Minus size={12} /></button>
+      <button {...button} className="w-[46px]" aria-label="화면에 맞추기" title={zoomed ? "화면에 맞추기 (0)" : undefined} aria-disabled={!zoomed} onClick={reset}>{Math.round(scale * 100)}%</button>
+      <button {...button} aria-label="확대" title="확대 (+)" aria-disabled={scale >= MAX_SCALE} onClick={() => zoomBy(KEY_STEP, undefined, true)}><Plus size={12} /></button>
+    </div>
+  );
+}
 
 interface FileProps {
   file: import("./AgentPanel").PreviewMediaFile;
@@ -50,8 +191,8 @@ interface FileProps {
 }
 
 function FilePreview({ file, onClose, onAdd }: FileProps) {
-  const [view, setView] = useState({ scale: 1, x: 0, y: 0 });
   const [failed, setFailed] = useState(false);
+  const zoom = useZoomPan(file.filePath, !failed, onClose);
   const src = mediaSrc(file.filePath);
   useEffect(() => {
     const close = (event: KeyboardEvent) => {
@@ -68,35 +209,17 @@ function FilePreview({ file, onClose, onAdd }: FileProps) {
     <ModalSurface aria-label="파일 미리보기" className="pop-in fixed inset-0 z-[60] flex flex-col bg-stage">
       <header className="glass-panel z-10 flex h-12 shrink-0 items-center gap-3 border-b border-line bg-band px-3">
         <span className="min-w-0 flex-1 truncate text-[13px] text-fg" title={file.name}>{file.name}</span>
-        {view.scale !== 1 && <button className="pill-btn" onClick={() => setView({ scale: 1, x: 0, y: 0 })}>화면에 맞추기</button>}
         {onAdd && <button className="btn" onClick={onAdd}>캔버스에 추가</button>}
         <button className="icon-btn" aria-label="닫기" onClick={onClose}><X size={16} /></button>
       </header>
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden p-8"
-        onPointerDown={e => { if (e.target === e.currentTarget) onClose(); }}
-        onWheel={e => {
-          if (file.mediaKind !== "image" || failed) return;
-          const rect = e.currentTarget.getBoundingClientRect();
-          const x = e.clientX - rect.left - rect.width / 2;
-          const y = e.clientY - rect.top - rect.height / 2;
-          setView(v => {
-            const scale = Math.min(12, Math.max(1, v.scale * Math.exp(-e.deltaY / 500)));
-            return scale === 1 ? { scale, x: 0, y: 0 } :
-              { scale, x: x - (x - v.x) * scale / v.scale, y: y - (y - v.y) * scale / v.scale };
-          });
-        }}>
+      <div {...zoom.stageProps} className="lightbox-stage relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-8">
         {failed ? <span role="status" className="text-sm text-fg-muted">파일을 미리 볼 수 없습니다</span> :
           file.mediaKind === "video" ?
-            <video src={src} controls autoPlay playsInline className="max-h-full max-w-full rounded-md" onError={() => setFailed(true)} /> :
-            <img src={src} alt={file.name} draggable={false} onError={() => setFailed(true)}
-              className="max-h-full max-w-full touch-none rounded-md"
-              style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`, cursor: view.scale > 1 ? "grab" : "default" }}
-              onPointerDown={e => { if (e.button === 0 && view.scale > 1) e.currentTarget.setPointerCapture(e.pointerId); }}
-              onPointerMove={e => {
-                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
-                const { movementX, movementY } = e;
-                setView(v => ({ ...v, x: v.x + movementX, y: v.y + movementY }));
-              }} />}
+            <video src={src} controls autoPlay playsInline style={zoom.mediaStyle}
+              className={`max-h-full max-w-full rounded-md ${zoom.mediaClass}`} onError={() => setFailed(true)} /> :
+            <img src={src} alt={file.name} draggable={false} style={zoom.mediaStyle}
+              className={`max-h-full max-w-full rounded-md ${zoom.mediaClass}`} onError={() => setFailed(true)} />}
+        {!failed && <div className="lightbox-bar"><ZoomPill {...zoom} /></div>}
       </div>
     </ModalSurface>
   );
@@ -137,6 +260,25 @@ function CopyText({ label, value, onToast }: { label: string; value: () => strin
   );
 }
 
+function DetailRow({ row }: { row: ParamRow }) {
+  if (row.rows || row.block) {
+    return (
+      <div className="space-y-1 pt-1">
+        <div className="text-[12px] text-fg-muted" title={row.key}>{row.label}</div>
+        {row.rows
+          ? <div className="space-y-1 border-l-[0.5px] border-line-2 pl-2.5">{row.rows.map((r) => <DetailRow key={r.key} row={r} />)}</div>
+          : <pre className="scroll-thin max-h-[180px] overflow-y-auto rounded-[6px] border-[0.5px] border-line-2 bg-base p-2 font-mono text-[11.5px] leading-[17px] whitespace-pre-wrap text-fg-soft select-text [overflow-wrap:anywhere]">{row.value}</pre>}
+      </div>
+    );
+  }
+  return (
+    <div className="flex items-baseline gap-3 text-[12.5px] leading-[18px] tabular-nums">
+      <span className="w-[76px] shrink-0 text-fg-muted [overflow-wrap:anywhere]" title={row.key}>{row.label}</span>
+      <span className="min-w-0 flex-1 whitespace-pre-wrap text-fg-soft select-text [overflow-wrap:anywhere]" title={row.title}>{row.value}</span>
+    </div>
+  );
+}
+
 function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onClose, onOpenMask, onToast, onOpenPanel }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | undefined>(undefined);
@@ -148,10 +290,15 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
   const [openError, setOpenError] = useState<{ id: string; message: string } | null>(null);
   /** The artifact whose raw command is unfolded. */
   const [commandOpen, setCommandOpen] = useState<string | null>(null);
+  /** The artifact whose secondary parameters are unfolded. */
+  const [detailsOpen, setDetailsOpen] = useState<string | null>(null);
+  const [negativeOpen, setNegativeOpen] = useState<string | null>(null);
   const [fileCopied, setFileCopied] = useState<string | null>(null);
   const fileTimer = useRef<number | undefined>(undefined);
   const src = mediaSrc(a.filePath); // always full resolution, never the canvas thumbnail
   const prompt = a.recipe?.prompt;
+  const playable = a.mediaKind !== "video" || unplayable !== a.id;
+  const zoom = useZoomPan(a.id, playable, onClose);
 
   const index = artifacts.findIndex((x) => x.id === a.id);
   const total = artifacts.length;
@@ -169,6 +316,8 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
     setUnplayable(null);
     setOpenError(null);
     setCommandOpen(null);
+    setDetailsOpen(null);
+    setNegativeOpen(null);
     window.clearTimeout(copiedTimer.current);
   }, [a.id, a.width, a.height]);
   useEffect(() => () => {
@@ -247,42 +396,15 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
     </button>
   );
 
-  const provider = a.recipe?.provider?.toLowerCase();
-  const agent = provider === "antigravity" || provider === "agy" ? " · AGY" : provider === "codex" ? " · Codex" : provider === "claude" ? " · Claude" : "";
-  const { genWidth, genHeight, upscaleMode } = a.recipe?.metadata ?? {};
-  const generated = Number(genWidth) > 0 && Number(genHeight) > 0 && (genWidth !== dims.w || genHeight !== dims.h)
-    ? `${genWidth} × ${genHeight}` : undefined;
-  const meta: [string, string | undefined][] = [
-    ["주체", a.recipe?.createdBy === "agent" ? "에이전트" + agent : "사용자"],
-    ["방식", a.recipe?.method],
-    ["모델", a.recipe?.model],
-    ["체크포인트", a.recipe?.checkpoint],
-    ["LoRA", a.recipe?.loras?.map(l => l.name + " × " + l.strength).join(", ")],
-    ["시드", a.recipe?.seed?.toString()],
-    ["스텝", a.recipe?.steps?.toString()],
-    ["CFG", a.recipe?.cfg?.toString()],
-    ["비율", a.recipe?.aspectRatio],
-    ["해상도", [dims.w && dims.h ? `${dims.w} × ${dims.h}` : undefined, a.recipe?.imageSize].filter(Boolean).join(" · ")],
-    ["생성 해상도", generated],
-    ["파일", a.filename],
-    ...Object.entries(a.recipe?.metadata ?? {}).flatMap(([key, value]): [string, string][] => {
-      if (META_HIDDEN.has(key)) return [];
-      if (!["string", "number", "boolean"].includes(typeof value) || !String(value).trim()) return [];
-      if (key === "upscaleMode") return [[META_LABELS[key], UPSCALE_MODES[String(value)] ?? String(value)]];
-      // Leftover settings of an upscaler that did not run.
-      if (upscaleMode === "off" && (key === "upscaleModel" || key === "upscaleTargetScale")) return [];
-      if (key === "upscaleTargetScale") return [[META_LABELS[key], `${value}×`]];
-      if (META_LABELS[key]) return [[META_LABELS[key], String(value)]];
-      return [[fieldLabel(key), String(value)]];
-    }),
-  ];
-  const params = paramRows(a.recipe, META_HIDDEN);
+  const { negative, specs, details } = recipeSheet(a, dims);
+  const hasParams = Object.keys(a.recipe?.params ?? {}).length > 0;
+  const longNegative = !!negative && (negative.length > 110 || negative.includes("\n"));
   const command = a.recipe?.command?.trim();
 
   return (
     <ModalSurface aria-label="크게 보기" className="pop-in fixed inset-0 z-[60] flex bg-stage" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="relative flex min-w-0 flex-1 items-center justify-center p-8" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-        {a.mediaKind === "video" && unplayable === a.id ? (
+      <div {...zoom.stageProps} className="lightbox-stage relative flex min-w-0 flex-1 items-center justify-center overflow-hidden p-8">
+        {!playable ? (
           <div role="status" className="glass-panel flex w-[400px] max-w-full flex-col items-center rounded-[12px] border-[0.5px] border-line-2 bg-base px-6 py-7 text-center break-keep">
             <Film size={24} strokeWidth={1.5} className="mb-3 text-fg-muted" />
             <div className="max-w-full truncate text-[12px] text-fg-muted" title={a.filename}>{a.filename}</div>
@@ -300,7 +422,8 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
             autoPlay
             loop
             playsInline
-            className="max-h-full max-w-full rounded-[6px] shadow-[0_24px_80px_rgba(0,0,0,0.6)]"
+            style={zoom.mediaStyle}
+            className={`max-h-full max-w-full rounded-[6px] shadow-[0_24px_80px_rgba(0,0,0,0.6)] ${zoom.mediaClass}`}
             onError={() => setUnplayable(a.id)}
             onLoadedMetadata={(e) => {
               const { videoWidth: w, videoHeight: h } = e.currentTarget;
@@ -315,7 +438,8 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
             src={src}
             alt={artifactCaption(a)}
             draggable={false}
-            className={`max-h-full max-w-full rounded-[6px] object-contain shadow-[0_24px_80px_rgba(0,0,0,0.6)] ${a.mediaKind === "mask" ? "checker" : ""}`}
+            style={zoom.mediaStyle}
+            className={`max-h-full max-w-full rounded-[6px] object-contain shadow-[0_24px_80px_rgba(0,0,0,0.6)] ${zoom.mediaClass} ${a.mediaKind === "mask" ? "checker" : ""}`}
             onLoad={(e) => setMeasured({ id: a.id, w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
           />
         )}
@@ -323,10 +447,17 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
           <>
             {navBtn(-1)}
             {navBtn(1)}
-            <div className="lightbox-index pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2" aria-live="polite">
-              {index + 1} <span className="text-fg-faint">/</span> {total}
-            </div>
           </>
+        )}
+        {(canNav || playable) && (
+          <div className="lightbox-bar">
+            {canNav && (
+              <div className="lightbox-index" aria-live="polite">
+                {index + 1} <span className="text-fg-faint">/</span> {total}
+              </div>
+            )}
+            {playable && <ZoomPill {...zoom} />}
+          </div>
         )}
       </div>
 
@@ -351,7 +482,7 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
             외부 앱으로 열지 못했습니다. {openError.message}
           </div>
         )}
-        <div className="scroll-thin flex-1 space-y-5 overflow-y-auto p-4">
+        <div className="scroll-thin flex-1 space-y-4 overflow-y-auto p-4">
           {a.recipe?.summary?.trim() && <section>
             <div className="mb-1.5 text-xs text-fg-muted">작업 요약</div>
             <p className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere] select-text">{a.recipe.summary}</p>
@@ -362,28 +493,38 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
               <p className="text-[13.5px] leading-[21px] whitespace-pre-wrap [overflow-wrap:anywhere] text-fg select-text">{prompt}</p>
             </section>
           )}
-          <section className="space-y-1.5">
-            {meta
-              .filter(([, v]) => v?.trim())
-              .map(([k, v]) => (
-                <div key={k} className="flex items-baseline gap-3 text-[13px] tabular-nums">
-                  <span className="w-[84px] shrink-0 text-fg-muted [overflow-wrap:anywhere]">{k}</span>
-                  <span className={`min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-fg-soft select-text ${k === "방식" ? "font-medium text-fg" : ""}`}>{v}</span>
-                </div>
-              ))}
-          </section>
-          {params.length > 0 && (
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between text-[12px] text-fg-muted">
-                파라미터
-                <CopyText key={a.id} label="파라미터 복사" value={() => JSON.stringify(a.recipe?.params, null, 2)} onToast={onToast} />
+          {negative && (
+            <section className={prompt ? "-mt-1.5" : ""}>
+              <div className="mb-1 flex items-center justify-between text-[12px] text-fg-muted">
+                네거티브
+                {longNegative && (
+                  <button className={`rounded-[4px] px-1.5 py-0.5 hover:bg-hover hover:text-fg ${QUIET}`} aria-expanded={negativeOpen === a.id}
+                    onClick={() => setNegativeOpen(negativeOpen === a.id ? null : a.id)}>{negativeOpen === a.id ? "접기" : "더 보기"}</button>
+                )}
               </div>
-              {params.map((p) => (
-                <div key={p.key} className="flex items-baseline gap-3 text-[13px] tabular-nums">
-                  <span className="w-[84px] shrink-0 text-fg-muted [overflow-wrap:anywhere]" title={p.key}>{p.label}</span>
-                  <span className="min-w-0 flex-1 text-fg-soft select-text [overflow-wrap:anywhere]" title={p.title}>{p.value}</span>
+              <p className={`text-[12.5px] leading-[18px] whitespace-pre-wrap [overflow-wrap:anywhere] text-fg-soft select-text ${longNegative && negativeOpen !== a.id ? "line-clamp-2" : ""}`}>{negative}</p>
+            </section>
+          )}
+          {specs.length > 0 && (
+            <section className="space-y-1">
+              {specs.map((row) => (
+                <div key={row.key} className="flex items-baseline gap-3 text-[13px] leading-[20px] tabular-nums">
+                  <span className="w-[76px] shrink-0 text-fg-muted">{row.label}</span>
+                  <span className="min-w-0 flex-1 text-fg select-text [overflow-wrap:anywhere]" title={row.title}>{row.value}</span>
                 </div>
               ))}
+            </section>
+          )}
+          {details.length > 0 && (
+            <section>
+              <div className="flex items-center justify-between text-[12px] text-fg-muted">
+                <button className={`-ml-1 flex items-center gap-1 rounded-[4px] py-0.5 pr-1.5 pl-0.5 hover:bg-hover hover:text-fg ${QUIET}`}
+                  aria-expanded={detailsOpen === a.id} onClick={() => setDetailsOpen(detailsOpen === a.id ? null : a.id)}>
+                  {detailsOpen === a.id ? <ChevronDown size={13} /> : <ChevronRight size={13} />} 상세 파라미터
+                </button>
+                {hasParams && <CopyText key={a.id} label="파라미터 복사" value={() => JSON.stringify(a.recipe?.params, null, 2)} onToast={onToast} />}
+              </div>
+              {detailsOpen === a.id && <div className="mt-1.5 space-y-1">{details.map((row) => <DetailRow key={row.key} row={row} />)}</div>}
             </section>
           )}
           {command && (
