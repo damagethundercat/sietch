@@ -1,6 +1,6 @@
 // IPC_CONTRACT.md v0.7
 
-export type MediaKind = "image" | "video" | "mask";
+export type MediaKind = "image" | "video" | "mask" | "audio";
 
 export type ArtifactStage = "draft" | "final";
 
@@ -341,7 +341,7 @@ export interface UsageSnapshot {
 
 export interface RunReference {
   alias: string;
-  kind: "image" | "video" | "mask" | "note";
+  kind: MediaKind | "note";
   artifactId?: string;
   noteId?: string;
   explicit?: boolean;
@@ -452,6 +452,7 @@ export interface CanvasArtifact {
   h: number;                 // Canvas card height (clamped 140..480)
   parentIds: string[];       // Ordered lineage / reference IDs
   maskForId?: string;        // When mediaKind === "mask", which artifact it masks
+  durationSecs?: number;     // Playback length of audio, when known
   label?: string;
   annotation?: string;
   recipe?: ArtifactRecipe;

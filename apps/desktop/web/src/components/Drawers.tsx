@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Check, File, Film, Folder, FolderOpen, Plus, RefreshCw, SlidersHorizontal, Square } from "lucide-react";
-import { api, errorText, mediaSrc } from "../api";
+import { Check, File, Film, Folder, FolderOpen, Music, Plus, RefreshCw, SlidersHorizontal, Square } from "lucide-react";
+import { api, errorText, isMediaMime, mediaKindForMime, mediaMime, mediaSrc } from "../api";
 import type { CacheCleanupOptions, CompressAssetsRequest, CompressAssetsResult, CanvasArtifact, PluginInfo, SkillEntry, SpaceBoard, SpaceStorageSummary, WorkspaceFileEntry } from "../types";
 import {
   canCancel,
@@ -16,8 +16,8 @@ import {
   type ActivitySource,
   type Generation,
 } from "../lib/activity";
-import { useArtifactSrc } from "../lib/artifact";
 import { notifySkillsChanged, useSkillsVersion } from "../lib/skills";
+import { MediaThumb } from "./MediaThumb";
 
 function size(n: number) {
   if (n < 1024) return n + " B";
@@ -161,6 +161,12 @@ function IconTile({ icon: Icon }: { icon: typeof Film }) {
   return <span className={`flex items-center justify-center text-fg-muted ${TILE}`}><Icon size={15} /></span>;
 }
 
+/** The media kind of a file, or null for anything else. */
+function fileKind(f: WorkspaceFileEntry) {
+  const mime = mediaMime(f.name, f.mimeType);
+  return f.isMedia || mime.startsWith("audio/") ? mediaKindForMime(isMediaMime(mime) ? mime : "image/") : null;
+}
+
 type PreviewFile = (file: import("./AgentPanel").PreviewMediaFile) => void;
 
 const FileRow = memo(function FileRow({ file, selected, onSelect, onAdd, onPreviewFile }: {
@@ -170,19 +176,19 @@ const FileRow = memo(function FileRow({ file, selected, onSelect, onAdd, onPrevi
   onPreviewFile?: PreviewFile;
   onAdd?: (path: string) => void;
 }) {
-  const video = file.mimeType.startsWith("video/");
+  const kind = fileKind(file);
   return (
     <div data-file={file.relativePath} className={`group relative rounded-[6px] ${selected ? "bg-pressed" : "hover:bg-hover"}`}>
       <button
-        onDoubleClick={() => file.isMedia && onPreviewFile?.({ filePath: file.filePath, name: file.name, mediaKind: video ? "video" : "image" })}
+        onDoubleClick={() => kind && onPreviewFile?.({ filePath: file.filePath, name: file.name, mediaKind: kind })}
         aria-pressed={selected}
         title={file.relativePath}
         onClick={() => onSelect(file.filePath)}
         className="flex w-full items-center gap-2 rounded-[6px] px-1 py-1.5 text-left"
       >
-        {file.isMedia && !video
+        {kind === "image"
           ? <img loading="lazy" decoding="async" draggable={false} alt="" className={`object-cover ${TILE}`} src={mediaSrc(file.filePath)} />
-          : <IconTile icon={video ? Film : File} />}
+          : <IconTile icon={kind === "video" ? Film : kind === "audio" ? Music : File} />}
         <span className="min-w-0 flex-1">
           <span className="block truncate text-fg-soft">{file.name}</span>
         </span>
@@ -362,8 +368,10 @@ function ScratchCleaner({ summary, onDelete, cleanup }: { cleanup: Optimize["cle
 
 type FileScope = WorkspaceFileEntry["scope"];
 const SCOPES = {
-  scratch: { name: "작업실", kinds: [["미디어", (f) => f.isMedia]] },
-  assets: { name: "에셋", kinds: [["이미지", (f) => !f.mimeType.startsWith("video/")], ["영상", (f) => f.mimeType.startsWith("video/")]] },
+  scratch: { name: "작업실", kinds: [["미디어", (f) => !!fileKind(f)]] },
+  assets: { name: "에셋", kinds: [
+    ["이미지", (f) => !["video", "audio"].includes(fileKind(f) ?? "")], ["영상", (f) => fileKind(f) === "video"], ["오디오", (f) => fileKind(f) === "audio"],
+  ] },
 } satisfies Record<FileScope, { name: string; kinds: [string, (f: WorkspaceFileEntry) => boolean][] }>;
 
 /** One folder of the Space: its size, a filter and its files. */
@@ -439,7 +447,7 @@ function FilePane({ cleanup, compress, scope, files, summary, onReload, onOpenFo
           : <AssetCompressor summary={summary} compress={compress} />)}
         {files && !rows.length && <p className="px-1 py-1">{all.length ? "검색 결과 없음" : "파일이 없습니다"}</p>}
         {rows.slice(0, limit).map((f) => (
-          <FileRow key={f.filePath} file={f} onPreviewFile={onPreviewFile} selected={selected === f.filePath} onSelect={select} onAdd={f.isMedia ? onAdd : undefined} />
+          <FileRow key={f.filePath} file={f} onPreviewFile={onPreviewFile} selected={selected === f.filePath} onSelect={select} onAdd={fileKind(f) ? onAdd : undefined} />
         ))}
         <MoreButton left={rows.length - limit} onClick={() => setLimit(limit + PAGE)} />
       </div>
@@ -628,10 +636,7 @@ function JobCard({ job, plugins, elsewhere, onError }: { job: ActivityJob; plugi
 }
 
 function GenerationThumb({ a, spaceDir }: { a: CanvasArtifact; spaceDir: string }) {
-  const { src, onError } = useArtifactSrc(a, false, spaceDir);
-  return a.mediaKind === "video"
-    ? <IconTile icon={Film} />
-    : <img loading="lazy" alt="" draggable={false} className={`object-cover ${TILE}`} src={src} onError={onError} />;
+  return <MediaThumb a={a} spaceDir={spaceDir} still lazy className={TILE} iconSize={15} />;
 }
 
 function GenerationRow({ item, spaceDir, now, onFocus }: { item: Generation; spaceDir: string; now: number; onFocus: (id: string) => void }) {

@@ -2,6 +2,7 @@ import { Brush, Film, Maximize2, Play, Trash2 } from "lucide-react";
 import { memo, useEffect, useRef, useState, type MouseEvent, type PointerEvent, type SyntheticEvent } from "react";
 import { artifactCaption, useArtifactSrc } from "../../lib/artifact";
 import type { CanvasArtifact } from "../../types";
+import { AudioCardFace } from "../AudioPlayer";
 
 export type ResizeHandle = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
 
@@ -73,6 +74,7 @@ export const ArtifactCard = memo(function ArtifactCard({
   const selected = selectionIndex >= 0;
   const isMask = a.mediaKind === "mask";
   const isVideo = a.mediaKind === "video";
+  const isAudio = a.mediaKind === "audio";
   const { src, onError } = useArtifactSrc(a, preferFullRes, spaceDir);
   // Keyed by source, so a replaced file gets another try.
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
@@ -164,6 +166,8 @@ export const ArtifactCard = memo(function ArtifactCard({
             // Audio-only decoding raises no error but has no picture either.
             onLoadedMetadata={(e) => !e.currentTarget.videoWidth && setFailedSrc(src)}
           />
+        ) : isAudio ? (
+          <AudioCardFace a={a} w={w} h={h} />
         ) : (
           <img
             src={src}
@@ -189,11 +193,11 @@ export const ArtifactCard = memo(function ArtifactCard({
           )}
         </div>
 
-        {/* Hover caption */}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+        {/* Hover caption. An audio card shows its own, and has its controls here. */}
+        {!isAudio && <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
           <div className="truncate pr-16 text-[12px] text-white">{artifactCaption(a)}</div>
           {(a.recipe?.method || a.recipe?.model) && <div className="truncate pr-16 text-[11px] text-white/70">{a.recipe.method || a.recipe.model}</div>}
-        </div>
+        </div>}
 
         {/* Hover micro-actions */}
         <div

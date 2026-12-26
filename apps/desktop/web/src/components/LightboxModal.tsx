@@ -1,9 +1,10 @@
+import { AudioStage } from "./AudioPlayer";
 import { ModalSurface } from "./ModalSurface";
 import { Brush, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, FolderOpen, Minus, PanelsTopLeft, Plus, X } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { api, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact, PluginPanelSpec } from "../types";
-import { artifactCaption } from "../lib/artifact";
+import { artifactCaption, formatDuration } from "../lib/artifact";
 import { recipeSheet, type ParamRow } from "../lib/recipeParams";
 
 /** Prefer the recorded panel, then the producer's own panels, then declared peers. */
@@ -192,7 +193,8 @@ interface FileProps {
 
 function FilePreview({ file, onClose, onAdd }: FileProps) {
   const [failed, setFailed] = useState(false);
-  const zoom = useZoomPan(file.filePath, !failed, onClose);
+  const audio = file.mediaKind === "audio";
+  const zoom = useZoomPan(file.filePath, !failed && !audio, onClose);
   const src = mediaSrc(file.filePath);
   useEffect(() => {
     const close = (event: KeyboardEvent) => {
@@ -214,12 +216,13 @@ function FilePreview({ file, onClose, onAdd }: FileProps) {
       </header>
       <div {...zoom.stageProps} className="lightbox-stage relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-8">
         {failed ? <span role="status" className="text-sm text-fg-muted">파일을 미리 볼 수 없습니다</span> :
+          audio ? <AudioStage id={file.filePath} filePath={file.filePath} title={file.name} filename={file.name} durationSecs={file.durationSecs} /> :
           file.mediaKind === "video" ?
             <video src={src} controls autoPlay playsInline style={zoom.mediaStyle}
               className={`max-h-full max-w-full rounded-md ${zoom.mediaClass}`} onError={() => setFailed(true)} /> :
             <img src={src} alt={file.name} draggable={false} style={zoom.mediaStyle}
               className={`max-h-full max-w-full rounded-md ${zoom.mediaClass}`} onError={() => setFailed(true)} />}
-        {!failed && <div className="lightbox-bar"><ZoomPill {...zoom} /></div>}
+        {!failed && !audio && <div className="lightbox-bar"><ZoomPill {...zoom} /></div>}
       </div>
     </ModalSurface>
   );
@@ -298,7 +301,9 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
   const src = mediaSrc(a.filePath); // always full resolution, never the canvas thumbnail
   const prompt = a.recipe?.prompt;
   const playable = a.mediaKind !== "video" || unplayable !== a.id;
-  const zoom = useZoomPan(a.id, playable, onClose);
+  const audio = a.mediaKind === "audio";
+  const zoomable = playable && !audio;
+  const zoom = useZoomPan(a.id, zoomable, onClose);
 
   const index = artifacts.findIndex((x) => x.id === a.id);
   const total = artifacts.length;
@@ -328,7 +333,8 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (e.key === "Escape" || (e.key === " " && !target?.closest?.("video, button"))) {
+      // Space plays and pauses audio, which its player handles.
+      if (e.key === "Escape" || (e.key === " " && !audio && !target?.closest?.("video, button"))) {
         e.preventDefault();
         e.stopPropagation();
         onClose();
@@ -336,15 +342,15 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
       }
       if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
       if (e.altKey || e.ctrlKey || e.metaKey) return;
-      // Leave native behaviour to text fields and a focused video (seek).
-      if (target?.closest?.("input, textarea, select, video, [contenteditable='true']")) return;
+      // Leave native behaviour to text fields and a focused video or audio track (seek).
+      if (target?.closest?.("input, textarea, select, video, [role=slider], [contenteditable='true']")) return;
       e.preventDefault();
       e.stopPropagation();
       goRef.current(e.key === "ArrowLeft" ? -1 : 1);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  }, [onClose, audio]);
 
   const copy = async () => {
     if (!prompt) return;
@@ -396,7 +402,10 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
     </button>
   );
 
-  const { negative, specs, details } = recipeSheet(a, dims);
+  // The stored size of audio is only its card.
+  const { negative, specs, details } = recipeSheet(a, audio ? { w: 0, h: 0 } : dims);
+  const length = audio && formatDuration(a.durationSecs);
+  if (length) specs.push({ key: "durationSecs", label: "길이", value: length });
   const hasParams = Object.keys(a.recipe?.params ?? {}).length > 0;
   const longNegative = !!negative && (negative.length > 110 || negative.includes("\n"));
   const command = a.recipe?.command?.trim();
@@ -414,6 +423,9 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
               <ExternalLink size={16} /> 외부 앱으로 열기
             </button>
           </div>
+        ) : audio ? (
+          <AudioStage key={a.id} id={a.id} filePath={a.filePath} title={artifactCaption(a)} filename={a.filename}
+            mimeType={a.mimeType} durationSecs={a.durationSecs} onOpenExternal={openExternal} />
         ) : a.mediaKind === "video" ? (
           <video
             key={a.id}
@@ -449,14 +461,14 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
             {navBtn(1)}
           </>
         )}
-        {(canNav || playable) && (
+        {(canNav || zoomable) && (
           <div className="lightbox-bar">
             {canNav && (
               <div className="lightbox-index" aria-live="polite">
                 {index + 1} <span className="text-fg-faint">/</span> {total}
               </div>
             )}
-            {playable && <ZoomPill {...zoom} />}
+            {zoomable && <ZoomPill {...zoom} />}
           </div>
         )}
       </div>

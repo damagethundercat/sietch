@@ -16,13 +16,14 @@ import {
 import { createPortal, flushSync } from "react-dom";
 import { api, errorText, isTauri, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
 import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, mergeProgress, trackGenerationEnd, trackGenerationStart, useCancellingJobs, useLocalGenerationActive, type ProgressState } from "../lib/activity";
-import { useArtifactSrc } from "../lib/artifact";
 import { endArtifactDrag, moveArtifactDrag } from "../lib/artifactDrag";
+import { isAudioPlaying } from "../lib/audio";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import { cardSize, fitView, freeSlot, resizeView, revealView, type Size, type View, type ViewMode } from "../lib/viewport";
 import type { CanvasArtifact, CanvasNote, CanvasSection, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import { ArtifactCard, type ResizeHandle } from "./canvas/ArtifactCard";
 import { NoteCard } from "./canvas/NoteCard";
+import { MediaThumb } from "./MediaThumb";
 import { SECTION_MIN, SECTION_SIZE, SectionFrame } from "./canvas/SectionFrame";
 import { QuickPopover, type QuickGenerateRequest } from "./canvas/QuickPopover";
 
@@ -1376,6 +1377,7 @@ export function InfiniteCanvas({
           const p = pos("a", a);
           if (visible && !selIndex.has(a.id) && hoverId !== a.id && menuId !== a.id &&
               editingAnnotationId !== a.id && artifactResize?.id !== a.id && !moveDelta?.aIds.has(a.id) &&
+              !(a.mediaKind === "audio" && isAudioPlaying(a.id)) &&
               !intersects(visible, { ...p, w: a.w, h: a.h })) return null;
           const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
           const preferFullRes = !vramSaver && Math.max(a.w, a.h) * view.z * dpr > 768;
@@ -1472,7 +1474,7 @@ export function InfiniteCanvas({
           <div className="px-4 text-center text-balance break-keep">
             <div className="mb-1.5 text-[14px] font-medium text-fg-soft">빈 캔버스</div>
             <div className="text-[13px] leading-[21px] text-fg-muted">
-              이미지·영상을 끌어다 놓거나 <span className="text-fg-soft">Ctrl+V</span>로 붙여넣으세요
+              이미지·영상·오디오를 끌어다 놓거나 <span className="text-fg-soft">Ctrl+V</span>로 붙여넣으세요
               <br />
               빈 곳을 <span className="text-fg-soft">더블클릭</span>하면 메모를 추가하거나 파일을 가져올 수 있어요
             </div>
@@ -1658,16 +1660,10 @@ export function InfiniteCanvas({
 
 /** Follows the pointer while cards are held over a panel that takes them. */
 function DragPill({ artifact, spaceDir, count, x, y }: { artifact: CanvasArtifact; spaceDir: string; count: number; x: number; y: number }) {
-  const { src, onError } = useArtifactSrc(artifact, false, spaceDir);
-  const thumb = "size-[36px] shrink-0 rounded-[6px] object-cover";
   return (
     <div data-artifact-drag-pill className="pointer-events-none fixed top-0 left-0 z-[80] flex items-center gap-2 rounded-[10px] border-[0.5px] border-line-2 bg-base p-1 pr-3 text-[12px] whitespace-nowrap text-fg shadow-lg"
       style={{ transform: `translate(${x + 12}px, ${y + 12}px)` }}>
-      {artifact.mediaKind === "video" && artifact.thumbPath
-        ? <img src={mediaSrc(artifact.thumbPath)} alt="" draggable={false} className={thumb} />
-        : artifact.mediaKind === "video"
-        ? <video src={src} muted preload="metadata" className={thumb} />
-        : <img src={src} onError={onError} alt="" draggable={false} className={thumb} />}
+      <MediaThumb a={artifact} spaceDir={spaceDir} className="size-[36px] shrink-0 rounded-[6px]" iconSize={16} />
       {count > 1 ? `${count}장 참조로 놓기` : "참조로 놓기"}
     </div>
   );

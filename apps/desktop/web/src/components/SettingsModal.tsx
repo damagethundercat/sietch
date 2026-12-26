@@ -34,7 +34,7 @@ const categories = [
 ] as const;
 export type Category = (typeof categories)[number][0];
 const folders = [
-  [Images, "assets/", "캔버스에 추가한 이미지와 영상"],
+  [Images, "assets/", "캔버스에 추가한 이미지·영상·오디오"],
   [Folder, "scratch/", "에이전트의 임시 작업 파일"],
   [FileJson, "board.json", "로컬 보드의 배치와 메모"],
 ] as const;

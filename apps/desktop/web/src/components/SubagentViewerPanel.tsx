@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import type { AgentSession, SubagentRun } from "../agentSession";
-import { errorText, mediaSrc } from "../api";
+import { errorText } from "../api";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
 import type { SpaceBoard } from "../types";
 import { SubagentStatus, type PreviewMediaFile } from "./AgentPanel";
 import { MarkdownView } from "./MarkdownView";
+import { MediaThumb } from "./MediaThumb";
 import { ProviderLogo } from "./ProviderLogo";
 
 interface Props {
@@ -90,11 +91,11 @@ export function SubagentViewerPanel({ runId, session, board, onFocusArtifact, on
               return (
                 <div key={index} className="flex items-center gap-2">
                   <button className="pill-btn min-w-0" onClick={() => onFocusArtifact(a.id)}>
-                    {a.mediaKind !== "video" && <img className="size-5 rounded object-cover" alt="" src={mediaSrc(a.filePath)} />}
+                    <MediaThumb a={a} spaceDir={board?.spaceDir} still className="size-5 shrink-0 rounded" iconSize={12} />
                     <span className="truncate">{a.filename}</span>
                   </button>
                   {onPreviewFile && <button className="pill-btn shrink-0" onClick={() => onPreviewFile({
-                    filePath: a.filePath, name: a.filename, mediaKind: a.mediaKind === "video" ? "video" : "image",
+                    filePath: a.filePath, name: a.filename, mediaKind: a.mediaKind === "mask" ? "image" : a.mediaKind, durationSecs: a.durationSecs,
                   })}>미리보기</button>}
                 </div>
               );

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Pencil, Plus, Puzzle, Terminal, Trash2 } from "lucide-react";
 import { isAgentId, type AgentSession } from "../agentSession";
-import { useArtifactSrc } from "../lib/artifact";
+import { MediaThumb } from "./MediaThumb";
 import { boundsOf } from "../lib/layout";
 import type { CanvasArtifact, SpaceBoard, SpaceWorkspaceItem } from "../types";
 import { computeLayout, full, isTerminalId, pixels, type Box } from "../lib/tileTree";
@@ -232,11 +232,7 @@ function CanvasMini({ board, body }: { board: SpaceBoard; body: Box }) {
 }
 
 function ArtifactMini({ a, spaceDir, style }: { a: CanvasArtifact; spaceDir: string; style: React.CSSProperties }) {
-  const { src, onError } = useArtifactSrc(a, false, spaceDir);
-  const className = "absolute rounded-[8px] bg-layer-1 object-cover";
-  return a.mediaKind === "video"
-    ? <video src={src} muted playsInline preload="metadata" className={className} style={style} />
-    : <img src={src} onError={onError} alt="" draggable={false} className={className} style={style} />;
+  return <MediaThumb a={a} spaceDir={spaceDir} className="absolute rounded-[8px] bg-layer-1" iconSize={28} style={style} />;
 }
 
 function AgentMini({ session, id }: { session: AgentSession; id: string }) {

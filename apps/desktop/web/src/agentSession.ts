@@ -3,13 +3,13 @@ import { decideCompaction, TURN_SETTLE_MS } from "./lib/contextGuard";
 import { compactTokens } from "./lib/usage";
 import type { ContextGuardConfig } from "./types";
 import { api, errorText } from "./api";
-import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, PlanStep, PlanStepStatus, CanvasArtifact, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
+import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, PlanStep, PlanStepStatus, CanvasArtifact, MediaKind, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
   index: number; // 1-based position among the references of this prompt
   /** `@image1`. Missing in chats saved before typed aliases. */
   alias?: string;
-  kind: "image" | "video" | "mask" | "note";
+  kind: MediaKind | "note";
   artifactId?: string;
   noteId?: string;
   /** An image pasted into the message. It lives in `scratch/`, not on the canvas. */
