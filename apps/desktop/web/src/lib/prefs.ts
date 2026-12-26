@@ -6,8 +6,10 @@ const KEY = "sietch.quotaPosition";
 const listeners = new Set<() => void>();
 const subscribe = (fn: () => void) => {
   listeners.add(fn);
+  window.addEventListener("storage", fn);
   return () => {
     listeners.delete(fn);
+    window.removeEventListener("storage", fn);
   };
 };
 const read = (): QuotaPosition => (localStorage.getItem(KEY) === "topbar" ? "topbar" : "rail");
@@ -20,6 +22,30 @@ export function setQuotaPosition(position: QuotaPosition) {
 export function useQuotaPosition(): QuotaPosition {
   return useSyncExternalStore(subscribe, read);
 }
+
+export const UI_SCALES = [0.85, 0.9, 0.95, 1, 1.05, 1.1] as const;
+export type UiScale = typeof UI_SCALES[number];
+export type QuotaWindow = "five_hour" | "weekly";
+
+function preference<T extends string | number>(key: string, values: readonly T[], fallback: T) {
+  const read = () => {
+    const raw = localStorage.getItem(key);
+    return values.find((value) => String(value) === raw) ?? fallback;
+  };
+  function set(value: T) {
+    localStorage.setItem(key, String(value));
+    listeners.forEach((fn) => fn());
+  }
+  function useValue() {
+    return useSyncExternalStore(subscribe, read);
+  }
+  return { read, set, useValue };
+}
+
+export const { read: readUiScale, set: setUiScale, useValue: useUiScale } =
+  preference<UiScale>("sietch.uiScale", UI_SCALES, 1);
+export const { set: setQuotaWindow, useValue: useQuotaWindow } =
+  preference<QuotaWindow>("sietch.quotaWindow", ["five_hour", "weekly"], "five_hour");
 
 /** On unless turned off. */
 export type TogglePref = "notifyOnComplete" | "notifySound";

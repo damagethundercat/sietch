@@ -1,11 +1,25 @@
 import { useEffect } from "react";
 import type { AgentProvider, AppSettings, ProviderAccountUsage } from "../types";
-import type { QuotaPosition } from "../lib/prefs";
+import { type QuotaPosition, useQuotaWindow, setQuotaWindow } from "../lib/prefs";
 import { providerKey } from "./AgentControls";
-import { fiveHourWindow, pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
+import { selectedQuotaWindow, pct, refreshUsage, resetClock, resetIn, useUsage } from "../lib/usage";
 import { HoverCard, SlimBar, useHoverCard } from "./HoverCard";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
 import { Ring } from "./Ring";
+
+export function QuotaWindowToggle() {
+  const selected = useQuotaWindow();
+  return (
+    <div role="group" aria-label="한도 표시 기간" className="flex shrink-0 rounded-full border-[0.5px] border-line-2 bg-base/80 p-[2px]">
+      {([["five_hour", "5시간"], ["weekly", "주간"]] as const).map(([value, label]) => (
+        <button key={value} aria-pressed={selected === value} onClick={() => setQuotaWindow(value)}
+          className="rounded-full px-2 py-0.5 text-[11.5px] text-fg-muted hover:text-fg aria-pressed:bg-hover aria-pressed:text-fg">
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 /** Every quota window of one account, or why there is none. */
 function AccountQuota({ usage, label }: { usage?: ProviderAccountUsage; label?: string }) {
@@ -33,9 +47,9 @@ function AccountQuota({ usage, label }: { usage?: ProviderAccountUsage; label?: 
 }
 
 function QuotaRing({ provider, accounts, rail, loading }: { provider: AgentProvider; accounts: ProviderAccountUsage[]; rail: boolean; loading: boolean }) {
-  const { card, trigger } = useHoverCard();
+  const { card, trigger } = useHoverCard(true);
   const usage = accounts.at(0);
-  const quota = fiveHourWindow(usage) ?? (usage?.status === "available" ? usage.windows[0] : undefined);
+  const quota = selectedQuotaWindow(usage, useQuotaWindow());
   const left = quota ? Math.round(Math.max(0, Math.min(100, quota.remainingPct))) : null;
   const name = providerNames[provider];
   return (
@@ -43,7 +57,7 @@ function QuotaRing({ provider, accounts, rail, loading }: { provider: AgentProvi
       <button
         {...trigger}
         data-tauri-drag-region="false"
-        aria-label={`${name} 한도 ${left === null ? "확인 불가" : `${left}% 남음`} · 새로고침`}
+        aria-label={`${name} ${quota?.label || "한도"} ${left === null ? "확인 불가" : `${left}% 남음`} · 새로고침`}
         className={`quota-ring ${rail ? "flex-col gap-0.5 px-1 py-1" : "gap-1.5 px-1.5"}`}
         onClick={() => void refreshUsage(0)}
       >
@@ -55,7 +69,8 @@ function QuotaRing({ provider, accounts, rail, loading }: { provider: AgentProvi
       <HoverCard {...card} side={rail ? "right" : "bottom"} className="w-[248px]">
         <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
           <ProviderLogo provider={provider} size={14} />
-          {name}
+          <span className="min-w-0 flex-1 truncate">{name}</span>
+          <QuotaWindowToggle />
         </div>
         <div className="mt-2.5 space-y-3">
           {accounts.length > 1
@@ -89,7 +104,7 @@ export function QuotaRings({ settings, position }: { settings: AppSettings | nul
       role="group"
       aria-label="에이전트 한도"
       data-tauri-drag-region="false"
-      className={rail ? "flex flex-col items-center gap-1.5 pb-1" : "quota-center flex items-center gap-1"}
+      className={rail ? "flex flex-col items-center gap-1.5 pb-1" : "topbar-quota flex items-center gap-1"}
     >
       {providers.map((p) => <QuotaRing key={p} provider={p} accounts={usageOf(p)} rail={rail} loading={loading} />)}
     </div>

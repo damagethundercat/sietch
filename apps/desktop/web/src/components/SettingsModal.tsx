@@ -12,7 +12,8 @@ import { ProviderLogo, providerNames } from "./ProviderLogo";
 import type { PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
 import { compactTokens, defaultContextWindow, pct, refreshUsage, resetClock, resetCountdown, useUsage } from "../lib/usage";
-import { setQuotaPosition, setToggle, useQuotaPosition, useToggle, type TogglePref } from "../lib/prefs";
+import { QuotaWindowToggle } from "./QuotaRings";
+import { UI_SCALES, setUiScale, useUiScale, setQuotaPosition, setToggle, useQuotaPosition, useToggle, type TogglePref } from "../lib/prefs";
 import { ModalSurface } from "./ModalSurface";
 
 interface Props {
@@ -39,7 +40,11 @@ const folders = [
 ] as const;
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
 const ALT = IS_MAC ? "Option" : "Alt";
+const MOD = IS_MAC ? "⌘" : "Ctrl";
 const shortcuts: [string, string[][], string?][] = [
+  ["화면 배율", [
+    ["축소", MOD, "−"], ["확대", MOD, "= / +"], ["100%로 재설정", MOD, "0"],
+  ]],
   ["캔버스", [
     ["캔버스 이동", "Space", "드래그"], ["다중 선택", "Shift", "드래그"],
     ["전체 맞춤", "Shift", "1"], ["섹션 추가", "F"], ["메모 추가", "T"], ["크게 보기", "Space"],
@@ -427,6 +432,7 @@ const IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 
 function Appearance({ onToast }: { onToast: Props["onToast"] }) {
   const { theme, customWallpaper, glassBlur, glassOpacity } = useTheme();
+  const scale = useUiScale();
   const glass = isGlassTheme(theme);
   const fileName = customWallpaper.split(/[\\/]/).pop();
 
@@ -444,6 +450,16 @@ function Appearance({ onToast }: { onToast: Props["onToast"] }) {
 
   return (
     <Card title="외관 · 테마">
+      <div className={row + " flex-wrap gap-y-2"}>
+        <span className={label}>화면 배율</span>
+        <div role="group" aria-label="화면 배율" className="flex flex-wrap gap-1">
+          {UI_SCALES.map((value) => (
+            <button key={value} aria-pressed={scale === value} className="segment" onClick={() => setUiScale(value)}>
+              {Math.round(value * 100)}%
+            </button>
+          ))}
+        </div>
+      </div>
       <div role="radiogroup" aria-label="테마" className="grid grid-cols-2 gap-2 p-3 @[560px]:grid-cols-4">
         {THEMES.map(({ id, label, hint }) => {
           const sw = SWATCH[id];
@@ -551,10 +567,14 @@ function QuotaPlacement() {
       <div className={row + " flex-wrap gap-y-2"}>
         <span className={label}>한도 링 표시 위치</span>
         <div role="group" aria-label="한도 링 표시 위치" className="flex gap-1">
-          {([["rail", "좌측 하단"], ["topbar", "상단 중앙"]] as const).map(([value, name]) => (
+          {([["rail", "좌측 하단"], ["topbar", "상단 바"]] as const).map(([value, name]) => (
             <button key={value} aria-pressed={position === value} className={`segment aria-pressed:border-line-3! ${quiet}`} onClick={() => setQuotaPosition(value)}>{name}</button>
           ))}
         </div>
+      </div>
+      <div className={row}>
+        <span className={label}>한도 표시 기간</span>
+        <QuotaWindowToggle />
       </div>
     </Card>
   );

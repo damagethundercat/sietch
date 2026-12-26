@@ -19,7 +19,7 @@ import { MaskEditorModal } from "./components/MaskEditorModal";
 import { QuotaRings } from "./components/QuotaRings";
 import { refreshUsage } from "./lib/usage";
 import { notifyTaskDone, type DoneKind } from "./lib/notify";
-import { moveSpace, updateSpaceGroups, useQuotaPosition } from "./lib/prefs";
+import { moveSpace, updateSpaceGroups, useQuotaPosition, UI_SCALES, readUiScale, setUiScale, useUiScale } from "./lib/prefs";
 import { SpaceSidebar, type SidebarEdit } from "./components/SpaceSidebar";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { SettingsModal, type Category } from "./components/SettingsModal";
@@ -56,6 +56,31 @@ function sameSel(a: SelectionSnapshot, b: SelectionSnapshot) {
 }
 
 export default function App() {
+  const scale = useUiScale();
+  useEffect(() => {
+    if (isTauri) {
+      void getCurrentWebview().setZoom(scale).catch((err) => console.error("WebView zoom failed", err));
+    } else {
+      // Keep preview pointer coordinates in CSS pixels, including fixed portals.
+      document.documentElement.style.setProperty("--preview-scale", String(scale));
+    }
+  }, [scale]);
+
+  useEffect(() => {
+    function onScaleKey(e: KeyboardEvent) {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.isComposing) return;
+      const step = e.key === "-" ? -1 : e.key === "=" || e.key === "+" ? 1 : 0;
+      if (!step && e.key !== "0") return;
+      e.preventDefault();
+      e.stopPropagation();
+      const next = UI_SCALES.indexOf(readUiScale()) + step;
+      if (!step) setUiScale(1);
+      else if (UI_SCALES[next]) setUiScale(UI_SCALES[next]);
+    }
+    window.addEventListener("keydown", onScaleKey, true);
+    return () => window.removeEventListener("keydown", onScaleKey, true);
+  }, []);
+
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [spaces, setSpaces] = useState<SpaceSummary[]>([]);
   const [board, setBoardState] = useState<SpaceBoard | null>(null);
@@ -809,8 +834,8 @@ export default function App() {
           </div>
         ) : (
           <div
-            className="flex h-full min-w-0 shrink-0 items-center"
-            style={{ width: sidebarOpen ? RAIL_W + SIDEBAR_W : undefined, paddingLeft: IS_MAC && isTauri ? 78 : undefined }}
+            className="flex h-full min-w-0 items-center"
+            style={{ paddingLeft: IS_MAC && isTauri ? 78 : undefined }}
           >
             {/* As wide as the rail, so the toggle sits above its icons and the title above the drawer heading. */}
             <span className="flex shrink-0 justify-center" style={{ width: IS_MAC && isTauri ? undefined : RAIL_W }}>
@@ -822,7 +847,7 @@ export default function App() {
               (titleEditing ? (
                 <InlineEditor
                   initial={board.title}
-                  className="ml-[3px] h-[24px] w-[168px] text-[13px] font-medium"
+                  className="ml-[3px] h-[24px] min-w-0 w-[168px] text-[13px] font-medium"
                   onDone={(t) => {
                     setTitleEditing(false);
                     if (t !== null) void renameSpace(board.spaceDir, t);
@@ -838,49 +863,50 @@ export default function App() {
                   <span className="truncate">{board.title}</span>
                 </span>
               ))}
+            {quotaPosition === "topbar" && quota}
           </div>
         )}
-        <div className="flex h-full min-w-0 flex-1 items-center justify-center" data-tauri-drag-region>
-          {!popout && quotaPosition === "topbar" && quota}
-        </div>
-        <div className="flex h-full items-center gap-0.5 pr-1.5">
-          {popout ? (
-            <>
-              <button className="agent-picker" onClick={returnPanel}>
-                <ArrowDownLeft size={15} />
-                메인 창으로 복귀
+        <div className="flex justify-center">{!popout && dock.switcher}</div>
+        <div className="flex h-full justify-end">
+          <div className="flex h-full items-center gap-0.5 pr-1.5">
+            {popout ? (
+              <>
+                <button className="agent-picker" onClick={returnPanel}>
+                  <ArrowDownLeft size={15} />
+                  메인 창으로 복귀
+                </button>
+              </>
+            ) : (
+              dock.menu
+            )}
+          </div>
+          {showCaption && (
+            <div className="flex h-full items-stretch">
+              <button className="caption-btn" title="최소화" onClick={() => winAction("minimize")}>
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
+                  <path d="M0 5.5h10" stroke="currentColor" strokeWidth="1" />
+                </svg>
               </button>
-            </>
-          ) : (
-            dock.menu
+              <button className="caption-btn" title={maximized ? "이전 크기로 복원" : "최대화"} onClick={() => winAction("toggleMaximize")}>
+                {maximized ? (
+                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden fill="none" stroke="currentColor" strokeWidth="1">
+                    <rect x="0.5" y="2.5" width="7" height="7" />
+                    <path d="M2.5 2.5V0.5h7v7h-2" />
+                  </svg>
+                ) : (
+                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden fill="none" stroke="currentColor" strokeWidth="1">
+                    <rect x="0.5" y="0.5" width="9" height="9" />
+                  </svg>
+                )}
+              </button>
+              <button className="caption-btn close" title="닫기" onClick={() => winAction("close")}>
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden stroke="currentColor" strokeWidth="1">
+                  <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" />
+                </svg>
+              </button>
+            </div>
           )}
         </div>
-        {showCaption && (
-          <div className="flex h-full items-stretch">
-            <button className="caption-btn" title="최소화" onClick={() => winAction("minimize")}>
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
-                <path d="M0 5.5h10" stroke="currentColor" strokeWidth="1" />
-              </svg>
-            </button>
-            <button className="caption-btn" title={maximized ? "이전 크기로 복원" : "최대화"} onClick={() => winAction("toggleMaximize")}>
-              {maximized ? (
-                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden fill="none" stroke="currentColor" strokeWidth="1">
-                  <rect x="0.5" y="2.5" width="7" height="7" />
-                  <path d="M2.5 2.5V0.5h7v7h-2" />
-                </svg>
-              ) : (
-                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden fill="none" stroke="currentColor" strokeWidth="1">
-                  <rect x="0.5" y="0.5" width="9" height="9" />
-                </svg>
-              )}
-            </button>
-            <button className="caption-btn close" title="닫기" onClick={() => winAction("close")}>
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden stroke="currentColor" strokeWidth="1">
-                <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" />
-              </svg>
-            </button>
-          </div>
-        )}
       </header>
 
       {/* Desktop body */}
