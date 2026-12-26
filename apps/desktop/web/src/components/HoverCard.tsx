@@ -6,34 +6,43 @@ const GAP = 6;
 const MARGIN = 8;
 
 /** Opens on hover and on keyboard focus. Spread `trigger` on the anchor and render `HoverCard` with the rest. */
-export function useHoverCard() {
+export function useHoverCard(interactive = false) {
   const id = useId();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const cancelClose = () => window.clearTimeout(timer.current);
+  const leave = () => {
+    cancelClose();
+    if (interactive) timer.current = window.setTimeout(() => setAnchor(null), 200);
+    else setAnchor(null);
+  };
   useEffect(() => {
     if (!anchor) return;
     const close = () => setAnchor(null);
     window.addEventListener("blur", close);
     window.addEventListener("resize", close);
     return () => {
+      cancelClose();
       window.removeEventListener("blur", close);
       window.removeEventListener("resize", close);
     };
   }, [anchor]);
   return {
-    card: { id, anchor },
+    card: { id, anchor, interaction: interactive ? { onMouseEnter: cancelClose, onMouseLeave: leave, onFocus: cancelClose, onBlur: leave } : undefined },
     trigger: {
       "aria-describedby": anchor ? id : undefined,
-      onMouseEnter: (e: MouseEvent<HTMLElement>) => setAnchor(e.currentTarget),
-      onMouseLeave: () => setAnchor(null),
+      onMouseEnter: (e: MouseEvent<HTMLElement>) => { cancelClose(); setAnchor(e.currentTarget); },
+      onMouseLeave: leave,
       // A mouse click focuses too, which must not keep the card open.
       onFocus: (e: FocusEvent<HTMLElement>) => e.currentTarget.matches(":focus-visible") && setAnchor(e.currentTarget),
-      onBlur: () => setAnchor(null),
+      onBlur: leave,
     },
   };
 }
 
 /** A floating card beside its anchor, outside every clipping parent and kept inside the window. */
-export function HoverCard({ id, anchor, side, className = "", children }: {
+export function HoverCard({ id, anchor, side, interaction, className = "", children }: {
+  interaction?: ReturnType<typeof useHoverCard>["card"]["interaction"];
   id: string; anchor: HTMLElement | null; side: HoverSide; className?: string; children: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -50,8 +59,8 @@ export function HoverCard({ id, anchor, side, className = "", children }: {
   });
   if (!anchor) return null;
   return createPortal(
-    <div ref={ref} id={id} role="tooltip" data-hover-card
-      className={`menu pop-in pointer-events-none fixed z-[80] min-w-0! rounded-[10px]! p-3! text-[12px] leading-[16px] text-fg-muted tabular-nums ${className}`}>
+    <div ref={ref} id={id} role={interaction ? "group" : "tooltip"} data-hover-card {...interaction}
+      className={`menu pop-in ${interaction ? "pointer-events-auto" : "pointer-events-none"} fixed z-[80] min-w-0! rounded-[10px]! p-3! text-[12px] leading-[16px] text-fg-muted tabular-nums ${className}`}>
       {children}
     </div>,
     document.body,

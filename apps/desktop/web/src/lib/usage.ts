@@ -1,3 +1,4 @@
+import type { QuotaWindow } from "./prefs";
 import { useSyncExternalStore } from "react";
 import { api, errorText } from "../api";
 import type { AgentProfile, AgentProvider, ProviderAccountUsage, ProviderUsage, RunLogUsage, UsageWindow } from "../types";
@@ -106,6 +107,16 @@ export function fiveHourWindow(usage: ProviderUsage | undefined): UsageWindow | 
     usage.windows.find((w) => w.windowMinutes == null && FIVE_HOURS.test(w.label)) ??
     usage.windows.find((w) => w.id === "primary" && w.windowMinutes == null)
   );
+}
+
+export function selectedQuotaWindow(usage: ProviderUsage | undefined, period: QuotaWindow) {
+  if (usage?.status !== "available") return undefined;
+  if (period === "weekly") {
+    const weekly = usage.windows.find((w) => w.windowMinutes === 10080 ||
+      ["weekly", "seven_day", "gemini-weekly"].includes(w.id));
+    if (weekly) return weekly;
+  }
+  return fiveHourWindow(usage) ?? usage.windows[0];
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");

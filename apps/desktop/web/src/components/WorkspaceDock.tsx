@@ -1,5 +1,5 @@
 import { type CSSProperties, type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Bot, ChevronDown, Images, Layers, LayoutGrid, Pencil, Plus, Puzzle, Search, Terminal, Trash2, X } from "lucide-react";
+import { Bot, ChevronDown, Images, LayoutGrid, PictureInPicture2, Pencil, Plus, Puzzle, Search, Terminal, Trash2, X } from "lucide-react";
 import { api, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow } from "../api";
 import { agentTitle, byRecency, chatSubagents, chatTitle, isAgentId, type AgentSession, type Chat } from "../agentSession";
 import type { PanelDockEvent, SpaceBoard, SpaceWorkspaceItem, SpaceWorkspacesState } from "../types";
@@ -781,6 +781,25 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   }
   // Alt+1..9 reaches nine workspaces. Later ones appear here only while active.
   const pills = workspaces.map((w, i) => ({ w, i })).filter(({ w, i }) => i < 9 || w === workspace);
+  const switcher = state.data && (
+    <div role="group" aria-label="워크스페이스 전환" data-tauri-drag-region="false"
+      className="workspace-switcher flex items-center gap-0.5 rounded-full border-[0.5px] border-line-2 bg-base/80 p-[2px]">
+      {pills.map(({ w, i }) => (
+        <button
+          key={w.id}
+          data-tauri-drag-region="false"
+          title={w.name + (i < 9 ? ` (Alt+${i + 1})` : "")}
+          aria-label={w.name}
+          aria-pressed={w === workspace}
+          onClick={() => activate(w.id)}
+          className={`workspace-pill inline-flex h-[22px] min-w-[22px] items-center justify-center rounded-full border-[0.5px] px-1 text-[11.5px] tabular-nums ${w === workspace ? "border-accent/60 bg-hover text-fg" : "border-transparent text-fg-muted hover:bg-hover hover:text-fg"}`}
+        >
+          {i + 1}
+          {w === workspace && isNamed(w) && <span className="ml-1 max-w-[120px] truncate max-lg:hidden">· {w.name}</span>}
+        </button>
+      ))}
+    </div>
+  );
   const menu = state.data && (
     <>
       <AddTileMenu
@@ -794,21 +813,6 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       <button className="icon-btn" title="커맨드 팔레트 (Ctrl+K)" aria-haspopup="dialog" onClick={() => setPalette(true)}>
         <Search size={15} />
       </button>
-      <div role="group" aria-label="워크스페이스 전환" className="mx-1 flex items-center gap-0.5">
-        {pills.map(({ w, i }) => (
-          <button
-            key={w.id}
-            title={w.name + (i < 9 ? ` (Alt+${i + 1})` : "")}
-            aria-label={w.name}
-            aria-pressed={w === workspace}
-            onClick={() => activate(w.id)}
-            className={`workspace-pill inline-flex h-[22px] min-w-[22px] items-center justify-center rounded-[6px] border-[0.5px] px-1 text-[11.5px] tabular-nums ${w === workspace ? "border-accent/60 bg-base text-fg" : "border-transparent text-fg-muted hover:bg-hover hover:text-fg"}`}
-          >
-            {i + 1}
-            {w === workspace && isNamed(w) && <span className="ml-1 max-w-[120px] truncate max-sm:hidden">· {w.name}</span>}
-          </button>
-        ))}
-      </div>
       <button
         className={"icon-btn" + (overview ? " is-active" : "")}
         title="오버뷰 (Alt+`)"
@@ -824,7 +828,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
         aria-pressed={scratchpad.open}
         onClick={() => toggleScratchpad()}
       >
-        <Layers size={16} />
+        <PictureInPicture2 size={16} />
         {scratchpad.items.length > 0 && (
           <span aria-hidden className="absolute top-[1px] right-[1px] grid h-[12px] min-w-[12px] place-items-center rounded-full bg-layer-3 px-[3px] text-[9px] leading-none text-fg tabular-nums">
             {scratchpad.items.length}
@@ -860,6 +864,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     popped,
     overview,
     toggleOverview,
+    switcher,
     menu,
     isTileVisible: (id: string) =>
       scratchpad.items.some((i) => i.id === id) ? scratchpad.open && scratchpad.activeId === id : visible.includes(id) && (!zoom || zoom === id),
