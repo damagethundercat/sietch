@@ -50,6 +50,7 @@ import type {
   SteerResult,
   SpaceBoard,
   SpaceSkillEntry,
+  CacheCleanupOptions, CompressAssetsRequest, CompressAssetsResult, CompressibleAsset,
   SpaceStorageSummary,
   SpaceSummary,
   SpaceWorkspacesState,
@@ -99,6 +100,8 @@ export interface SietchApi {
   getSelection(spaceDir: string): Promise<SelectionSnapshot>;
   listWorkspaceFiles(spaceDir: string): Promise<WorkspaceFileEntry[]>;
   /** Walks the Space folder on disk, so call it on demand rather than on every board change. */
+  cleanupSpaceCaches(spaceDir: string, options: CacheCleanupOptions): Promise<SpaceStorageSummary>;
+  compressSpaceAssets(spaceDir: string, request: CompressAssetsRequest): Promise<CompressAssetsResult>;
   getSpaceStorageSummary(spaceDir: string): Promise<SpaceStorageSummary>;
   /** Permanently deletes paths inside `scratch/` and returns the new summary. */
   deleteScratchPaths(spaceDir: string, relativePaths: string[]): Promise<SpaceStorageSummary>;
@@ -257,6 +260,8 @@ const tauriApi: SietchApi = {
   syncSelection: (spaceDir, selection) => invoke("sync_selection", { spaceDir, selection }),
   getSelection: (spaceDir) => invoke("get_selection", { spaceDir }),
   listWorkspaceFiles: (spaceDir) => invoke("list_workspace_files", { spaceDir }),
+  cleanupSpaceCaches: (spaceDir, options) => invoke("cleanup_space_caches", { spaceDir, options }),
+  compressSpaceAssets: (spaceDir, request) => invoke("compress_space_assets", { spaceDir, request }),
   getSpaceStorageSummary: (spaceDir) => invoke("get_space_storage_summary", { spaceDir }),
   deleteScratchPaths: (spaceDir, relativePaths) => invoke("delete_scratch_paths", { spaceDir, relativePaths }),
   openPanelWindow: ({ x, y, instanceId, ...args }) => invoke("open_panel_window", { ...args, instanceId, x, y }),
@@ -1023,6 +1028,7 @@ class MockBackend {
     };
     const number = (i: number) => String(i + 1).padStart(3, "0");
     files = [
+      add("sample.png", "image/png", 4_200_000),
       add("sample.svg", "image/svg+xml", 1024),
       add("run.json", "application/json", 240),
       ...Array.from({ length: 24 }, (_, i) => add(`clips/take-${number(i)}.mp4`, "video/mp4", 148_000_000 + i * 1_000_000)),
@@ -1032,6 +1038,13 @@ class MockBackend {
     this.scratch.set(b.spaceDir, files);
     return files;
   }
+  private mockSizes = new Map<string, number>();
+  private clearedJobs = new Set<string>();
+  private clearedThumbs = new Set<string>();
+  private assetSize(a: CanvasArtifact) {
+    return this.mockSizes.get(a.filePath) ?? this.media.get(a.filePath)?.length ?? 0;
+  }
+
   private storageSummary(b: SpaceBoard): SpaceStorageSummary {
     const files = this.scratchFiles(b);
     const entries = new Map<string, SpaceStorageSummary["scratchEntries"][number]>();
@@ -1044,10 +1057,32 @@ class MockBackend {
       entries.set(name, entry);
     }
     const scratchBytes = files.reduce((sum, f) => sum + f.sizeBytes, 0);
-    const assetsBytes = b.artifacts.reduce((sum, a) => sum + (this.media.get(a.filePath)?.length ?? 0), 0);
+    const assetsBytes = b.artifacts.reduce((sum, a) => sum + this.assetSize(a), 0);
+    const compressibleAssets: CompressibleAsset[] = [];
+    for (const a of b.artifacts) {
+      const sizeBytes = this.assetSize(a);
+      const image = a.mediaKind === "image" && !a.maskForId && /[.](png|bmp|tiff?)$/i.test(a.filename) && sizeBytes >= 524288;
+      const video = a.mediaKind === "video" && /[.](mp4|mov|webm|mkv)$/i.test(a.filename) && sizeBytes >= 3145728;
+      if (image || video) compressibleAssets.push({
+        artifactId: a.id, filename: a.filename, width: a.width, height: a.height, sizeBytes,
+        mediaKind: image ? "image" : "video", estimatedSavedBytes: Math.floor(sizeBytes * (image ? .65 : .45)),
+      });
+    }
+    const duplicates = files.filter(f => f.isMedia && b.artifacts.some(a =>
+      this.assetSize(a) === f.sizeBytes && this.media.get(a.filePath) === this.media.get(f.filePath)));
+    const pluginJobsCount = this.clearedJobs.has(b.spaceDir) ? 0 : 2;
+    const pluginJobsBytes = pluginJobsCount * 8000000;
+    const orphanThumbsCount = this.clearedThumbs.has(b.spaceDir) ? 0 : 4;
+    const thumbsCount = orphanThumbsCount + b.artifacts.length;
+    const thumbsBytes = thumbsCount * 64000;
     const runsBytes = 48_000;
     return {
-      spaceDir: b.spaceDir, totalBytes: scratchBytes + assetsBytes + runsBytes, scratchBytes, assetsBytes, runsBytes,
+      spaceDir: b.spaceDir, totalBytes: scratchBytes + pluginJobsBytes + assetsBytes + runsBytes + thumbsBytes,
+      scratchBytes: scratchBytes + pluginJobsBytes, assetsBytes, runsBytes, pluginJobsCount, pluginJobsBytes,
+      thumbsBytes, thumbsCount, orphanThumbsCount, orphanThumbsBytes: orphanThumbsCount * 64000,
+      duplicateScratchPaths: duplicates.map(f => f.relativePath),
+      duplicateScratchBytes: duplicates.reduce((sum, f) => sum + f.sizeBytes, 0),
+      compressibleAssets: compressibleAssets.sort((a, b) => b.sizeBytes - a.sizeBytes),
       scratchCount: files.length, assetsCount: b.artifacts.length,
       scratchEntries: [...entries.values()].sort((a, z) => z.sizeBytes - a.sizeBytes),
     };
@@ -1316,11 +1351,45 @@ class MockBackend {
           modifiedAt: a.createdAt,
           isMedia: true,
           mimeType: a.mimeType,
-          sizeBytes: this.media.get(a.filePath)?.length ?? 0,
+          sizeBytes: this.assetSize(a),
         })),
       ];
     },
     getSpaceStorageSummary: async (dir) => this.storageSummary(this.board(dir)),
+    cleanupSpaceCaches: async (dir, options) => {
+      const board = this.board(dir);
+      if (options.clearPluginJobs) this.clearedJobs.add(dir);
+      if (options.pruneOrphanThumbs) this.clearedThumbs.add(dir);
+      if (options.removeDuplicateScratch) {
+        const paths = new Set(this.storageSummary(board).duplicateScratchPaths);
+        this.scratch.set(dir, this.scratchFiles(board).filter(f => !paths.has(f.relativePath)));
+      }
+      return this.storageSummary(board);
+    },
+    compressSpaceAssets: async (dir, request) => {
+      const b = this.board(dir);
+      const ids = new Set(request.artifactIds);
+      const chosen = this.storageSummary(b).compressibleAssets.filter(a => ids.has(a.artifactId));
+      let bytesBefore = 0, savedBytes = 0;
+      for (const item of chosen) {
+        const a = b.artifacts.find(a => a.id === item.artifactId)!;
+        const video = item.mediaKind === "video";
+        const saved = !video && request.imageMode === "webp_lossless" ? Math.floor(item.sizeBytes * .2) : item.estimatedSavedBytes;
+        bytesBefore += item.sizeBytes;
+        savedBytes += saved;
+        const old = a.filePath;
+        a.filename = uid("compressed") + (video ? ".mp4" : ".webp");
+        a.filePath = b.assetsDir + "/" + a.filename;
+        a.mimeType = video ? "video/mp4" : "image/webp";
+        this.media.set(a.filePath, this.media.get(old)!);
+        this.media.delete(old);
+        this.mockSizes.delete(old);
+        this.mockSizes.set(a.filePath, item.sizeBytes - saved);
+      }
+      if (chosen.length) this.touch(b);
+      return { processed: ids.size, compressed: chosen.length, skipped: ids.size - chosen.length, errors: [],
+        bytesBefore, bytesAfter: bytesBefore - savedBytes, savedBytes, summary: this.storageSummary(b) };
+    },
     deleteScratchPaths: async (dir, relativePaths) => {
       const b = this.board(dir);
       const kept = this.scratchFiles(b).filter((f) => !relativePaths.some((p) => f.relativePath === p || f.relativePath.startsWith(p + "/")));
@@ -1329,12 +1398,14 @@ class MockBackend {
     },
     importFiles: async (dir, paths, x, y) =>
       Promise.all(
-        paths.map((path) => {
+        paths.map(async (path) => {
           const b = this.board(dir);
           const url = this.media.get(path);
           const file = this.scratchFiles(b).find((f) => f.filePath === path);
           if (!url || !file) throw new Error("파일을 찾을 수 없습니다");
-          return this.addArtifact(b, url, file.name, file.mimeType, mediaKindForMime(file.mimeType), { x, y });
+          const art = await this.addArtifact(b, url, file.name, file.mimeType, mediaKindForMime(file.mimeType), { x, y });
+          this.mockSizes.set(art.filePath, file.sizeBytes);
+          return art;
         }),
       ),
     importBytes: async (a) => {

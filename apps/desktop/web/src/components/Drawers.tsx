@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Check, File, Film, Folder, FolderOpen, Plus, RefreshCw, SlidersHorizontal, Square } from "lucide-react";
 import { api, errorText, mediaSrc } from "../api";
-import type { CanvasArtifact, PluginInfo, SkillEntry, SpaceBoard, SpaceStorageSummary, WorkspaceFileEntry } from "../types";
+import type { CacheCleanupOptions, CompressAssetsRequest, CompressAssetsResult, CanvasArtifact, PluginInfo, SkillEntry, SpaceBoard, SpaceStorageSummary, WorkspaceFileEntry } from "../types";
 import {
   canCancel,
   cancelActivity,
@@ -212,13 +212,94 @@ function MoreButton({ left, onClick }: { left: number; onClick: () => void }) {
   return left > 0 ? <button className="session-row justify-center text-[12px]! text-fg-muted!" onClick={onClick}>{left}개 더 보기</button> : null;
 }
 
+type Optimize = {
+  cleanup: (options: CacheCleanupOptions) => Promise<void>;
+  compress: (request: CompressAssetsRequest) => Promise<CompressAssetsResult>;
+};
+const smallButton = "pill-btn h-[24px]! shrink-0 px-2! text-[11.5px]!";
+
+function AssetCompressor({ summary, compress }: { summary: SpaceStorageSummary; compress: Optimize["compress"] }) {
+  const [checked, setChecked] = useState<string[]>([]);
+  const [lossless, setLossless] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const items = summary.compressibleAssets;
+  const chosen = items.filter(a => checked.includes(a.artifactId));
+  const all = chosen.length === items.length;
+  const saving = chosen.reduce((sum, a) => sum + (lossless && a.mediaKind === "image"
+    ? Math.floor(a.sizeBytes * .2) : a.estimatedSavedBytes), 0);
+  const run = async () => {
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await compress({ artifactIds: chosen.map(a => a.artifactId), imageMode: lossless ? "webp_lossless" : "webp_high" });
+      setChecked([]);
+      setMessage(`${result.compressed}개 압축 완료 · ${size(result.savedBytes)} 절감`
+        + (result.skipped ? ` · ${result.skipped}개 건너뜀` : "")
+        + (result.errors.length ? ` · 실패 ${result.errors.length}개 — ${result.errors[0]}` : ""));
+    } catch (e) {
+      setMessage(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <fieldset disabled={busy} aria-label="에셋 압축" className="mb-2 min-w-0 space-y-1.5 rounded-[8px] border-[0.5px] border-line p-2">
+      {message && <p role="status" className="text-fg-soft [overflow-wrap:anywhere]">{message}</p>}
+      {!items.length ? !message && <p>압축할 에셋이 없습니다</p> : <>
+        <p className="leading-relaxed">레시피와 캔버스 배치는 유지되며 원본보다 작아진 파일만 교체됩니다</p>
+        {items.some(a => a.mediaKind === "image") && <div className="flex flex-wrap gap-1">
+          {["고화질 WebP (92)", "무손실 WebP"].map((label, i) => (
+            <button key={label} aria-pressed={lossless === !!i} className={`${smallButton} ${lossless === !!i ? "bg-pressed text-fg!" : ""}`}
+              onClick={() => setLossless(!!i)}>{label}</button>
+          ))}
+        </div>}
+        {items.some(a => a.mediaKind === "video") && <p>영상은 MP4로 손실 압축됩니다</p>}
+        <div className="scroll-thin max-h-[210px] overflow-y-auto">
+          {[{ artifactId: "", filename: "전체 선택", sizeBytes: 0 }, ...items].map(({ artifactId: id, filename, sizeBytes }) => {
+            const on = id ? checked.includes(id) : all;
+            return <button key={id} role="checkbox" aria-checked={on} title={filename}
+              className="flex h-[28px] w-full items-center gap-2 rounded-[6px] px-1 text-left hover:bg-hover"
+              onClick={() => setChecked(id ? (on ? checked.filter(x => x !== id) : [...checked, id]) : all ? [] : items.map(a => a.artifactId))}>
+              <span className={`flex size-[14px] shrink-0 items-center justify-center rounded-[4px] border-[0.5px] ${on ? "border-transparent bg-fg text-(--mx-on-primary)" : "border-line-3"}`}>
+                {on && <Check size={11} />}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-fg-soft">{filename}</span>
+              {id ? size(sizeBytes) : `${chosen.length}/${items.length}`}
+            </button>;
+          })}
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-1 border-t border-line pt-1.5">
+          <span>예상 절감 {size(saving)}</span>
+          <button disabled={!chosen.length || busy} className="btn h-[26px]! px-2! text-[12px]!" onClick={() => void run()}>{busy ? "압축 중…" : "선택 압축"}</button>
+        </div>
+      </>}
+    </fieldset>
+  );
+}
+
 /** What takes up space in `scratch/`, largest first, with a confirmed delete. */
-function ScratchCleaner({ summary, onDelete }: { summary: SpaceStorageSummary; onDelete: (paths: string[]) => Promise<void> }) {
+function ScratchCleaner({ summary, onDelete, cleanup }: { cleanup: Optimize["cleanup"]; summary: SpaceStorageSummary; onDelete: (paths: string[]) => Promise<void> }) {
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [limit, setLimit] = useState(PAGE);
-  const entries = summary.scratchEntries;
+  const entries = summary.scratchEntries.filter(e => e.name.toLowerCase() !== ".plugin-jobs");
+  const smart = [
+    ["removeDuplicateScratch", "에셋 중복 사본", summary.duplicateScratchPaths.length, summary.duplicateScratchBytes, "중복 정리"],
+    ["clearPluginJobs", "임시 플러그인 작업", summary.pluginJobsCount, summary.pluginJobsBytes, "임시 정리"],
+    ["pruneOrphanThumbs", "고아 썸네일", summary.orphanThumbsCount, summary.orphanThumbsBytes, "캐시 정리"],
+  ] as const;
+  const clean = async (key: keyof CacheCleanupOptions) => {
+    setBusy(true);
+    setConfirming(false);
+    setChecked(new Set());
+    try {
+      await cleanup({ removeDuplicateScratch: false, clearPluginJobs: false, pruneOrphanThumbs: false, [key]: true });
+    } finally {
+      setBusy(false);
+    }
+  };
   const chosen = entries.filter((e) => checked.has(e.relativePath));
   const toggle = (path: string) => {
     setConfirming(false);
@@ -235,9 +316,15 @@ function ScratchCleaner({ summary, onDelete }: { summary: SpaceStorageSummary; o
     setConfirming(false);
     setBusy(false);
   };
-  if (!entries.length) return <p className="px-1 pt-1 pb-2">정리할 파일이 없습니다</p>;
+  if (!entries.length && !smart.some(row => row[2])) return <p className="px-1 pt-1 pb-2">정리할 파일이 없습니다</p>;
   return (
     <div role="group" aria-label="작업실 정리" className="mb-2 rounded-[8px] border-[0.5px] border-line p-1">
+      {smart.map(([key, label, count, bytes, action]) => count > 0 && (
+        <div key={key} className="flex flex-wrap items-center justify-between gap-1 border-b border-line py-1 pl-1">
+          <span>{label} {count}개 ({size(bytes)})</span>
+          <button className={`${smallButton} text-fg-soft!`} disabled={busy} onClick={() => void clean(key)}>{action}</button>
+        </div>
+      ))}
       <div className="scroll-thin max-h-[264px] overflow-y-auto">
         {entries.slice(0, limit).map((e) => {
           const on = checked.has(e.relativePath);
@@ -280,7 +367,7 @@ const SCOPES = {
 } satisfies Record<FileScope, { name: string; kinds: [string, (f: WorkspaceFileEntry) => boolean][] }>;
 
 /** One folder of the Space: its size, a filter and its files. */
-function FilePane({ scope, files, summary, onReload, onOpenFolder, onClean, onAdd, onPreviewFile }: {
+function FilePane({ cleanup, compress, scope, files, summary, onReload, onOpenFolder, onClean, onAdd, onPreviewFile }: Optimize & {
   scope: FileScope;
   /** Null until loaded. */
   files: WorkspaceFileEntry[] | null;
@@ -310,9 +397,9 @@ function FilePane({ scope, files, summary, onReload, onOpenFolder, onClean, onAd
         <span data-storage className="min-w-0 flex-1 truncate text-[11.5px]" title={summary ? `Space 전체 ${size(summary.totalBytes)}` : undefined}>
           {summary && `${name} ${size(scope === "scratch" ? summary.scratchBytes : summary.assetsBytes)}`}
         </span>
-        {onClean && summary && (
+        {summary && (
           <button aria-expanded={cleaning} className={`pill-btn h-[22px]! text-[11.5px]! ${cleaning ? "bg-pressed text-fg!" : ""}`}
-            onClick={() => setCleaning(!cleaning)}>정리</button>
+            onClick={() => setCleaning(!cleaning)}>{onClean ? "정리" : "압축"}</button>
         )}
         <span className="flex">
           <button className="icon-btn" title="Space 폴더 열기" aria-label="Space 폴더 열기" onClick={onOpenFolder}>
@@ -347,7 +434,9 @@ function FilePane({ scope, files, summary, onReload, onOpenFolder, onClean, onAd
         </div>
       )}
       <div data-scope={scope} className={PANE_BODY}>
-        {onClean && cleaning && summary && <ScratchCleaner summary={summary} onDelete={onClean} />}
+        {cleaning && summary && (onClean
+          ? <ScratchCleaner summary={summary} onDelete={onClean} cleanup={cleanup} />
+          : <AssetCompressor summary={summary} compress={compress} />)}
         {files && !rows.length && <p className="px-1 py-1">{all.length ? "검색 결과 없음" : "파일이 없습니다"}</p>}
         {rows.slice(0, limit).map((f) => (
           <FileRow key={f.filePath} file={f} onPreviewFile={onPreviewFile} selected={selected === f.filePath} onSelect={select} onAdd={f.isMedia ? onAdd : undefined} />
@@ -372,7 +461,7 @@ export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPrevie
   const [tab, setTab] = useState(lastTab);
   const skills = useSpaceSkills(spaceDir);
   // Moving a card changes the board but no file.
-  const assetKey = board.artifacts.map((a) => a.id).join();
+  const assetKey = board.artifacts.map((a) => a.filePath).join();
   useEffect(() => {
     let live = true;
     api.listWorkspaceFiles(spaceDir).then(
@@ -383,7 +472,7 @@ export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPrevie
       live = false;
     };
   }, [spaceDir, assetKey, refresh]);
-  // Measuring walks the whole folder, so it runs on open, on refresh and after a cleanup only.
+  // Ignore layout changes when refreshing disk usage.
   useEffect(() => {
     let live = true;
     api.getSpaceStorageSummary(spaceDir).then(
@@ -393,7 +482,7 @@ export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPrevie
     return () => {
       live = false;
     };
-  }, [spaceDir, refresh]);
+  }, [spaceDir, assetKey, refresh]);
   const reload = () => {
     setError("");
     setRefresh((x) => x + 1);
@@ -454,6 +543,20 @@ export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPrevie
             summary={summary}
             onReload={reload}
             onOpenFolder={() => void api.openSpaceFolder(spaceDir).catch((e) => setError(errorText(e)))}
+            cleanup={async options => {
+              try {
+                setSummary(await api.cleanupSpaceCaches(spaceDir, options));
+                reload();
+              } catch (e) {
+                reload();
+                setError(errorText(e));
+              }
+            }}
+            compress={async request => {
+              const result = await api.compressSpaceAssets(spaceDir, request);
+              setSummary(result.summary);
+              return result;
+            }}
             onClean={tab === "scratch" ? clean : undefined}
             onAdd={tab === "scratch" ? add : undefined}
             onPreviewFile={onPreviewFile}

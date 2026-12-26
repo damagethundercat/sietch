@@ -336,7 +336,46 @@ export interface ScratchEntry {
   modifiedAt: string;
 }
 
+export interface CompressibleAsset {
+  artifactId: string;
+  filename: string;
+  mediaKind: "image" | "video";
+  sizeBytes: number;
+  width: number;
+  height: number;
+  estimatedSavedBytes: number;
+}
+export interface CacheCleanupOptions {
+  removeDuplicateScratch: boolean;
+  pruneOrphanThumbs: boolean;
+  clearPluginJobs: boolean;
+}
+export interface CompressAssetsRequest {
+  artifactIds: string[];
+  imageMode?: "webp_high" | "webp_lossless";
+  videoCrf?: number;
+}
+export interface CompressAssetsResult {
+  processed: number;
+  compressed: number;
+  skipped: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  savedBytes: number;
+  errors: string[];
+  summary: SpaceStorageSummary;
+}
+
 export interface SpaceStorageSummary {
+  thumbsBytes: number;
+  thumbsCount: number;
+  orphanThumbsBytes: number;
+  orphanThumbsCount: number;
+  pluginJobsBytes: number;
+  pluginJobsCount: number;
+  duplicateScratchPaths: string[];
+  duplicateScratchBytes: number;
+  compressibleAssets: CompressibleAsset[];
   spaceDir: string;
   totalBytes: number;
   assetsBytes: number;

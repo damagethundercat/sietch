@@ -5044,7 +5044,18 @@ fn scratch_usage_and_cleanup() {
         .unwrap()
         .status
         .success());
-    assert_eq!(store.storage_summary(d).unwrap().scratch_bytes, 0);
+    fs::write(Path::new(&b.assets_dir).join("match"), "safe").unwrap();
+    let summary = store
+        .cleanup_space_caches(
+            d,
+            CacheCleanupOptions {
+                remove_duplicate_scratch: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(summary.duplicate_scratch_paths.is_empty());
+    assert_eq!(summary.scratch_bytes, 0);
     for bad in ["folder", "folder/link", "folder/link/keep"] {
         assert!(store.delete_scratch_paths(d, vec![bad.into()]).is_err());
     }
@@ -6470,4 +6481,300 @@ fn isolated_cli_uses_only_account_auth_and_preserves_source() {
     assert_eq!(settings["disableAllHooks"], true);
     assert_eq!(settings["fastMode"], true);
     assert_eq!(settings["claudeMdExcludes"], json!(["**/*"]));
+}
+
+#[test]
+fn storage_duplicates_and_job_age() {
+    use std::{
+        fs,
+        time::{Duration, SystemTime},
+    };
+    let (_tmp, store, b, _) = fixture();
+    let scratch = Path::new(&b.scratch_dir);
+    let asset = Path::new(&b.assets_dir).join("a");
+    fs::write(&asset, "match").unwrap();
+    for (name, data) in [("copy", "match"), ("other", "other"), ("small", "a")] {
+        fs::write(scratch.join(name), data).unwrap();
+    }
+    let jobs = scratch.join(".plugin-jobs");
+    let old = SystemTime::now() - Duration::from_secs(700);
+    for name in ["active", "stale"] {
+        let job = jobs.join(name);
+        fs::create_dir_all(&job).unwrap();
+        let file = fs::File::create(job.join("work")).unwrap();
+        file.set_len(5).unwrap();
+        if name == "stale" {
+            file.set_modified(old).unwrap();
+        }
+        #[cfg(windows)]
+        let dir = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0x02000000)
+                .open(job)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        let dir = fs::File::open(job).unwrap();
+        dir.set_modified(old).unwrap();
+    }
+    let d = &b.space_dir;
+    let s = store.storage_summary(d).unwrap();
+    assert_eq!(s.duplicate_scratch_paths, ["copy"]);
+    assert_eq!(
+        (
+            s.duplicate_scratch_bytes,
+            s.plugin_jobs_count,
+            s.plugin_jobs_bytes
+        ),
+        (5, 1, 5)
+    );
+    fs::write(&asset, "other").unwrap();
+    let s = store
+        .cleanup_space_caches(
+            d,
+            CacheCleanupOptions {
+                remove_duplicate_scratch: true,
+                clear_plugin_jobs: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        scratch.join("copy").exists()
+            && !scratch.join("other").exists()
+            && scratch.join("small").exists()
+    );
+    assert!(jobs.join("active/work").exists() && !jobs.join("stale").exists());
+    assert_eq!(s.plugin_jobs_count, 0);
+}
+
+#[test]
+fn storage_orphan_thumbnails() {
+    use std::fs;
+    let (_tmp, store, b, _) = fixture();
+    let thumbs = Path::new(&b.space_dir).join("thumbs");
+    fs::create_dir_all(&thumbs).unwrap();
+    for file in ["live.jpg", "gone.webp"] {
+        fs::write(thumbs.join(file), "123").unwrap();
+    }
+    store
+        .update(&b.space_dir, |board| {
+            board.artifacts.push(CanvasArtifact {
+                id: "live".into(),
+                filename: "live.png".into(),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    let s = store.storage_summary(&b.space_dir).unwrap();
+    assert_eq!(
+        (
+            s.thumbs_count,
+            s.thumbs_bytes,
+            s.orphan_thumbs_count,
+            s.orphan_thumbs_bytes
+        ),
+        (2, 6, 1, 3)
+    );
+    let s = store
+        .cleanup_space_caches(
+            &b.space_dir,
+            CacheCleanupOptions {
+                prune_orphan_thumbs: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(s.thumbs_count, 1);
+    assert!(thumbs.join("live.jpg").exists() && !thumbs.join("gone.webp").exists());
+}
+
+#[test]
+fn storage_atomic_compression() {
+    use std::fs;
+    let (_tmp, store, b, events) = fixture();
+    let d = &b.space_dir;
+    let src = Path::new(&b.assets_dir).join("original.png");
+    use image::{
+        codecs::png::{CompressionType, FilterType, PngEncoder},
+        ImageEncoder,
+    };
+    PngEncoder::new_with_quality(
+        fs::File::create(&src).unwrap(),
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(
+        &vec![128; 512 * 512 * 3],
+        512,
+        512,
+        image::ExtendedColorType::Rgb8,
+    )
+    .unwrap();
+    let art = CanvasArtifact {
+        id: "original".into(),
+        filename: "original.png".into(),
+        x: 23.,
+        y: -45.,
+        w: 64.,
+        h: 64.,
+        recipe: Some(ArtifactRecipe {
+            prompt: Some("keep".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    store
+        .update(d, |board| {
+            board.artifacts.push(art.clone());
+            Ok(())
+        })
+        .unwrap();
+    let request = || CompressAssetsRequest {
+        artifact_ids: vec![art.id.clone()],
+        image_mode: ImageMode::WebpLossless,
+        ..Default::default()
+    };
+    let r = store
+        .compress_with(d, request(), |src, out, _, _| {
+            fs::copy(src, out)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((r.skipped, r.saved_bytes), (1, 0));
+    assert!(src.exists());
+    store.fail_next_write(d);
+    let r = store
+        .compress_with(d, request(), |_, out, _, _| {
+            fs::write(out, "tiny")?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(r.errors.len(), 1);
+    assert_eq!(fs::read_dir(&b.assets_dir).unwrap().count(), 1);
+    assert!(src.exists());
+    let before = events.lock().unwrap().len();
+    let r = if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok()
+    {
+        store.compress_space_assets(d, request()).unwrap()
+    } else {
+        store
+            .compress_with(d, request(), |_, out, _, _| {
+                image::RgbImage::new(64, 64).save(out)?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    assert_eq!(r.compressed, 1, "{:?}", r.errors);
+    assert!(r.saved_bytes > 0 && !src.exists());
+    assert_eq!(events.lock().unwrap().len(), before + 1);
+    let a = store.board(d).unwrap().artifacts.remove(0);
+    assert_eq!((a.id, a.x, a.y, a.w, a.h), (art.id, 23., -45., 64., 64.));
+    assert_eq!(a.recipe.unwrap().prompt.as_deref(), Some("keep"));
+    assert_eq!(a.mime_type, "image/webp");
+    assert!(image::open(a.file_path).is_ok());
+}
+
+#[test]
+fn storage_candidate_filters_and_sorting() {
+    let (_tmp, store, b, _) = fixture();
+    store
+        .update(&b.space_dir, |board| {
+            for (name, kind, size) in [
+                ("image.TIFF", MediaKind::Image, 524288),
+                ("tiny.png", MediaKind::Image, 524287),
+                ("mask.png", MediaKind::Mask, 524288),
+                ("photo.jpg", MediaKind::Image, 524288),
+                ("small.webm", MediaKind::Video, 3145727),
+                ("large.mkv", MediaKind::Video, 3145728),
+                ("compressed.webp", MediaKind::Image, 524288),
+            ] {
+                std::fs::File::create(Path::new(&b.assets_dir).join(name))?.set_len(size)?;
+                board.artifacts.push(CanvasArtifact {
+                    id: name.into(),
+                    filename: name.into(),
+                    media_kind: kind,
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    let s = store.storage_summary(&b.space_dir).unwrap();
+    assert_eq!(
+        s.compressible_assets
+            .into_iter()
+            .map(|a| a.filename)
+            .collect::<Vec<_>>(),
+        ["large.mkv", "image.TIFF"]
+    );
+}
+
+#[test]
+fn storage_ffmpeg_video() {
+    use std::process::Command;
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let (_tmp, store, b, _) = fixture();
+    let src = Path::new(&b.assets_dir).join("clip.mov");
+    let made = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=640x480:rate=8:duration=1",
+            "-c:v",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+        ])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    store
+        .update(&b.space_dir, |board| {
+            board.artifacts.push(CanvasArtifact {
+                id: "clip".into(),
+                filename: "clip.mov".into(),
+                media_kind: MediaKind::Video,
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    let result = store
+        .compress_space_assets(
+            &b.space_dir,
+            CompressAssetsRequest {
+                artifact_ids: vec!["clip".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(result.compressed, 1, "{:?}", result.errors);
+    let a = store.board(&b.space_dir).unwrap().artifacts.remove(0);
+    assert_eq!(a.mime_type, "video/mp4");
+    assert!(!src.exists() && result.saved_bytes > 0);
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(a.file_path)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap()
+        .status
+        .success());
 }
