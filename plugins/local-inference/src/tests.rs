@@ -77,6 +77,80 @@ fn h3_args() {
     ));
 }
 #[test]
+fn h3_video_vae_arg() {
+    let path = job_dir("video-vae-profile").join("profiles.json");
+    profiles::save(
+        &path,
+        &json!({"name":"crisp","generatorId":"h3-ref2va","params":{"videoVae":"D:/models/vae/crisp.safetensors"}}),
+    )
+    .unwrap();
+    let args = |params: V| {
+        let (merged, _) = profiles::resolve_params(&path, "h3-ref2va", &params).unwrap();
+        h3::build(&request(merged), &paths(), &[]).unwrap()
+    };
+    for (params, expected) in [
+        (json!({"videoVae":"crisp"}), Some("crisp")),
+        (
+            json!({"profile":"crisp"}),
+            Some("D:/models/vae/crisp.safetensors"),
+        ),
+        (json!({"profile":"crisp","videoVae":"other"}), Some("other")),
+        (json!({"profile":"crisp","videoVae":null}), None),
+        (json!({"videoVae":""}), None),
+        (json!({}), None),
+    ] {
+        let plan = args(params);
+        match expected {
+            Some(v) => assert!(has(&plan, "--video-vae", v), "{v}"),
+            None => assert!(!plan.args.iter().any(|a| a == "--video-vae")),
+        }
+    }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+#[test]
+fn describe_exposes_h3_video_vaes() {
+    let dir = job_dir("video-vae-describe");
+    let models = json!({"dits":[],"loras":[],"video_vaes":[
+        {"file_name":"crisp.safetensors","path":"models/vae/crisp.safetensors"}
+    ]});
+    fs::write(dir.join("models.json"), models.to_string()).unwrap();
+    // Stub H3 CLI: prints the catalog for every subcommand.
+    #[cfg(windows)]
+    let exe = {
+        let exe = dir.join("h3-stub.cmd");
+        fs::write(&exe, "@type \"%~dp0models.json\"\r\n").unwrap();
+        exe
+    };
+    #[cfg(unix)]
+    let exe = {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("h3-stub");
+        fs::write(&exe, "#!/bin/sh\ncat \"$(dirname \"$0\")/models.json\"\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        exe
+    };
+    let desc = catalog::query(
+        &json!({"h3StudioPath":exe,"modelsRoot":dir,"profilesPath":dir.join("profiles.json")}),
+        "describe",
+        &V::Null,
+    )
+    .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let h3 = desc["generators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["generatorId"] == "h3-ref2va")
+        .unwrap();
+    let fields = h3["paramsSchema"].as_array().unwrap();
+    let index = fields.iter().position(|f| f["key"] == "videoVae").unwrap();
+    assert_eq!(fields[index - 1]["key"], "checkpoint");
+    assert_eq!(
+        fields[index]["options"],
+        json!([{"label":"crisp.safetensors","value":"models/vae/crisp.safetensors","hint":"vae"}])
+    );
+}
+#[test]
 fn sd_models() {
     for (name, flag) in [
         ("checkpoints/s.ckpt", "-m"),

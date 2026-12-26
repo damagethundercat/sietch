@@ -657,6 +657,7 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
     let encoders = scan(root, ENCODER_DIRS);
     let loras = scan(root, &["loras"]);
     let h3_loras = options(&models, "loras");
+    let h3_video_vaes = options(&models, "video_vaes");
     let manifest: V = serde_json::from_str(include_str!("../sietch-plugin.json"))?;
     let profile_store = profiles::load(&profiles::store_path(config)).unwrap_or_default();
     let (h3_profiles, h3_default_profile) = profiles::options_for(&profile_store, "h3-ref2va");
@@ -700,6 +701,7 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
     h3_profile_field,
     {"key":"preset","label":"프리셋","kind":"select","defaultValue":"pika","options":choices(&["pika","turbo4","quality"])},
     {"key":"checkpoint","label":"H3 DiT","kind":"select","options":dits,"description":"Auto if omitted"},
+    {"key":"videoVae","label":"Video VAE","kind":"select","options":h3_video_vaes,"description":"Auto if omitted"},
     {"key":"loras","label":"LoRAs","kind":"loras","options":h3_loras},
     {"key":"frames","label":"프레임","kind":"number","defaultValue":73,"min":22,"max":175,"description":"24fps, 17k+5 grid"},
     {"key":"size","label":"크기","kind":"select","defaultValue":"736x1312","options":choices(&["736x1312","1312x736","960x960","0x0"])},
