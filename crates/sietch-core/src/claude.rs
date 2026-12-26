@@ -661,6 +661,7 @@ pub(crate) async fn execute(
     account: &crate::ProviderAccount,
     system_prompt: Option<&str>,
     rx: &mut oneshot::Receiver<()>,
+    compact: bool,
 ) -> Result<(Option<String>, Option<RunLogUsage>)> {
     let cfg = app.settings.config()?;
     let mode = options.access_mode.unwrap_or(cfg.claude_access_mode);
@@ -681,33 +682,6 @@ pub(crate) async fn execute(
     let mut argv = args(mode, model, effort, thread.as_deref(), fast)?;
     if cfg.harness.isolate_cli {
         isolate_args(&mut argv, fast);
-    }
-    let previous = thread
-        .as_ref()
-        .and_then(|id| app.attached.lock().unwrap().get(id).cloned())
-        .unwrap_or_default();
-    let (mut snapshot, summary) = app.tool_context(&b.space_dir, thread.as_deref());
-    let (input, images) = codex::context(
-        &b,
-        &selection,
-        &options.references,
-        &options.extra_images,
-        options.blind_mode,
-        &user_prompt,
-        &app.settings,
-        thread.is_some(),
-        &previous,
-        summary.as_deref(),
-        options.handoff_context.as_deref(),
-        system_prompt,
-        AgentProvider::Claude,
-        &mut snapshot,
-    );
-    let (content, keys) = blocks(codex::mode_prompt(mode, input), images).await?;
-    {
-        let mut runs = app.runs.lock().unwrap();
-        let active = runs.get_mut(run).context("Run cancelled")?;
-        active.pending_images = keys;
     }
     let path = settings::resolve_claude(&cfg.claude_path);
     let path = path.to_string_lossy();
@@ -756,6 +730,54 @@ pub(crate) async fn execute(
     let slot = lease
         .downcast::<ClaudeSlot>()
         .context("Invalid Claude slot")?;
+    if compact {
+        let sid = thread.context("Missing Claude session")?;
+        slot.send(vec![json!({"type":"text","text":"/compact"})])
+            .await?;
+        let mut stream = Stream::default();
+        while !stream.finished {
+            let line = slot
+                .lines
+                .next_line()
+                .await?
+                .context("Claude disconnected")?;
+            stream.line(&line, &app.token, run, |_| {})?;
+        }
+        anyhow::ensure!(
+            stream.compacted && stream.thread.as_ref().is_none_or(|s| s == &sid),
+            "Claude did not confirm compaction"
+        );
+        slot.thread = Some(sid.clone());
+        app.pool.release(lease).await;
+        return Ok((Some(sid), stream.usage));
+    }
+    let previous = thread
+        .as_ref()
+        .and_then(|id| app.attached.lock().unwrap().get(id).cloned())
+        .unwrap_or_default();
+    let (mut snapshot, summary) = app.tool_context(&b.space_dir, thread.as_deref());
+    let (input, images) = codex::context(
+        &b,
+        &selection,
+        &options.references,
+        &options.extra_images,
+        options.blind_mode,
+        &user_prompt,
+        &app.settings,
+        thread.is_some(),
+        &previous,
+        summary.as_deref(),
+        options.handoff_context.as_deref(),
+        system_prompt,
+        AgentProvider::Claude,
+        &mut snapshot,
+    );
+    let (content, keys) = blocks(codex::mode_prompt(mode, input), images).await?;
+    {
+        let mut runs = app.runs.lock().unwrap();
+        let active = runs.get_mut(run).context("Run cancelled")?;
+        active.pending_images = keys;
+    }
     let guard = app.bind_slot(slot.id.clone(), run.to_owned(), b.space_dir.clone());
     let drive = async {
         slot.send(content).await?;
@@ -891,6 +913,10 @@ def text(line):
     assert v['type']=='user' and v['message']['role']=='user'
     return v['message']['content'][0]['text']
 for turn, line in enumerate(sys.stdin, 1):
+    if text(line)=='/compact':
+        print(json.dumps(dict(type='system',subtype='compact_boundary',session_id=sid)),flush=True)
+        print(json.dumps(dict(type='result',result='done',session_id=sid)),flush=True)
+        continue
     assert 'initial' in text(line)
     pathlib.Path('wire').write_text(json.dumps(dict(pid=os.getpid(),slot=slot,sid=sid,resume=resume,turn=turn)))
     print(json.dumps(dict(type='system',subtype='init',session_id=sid)),flush=True)
@@ -978,6 +1004,7 @@ for turn, line in enumerate(sys.stdin, 1):
                 &account,
                 None,
                 &mut rx,
+                false,
             );
             tokio::pin!(execute);
             timeout(Duration::from_secs(10), async {
@@ -1016,6 +1043,24 @@ for turn, line in enumerate(sys.stdin, 1):
         }
     }
 
+    #[tokio::test]
+    async fn compact_resumed_session() {
+        let m = Mock::new().await;
+        let r = m
+            .app
+            .compact_agent_thread(
+                m.board.space_dir.clone(),
+                "sid".into(),
+                AgentRunOptions {
+                    provider: Some(AgentProvider::Claude),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["compacted"], true);
+        m.app.shutdown().await;
+    }
     #[tokio::test]
     async fn warm_turn_rebinds_and_steers_without_resume() {
         let mut mock = Mock::new().await;

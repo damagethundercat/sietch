@@ -1,3 +1,4 @@
+import { DEFAULT_GUARD } from "./lib/contextGuard";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -10,7 +11,7 @@ import type {
   PluginDocChangedEvent,
   PluginDocSnapshot,
   PluginPanelSessionInfo,
-  AgentOptions,
+  AgentOptions, RunLogUsage,
   AgentProfile,
   AgentProvider,
   PanelWindowArgs,
@@ -131,6 +132,7 @@ export interface SietchApi {
   runPluginAction(pluginId: string, action: string, params?: Record<string, unknown>, spaceDir?: string): Promise<unknown>;
   cancelPluginJob(pluginId: string, jobId: string): Promise<void>;
   generateImage(args: GenerateImageArgs): Promise<CanvasArtifact>;
+  compactAgentThread(spaceDir: string, threadId: string, options: AgentOptions): Promise<{ threadId?: string; usage?: RunLogUsage | null; compacted: boolean }>;
   runAgent(
     spaceDir: string,
     prompt: string,
@@ -286,6 +288,7 @@ const tauriApi: SietchApi = {
   runPluginAction: (pluginId, action, params, spaceDir) => invoke("run_plugin_action", { pluginId, action, params, spaceDir }),
   cancelPluginJob: (pluginId, jobId) => invoke("cancel_plugin_job", { pluginId, jobId }),
   generateImage: (args) => invoke("generate_image", { ...args }),
+  compactAgentThread: (spaceDir, threadId, options) => invoke("compact_agent_thread", { spaceDir, threadId, options }),
   runAgent: (spaceDir, prompt, threadId, selection, options) =>
     invoke("run_agent", {
       spaceDir, prompt, threadId, selection,
@@ -670,6 +673,7 @@ class MockBackend {
     agentProfiles: [],
     autoFailover: true,
     customHarnessPrompt: "",
+    contextGuard: { ...DEFAULT_GUARD },
     harness: {
       isolateCli: true, includeBridgeGuide: true, includePlugins: true, includeSkills: true, includeSwarm: true,
       corePromptOverride: "", autoAiTitle: false,
@@ -1239,6 +1243,7 @@ class MockBackend {
       s.autoFailover = u.autoFailover ?? s.autoFailover;
       if (u.contextWindowOverrides) s.contextWindowOverrides = { ...u.contextWindowOverrides };
       if (u.customHarnessPrompt !== undefined) s.customHarnessPrompt = u.customHarnessPrompt.trim();
+      if (u.contextGuard) s.contextGuard = { ...u.contextGuard };
       if (u.harness) s.harness = { ...u.harness, corePromptOverride: u.harness.corePromptOverride.trim() };
       if (u.defaultProfileId !== undefined) s.defaultProfileId = u.defaultProfileId || undefined;
       if (u.spacesRoot !== undefined) s.spacesRoot = u.spacesRoot;
@@ -1544,6 +1549,7 @@ class MockBackend {
       { id: "codex", label: "Codex", path: "C:/Users/preview/.codex/skills", skillCount: 2 },
     ],
     openSkillsFolder: async (scope, { spaceDir, slug } = {}) => this.skillRoot(scope, spaceDir) + (slug ? `/${slug}` : ""),
+    compactAgentThread: async (_, threadId) => ({ threadId, compacted: true }),
     runAgent: async (spaceDir, prompt, threadId, selection, options) => {
       if (this.board(spaceDir).localOnly) throw new Error("로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다");
       const runId = uid("run");

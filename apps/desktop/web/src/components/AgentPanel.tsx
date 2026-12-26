@@ -1,7 +1,7 @@
 import { AgentPlanPill } from "./AgentPlanPill";
 import { MarkdownView } from "./MarkdownView";
 import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
-import { ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
+import { Minimize2, ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { api, blobToBase64, errorText, mediaSrc } from "../api";
 import { artifactCaption, useArtifactSrc } from "../lib/artifact";
@@ -121,7 +121,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
-  const { turns = [], plan, running = false, provider = "codex", usage, accountId, profileId, fastMode, blindMode = false, queued = [] } = session.get(id) ?? {};
+  const { turns = [], compacting, threadId, plan, running = false, provider = "codex", usage, accountId, profileId, fastMode, blindMode = false, queued = [] } = session.get(id) ?? {};
   // A profile deleted in Settings simply stops applying.
   const savedProfile = settings?.agentProfiles.find((p) => p.id === profileId && p.provider === provider);
   // Fast Mode set by hand wins over the profile and leaves the rest of it alone.
@@ -233,10 +233,11 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   const skills = useSkills(board?.spaceDir, !!skillToken);
   const skillMatches = useMemo(() => (skillText === undefined ? [] : matchSkills(skills, skillText).slice(0, MAX_SUGGESTIONS)), [skills, skillText]);
   // Commands only work at the start of a message.
-  const command = !!skillToken && !input.slice(0, skillToken.start).trim() && "blind".startsWith(skillToken.text.toLowerCase());
-  const commandCount = command ? 1 : 0;
+  const commands = skillToken && !input.slice(0, skillToken.start).trim()
+    ? ["blind", "compact"].filter((name) => name.startsWith(skillToken.text.toLowerCase())) : [];
+  const commandCount = commands.length;
   // A finished `/slug` needs no more suggestions, so Enter sends it.
-  const skillDone = command ? skillText?.toLowerCase() === "blind"
+  const skillDone = commandCount ? commands.includes(skillText?.toLowerCase() ?? "")
     : skillMatches.length === 1 && skillMatches[0].slug.toLowerCase() === skillText?.toLowerCase();
   const suggestingSkills = !!skillToken && skillToken.start !== dismissed && commandCount + skillMatches.length > 0 && !skillDone;
   const suggesting = suggestingRefs || suggestingSkills;
@@ -246,7 +247,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   useEffect(() => setDismissed(null), [tokenStart]);
   const optionCount = suggestingRefs ? suggestions.length : commandCount + skillMatches.length;
   const choice = Math.min(cursor, optionCount - 1);
-  const pick = (i: number) => openToken && insertWord(suggestingRefs ? suggestions[i].alias : i < commandCount ? "/blind" : `/${skillMatches[i - commandCount].slug}`, openToken.start, caret!);
+  const pick = (i: number) => openToken && insertWord(suggestingRefs ? suggestions[i].alias : i < commandCount ? "/" + commands[i] : `/${skillMatches[i - commandCount].slug}`, openToken.start, caret!);
   const listId = useId();
   const optionProps = (i: number) => ({
     id: `${listId}-${i}`,
@@ -324,6 +325,15 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
 
   const send = () => {
     if (!canSend || !board) return;
+    if (input.trim().toLowerCase() === "/compact") {
+      if (!threadId) return setNotice("먼저 대화를 시작하세요.");
+      if (running || compacting || queued.length) return setNotice("진행 중인 작업이 끝난 뒤 다시 시도하세요.");
+      setNotice(null);
+      setDraft("");
+      setCaret(null);
+      void session.compactFor(id);
+      return;
+    }
     const blindCommand = BLIND_COMMAND.exec(input.trim());
     const argument = blindCommand?.[1];
     if (blindCommand && (!argument || /^(on|off)$/i.test(argument))) {
@@ -439,13 +449,13 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
                   <span className="min-w-0 flex-1 truncate text-fg-muted">{r.label}</span>
                   {r.selected && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">선택됨</span>}
                 </div>
-              )) : <>{command && (
-                <div {...optionProps(0)}>
-                  <span className="shrink-0 pl-1.5 font-mono text-[12px] text-fg">/blind</span>
-                  <span className="min-w-0 flex-1 truncate text-fg-muted">블라인드 모드 켜기/끄기</span>
-                  {blindMode && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">켜짐</span>}
+              )) : <>{commands.map((name, i) => (
+                <div key={name} {...optionProps(i)}>
+                  <span className="shrink-0 pl-1.5 font-mono text-[12px] text-fg">/{name}</span>
+                  <span className="min-w-0 flex-1 truncate text-fg-muted">{name === "blind" ? "블라인드 모드 켜기/끄기" : "현재 대화의 컨텍스트 압축"}</span>
+                  {name === "blind" && blindMode && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">켜짐</span>}
                 </div>
-              )}{skillMatches.map((s, i) => (
+              ))}{skillMatches.map((s, i) => (
                 <div key={`${s.scope}:${s.slug}`} {...optionProps(i + commandCount)}>
                   <span className="max-w-[50%] shrink-0 truncate pl-1.5 font-mono text-[12px] text-fg">/{s.slug}</span>
                   <span className="shrink-0 rounded-[4px] border-[0.5px] border-line px-1.5 text-[11px] leading-[16px] text-fg-muted">{s.scope === "global" ? "전역" : "Space"}</span>
@@ -463,6 +473,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
               <button disabled={loading || running} onClick={() => void session.setBlindMode(id, false)} className={`shrink-0 rounded px-1 py-0.5 text-fg-soft hover:bg-pressed disabled:opacity-50 ${QUIET_FOCUS}`}>해제</button>
             </div>
           )}
+          {compacting && <div role="status" className="px-3 py-1 text-[11px] text-fg-muted">컨텍스트 압축 중…</div>}
           {notice && (
             <p role="alert" className="flex items-center gap-2 px-2 pb-1.5 text-[12px] text-fg-soft">
               <span className="min-w-0 flex-1 truncate" title={notice}>{notice}</span>
@@ -765,6 +776,15 @@ function UserBubble({ text, refs, ...view }: ItemProps & { text: string; refs: T
 function TurnView({ turn, onStopWorker, onOpenSubagent, onFork, ...view }: ItemProps & Pick<Props, "onOpenSubagent"> & {
   turn: Turn; onStopWorker: StopWorker; onFork: (turnId: string) => void;
 }) {
+  if (turn.role === "compact") return (
+    <div className="my-3 flex items-center gap-2 text-[11px] text-fg-muted">
+      <span className="h-[0.5px] flex-1 bg-current opacity-25" />
+      <span className="flex items-center gap-1.5 rounded-full border-[0.5px] border-current/20 px-2 py-0.5">
+        <Minimize2 size={11} />{turn.text}
+      </span>
+      <span className="h-[0.5px] flex-1 bg-current opacity-25" />
+    </div>
+  );
   if (turn.role === "user") return <UserBubble text={turn.text} refs={turn.refs} {...view} />;
   return (
     <RunItems

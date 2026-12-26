@@ -35,6 +35,7 @@ require('readline').createInterface({input:process.stdin}).on('line',line=>{
         if(params.configId==='thought_level')return send({id,error:{code:-32602,message:'unsupported'}});
         return send({id,result:{}});
     case 'session/prompt':
+        if(mode==='compact')return send({id,result:{stopReason:'end_turn',usage:{inputTokens:10,outputTokens:2}}});
         if(mode==='crash'){
             fs.writeSync(2,'boom '+env.SIETCH_API_TOKEN);
             process.exit(3);
@@ -355,5 +356,28 @@ async fn crash_retires_with_redacted_stderr() {
     assert!(message.ends_with(": boom [redacted]"), "{message}");
     assert!(m.app.slots.lock().unwrap().is_empty());
     assert!(matches!(m.acquire(), Acquired::Vacant(_)));
+    m.app.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_compaction() {
+    let m = Mock::new("compact").await;
+    let result = m
+        .app
+        .compact_agent_thread(
+            m.board.space_dir.clone(),
+            "s1".into(),
+            crate::AgentRunOptions {
+                provider: Some(crate::AgentProvider::Antigravity),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["usage"]["inputTokens"], 10);
+    assert!(m
+        .wire()
+        .iter()
+        .any(|m| m["params"]["prompt"] == json!([{"type":"text","text":"/compact"}])));
     m.app.shutdown().await;
 }

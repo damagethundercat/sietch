@@ -74,7 +74,58 @@ impl Default for HarnessConfig {
 }
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", default)]
+pub struct ContextGuardConfig {
+    pub enabled: bool,
+    pub idle_minutes: u32,
+    pub claude_idle_minutes: u32,
+    pub max_idle_minutes: u32,
+    pub min_idle_tokens: u64,
+    pub hard_cap_tokens: u64,
+    pub cooldown_minutes: u32,
+}
+impl Default for ContextGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_minutes: 30,
+            claude_idle_minutes: 45,
+            max_idle_minutes: 60,
+            min_idle_tokens: 150_000,
+            hard_cap_tokens: 400_000,
+            cooldown_minutes: 10,
+        }
+    }
+}
+impl ContextGuardConfig {
+    fn normalized(mut self) -> Self {
+        self.idle_minutes = self.idle_minutes.clamp(1, 1439);
+        self.claude_idle_minutes = self.claude_idle_minutes.clamp(1, 1439);
+        self.max_idle_minutes = self
+            .max_idle_minutes
+            .clamp(1 + self.idle_minutes.max(self.claude_idle_minutes), 1440);
+        self.min_idle_tokens = self.min_idle_tokens.clamp(1, 10_000_000);
+        self.hard_cap_tokens = self.hard_cap_tokens.clamp(self.min_idle_tokens, 10_000_000);
+        self.cooldown_minutes = self.cooldown_minutes.clamp(1, 1440);
+        self
+    }
+}
+#[test]
+fn context_guard_defaults_and_bounds() {
+    let c: Config = serde_json::from_str("{}").unwrap();
+    let value = serde_json::to_value(c).unwrap();
+    assert_eq!(
+        value["contextGuard"],
+        serde_json::json!({"enabled":true,"idleMinutes":30,"claudeIdleMinutes":45,"maxIdleMinutes":60,"minIdleTokens":150000,"hardCapTokens":400000,"cooldownMinutes":10})
+    );
+    let c: ContextGuardConfig =
+        serde_json::from_str(r#"{"maxIdleMinutes":0,"hardCapTokens":0}"#).unwrap();
+    let c = c.normalized();
+    assert_eq!((c.max_idle_minutes, c.hard_cap_tokens), (46, 150000));
+}
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Config {
+    pub context_guard: ContextGuardConfig,
     pub harness: HarnessConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub context_window_overrides: BTreeMap<String, u64>,
@@ -111,6 +162,7 @@ impl Default for Config {
             accounts: accounts::seed(),
             agent_profiles: vec![],
             context_window_overrides: Default::default(),
+            context_guard: Default::default(),
             harness: Default::default(),
             custom_harness_prompt: String::new(),
             default_profile_id: None,
@@ -199,6 +251,9 @@ impl Settings {
     pub fn update(&self, u: SettingsUpdate) -> Result<()> {
         let _guard = self.lock.lock().unwrap();
         let mut c = self.config()?;
+        if let Some(g) = u.context_guard {
+            c.context_guard = g.normalized();
+        }
         if let Some(map) = u.context_window_overrides {
             let mut overrides = BTreeMap::new();
             for (key, value) in map {
@@ -328,6 +383,7 @@ impl Settings {
             self.discover_claude(&c.claude_path, c.default_account(AgentProvider::Claude))
         );
         Ok(AppSettings {
+            context_guard: c.context_guard,
             accounts: c.accounts,
             agent_profiles: c.agent_profiles,
             context_window_overrides: c.context_window_overrides,

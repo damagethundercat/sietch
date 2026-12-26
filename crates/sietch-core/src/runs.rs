@@ -209,6 +209,12 @@ impl Backend {
     pub(crate) fn begin_run(&self, log: RunLogEntry, cancel: oneshot::Sender<()>) -> Result<()> {
         // Admission and insertion share the lock with parent removal.
         let mut runs = self.runs.lock().unwrap();
+        if let Some(tid) = &log.thread_id {
+            anyhow::ensure!(
+                !self.compacting.lock().unwrap().contains(tid),
+                "Thread is compacting"
+            );
+        }
         if let Some(parent) = &log.parent_run_id {
             swarm::admit(&runs, parent)?;
         }

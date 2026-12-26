@@ -245,7 +245,7 @@ function AgentMini({ session, id }: { session: AgentSession; id: string }) {
     <span className="absolute inset-0 flex flex-col px-3 pb-3" style={{ paddingTop: TILE_HEADER_H }}>
       <span className="flex min-h-0 flex-1 flex-col justify-end gap-4 overflow-hidden px-1 pb-4">
         {turns.map((turn) =>
-          turn.role === "user" ? (
+          turn.role === "compact" ? <span key={turn.id} className="text-center text-xs text-fg-muted">{turn.text}</span> : turn.role === "user" ? (
             <span key={turn.id} className="user-bubble shrink-0 self-end">{turn.text.slice(0, 300)}</span>
           ) : (
             <span key={turn.id} className="shrink-0 text-[14px] leading-[23px] whitespace-pre-wrap text-fg">

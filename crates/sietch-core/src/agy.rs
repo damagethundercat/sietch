@@ -472,6 +472,9 @@ impl Client<'_> {
 
     fn update(&mut self, p: &Value) {
         record_usage(&mut self.usage, &p["update"]);
+        if self.run.is_empty() {
+            return;
+        }
         let Some(event) = update(self.run, &p["update"], &mut self.titles) else {
             return;
         };
@@ -522,7 +525,11 @@ impl Client<'_> {
     }
 
     /// Loads `thread` or a new session. Returns its id and whether `thread` was continued.
-    async fn load_session(&mut self, thread: Option<&str>) -> Result<(String, bool)> {
+    async fn load_session(
+        &mut self,
+        thread: Option<&str>,
+        require_resume: bool,
+    ) -> Result<(String, bool)> {
         if let Some(sid) = thread.filter(|sid| self.server.loaded_session.as_deref() == Some(*sid))
         {
             return Ok((sid.to_owned(), true));
@@ -544,6 +551,10 @@ impl Client<'_> {
             }
         }
         let continued = resumed.is_some();
+        anyhow::ensure!(
+            !require_resume || continued,
+            "Cannot resume Antigravity session"
+        );
         let sid = match resumed {
             Some(sid) => sid,
             None => {
@@ -658,6 +669,7 @@ pub(crate) async fn execute(
     account: &crate::ProviderAccount,
     system_prompt: Option<&str>,
     rx: &mut oneshot::Receiver<()>,
+    compact: bool,
 ) -> Result<(Option<String>, Option<RunLogUsage>)> {
     use AgentAccessMode::{AcceptEdits, Auto, FullAccess, Plan};
     let cfg = app.settings.config()?;
@@ -722,13 +734,40 @@ pub(crate) async fn execute(
             .unwrap_or_default(),
         generating: Default::default(),
         app,
-        run,
+        run: if compact { "" } else { run },
         mode,
         titles: HashMap::new(),
     };
+    if compact {
+        client.initialize().await?;
+        let (sid, resumed) = client.load_session(thread.as_deref(), true).await?;
+        anyhow::ensure!(
+            resumed && thread.as_ref() == Some(&sid),
+            "Cannot resume Antigravity session"
+        );
+        client.configure(&sid, wire, model, effort).await?;
+        client.usage = None;
+        let reply = check(
+            client
+                .call(
+                    "session/prompt",
+                    json!({"sessionId":sid,"prompt":[{"type":"text","text":"/compact"}]}),
+                )
+                .await?,
+        )?;
+        anyhow::ensure!(
+            reply["stopReason"].as_str().is_none_or(|s| s == "end_turn"),
+            "Antigravity compaction interrupted"
+        );
+        let mut usage = client.usage.take();
+        record_usage(&mut usage, &reply);
+        drop(guard);
+        app.pool.release(lease).await;
+        return Ok((Some(sid), usage));
+    }
     let start = async {
         client.initialize().await?;
-        let (sid, resumed) = client.load_session(thread.as_deref()).await?;
+        let (sid, resumed) = client.load_session(thread.as_deref(), false).await?;
         if thread.is_some() && !resumed {
             app.emit_event(AgentEvent::Thinking{run_id:run.into(),text:"이전 Antigravity 세션을 이어받지 못해 새 세션으로 전환하고 대화 요약을 전달했습니다.".into(),delta:None});
         }

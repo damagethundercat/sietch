@@ -878,7 +878,105 @@ fn render(layers: &[HarnessLayer], resuming: bool, last: &mut Announcement) -> S
     }
     out
 }
+struct CompactGuard<'a>(&'a Backend, String);
+impl Drop for CompactGuard<'_> {
+    fn drop(&mut self) {
+        self.0.compacting.lock().unwrap().remove(&self.1);
+    }
+}
 impl Backend {
+    pub async fn compact_agent_thread(
+        &self,
+        dir: String,
+        tid: String,
+        options: AgentRunOptions,
+    ) -> Result<Value> {
+        let b = self.store.board(&dir)?;
+        anyhow::ensure!(
+            !b.local_only && !tid.trim().is_empty(),
+            "Cannot compact this thread"
+        );
+        let cfg = self.settings.config()?;
+        let provider = options.provider.unwrap_or_default();
+        let account = cfg
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.provider == provider
+                    && a.enabled
+                    && options.account_id.as_ref().is_none_or(|id| id == &a.id)
+            })
+            .min_by_key(|a| a.is_default != Some(true))
+            .context("No enabled provider account")?;
+        let _guard = {
+            let runs = self.runs.lock().unwrap();
+            anyhow::ensure!(
+                !runs.values().any(|r| r.log.thread_id.as_ref() == Some(&tid)
+                    || r.resume_thread.as_ref() == Some(&tid))
+                    && self.compacting.lock().unwrap().insert(tid.clone()),
+                "Thread busy"
+            );
+            CompactGuard(self, tid.clone())
+        };
+        let (_tx, mut rx) = oneshot::channel();
+        let run = id();
+        let (_, usage) = tokio::time::timeout(Duration::from_secs(300), async {
+            match provider {
+                AgentProvider::Codex => server::execute(
+                    self,
+                    &run,
+                    &b,
+                    "/compact",
+                    &[],
+                    Some(&tid),
+                    &options,
+                    &cfg,
+                    account,
+                    &mut rx,
+                    &mut false,
+                    true,
+                )
+                .await?
+                .context("Codex app-server unavailable"),
+                AgentProvider::Claude => {
+                    claude::execute(
+                        self,
+                        &run,
+                        b,
+                        String::new(),
+                        Default::default(),
+                        Some(tid.clone()),
+                        options,
+                        account,
+                        None,
+                        &mut rx,
+                        true,
+                    )
+                    .await
+                }
+                AgentProvider::Antigravity => {
+                    agy::execute(
+                        self,
+                        &run,
+                        b,
+                        String::new(),
+                        Default::default(),
+                        Some(tid.clone()),
+                        options,
+                        account,
+                        None,
+                        &mut rx,
+                        true,
+                    )
+                    .await
+                }
+            }
+        })
+        .await??;
+        self.mark_compacted(&tid);
+        Ok(json!({"threadId":tid,"compacted":true,"usage":usage}))
+    }
+
     pub fn preview_agent_harness(
         &self,
         space_dir: Option<String>,
@@ -1409,6 +1507,7 @@ impl Backend {
                             &account,
                             system_prompt.as_deref(),
                             &mut rx,
+                            false,
                         )
                         .await
                     }
@@ -1424,6 +1523,7 @@ impl Backend {
                             &account,
                             system_prompt.as_deref(),
                             &mut rx,
+                            false,
                         )
                         .await
                     }
@@ -1539,6 +1639,7 @@ impl Backend {
             account,
             cancel,
             compacted,
+            false,
         )
         .await?
         {

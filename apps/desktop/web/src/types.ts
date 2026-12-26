@@ -486,7 +486,18 @@ export interface HarnessPreview {
   isolation: ProviderIsolationStatus[];
 }
 
+export interface ContextGuardConfig {
+  enabled: boolean;
+  idleMinutes: number;
+  claudeIdleMinutes: number;
+  maxIdleMinutes: number;
+  minIdleTokens: number;
+  hardCapTokens: number;
+  cooldownMinutes: number;
+}
+
 export interface AppSettings {
+  contextGuard: ContextGuardConfig;
   spacesRoot: string;        // Default: D:\Projects\Spaces (win) or ~/Projects/Spaces (mac/linux)
   codexPath: string;         // Default "" (auto-detect `codex` on PATH)
   codexModel: string;        // Default "" (use Codex config default or first discovered model)
@@ -525,6 +536,7 @@ export interface AppSettings {
 }
 
 export interface SettingsUpdate {
+  contextGuard?: ContextGuardConfig;
   spacesRoot?: string;
   codexPath?: string;
   codexModel?: string;

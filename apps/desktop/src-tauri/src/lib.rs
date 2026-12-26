@@ -1495,6 +1495,17 @@ async fn steer_agent(
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
+async fn compact_agent_thread(
+    app: State<'_, Arc<Backend>>,
+    space_dir: String,
+    thread_id: String,
+    options: AgentRunOptions,
+) -> Result<serde_json::Value, String> {
+    app.compact_agent_thread(space_dir, thread_id, options)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn run_agent(
     app: State<'_, Arc<Backend>>,
     space_dir: String,
@@ -1860,6 +1871,7 @@ pub fn run() {
             broadcast_active_space,
             broadcast_focus_artifact,
             generate_image,
+            compact_agent_thread,
             run_agent,
             steer_agent,
             save_pasted_image,

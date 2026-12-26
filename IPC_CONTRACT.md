@@ -443,7 +443,18 @@ export interface SpaceSummary {
   updatedAt: string;
 }
 
+export interface ContextGuardConfig {
+  enabled: boolean; // true
+  idleMinutes: number; // 30
+  claudeIdleMinutes: number; // 45
+  maxIdleMinutes: number; // 60, exclusive
+  minIdleTokens: number; // 150000
+  hardCapTokens: number; // 400000
+  cooldownMinutes: number; // 10
+}
+
 export interface AppSettings {
+  contextGuard: ContextGuardConfig;
   spacesRoot: string;        // Default: D:\Projects\Spaces (win) or ~/Projects/Spaces (mac/linux)
   agyPath: string;           // Empty resolves PATH, then %LOCALAPPDATA%/agy/bin on Windows
   agyModel: string;          // Base slug from agy models
@@ -479,6 +490,7 @@ export interface AppSettings {
 }
 
 export interface SettingsUpdate {
+  contextGuard?: ContextGuardConfig;
   spacesRoot?: string;
   agyPath?: string;
   agyModel?: string;
@@ -675,6 +687,7 @@ export type AgentEvent =
 18. **`generate_image`** `({ spaceDir: string, modelId: string, prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number, params?: Record<string, unknown>, jobId?: string })` -> `CanvasArtifact`
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
     - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
+18a. **`compact_agent_thread`** `({ spaceDir: string, threadId: string, options: { provider: AgentProvider, accountId?: string, model?: string, reasoningEffort?: string, fastMode?: boolean, blindMode?: boolean, accessMode?: AgentAccessMode } })` -> `{ threadId: string, usage: RunLogUsage | null, compacted: boolean }`. Native session maintenance rejects busy threads and creates no run or user message. The client persists a compact divider in sessions.json.
 19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, fastMode?: boolean, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
     - Keep thread IDs scoped to their provider and account. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and per-account `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied, the host injects a bounded prior-conversation handoff block into the initial prompt. When `references` is provided, the host uses its exact ordered aliases (`@image1`, `@video1`, etc.), prioritizes explicit references for image attachment slots, persists them in `RunLogEntry`, and exposes them in `GET /context`. When `autoFailover` is enabled (defaults to `Config.autoFailover`, `true`) and a run fails with `errorKind === "quota"`, the runner automatically switches to the next enabled account of the same provider, emits a visible failover notice, starts a fresh thread with handoff context, and reports the new `accountId`/`threadId`.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
