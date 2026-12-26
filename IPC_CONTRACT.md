@@ -878,5 +878,7 @@ Use `postMessage` with the exact peer origin. The host checks both origin and fr
   - `{type:"sietch:lifecycle",visible:boolean,gpuBusy:boolean}`
   - `{type:"sietch:snapshotRequest",requestId:string}` (panel captures frame and POSTs to `urls.snapshotUrl` with `requestId`)
   - `{type:"sietch:openDoc",path:string,artifactId?:string}` (when user reopens a source doc from a Canvas artifact recipe)
+  - `{type:"sietch:dropArtifacts",artifacts}` (Canvas cards dropped on the panel, same item shape as `selection`. The Canvas selection does not change)
 - Host replies `{type:"sietch:response",requestId,ok:true,result}` or `{type:"sietch:response",requestId,ok:false,error,toasted?:boolean}`. When `toasted:true`, the host already showed a notification. Display the error inline without sending another toast.
 - Panel may send `{type:"sietch:focusArtifact",artifactId}` and `{type:"sietch:toast",message,kind}`.
+- Panel may send `{type:"sietch:dropSupport",artifacts:boolean}` at any time after `sietch:ready` to start or stop taking Canvas card drops. Off by default, and reset by every `sietch:ready`.

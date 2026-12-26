@@ -79,6 +79,7 @@ const queue = [];
 const ownGeneratedIds = new Map();
 const seenCardIds = new Set();
 let pinnedRefs = [],
+  dropSupport,
   lastAutoLoadedId,
   dirtySinceGenerate = false,
   submission = 0,
@@ -786,7 +787,14 @@ function references() {
   drawRewrite();
   const strip = $("refs");
   strip.hidden = !recipe || !acceptsReferences();
+  // The host offers this panel as a drop target only while the recipe can use references.
+  if (dropSupport !== !strip.hidden) {
+    dropSupport = !strip.hidden;
+    send({ type: "sietch:dropSupport", artifacts: dropSupport });
+  }
   if (strip.hidden) return;
+  if (!pinnedRefs.length)
+    return strip.replaceChildren(el("small", "캔버스 카드를 끌어다 놓아 참조 추가", "hint"));
   strip.replaceChildren(el("small", "참조 (snapref)"));
   for (const ref of pinnedRefs) {
     const chip = el("span", null, "line selection");
@@ -794,17 +802,20 @@ function references() {
       pin(pinnedRefs.filter((r) => r !== ref)), ref.label + " 참조 제거"));
     strip.append(chip);
   }
-  const candidates = (context.selection || []).filter((a) =>
-    ["image", "video"].includes(a.mediaKind) && !pinnedRefs.some((r) => r.id === a.id));
-  if (candidates.length)
-    strip.append(button("+ 선택 카드 참조", () => pin([...pinnedRefs,
-      ...candidates.map(({ id, label, mediaKind }) => ({ id, label: label || mediaKind, mediaKind })),
-    ])));
-  if (pinnedRefs.length) {
-    const clear = button("비우기", () => pin([]));
-    clear.className = "quiet";
-    strip.append(clear);
-  }
+  const clear = button("비우기", () => pin([]));
+  clear.className = "quiet";
+  strip.append(clear);
+}
+/** Cards dragged from the canvas become references. The settings being edited stay as they are. */
+function dropReferences(artifacts) {
+  if (!ready || !recipe || !acceptsReferences() || !Array.isArray(artifacts)) return;
+  const usable = artifacts.filter((a) => a?.id && ["image", "video"].includes(a.mediaKind));
+  if (!usable.length) return toast("이미지나 영상 카드만 참조할 수 있습니다");
+  const added = usable.filter((a) => !pinnedRefs.some((r) => r.id === a.id));
+  if (!added.length) return toast("이미 추가된 참조입니다");
+  pin([...pinnedRefs,
+    ...added.map(({ id, label, mediaKind }) => ({ id, label: label || mediaKind, mediaKind }))]);
+  toast("참조 이미지 추가됨");
 }
 // The v2 host usually sends only selection. Deselecting a pin is not deletion.
 function schedulePrune() {
@@ -2228,6 +2239,7 @@ window.addEventListener("message", ({ source, origin, data }) => {
         }),
       );
   } else if (data.type === "sietch:context") onContext(data);
+  else if (data.type === "sietch:dropArtifacts") dropReferences(data.artifacts);
   else if (data.type === "sietch:openDoc" && data.artifactId) {
     pendingRestoreArtifactId = data.artifactId;
     applyPendingRestore();
