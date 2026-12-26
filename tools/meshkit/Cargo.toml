@@ -1,0 +1,20 @@
+[package]
+name = "meshkit"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+glam = "0.30"
+csgrs = { version = "0.20.1", default-features = false, features = ["f64","earcut"] }
+nalgebra = "0.33"
+earcutr = "0.4"
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+anyhow = "1"
+png = "0.17"
+font8x8 = "0.3"
+rayon = "1"
+fs2 = "0.4"
+
