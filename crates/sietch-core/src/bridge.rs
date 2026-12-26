@@ -68,6 +68,7 @@ pub struct Backend {
     pub(crate) attached: Mutex<HashMap<String, HashSet<String>>>,
     pub(crate) swarm_notify: tokio::sync::Notify,
     pub(crate) workers: Mutex<HashMap<String, Vec<swarm::Worker>>>,
+    pub(crate) compacting: Mutex<std::collections::HashSet<String>>,
     pub(crate) runs: Mutex<HashMap<String, runs::Active>>,
 }
 type App = Arc<Backend>;
@@ -115,6 +116,7 @@ impl Backend {
             attached: Default::default(),
             swarm_notify: Default::default(),
             workers: Default::default(),
+            compacting: Default::default(),
             runs: Default::default(),
         });
         let weak = Arc::downgrade(&app);

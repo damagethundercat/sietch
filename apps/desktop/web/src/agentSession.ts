@@ -1,4 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { decideCompaction, TURN_SETTLE_MS } from "./lib/contextGuard";
+import { compactTokens } from "./lib/usage";
+import type { ContextGuardConfig } from "./types";
 import { api, errorText } from "./api";
 import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, PlanStep, PlanStepStatus, CanvasArtifact, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
 
@@ -43,6 +46,7 @@ export interface SubagentRun {
 }
 
 export type Turn =
+  | { id: string; role: "compact"; text: string; at: number; threadId: string; usage?: RunLogUsage }
   | { id: string; role: "user"; text: string; refs: TurnRef[] }
   | {
       id: string; role: "assistant"; plan?: PlanStep[]; runId: string | null; items: AssistantItem[]; status: "running" | "done" | "error"; subagents?: SubagentRun[];
@@ -79,8 +83,10 @@ export interface Chat {
   running: boolean;
   /** ISO time of the last prompt, or of creation. Older sessions get it from the run logs. */
   lastActiveAt?: string;
-  /** Token usage of the latest finished run of this thread. Restored from the run logs, never saved. */
+  /** Latest context usage, restored from a compaction notice or the run logs. */
   usage?: RunLogUsage;
+  compacting?: boolean;
+  slotOptions?: Pick<AgentOptions, "model" | "reasoningEffort" | "accessMode" | "fastMode">;
   /** Sent one by one as runs finish. Never saved. */
   queued?: QueuedMessage[];
 }
@@ -91,6 +97,7 @@ type Action =
   | { kind: "ensure" | "create"; id: string; provider?: AgentProvider }
   | { kind: "provider"; id: string; provider: AgentProvider }
   | { kind: "request" }
+  | { kind: "compact"; id: string }
   | { kind: "rename"; id: string; title: string; customized?: boolean }
   | { kind: "select" | "remove" | "cancel"; id: string }
   | { kind: "account"; id: string; accountId?: string }
@@ -217,9 +224,9 @@ function applyEvent(chat: Chat, e: AgentEvent) {
     case "finished":
       if (e.threadId) chat.threadId = e.threadId;
       if (e.accountId) chat.accountId = e.accountId;
-      if (e.usage) chat.usage = e.usage;
+      chat.usage = e.usage;
       next.status = "done";
-      next.finishedAt = new Date().toISOString();
+      chat.lastActiveAt = next.finishedAt = new Date().toISOString();
       chat.running = false;
       chat.runId = null;
       break;
@@ -300,6 +307,7 @@ function buildHandoff(turns: Turn[]): string | undefined {
   let size = 0;
   let logs = 0;
   for (const turn of turns.slice(-HANDOFF_TURNS).reverse()) {
+    if (turn.role === "compact") continue;
     const lines: string[] = [];
     if (turn.role === "user") {
       if (turn.refs.length) lines.push('[refs: ' + snippet(describeRefs(turn.refs), 320) + ']');
@@ -422,6 +430,9 @@ function sanitizeTurn(raw: unknown): Turn | null {
   if (!raw || typeof raw !== "object") return null;
   const t = raw as Record<string, unknown>;
   const id = typeof t.id === "string" && t.id ? t.id : nid();
+  if (t.role === "compact" && typeof t.text === "string" && typeof t.at === "number" && typeof t.threadId === "string") {
+    return { id, role: "compact", text: t.text, at: t.at, threadId: t.threadId, usage: t.usage as RunLogUsage | undefined };
+  }
   if (t.role === "user" && typeof t.text === "string") {
     const refs = Array.isArray(t.refs) ? (t.refs as TurnRef[]) : [];
     return { id, role: "user", text: t.text, refs };
@@ -468,7 +479,7 @@ function sanitizeLoaded(raw: unknown): State | null {
     const profileId = typeof s.profileId === "string" && s.profileId ? s.profileId : undefined;
     const last = turns.at(-1);
     const plan = last?.role === "assistant" ? last.plan : undefined;
-    sessions.push({ id: s.id, plan, provider, accountId, profileId, fastMode, blindMode: s.blindMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
+    sessions.push({ id: s.id, slotOptions: s.slotOptions as Chat["slotOptions"], plan, provider, accountId, profileId, fastMode, blindMode: s.blindMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
   }
   if (!sessions.length) return null;
   const activeSessionId =
@@ -531,7 +542,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
   function snapshotPayload() {
     return {
       activeSessionId: state.activeSessionId,
-      sessions: state.sessions.map(({ id, provider, accountId, profileId, fastMode, blindMode, title, titleCustomized, threadId, turns, lastActiveAt }) => ({
+      sessions: state.sessions.map(({ id, provider, accountId, profileId, fastMode, blindMode, title, titleCustomized, threadId, turns, lastActiveAt, slotOptions }) => ({
+        slotOptions,
         id,
         provider,
         accountId,
@@ -672,11 +684,70 @@ function createSpaceSessions(dir: string, detached: boolean) {
     }
   }
 
+  let guard: ContextGuardConfig | undefined;
+  let connected = false;
+  const timers = new Map<string, number>();
+  const retryAfter = new Map<string, number>();
+  function cancelSettle(id: string) {
+    window.clearTimeout(timers.get(id));
+    timers.delete(id);
+  }
+
+  async function compact(id: string, trigger: "idle" | "hard-cap" | "manual") {
+    const chat = find(id);
+    if (!connected || !ready() || !chat?.threadId || chat.running || chat.compacting || chat.queued?.length) return;
+    const { threadId } = chat;
+    let text = "수동 컴팩션 완료";
+    if (trigger !== "manual") {
+      const now = Date.now();
+      if (!guard?.enabled || now < (retryAfter.get(id) ?? 0)) return;
+      const activityAt = Date.parse(chat.lastActiveAt ?? "");
+      const previous = [...chat.turns].reverse().find((t) => t.role === "compact" && t.threadId === threadId);
+      const decision = decideCompaction({ ...chat, queued: false, activityAt }, now, guard, trigger,
+        previous?.role === "compact" ? { activityAt: previous.at, compactedAt: previous.at, activitySinceCompaction: activityAt > previous.at } : undefined);
+      if (!decision.compact) return;
+      const reason = trigger === "idle" ? `유휴 ${decision.idleMinutes}분` : "상한 도달";
+      text = `자동 컴팩션 · ${reason} (${compactTokens(decision.tokens)} 토큰)`;
+    }
+    cancelSettle(id);
+    update({ ...chat, compacting: true });
+    try {
+      const { model, reasoningEffort, accessMode, fastMode } = chat.slotOptions ?? {};
+      const result = await api.compactAgentThread(dir, threadId, {
+        provider: chat.provider, accountId: chat.accountId, blindMode: chat.blindMode,
+        model, reasoningEffort, accessMode, fastMode: fastMode ?? chat.fastMode,
+      });
+      if (!result.compacted) throw new Error("Compaction unconfirmed");
+      const current = find(id);
+      if (current?.threadId !== threadId) return;
+      const usage = result.usage ?? undefined;
+      const notice: Turn = { role: "compact", id: nid(), text, at: Date.now(), threadId, usage };
+      dirty = true;
+      update({ ...current, usage, turns: [...current.turns, notice] }, "immediate");
+    } catch (err) {
+      retryAfter.set(id, Date.now() + (guard?.cooldownMinutes ?? 10) * 60_000);
+      console.warn("[sietch] compaction failed", errorText(err));
+    } finally {
+      const current = find(id);
+      if (current) {
+        update({ ...current, compacting: false });
+        if (current.queued?.length) void dispatch({ kind: "sendQueued", id });
+      }
+    }
+  }
+
   /** After a run: name the conversation if it went well, then send the message the user could not wait with, or the next in line. */
   function settle(chat: Chat) {
     for (let i = steering.length - 1; i >= 0; i--) if (steering[i].shown && !state.sessions.some((s) => s.runId === steering[i].runId)) steering.splice(i, 1);
     const last = chat.turns.at(-1);
     const done = last?.role === "assistant" && last.status === "done";
+    if (done && connected && guard?.enabled) {
+      cancelSettle(chat.id);
+      timers.set(chat.id, window.setTimeout(() => {
+        timers.delete(chat.id);
+        void compact(chat.id, "hard-cap");
+      }, TURN_SETTLE_MS));
+    }
     if (done) void autoTitle(chat);
     if (urgent.has(chat.id)) sendUrgent(chat.id);
     else if (done) void dispatch({ kind: "sendQueued", id: chat.id });
@@ -796,9 +867,15 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const s = turns.some((t, i) => t !== chat.turns[i]) ? { ...chat, turns } : chat;
         if (!s.threadId || (s.usage && s.lastActiveAt)) return s;
         const own = logs.filter((l) => l.threadId === s.threadId && l.provider === s.provider);
-        const usage = s.usage ?? own.find((l) => l.usage)?.usage;
-        const lastActiveAt = s.lastActiveAt ?? own[0]?.startedAt;
-        return usage === s.usage && lastActiveAt === s.lastActiveAt ? s : { ...s, usage, lastActiveAt };
+        const last = turns.at(-1);
+        const usage = last?.role === "compact" && last.threadId === s.threadId ? last.usage : s.usage ?? own[0]?.usage;
+        const lastActiveAt = s.lastActiveAt ?? own[0]?.finishedAt ?? own[0]?.startedAt;
+        const latest = own[0];
+        const slotOptions = s.slotOptions ?? (latest && {
+          model: latest.model, reasoningEffort: latest.reasoningEffort, accessMode: latest.accessMode, fastMode: s.fastMode,
+        });
+        return usage === s.usage && lastActiveAt === s.lastActiveAt && slotOptions === s.slotOptions
+          ? s : { ...s, usage, lastActiveAt, slotOptions };
       });
       if (sessions.some((s, i) => s !== state.sessions[i])) publish({ ...state, sessions });
     } catch (err) {
@@ -867,7 +944,9 @@ function createSpaceSessions(dir: string, detached: boolean) {
     }
     if (!current) return;
     const { id, runId } = current;
+    if (current.compacting && ["provider", "account", "profile", "blind", "fast", "sendQueued"].includes(action.kind)) return;
     switch (action.kind) {
+      case "compact": return compact(id, "manual");
       case "rename": {
         const title = snippet(action.title, MAX_TITLE);
         if (!title) return;
@@ -977,7 +1056,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
       case "enqueue": {
         if (action.options.provider && action.options.provider !== current.provider) return;
         // A pop-out can be a moment behind, so whether to send or wait is decided here.
-        if (current.running) {
+        cancelSettle(id);
+        if (current.running || current.compacting) {
           const { prompt, selection, refs, options } = action;
           const message = { prompt, selection, refs, options };
           // A run that already sees the canvas cannot turn blind, so a blind message waits for the next one.
@@ -998,7 +1078,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
         pending++;
         dirty = true;
         untouched.delete(id);
-        update({ ...current, plan: undefined, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
+        const { model, reasoningEffort, accessMode, fastMode } = options;
+        update({ ...current, slotOptions: { model, reasoningEffort, accessMode, fastMode }, plan: undefined, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
         try {
           // Without a thread (another provider, or an error before one started) the CLI knows nothing of this chat.
           const handoffContext = current.blindMode ? undefined : options.handoffContext ?? buildHandoff(current.turns);
@@ -1068,8 +1149,15 @@ function createSpaceSessions(dir: string, detached: boolean) {
         listeners.delete(fn);
       };
     },
+    setGuard(config?: ContextGuardConfig) { guard = config; },
     connect() {
       if (!dir) return;
+      connected = !detached;
+      const interval = detached ? undefined : window.setInterval(() => {
+        if (guard?.enabled) for (const chat of state.sessions) {
+          if (chat.threadId && chat.usage) void compact(chat.id, "idle");
+        }
+      }, 60_000);
       if (!detached) void hydrate();
       const onUnload = () => flushSave();
       window.addEventListener("beforeunload", onUnload);
@@ -1088,6 +1176,9 @@ function createSpaceSessions(dir: string, detached: boolean) {
         else publish(state);
       }
       return () => {
+        connected = false;
+        window.clearInterval(interval);
+        timers.forEach((_, id) => cancelSettle(id));
         window.removeEventListener("beforeunload", onUnload);
         flushSave();
         bus?.close();
@@ -1098,7 +1189,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
 }
 
 /** New conversations start with `defaultProfile`. */
-export function useAgentSession(spaceDir = "", detached = false, defaultProfile?: AgentProfile) {
+export function useAgentSession(spaceDir = "", detached = false, defaultProfile?: AgentProfile, guard?: ContextGuardConfig) {
   const [spaces] = useState(() => new Map<string, ReturnType<typeof createSpaceSessions>>());
   if (!spaces.has(spaceDir)) spaces.set(spaceDir, createSpaceSessions(spaceDir, detached));
   const store = spaces.get(spaceDir)!;
@@ -1107,6 +1198,7 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
       if (s.read().sessions.some((c) => c.turns.some((t) => t.role === "assistant" && (t.runId === runId || t.subagents?.some((w) => w.runId === runId))))) return dir;
   });
   const [handleEvent] = useState(() => (event: AgentEvent) => spaces.forEach((s) => s.handleEvent(event)));
+  useEffect(() => store.setGuard(guard), [store, guard]);
   useEffect(store.connect, [store]);
   useEffect(() => store.setDefaultProfile(defaultProfile), [store, defaultProfile]);
   const state = useSyncExternalStore(store.subscribe, store.read);
@@ -1143,6 +1235,7 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     interruptAndSendQueued: (id: string, queueId: string) => store.dispatch({ kind: "interrupt", id, queueId }),
     /** Stops one subagent. Its lead and the others go on. */
     cancelSubagent: (subRunId: string): Promise<void> => api.cancelAgent(subRunId),
+    compactFor: (id: string) => store.dispatch({ kind: "compact", id }),
     cancelFor: (id: string) => store.dispatch({ kind: "cancel", id }),
     sendFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "send", id, prompt, selection, refs, options }),

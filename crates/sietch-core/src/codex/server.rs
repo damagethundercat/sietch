@@ -237,6 +237,7 @@ pub(super) async fn execute(
     account: &ProviderAccount,
     cancel: &mut oneshot::Receiver<()>,
     compacted: &mut bool,
+    compact: bool,
 ) -> Result<Option<Outcome>> {
     let path = settings::resolve(&cfg.codex_path);
     let key = SlotKey {
@@ -310,11 +311,6 @@ pub(super) async fn execute(
             );
         }
         let tid = server.thread.clone().context("No Codex thread")?;
-        app.emit_event(Thread {
-            run_id: run.into(),
-            thread_id: tid.clone(),
-            account_id: None,
-        });
         params["threadId"] = json!(tid);
         params["input"] = json!(inputs(input, images));
         params["sandboxPolicy"] = match mode {
@@ -329,15 +325,30 @@ pub(super) async fn execute(
         if !effort.is_empty() {
             params["effort"] = json!(effort)
         }
+        if compact {
+            anyhow::ensure!(
+                Some(tid.as_str()) == thread,
+                "Codex resumed a different thread"
+            );
+            let request = server
+                .send("thread/compact/start", json!({"threadId":tid}))
+                .await?;
+            return Ok((tid, request, Some(params)));
+        }
+        app.emit_event(Thread {
+            run_id: run.into(),
+            thread_id: tid.clone(),
+            account_id: None,
+        });
         let request = server.send("turn/start", params).await?;
-        Ok::<_, anyhow::Error>((tid, request))
+        Ok::<_, anyhow::Error>((tid, request, None))
     };
     let started = tokio::select! {
         _ = &mut *cancel => Err(anyhow::anyhow!("취소되었습니다")),
         r = timeout(Duration::from_secs(60), start) => r.map_err(anyhow::Error::from).and_then(|r| r),
     };
     let outcome = match started {
-        Ok((tid, request)) => {
+        Ok((tid, request, fallback)) => {
             let mut turn = Turn {
                 app,
                 run,
@@ -348,7 +359,11 @@ pub(super) async fn execute(
                 usage: None,
                 compacted,
             };
-            turn.drive(server, request, cancel).await
+            if let Some(params) = fallback {
+                turn.compact(server, request, params).await.map(Ok)
+            } else {
+                turn.drive(server, request, cancel).await
+            }
         }
         Err(e) => Err(e),
     };
@@ -375,6 +390,54 @@ struct Turn<'a> {
     compacted: &'a mut bool,
 }
 impl Turn<'_> {
+    async fn compact(
+        &mut self,
+        server: &mut Server,
+        mut request: u64,
+        params: Value,
+    ) -> Result<Outcome> {
+        let mut fallback = Some(params);
+        let mut turn = None;
+        loop {
+            let msg = server.read().await?;
+            if msg.get("id").is_some() {
+                if msg.get("method").is_some() {
+                    server.respond(&msg, self.mode).await?;
+                    continue;
+                }
+                if msg["id"] != request {
+                    continue;
+                }
+                if msg["error"]["code"] == -32601 && fallback.is_some() {
+                    request = server.send("turn/start", fallback.take().unwrap()).await?;
+                    continue;
+                }
+                let reply = result(&msg)?;
+                if let Some(id) = reply["turn"]["id"].as_str() {
+                    turn = Some(id.to_owned());
+                }
+                continue;
+            }
+            let p = &msg["params"];
+            if p["threadId"] != self.tid {
+                continue;
+            }
+            match msg["method"].as_str().unwrap_or_default() {
+                "turn/started" => turn = p["turn"]["id"].as_str().map(str::to_owned),
+                "thread/tokenUsage/updated" => self.notify("thread/tokenUsage/updated", p),
+                "thread/compacted" => break,
+                "turn/completed" if turn.as_ref().is_none_or(|id| p["turn"]["id"] == *id) => {
+                    anyhow::ensure!(
+                        p["turn"]["status"] == "completed",
+                        "Codex compaction failed"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok((Some(self.tid.clone()), self.usage.take()))
+    }
     // Outer errors mean the wire is no longer synchronized. A terminal turn
     // (including a confirmed interruption) leaves a reusable server.
     async fn drive(

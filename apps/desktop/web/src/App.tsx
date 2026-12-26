@@ -111,7 +111,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const importAtRef = useRef<{ x: number; y: number } | undefined>(undefined);
   const session = useAgentSession(popout && !agentPopout ? undefined : board?.spaceDir, !!agentPopout,
-    settings?.agentProfiles.find((p) => p.id === settings.defaultProfileId));
+    settings?.agentProfiles.find((p) => p.id === settings.defaultProfileId), settings?.contextGuard);
 
   // ------------------------------------------------------------------ helpers
 

@@ -29,6 +29,7 @@ type Save = (update: SettingsUpdate, message?: string) => Promise<boolean>;
 export function HarnessSettings({ settings, plugins, spaceDir, disabled, save, onToast, children }: {
   settings: AppSettings; plugins: PluginInfo[]; spaceDir?: string; disabled: boolean; save: Save; onToast: Toast; children: ReactNode;
 }) {
+  const guard = settings.contextGuard;
   const harness = settings.harness ?? DEFAULTS;
   const [preview, setPreview] = useState<HarnessPreview | null>(null);
   const [error, setError] = useState<string>();
@@ -77,6 +78,33 @@ export function HarnessSettings({ settings, plugins, spaceDir, disabled, save, o
                 {preview.isolation.map((status) => <IsolationBadge key={status.provider} status={status} />)}
               </div>
             )}
+          </SettingRow>
+          <SettingRow name="자동 컴팩션 (Context Guard)" on={guard.enabled} disabled={disabled}
+            description="대화가 유휴 상태이거나 한 턴을 마친 뒤 토큰 상한에 도달하면 컨텍스트를 압축합니다."
+            onClick={() => void save({ contextGuard: { ...guard, enabled: !guard.enabled } })}>
+            <details className="mt-2 text-xs text-fg-muted">
+              <summary className="cursor-pointer hover:text-fg">시간과 토큰 기준</summary>
+              <div className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(130px,1fr))] gap-3">
+                {([["idleMinutes", "기본 유휴 (분)"], ["claudeIdleMinutes", "Claude 유휴 (분)"], ["maxIdleMinutes", "상한 유휴 (분)"],
+                  ["minIdleTokens", "유휴 토큰 임계치"], ["hardCapTokens", "즉시 상한 토큰"], ["cooldownMinutes", "쿨다운 (분)"]] as const).map(([key, label]) =>
+                  <label key={key} className="grid gap-1">{label}
+                    <input key={guard[key]} type="number" min={1} max={key.endsWith("Tokens") ? 10000000 : key === "idleMinutes" || key === "claudeIdleMinutes" ? 1439 : 1440}
+                      disabled={disabled} defaultValue={guard[key]}
+                      className="min-w-0 rounded-md border-[0.5px] border-current/20 bg-transparent px-2 py-1.5 text-fg tabular-nums outline-none focus:border-current/60"
+                      onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                      onBlur={({ currentTarget: input }) => {
+                        const value = input.valueAsNumber;
+                        input.value = String(guard[key]);
+                        if (Number.isSafeInteger(value) && value > 0 && value !== guard[key]) {
+                          const next = { ...guard, [key]: Math.min(value, Number(input.max)) };
+                          next.maxIdleMinutes = Math.max(next.maxIdleMinutes, next.idleMinutes + 1, next.claudeIdleMinutes + 1);
+                          next.hardCapTokens = Math.max(next.hardCapTokens, next.minIdleTokens);
+                          void save({ contextGuard: next });
+                        }
+                      }} />
+                  </label>)}
+              </div>
+            </details>
           </SettingRow>
           <SettingRow name="자동 AI 채팅 제목 생성" on={harness.autoAiTitle} disabled={disabled}
             description="꺼두면 추가 AI 추론 없이 프롬프트 기반 로컬 제목을 즉시 사용합니다"

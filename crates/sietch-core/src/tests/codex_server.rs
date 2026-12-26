@@ -36,7 +36,13 @@ require('readline').createInterface({input:process.stdin}).on('line',line=>{
         if(mode==='failure')return send({id,error:{message:'auth '+env.SIETCH_API_TOKEN}});
         threadId=params.threadId||'thread';
         return reply({thread:{id:threadId}});
+    case 'thread/compact/start':
+        if(mode==='fallback')return send({id,error:{code:-32601,message:'unknown'}});
+        reply({});
+        notify('thread/tokenUsage/updated',{tokenUsage:{total:{totalTokens:200},last:{totalTokens:17}}});
+        return notify('thread/compacted',{});
     case 'turn/start':
+        if(mode==='fallback'){turnId='fallback';reply({turn:{id:turnId}});return finish('completed');}
         turnId='turn'+(++n);
         reply({turn:{id:turnId}});
         send({id:'command',method:'item/commandExecution/requestApproval',params:{command:'echo test'}});
@@ -322,6 +328,54 @@ async fn fallback_only_before_initialized() {
             m.wire().iter().any(|v| v["arg"] == "exec"),
             mode == "legacy"
         );
+        m.app.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn compact_rejects_running_thread() {
+    let mut m = Mock::new("warm").await;
+    let run = m.streaming(Some("thread")).await;
+    let error = m
+        .app
+        .compact_agent_thread(
+            m.board.space_dir.clone(),
+            "thread".into(),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Thread busy");
+    m.steer(&run).await;
+    m.app.shutdown().await;
+}
+#[tokio::test]
+async fn native_compaction() {
+    for mode in ["compact", "fallback"] {
+        let m = Mock::new(mode).await;
+        let result = m
+            .app
+            .compact_agent_thread(
+                m.board.space_dir.clone(),
+                "thread".into(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["compacted"], true);
+        if mode == "compact" {
+            assert_eq!(result["usage"]["contextTokens"], 17);
+        }
+        let wire = m.wire();
+        assert!(wire.iter().any(|m| m["method"] == "thread/compact/start"));
+        let fallback = wire.iter().find(|m| m["method"] == "turn/start");
+        assert_eq!(fallback.is_some(), mode == "fallback");
+        if let Some(m) = fallback {
+            assert_eq!(
+                m["params"]["input"],
+                json!([{"type":"text","text":"/compact"}])
+            );
+        }
         m.app.shutdown().await;
     }
 }

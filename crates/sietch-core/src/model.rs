@@ -125,6 +125,7 @@ pub struct SpaceSummary {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    pub context_guard: crate::settings::ContextGuardConfig,
     #[serde(default)]
     pub harness: crate::settings::HarnessConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -187,6 +188,7 @@ pub struct AppSettings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
+    pub context_guard: Option<crate::settings::ContextGuardConfig>,
     #[serde(default)]
     pub harness: Option<crate::settings::HarnessConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
