@@ -49,8 +49,10 @@
       position: absolute; right: 18px; bottom: 18px; display: flex; flex-direction: column;
       align-items: flex-end; gap: 8px; max-width: calc(100vw - 36px);
     }
-    .sietch-mj-view { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; max-width: 100%; pointer-events: auto; }
-    .sietch-mj-toast, .sietch-mj-card {
+    .sietch-mj-view { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; max-width: 100%; }
+    /* The gaps around the panel stay clickable for the page. */
+    .sietch-mj-view > * { pointer-events: auto; }
+    .sietch-mj-toast, .sietch-mj-card, .sietch-mj-panel {
       max-width: 100%; background: #18181b; border: 0.5px solid rgba(255, 255, 255, 0.16);
       border-radius: 12px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
     }
@@ -68,24 +70,59 @@
     .sietch-mj-dot[data-on="true"] { background: #e4e4e7; border-color: #e4e4e7; }
     .sietch-mj-card { width: 320px; padding: 10px; }
     .sietch-mj-help { margin: 2px 0 0; color: #a1a1aa; word-break: keep-all; }
-    .sietch-mj-head { display: flex; align-items: center; gap: 2px; }
+    .sietch-mj-panel {
+      display: flex; flex-direction: column; width: 440px; max-width: calc(100vw - 36px);
+      max-height: min(64vh, 540px); overflow: hidden;
+    }
+    .sietch-mj-panel.large { width: min(720px, calc(100vw - 36px)); max-height: min(82vh, 780px); }
+    .sietch-mj-head { display: flex; flex: none; align-items: center; gap: 6px; padding: 10px 10px 8px 12px; }
+    .sietch-mj-title { font-size: 13px; white-space: nowrap; }
+    .sietch-mj-count { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #a1a1aa; font-variant-numeric: tabular-nums; }
+    .sietch-mj-bar {
+      display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 2px; padding: 0 10px 8px;
+      border-bottom: 0.5px solid rgba(255, 255, 255, 0.14);
+    }
+    .sietch-mj-gap { flex: 1; }
+    .sietch-mj-small { height: 24px; padding: 0 8px; color: #a1a1aa; border-radius: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .sietch-mj-small:hover:enabled { color: #e4e4e7; background: #2f2f34; }
+    .sietch-mj-small:disabled { opacity: 0.5; }
+    .sietch-mj-small[aria-pressed="true"] { color: #e4e4e7; font-weight: 600; background: #2f2f34; }
+    .sietch-mj-small.armed, .sietch-mj-small.armed:hover:enabled { color: #18181b; font-weight: 600; background: #e4e4e7; }
+    .sietch-mj-list {
+      position: relative; display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; padding: 10px;
+      overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #3a3a40 transparent;
+    }
+    .sietch-mj-item { flex: none; padding: 8px; background: #222225; border: 0.5px solid rgba(255, 255, 255, 0.22); border-radius: 10px; }
+    .sietch-mj-row { display: flex; align-items: center; gap: 6px; padding-left: 2px; }
+    .sietch-mj-index { color: #a1a1aa; font-variant-numeric: tabular-nums; }
     .sietch-mj-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .sietch-mj-filled, .sietch-mj-page { padding: 0 4px; color: #a1a1aa; font-variant-numeric: tabular-nums; }
+    .sietch-mj-badge { flex: none; padding: 0 7px; font-size: 11px; line-height: 18px; background: #3a3a40; border-radius: 9px; }
     .sietch-mj-icon { flex: none; width: 22px; height: 22px; color: #a1a1aa; border-radius: 6px; }
     .sietch-mj-icon:hover { color: #e4e4e7; background: #2f2f34; }
+    .sietch-mj-well { margin: 6px 0 8px; padding: 6px 8px; background: #111113; border-radius: 8px; }
     .sietch-mj-text {
-      max-height: calc(4 * 1.45em + 12px); margin: 8px 0; padding: 6px 8px; overflow-y: auto;
-      overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
-      background: #111113; border-radius: 8px; scrollbar-width: thin; scrollbar-color: #3a3a40 transparent;
+      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden;
+      white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; cursor: text;
     }
+    .large .sietch-mj-text { -webkit-line-clamp: 8; }
+    .open .sietch-mj-text { display: block; }
+    .sietch-mj-more { margin-top: 2px; color: #a1a1aa; }
+    .sietch-mj-more:hover { color: #e4e4e7; }
+    .filled.sietch-mj-item { background: transparent; border-color: rgba(255, 255, 255, 0.14); }
+    .filled .sietch-mj-label, .filled .sietch-mj-text { color: #a1a1aa; font-weight: 400; }
+    .filled .sietch-mj-badge { color: #a1a1aa; background: #222225; }
+    .sietch-mj-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 20px 0; color: #a1a1aa; }
+    .sietch-mj-empty button { color: #e4e4e7; background: #222225; }
     .sietch-mj-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
-    .sietch-mj-ref { gap: 6px; max-width: 100%; height: 26px; padding: 0 8px 0 3px; background: #222225; border-radius: 6px; }
+    .sietch-mj-ref { gap: 6px; max-width: 100%; height: 26px; padding: 0 8px 0 3px; background: #2f2f34; border-radius: 6px; }
     .sietch-mj-ref span { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .sietch-mj-thumb { width: 20px; height: 20px; background: #111113; border-radius: 4px; }
     .sietch-mj-foot { display: flex; gap: 6px; }
-    .sietch-mj-foot button { height: 28px; padding: 0 12px; border-radius: 7px; background: #222225; }
+    .sietch-mj-foot button { height: 28px; padding: 0 12px; border-radius: 7px; background: #2f2f34; }
     .sietch-mj-foot button:hover, .sietch-mj-ref:hover { background: #3a3a40; }
-    .sietch-mj-foot .sietch-mj-primary { flex: 1; font-weight: 600; color: #18181b; background: #e4e4e7; }
+    .sietch-mj-foot .sietch-mj-fill { flex: 1; }
+    .large .sietch-mj-foot .sietch-mj-fill { max-width: 280px; }
+    .sietch-mj-foot .sietch-mj-primary { font-weight: 600; color: #18181b; background: #e4e4e7; }
     .sietch-mj-foot .sietch-mj-primary:hover { background: #fff; }
     @media (prefers-reduced-motion: reduce) { .sietch-mj-spinner { animation-duration: 2s; } }
   `;
@@ -94,8 +131,6 @@
     check: "M3 8.5l3.2 3.2L13 5",
     send: "M5 11l6-6M6 5h5v5",
     close: "M4 4l8 8M12 4l-8 8",
-    left: "M10 3L5 8l5 5",
-    right: "M6 3l5 5-5 5",
     down: "M3 6l5 5 5-5",
   };
   // The shadow root keeps Midjourney's styles out. The page policy cannot block a constructed sheet.
@@ -180,7 +215,7 @@
   /** Wakes the service worker, which keeps the bridge connection open, and catches up. */
   function heartbeat() {
     ask({ type: "SIETCH_GET_STATE" }).then(
-      (result) => result.ok && applyState({ ...result, overlayEnabled: result.settings.overlayEnabled }),
+      (result) => result.ok && applyState({ ...result, ...result.settings }),
       () => {},
     );
   }
@@ -188,16 +223,26 @@
     connected = !!next.connected;
     connectionError = next.error || "";
     const list = next.state?.prompts || [];
-    const fresh = list.findIndex((p) => p.status === "queued" && !seen.has(p.id));
-    const currentId = prompts[page]?.id;
+    const fresh = list.find((p) => p.status === "queued" && !seen.has(p.id));
     prompts = list;
     for (const { id } of list) seen.add(id);
-    if (fresh >= 0 && !(cardOpen && currentId)) page = fresh;
-    else {
-      const at = list.findIndex((p) => p.id === currentId);
-      page = at >= 0 ? at : Math.max(0, Math.min(page, list.length - 1));
+    if (typeof next.queueExpanded === "boolean") queueExpanded = next.queueExpanded;
+    if (fresh) {
+      scrollTarget = fresh.id;
+      if (filter === "filled") filter = "all";
+      // The confirmation was for the older prompts only.
+      armClear(false);
+      if (!collapsedByUser) cardOpen = true;
     }
-    if (fresh >= 0 && !collapsedByUser) cardOpen = true;
+    // A lost connection also empties the list, but the same prompts may come back.
+    if (connected) {
+      const ids = new Set(list.map((p) => p.id));
+      for (const id of cards.keys()) if (!ids.has(id)) cards.delete(id);
+      if (!list.length) {
+        filter = "all";
+        armClear(false);
+      }
+    }
     if (overlay !== next.overlayEnabled) setOverlay(next.overlayEnabled);
     render();
   }
@@ -491,7 +536,24 @@
 
   /* ------------------------------------------------------------------ dock */
   const seen = new Set();
-  let page = 0;
+  /** Prompt id → its element in the list, kept so a redraw loses no text selection or thumbnail. */
+  const cards = new Map();
+  const FILTERS = { all: "전체", queued: "대기", filled: "채움" };
+  const CONFIRM_TIME = 3500;
+  /** The second click of an accidental double click must not confirm. */
+  const DOUBLE_CLICK = 300;
+  const panel = el("div", "sietch-mj-panel");
+  const list = el("div", "sietch-mj-list");
+  panel.setAttribute("role", "region");
+  panel.setAttribute("aria-label", "프롬프트 큐");
+  let filter = "all";
+  let queueExpanded = false;
+  let listTop = 0;
+  /** Id of a new prompt to scroll to the next time the list is visible. */
+  let scrollTarget = "";
+  let armedAt = 0;
+  let armTimer = 0;
+  let clearing = false;
   let cardOpen = false;
   let collapsedByUser = false;
   let hintOpen = false;
@@ -499,12 +561,35 @@
 
   function render() {
     const mode = !overlay ? "off" : busy || selected.size ? "send" : prompts.length ? "prompts" : "idle";
-    const key = JSON.stringify([mode, busy, selected.size, connected, connectionError, prompts, page, cardOpen, hintOpen]);
+    const key = JSON.stringify([
+      mode, busy, selected.size, connected, connectionError, prompts, cardOpen, hintOpen,
+      filter, queueExpanded, armedAt, clearing, scrollTarget,
+    ]);
     if (key === drawn) return;
     drawn = key;
-    const focused = root.activeElement?.dataset.id;
-    view.replaceChildren(...{ off: () => [], send: sendBar, prompts: promptDock, idle: idleDock }[mode]());
-    if (focused) view.querySelector(`[data-id="${focused}"]`)?.focus({ preventScroll: true });
+    const focused = root.activeElement;
+    const id = focused?.dataset.id;
+    const wasOpen = panel.isConnected;
+    if (wasOpen) listTop = list.scrollTop;
+    place(view, { off: () => [], send: sendBar, prompts: promptDock, idle: idleDock }[mode]());
+    if (panel.isConnected) {
+      measure();
+      // A detached element forgets its scroll position.
+      if (list.scrollTop !== listTop) list.scrollTop = listTop;
+      const target = scrollTarget && cards.get(scrollTarget)?.node;
+      if (target?.isConnected) list.scrollTop = target.offsetTop - 10;
+      scrollTarget = "";
+    }
+    if (id && root.activeElement !== focused) {
+      [...view.querySelectorAll("[data-id]")].find((node) => node.dataset.id === id)?.focus({ preventScroll: true });
+    }
+  }
+  /** Like replaceChildren, but nodes that stay are not detached. */
+  function place(parent, nodes) {
+    for (const node of [...parent.childNodes]) if (!nodes.includes(node)) node.remove();
+    nodes.forEach((node, at) => {
+      if (parent.childNodes[at] !== node) parent.insertBefore(node, parent.childNodes[at] || null);
+    });
   }
   function sendBar() {
     const label = busy ? "보내는 중…" : `Sietch로 보내기 (${selected.size}장)`;
@@ -546,46 +631,136 @@
     return parts;
   }
   function promptDock() {
+    const queued = prompts.filter((p) => p.status === "queued").length;
     const parts = [];
-    if (cardOpen) parts.push(promptCard(prompts[page]));
-    parts.push(pill(`Sietch · ${prompts.length}`, cardOpen, () => setCard(!cardOpen)));
+    if (cardOpen) parts.push(queuePanel(queued));
+    parts.push(pill(queued ? `Sietch · 대기 ${queued}` : `Sietch · ${prompts.length}`, cardOpen, () => setCard(!cardOpen)));
     return parts;
   }
   function setCard(open) {
     cardOpen = open;
     collapsedByUser = !open;
+    armClear(false);
     render();
   }
-  function turn(step) {
-    page = (page + step + prompts.length) % prompts.length;
+  function setFilter(next) {
+    filter = next;
+    listTop = list.scrollTop = 0;
     render();
   }
-  function promptCard(prompt) {
-    const head = el("div", "sietch-mj-head", el("strong", "sietch-mj-label", prompt.label || "Midjourney 프롬프트"));
-    if (prompt.status === "filled") head.append(el("span", "sietch-mj-filled", "채움"));
-    if (prompts.length > 1) {
-      head.append(
-        button("prev", "sietch-mj-icon", "이전 프롬프트", () => turn(-1), icon("left")),
-        el("span", "sietch-mj-page", `${page + 1}/${prompts.length}`),
-        button("next", "sietch-mj-icon", "다음 프롬프트", () => turn(1), icon("right")),
-      );
+  async function toggleSize() {
+    queueExpanded = !queueExpanded;
+    render();
+    await must({ type: "SIETCH_SET_UI_PREF", queueExpanded });
+  }
+  function armClear(on) {
+    clearTimeout(armTimer);
+    armedAt = on ? Date.now() : 0;
+    if (!on) return;
+    armTimer = setTimeout(() => {
+      armClear(false);
+      render();
+    }, CONFIRM_TIME);
+  }
+  async function clearPrompts(targets) {
+    armClear(false);
+    clearing = true;
+    render();
+    try {
+      await must({ type: "SIETCH_DISMISS_PROMPTS", ids: targets.map((p) => p.id) });
+      if (filter === "filled") filter = "all";
+      toast(`프롬프트 ${targets.length}개를 지웠습니다`);
+    } finally {
+      clearing = false;
+      render();
     }
-    head.append(
+  }
+  function clearAll() {
+    if (armedAt) return Date.now() - armedAt < DOUBLE_CLICK ? undefined : clearPrompts(prompts);
+    armClear(true);
+    render();
+  }
+  function queuePanel(queued) {
+    const filled = prompts.filter((p) => p.status === "filled");
+    const counts = { all: prompts.length, queued, filled: filled.length };
+    const head = el("div", "sietch-mj-head",
+      el("strong", "sietch-mj-title", "프롬프트 큐"),
+      el("span", "sietch-mj-count", `대기 ${queued} · 전체 ${prompts.length}`),
+      button("size", "sietch-mj-small", "", toggleSize, queueExpanded ? "작게 보기" : "크게 보기"),
       button("collapse", "sietch-mj-icon", "접기", () => setCard(false), icon("down")),
-      button("dismiss", "sietch-mj-icon", "프롬프트 지우기", () => must({ type: "SIETCH_DISMISS_PROMPT", id: prompt.id }), icon("close")),
     );
-    const card = el("div", "sietch-mj-card", head, el("div", "sietch-mj-text", prompt.prompt));
-    if (prompt.references?.length) {
-      card.append(el("div", "sietch-mj-refs", ...prompt.references.map((reference) => referenceChip(prompt, reference))));
+    const bar = el("div", "sietch-mj-bar", ...Object.entries(FILTERS).map(([name, label]) => {
+      const tab = button("filter:" + name, "sietch-mj-small", "", () => setFilter(name), `${label} (${counts[name]})`);
+      tab.setAttribute("aria-pressed", String(filter === name));
+      return tab;
+    }), el("span", "sietch-mj-gap"));
+    if (filled.length) bar.append(button("clearFilled", "sietch-mj-small", "", () => clearPrompts(filled), "채움 정리"));
+    bar.append(button("clearAll", "sietch-mj-small" + (armedAt ? " armed" : ""), "", clearAll, armedAt ? "비우기 확인" : "전체 비우기"));
+    for (const node of bar.querySelectorAll('[data-id^="clear"]')) node.disabled = clearing;
+
+    const items = [];
+    prompts.forEach((prompt, at) => {
+      if (filter === "all" || prompt.status === filter) items.push(promptItem(prompt, at + 1));
+    });
+    if (!items.length) {
+      items.push(el("div", "sietch-mj-empty", `${FILTERS[filter]} 상태인 프롬프트가 없습니다`,
+        button("filterReset", "sietch-mj-small", "", () => setFilter("all"), "전체 보기")));
     }
-    card.append(el("div", "sietch-mj-foot",
-      button("fill", "sietch-mj-primary", "", () => fill(prompt), "입력창 채우기"),
-      button("copy", "sietch-mj-secondary", "", async () => {
+    panel.classList.toggle("large", queueExpanded);
+    place(list, items);
+    place(panel, [head, bar, list]);
+    return panel;
+  }
+  function promptItem(prompt, number) {
+    const { id } = prompt;
+    let card = cards.get(id);
+    if (!card) cards.set(id, (card = { drawn: "", open: false }));
+    const shown = JSON.stringify([number, prompt]);
+    if (card.drawn === shown) return card.node;
+    card.drawn = shown;
+    const filled = prompt.status === "filled";
+    const row = el("div", "sietch-mj-row",
+      el("span", "sietch-mj-index", "#" + number),
+      el("strong", "sietch-mj-label", prompt.label || "Midjourney 프롬프트"),
+      el("span", "sietch-mj-badge", filled ? "채움" : "대기"),
+      button("dismiss:" + id, "sietch-mj-icon", "프롬프트 지우기", () => must({ type: "SIETCH_DISMISS_PROMPT", id }), icon("close")),
+    );
+    card.text = el("div", "sietch-mj-text", prompt.prompt);
+    card.more = button("more:" + id, "sietch-mj-more", "", () => {
+      card.open = !card.open;
+      showOpen(card);
+      measure();
+    });
+    card.more.hidden = true;
+    const node = el("div", "sietch-mj-item" + (filled ? " filled" : ""), row, el("div", "sietch-mj-well", card.text, card.more));
+    if (prompt.references?.length) {
+      // The chips never change, and keeping them avoids another download.
+      card.refs ||= el("div", "sietch-mj-refs", ...prompt.references.map((reference) => referenceChip(prompt, reference)));
+      node.append(card.refs);
+    }
+    node.append(el("div", "sietch-mj-foot",
+      button("fill:" + id, "sietch-mj-fill" + (filled ? "" : " sietch-mj-primary"), "", () => fill(prompt), filled ? "다시 채우기" : "입력창 채우기"),
+      button("copy:" + id, "", "", async () => {
         await navigator.clipboard.writeText(prompt.prompt);
         toast("프롬프트를 복사했습니다");
       }, "복사"),
     ));
-    return card;
+    card.node = node;
+    showOpen(card);
+    return node;
+  }
+  function showOpen({ node, more, open }) {
+    node.classList.toggle("open", open);
+    more.textContent = open ? "간단히" : "더 보기";
+    more.setAttribute("aria-expanded", String(open));
+  }
+  /** Offers "더 보기" only where the text is cut off. */
+  function measure() {
+    const cut = [...cards.values()]
+      .filter(({ node, open }) => node.isConnected && !open)
+      .map(({ text, more }) => [more, text.scrollHeight > text.clientHeight + 1]);
+    for (const { more, open } of cards.values()) if (open) more.hidden = false;
+    for (const [more, long] of cut) more.hidden = !long;
   }
   async function fill(prompt) {
     const result = await fillInput(prompt.prompt);
@@ -612,19 +787,31 @@
     }
     return references.get(key);
   }
+  /** A long queue can hold many large references, so each one loads when it scrolls into view. */
+  const painters = new WeakMap();
+  const thumbs = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting) continue;
+      thumbs.unobserve(target);
+      void painters.get(target)();
+    }
+  }, { root: list });
   function referenceChip(prompt, reference) {
     // A canvas, because the page policy may block data: and blob: images.
     const thumb = el("canvas", "sietch-mj-thumb");
     thumb.width = thumb.height = 40;
-    loadReference(prompt, reference).then(createImageBitmap).then((bitmap) => {
+    const paint = () => loadReference(prompt, reference).then(createImageBitmap).then((bitmap) => {
       const side = Math.min(bitmap.width, bitmap.height);
       thumb.getContext("2d")
         .drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, 40, 40);
       bitmap.close();
     }).catch(() => {});
-    return button("ref" + reference.index, "sietch-mj-ref", "참조 이미지 복사 (Ctrl+V로 붙여넣기)", async () => {
+    painters.set(thumb, paint);
+    thumbs.observe(thumb);
+    return button(`ref:${prompt.id}:${reference.index}`, "sietch-mj-ref", "참조 이미지 복사 (Ctrl+V로 붙여넣기)", async () => {
       // The clipboard takes the promise at once, while the click still counts as user activation.
       const png = loadReference(prompt, reference).then(MJ.toPng);
+      void paint();
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
       toast("이미지를 복사했습니다. Ctrl+V로 붙여넣으세요");
     }, thumb, el("span", "", reference.filename || `참조 ${reference.index + 1}`));
@@ -647,10 +834,11 @@
       }
       case "SIETCH_PAGE_FETCH":
         if (!MJ.isMidjourney(message.url)) return false;
-        // A wildcard CORS answer rejects credentials, so the second try goes without them.
-        MJ.download(message.url).catch(() => MJ.download(message.url, "omit")).then(
+        // One request at most. "force-cache" reuses a displayed image and asks the network only on a miss.
+        MJ.download(message.url, { cache: message.preferCache ? "force-cache" : "default" }).then(
           (result) => reply({ ok: true, ...result }),
-          (error) => reply({ ok: false, error: error.message }),
+          ({ message: error, status, cloudflareBlocked }) =>
+            reply({ ok: false, error, status, cloudflareBlocked: !!cloudflareBlocked }),
         );
         return true;
       default:
@@ -664,6 +852,8 @@
   const beat = setInterval(heartbeat, HEARTBEAT);
   function stop() {
     observer.disconnect();
+    thumbs.disconnect();
+    clearTimeout(armTimer);
     listeners.abort();
     clearInterval(beat);
     clearTimeout(scanTimer);
@@ -683,7 +873,10 @@
     requestDraw();
     requestScan();
   }, passive);
-  addEventListener("resize", requestScan, passive);
+  addEventListener("resize", () => {
+    requestScan();
+    measure();
+  }, passive);
   // An image can finish loading or grow without any DOM change.
   addEventListener("load", requestScan, passive);
   addEventListener("dragstart", (event) => {

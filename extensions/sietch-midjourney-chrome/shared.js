@@ -58,14 +58,9 @@ const MJ = (() => {
   }
   const jobPage = (id) => (id ? "https://www.midjourney.com/jobs/" + id : "");
 
-  /** Best quality first. The original may be stored as PNG, JPEG or WebP. */
+  /** The original, then the thumbnail. Other extensions are never guessed: a burst of misses looks like a bot. */
   function candidates({ fullUrl, thumbUrl }) {
-    const list = [fullUrl];
-    if (fullUrl && fullUrl !== thumbUrl && /\.png($|\?)/i.test(fullUrl)) {
-      for (const ext of [".jpeg", ".webp"]) list.push(fullUrl.replace(/\.png(?=$|\?)/i, ext));
-    }
-    list.push(thumbUrl);
-    return [...new Set(list)].filter(isMidjourney);
+    return [...new Set([fullUrl, thumbUrl])].filter(isMidjourney);
   }
 
   /** The formats Sietch accepts, by magic bytes. */
@@ -88,15 +83,34 @@ const MJ = (() => {
     return bytes;
   }
 
-  /** Downloads one image and checks that it is something Sietch can store. */
-  async function download(url, credentials = "include") {
-    const response = await fetch(url, {
-      credentials,
-      headers: { Accept: "image/png,image/webp,image/jpeg" },
-      signal: AbortSignal.timeout(45000),
-    });
-    if (!response.ok) throw new Error("HTTP " + response.status);
-    const type = response.headers.get("content-type") || "";
+  const CHALLENGED = "Midjourney CDN에서 Cloudflare 확인이 필요합니다. 이미지를 새 탭에서 한 번 열어 확인을 통과한 뒤 다시 시도해 주세요.";
+  const UNREADABLE = "Midjourney CDN에 연결할 수 없습니다. 네트워크를 확인하고, Cloudflare 확인이 필요하면 이미지를 새 탭에서 한 번 열어 통과한 뒤 다시 시도해 주세요.";
+
+  /**
+   * Downloads one image with a single request and checks that it is something Sietch can store.
+   * An error with `cloudflareBlocked` means that no further CDN request may follow.
+   * The CDN answers with a wildcard CORS origin, which rejects credentials.
+   */
+  async function download(url, { credentials = "omit", cache = "default" } = {}) {
+    let response;
+    try {
+      response = await fetch(url, {
+        credentials,
+        cache,
+        headers: { Accept: "image/png,image/webp,image/jpeg" },
+        signal: AbortSignal.timeout(45000),
+      });
+    } catch (error) {
+      if (error.name === "TimeoutError") throw new Error("이미지 응답 시간이 초과되었습니다.");
+      // A challenge page without CORS headers ends up here, with no readable status. Stop to be safe.
+      throw Object.assign(new Error(UNREADABLE), { cloudflareBlocked: true });
+    }
+    const { status, headers } = response;
+    const type = (headers.get("content-type") || "").toLowerCase();
+    if (status === 403 || status === 429 || headers.get("cf-mitigated") === "challenge" || (status !== 404 && type.includes("text/html"))) {
+      throw Object.assign(new Error(CHALLENGED), { status, cloudflareBlocked: true });
+    }
+    if (!response.ok) throw Object.assign(new Error("HTTP " + status), { status });
     if (!type.startsWith("image/")) throw new Error("이미지가 아닌 응답입니다.");
     const bytes = new Uint8Array(await response.arrayBuffer());
     const mimeType = sniff(bytes);

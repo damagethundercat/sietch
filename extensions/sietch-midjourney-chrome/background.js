@@ -9,17 +9,20 @@ const MIN_RETRY = 1000;
 const MAX_RETRY = 10000;
 /** The bridge accepts 64 MiB per request. */
 const MAX_BODY = 60 * 1024 * 1024;
+/** Pause between two image downloads, so a large selection never bursts the CDN. */
+const DOWNLOAD_GAP = 150;
 
 /* --------------------------------------------------------------- settings */
 // Content scripts get what they need by message, so the token stays out of the page process.
 chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).catch(console.error);
 
 async function settings() {
-  const stored = await chrome.storage.local.get(["bridgeUrl", "token", "overlayEnabled"]);
+  const stored = await chrome.storage.local.get(["bridgeUrl", "token", "overlayEnabled", "queueExpanded"]);
   return {
     bridgeUrl: stored.bridgeUrl || DEFAULT_BRIDGE,
     token: stored.token || "",
     overlayEnabled: stored.overlayEnabled !== false,
+    queueExpanded: stored.queueExpanded === true,
   };
 }
 /** The extension may only reach 127.0.0.1. */
@@ -43,6 +46,13 @@ async function saveSettings({ bridgeUrl, token, overlayEnabled }) {
   if (overlayEnabled != null) next.overlayEnabled = overlayEnabled;
   await chrome.storage.local.set(next);
   if (next.bridgeUrl != null || next.token != null) await reconnect();
+  await broadcast();
+}
+
+/** Pages may change this display preference only. The bridge settings stay popup-only. */
+async function setUiPref({ queueExpanded }) {
+  if (typeof queueExpanded !== "boolean") throw new Error("잘못된 화면 설정입니다.");
+  await chrome.storage.local.set({ queueExpanded });
   await broadcast();
 }
 
@@ -88,8 +98,8 @@ let retryTimer = 0;
 let retryDelay = MIN_RETRY;
 
 async function broadcast() {
-  const { overlayEnabled } = await settings();
-  const message = { type: "SIETCH_STATE", ...live, overlayEnabled };
+  const { overlayEnabled, queueExpanded } = await settings();
+  const message = { type: "SIETCH_STATE", ...live, overlayEnabled, queueExpanded };
   chrome.runtime.sendMessage(message).catch(() => {});
   for (const tab of await chrome.tabs.query({ url: MJ.TAB_URLS })) {
     chrome.tabs.sendMessage(tab.id, message).catch(() => {});
@@ -207,11 +217,31 @@ function readEvent(block) {
 /* ---------------------------------------------------------------- prompts */
 const promptPath = (id) => "/api/prompts/" + encodeURIComponent(id);
 
+/** The stream reports changes too. Asking directly also covers a broken stream. */
+async function refresh(config) {
+  if (live.connected) online(await (await api(config, "/api/state")).json());
+}
 async function changePrompt(path, method) {
   const config = await settings();
   await api(config, path, { method });
-  // The stream reports this too. Asking directly also covers a broken stream.
-  if (live.connected) online(await (await api(config, "/api/state")).json());
+  await refresh(config);
+}
+async function dismissPrompts({ ids }) {
+  if (!Array.isArray(ids) || !ids.every((id) => id && typeof id === "string")) throw new Error("지울 프롬프트를 확인하세요.");
+  const config = await settings();
+  let failure = null;
+  for (const id of new Set(ids)) {
+    try {
+      await api(config, promptPath(id), { method: "DELETE" });
+    } catch (error) {
+      if (error.status === 404) continue; // Already gone.
+      failure = error;
+      break;
+    }
+  }
+  // Also after a failure, because some prompts may be gone by then.
+  await refresh(config).catch((error) => (failure ||= error));
+  if (failure) throw failure;
 }
 async function fetchReference({ id, index }) {
   const response = await api(await settings(), `${promptPath(id)}/references/${Number(index)}`);
@@ -225,28 +255,36 @@ async function fetchReference({ id, index }) {
 }
 
 /* ----------------------------------------------------------------- images */
-/** Some CDN responses need the page's own session, so an open Midjourney tab is the second try. */
-async function downloadFromPage(url, tabId) {
+/**
+ * Midjourney images are fetched by an open Midjourney page only, with its normal referrer.
+ * Requests from this worker make Cloudflare challenge the whole CDN.
+ */
+async function downloadFromPage(url, preferCache, tabId) {
   const tabs = await chrome.tabs.query({ url: MJ.TAB_URLS });
   tabs.sort((a, b) => (b.id === tabId) - (a.id === tabId));
   for (const tab of tabs) {
-    const result = await chrome.tabs.sendMessage(tab.id, { type: "SIETCH_PAGE_FETCH", url }).catch(() => null);
+    const result = await chrome.tabs
+      .sendMessage(tab.id, { type: "SIETCH_PAGE_FETCH", url, preferCache })
+      .catch(() => null);
     if (result?.ok) return result;
+    // Another tab would only repeat the same request.
+    if (result) {
+      const { error, status, cloudflareBlocked } = result;
+      throw Object.assign(new Error(error), { status, cloudflareBlocked });
+    }
   }
-  return null;
+  throw Object.assign(new Error("Midjourney 탭을 찾을 수 없습니다. 탭을 새로고침한 뒤 다시 시도해 주세요."), { noTab: true });
 }
 async function downloadItem(item, tabId) {
   let failure = new Error("Midjourney 이미지 주소가 아닙니다.");
   for (const url of MJ.candidates(item)) {
-    let result = null;
+    const isThumb = url === item.thumbUrl;
     try {
-      result = await MJ.download(url);
+      const result = await downloadFromPage(url, isThumb, tabId);
+      return { ...result, usedFallback: isThumb && item.thumbUrl !== item.fullUrl };
     } catch (error) {
+      if (error.cloudflareBlocked || error.noTab) throw error;
       failure = error;
-      result = await downloadFromPage(url, tabId);
-    }
-    if (result) {
-      return { ...result, usedFallback: url === item.thumbUrl && item.thumbUrl !== item.fullUrl };
     }
   }
   throw new Error("이미지를 가져오지 못했습니다. " + failure.message);
@@ -301,11 +339,20 @@ function splitBySize(images) {
 async function commitImages({ items = [], promptId, prompt, label }, tabId) {
   let count = 0;
   let usedFallback = false;
+  let downloaded = false;
   try {
     if (!items.length) throw new Error("보낼 이미지가 없습니다.");
     const config = await settings();
     for (let at = 0; at < items.length; at += MJ.MAX_IMAGES) {
-      const built = await Promise.all(items.slice(at, at + MJ.MAX_IMAGES).map((item) => buildImage(item, tabId)));
+      const built = [];
+      // One at a time. The first failure ends the whole batch without touching the remaining images.
+      for (const item of items.slice(at, at + MJ.MAX_IMAGES)) {
+        if (!item.dataBase64) {
+          if (downloaded) await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_GAP));
+          downloaded = true;
+        }
+        built.push(await buildImage(item, tabId));
+      }
       for (const images of splitBySize(built.map((entry) => entry.image))) {
         const body = { images, ...(promptId && { promptId }), ...(prompt && { prompt }), ...(label && { label }) };
         await api(config, "/api/commit", { method: "POST", timeout: 120000, body });
@@ -333,6 +380,8 @@ const handlers = {
   },
   SIETCH_MARK_FILLED: ({ id }) => changePrompt(promptPath(id) + "/filled", "POST"),
   SIETCH_DISMISS_PROMPT: ({ id }) => changePrompt(promptPath(id), "DELETE"),
+  SIETCH_DISMISS_PROMPTS: dismissPrompts,
+  SIETCH_SET_UI_PREF: setUiPref,
   SIETCH_FETCH_REF: fetchReference,
   SIETCH_COMMIT_IMAGES: (message, _trusted, tabId) => commitImages(message, tabId),
 };
