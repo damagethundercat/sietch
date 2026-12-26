@@ -779,7 +779,10 @@ impl Store {
         opt: Import,
     ) -> Result<CanvasArtifact> {
         let bytes = STANDARD.decode(data.rsplit(',').next().unwrap())?;
-        ensure!(media(&bytes)?.0 == mime, "MIME type mismatch");
+        ensure!(
+            media_named(&bytes, Path::new(&name))?.0 == mime,
+            "MIME type mismatch"
+        );
         self.commit(d, name, bytes, opt)
     }
     pub(crate) fn agent_file(
@@ -874,7 +877,7 @@ impl Store {
         staged.as_file().sync_all()?;
         let staged = staged.into_temp_path();
         // The source may have changed during the copy, so describe what was copied.
-        let info = media_from_file(&staged)?;
+        let info = media_file_named(&staged, path)?;
         let name = path.file_name().unwrap().to_string_lossy().into();
         self.commit_staged(d, name, staged, info, opt)
     }
@@ -885,7 +888,7 @@ impl Store {
         data: Vec<u8>,
         opt: Import,
     ) -> Result<CanvasArtifact> {
-        let info = media(&data)?;
+        let info = media_named(&data, Path::new(&name))?;
         media_kind(info.0, opt.media_kind)?;
         let mut staged = stage(d)?;
         staged.write_all(&data)?;
@@ -911,10 +914,15 @@ impl Store {
         } else {
             mime
         };
-        let video = mime.starts_with("video/");
+
         let kind = media_kind(mime, opt.media_kind)?;
         let len = fs::metadata(&staged)?.len();
-        let (w, h) = card_size(width, height, video);
+        let (w, h) = card_size(width, height, kind);
+        let duration_secs = if kind == MediaKind::Audio {
+            audio_duration(&staged, mime)
+        } else {
+            None
+        };
         let uid = id();
         let stem = Path::new(&name)
             .file_stem()
@@ -926,6 +934,8 @@ impl Store {
             .collect::<String>();
         let ext = match mime {
             "video/quicktime" => "mov",
+            "audio/mpeg" => "mp3",
+            "audio/mp4" => "m4a",
             _ => mime.rsplit('/').next().unwrap(),
         };
         let filename = format!("{stem}-{uid}.{ext}");
@@ -976,6 +986,7 @@ impl Store {
                 thumb_path,
                 mime_type: mime.into(),
                 media_kind: kind,
+                duration_secs,
                 width,
                 height,
                 x,
@@ -1021,12 +1032,18 @@ fn stage(d: &str) -> Result<tempfile::NamedTempFile> {
 }
 fn media_kind(mime: &str, requested: Option<MediaKind>) -> Result<MediaKind> {
     let video = mime.starts_with("video/");
-    let kind = requested.unwrap_or(if video {
+    let audio = mime.starts_with("audio/");
+    let kind = requested.unwrap_or(if audio {
+        MediaKind::Audio
+    } else if video {
         MediaKind::Video
     } else {
         MediaKind::Image
     });
-    ensure!(video == (kind == MediaKind::Video), "Media kind mismatch");
+    ensure!(
+        video == (kind == MediaKind::Video) && audio == (kind == MediaKind::Audio),
+        "Media kind mismatch"
+    );
     Ok(kind)
 }
 fn files_equal(a: &Path, b: &Path) -> Result<bool> {
@@ -1087,9 +1104,74 @@ fn track_size(data: &[u8]) -> Option<(u32, u32)> {
         && field(matrix + 12)? != 0;
     Some(if swap { (h, w) } else { (w, h) })
 }
-fn mp4_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    tracks_dimensions(boxes_of(data, b"moov").flat_map(|m| boxes_of(m, b"trak")))
+const AUDIO_WIDTH: u32 = 320;
+const AUDIO_HEIGHT: u32 = 112;
+type MediaInfo = (&'static str, u32, u32);
+
+fn audio_info(mime: &'static str) -> MediaInfo {
+    (mime, AUDIO_WIDTH, AUDIO_HEIGHT)
 }
+
+fn audio_header(data: &[u8], name: &Path) -> Option<MediaInfo> {
+    let mime = if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") {
+        "audio/wav"
+    } else if data.starts_with(b"OggS") {
+        "audio/ogg"
+    } else if data.starts_with(b"fLaC") {
+        "audio/flac"
+    } else if data.starts_with(b"ID3")
+        || (data.len() >= 2
+            && data[0] == 0xff
+            && data[1] & 0xe0 == 0xe0
+            && (name
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
+                || (data.len() >= 4
+                    && data[1] & 0x18 != 0x08
+                    && data[1] & 6 == 2
+                    && (1..15).contains(&(data[2] >> 4))
+                    && data[2] & 12 != 12
+                    && data[3] & 3 != 2)))
+    {
+        "audio/mpeg"
+    } else {
+        return None;
+    };
+    Some(audio_info(mime))
+}
+
+fn mp4_info(head: &[u8], moov: &[u8], name: &Path) -> MediaInfo {
+    let mut sound = false;
+    let mut video = false;
+    for handler in boxes_of(moov, b"trak")
+        .flat_map(|t| boxes_of(t, b"mdia"))
+        .flat_map(|m| boxes_of(m, b"hdlr"))
+    {
+        match handler.get(8..12) {
+            Some(b"vide") => video = true,
+            Some(b"soun") => sound = true,
+            _ => (),
+        }
+    }
+    let brand = &head[8..12];
+    if !video
+        && (sound
+            || matches!(brand, b"M4A " | b"M4B ")
+            || name
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("m4a")))
+    {
+        return audio_info("audio/mp4");
+    }
+    let (w, h) = tracks_dimensions(boxes_of(moov, b"trak")).unwrap_or((320, 180));
+    let mime = if brand == b"qt  " {
+        "video/quicktime"
+    } else {
+        "video/mp4"
+    };
+    (mime, w, h)
+}
+
 fn tracks_dimensions<'a>(tracks: impl Iterator<Item = &'a [u8]>) -> Option<(u32, u32)> {
     tracks
         .filter_map(|trak| {
@@ -1157,18 +1239,20 @@ fn webm_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         .find_map(|v| Some((size(v, PIXEL_WIDTH)?, size(v, PIXEL_HEIGHT)?)))
 }
 pub(crate) fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
-    if data.len() >= 24
-        && &data[4..8] == b"ftyp"
-        && data.windows(4).any(|s| s == b"mdat")
-        && data.windows(4).any(|s| s == b"moov")
-    {
-        let (w, h) = mp4_dimensions(data).unwrap_or((320, 180));
-        let mime = if &data[8..12] == b"qt  " {
-            "video/quicktime"
-        } else {
-            "video/mp4"
-        };
-        return Ok((mime, w, h));
+    media_named(data, Path::new(""))
+}
+fn media_named(data: &[u8], name: &Path) -> Result<MediaInfo> {
+    if let Some(info) = audio_header(data, name) {
+        return Ok(info);
+    }
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let moov = boxes_of(data, b"moov").next();
+        let info = mp4_info(data, moov.unwrap_or_default(), name);
+        ensure!(
+            info.0 == "audio/mp4" || (moov.is_some() && boxes_of(data, b"mdat").next().is_some()),
+            "Incomplete MP4"
+        );
+        return Ok(info);
     }
     if data.starts_with(b"\x1a\x45\xdf\xa3")
         && data[..data.len().min(4096)]
@@ -1197,9 +1281,8 @@ fn image_info(
     ensure!(w > 0 && h > 0, "Empty image");
     Ok((format.to_mime_type(), w, h))
 }
-/// Walks the top-level boxes without reading media data. Returns the `moov` payload of a file that
-/// has both `moov` and `mdat`; it is empty when too large to inspect.
-fn mp4_moov(file: &mut fs::File) -> Result<Option<Vec<u8>>> {
+/// Walks the top-level boxes without reading media data. Returns the movie metadata and whether media data was found.
+fn mp4_moov(file: &mut fs::File) -> Result<(Option<Vec<u8>>, bool)> {
     const MAX_MOOV: u64 = 32 * 1024 * 1024;
     const MAX_BOXES: usize = 4096;
     let len = file.metadata()?.len();
@@ -1235,7 +1318,7 @@ fn mp4_moov(file: &mut fs::File) -> Result<Option<Vec<u8>>> {
             _ => (),
         }
         if mdat && moov.is_some() {
-            return Ok(moov);
+            break;
         }
         // Sizes are at least 8, so this always advances.
         at = match at.checked_add(size) {
@@ -1243,24 +1326,28 @@ fn mp4_moov(file: &mut fs::File) -> Result<Option<Vec<u8>>> {
             _ => break,
         };
     }
-    Ok(None)
+    Ok((moov, mdat))
 }
 /// Like `media`, but bounded in memory however large the file is.
 pub(crate) fn media_from_file(path: &Path) -> Result<(&'static str, u32, u32)> {
+    media_file_named(path, path)
+}
+fn media_file_named(path: &Path, name: &Path) -> Result<MediaInfo> {
     const WEBM_PREFIX: u64 = 512 * 1024;
     let mut file = fs::File::open(path)?;
     let mut head = Vec::new();
     Read::by_ref(&mut file).take(4096).read_to_end(&mut head)?;
-    if head.len() >= 24 && &head[4..8] == b"ftyp" {
-        if let Some(moov) = mp4_moov(&mut file)? {
-            let (w, h) = tracks_dimensions(boxes_of(&moov, b"trak")).unwrap_or((320, 180));
-            let mime = if &head[8..12] == b"qt  " {
-                "video/quicktime"
-            } else {
-                "video/mp4"
-            };
-            return Ok((mime, w, h));
-        }
+    if let Some(info) = audio_header(&head, name) {
+        return Ok(info);
+    }
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        let (moov, mdat) = mp4_moov(&mut file)?;
+        let info = mp4_info(&head, moov.as_deref().unwrap_or_default(), name);
+        ensure!(
+            info.0 == "audio/mp4" || (moov.is_some() && mdat),
+            "Incomplete MP4"
+        );
+        return Ok(info);
     }
     if head.starts_with(b"\x1a\x45\xdf\xa3") {
         Read::by_ref(&mut file)
@@ -1347,7 +1434,7 @@ fn repair_one(dir: &str, id: &str, session: &Mutex<Session>) -> Result<Option<St
         return Ok(None);
     };
     thumbs_dir(dir, true)?;
-    if a.mime_type == "image/gif" {
+    if a.media_kind == MediaKind::Audio || a.mime_type == "image/gif" {
         return Ok(None);
     }
     let Some((path, file)) = open_asset(dir, &a.filename, a.media_kind)? else {
@@ -1462,7 +1549,7 @@ fn build_thumb(
     height: u32,
     kind: MediaKind,
 ) -> Option<(&'static str, Vec<u8>)> {
-    if kind == MediaKind::Video || mime == "image/gif" {
+    if matches!(kind, MediaKind::Audio | MediaKind::Video) || mime == "image/gif" {
         return None;
     }
     if width.max(height) <= THUMB_MAX_EDGE && data.len() <= THUMB_MIN_BYTES {
@@ -1544,13 +1631,80 @@ fn video_frame(path: &Path, seek: Option<&str>, deadline: Instant) -> Option<Vec
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    let bytes = bounded_output(cmd, deadline, MAX_FRAME)?;
+    bytes.starts_with(&[0xff, 0xd8, 0xff]).then_some(bytes)
+}
+
+fn audio_duration(path: &Path, mime: &str) -> Option<f64> {
+    let mut cmd = Command::new("ffprobe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.args([
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        "-i",
+    ])
+    .arg(path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    bounded_output(cmd, Instant::now() + Duration::from_secs(5), 128)
+        .and_then(|out| std::str::from_utf8(&out).ok()?.trim().parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.)
+        .or_else(|| {
+            if mime == "audio/wav" {
+                wav_duration(path)
+            } else {
+                None
+            }
+        })
+}
+
+fn wav_duration(path: &Path) -> Option<f64> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut at = 12;
+    let mut rate = None;
+    for _ in 0..256 {
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk).ok()?;
+        let size = u32::from_le_bytes(chunk[4..].try_into().ok()?) as u64;
+        at += 8 + size;
+        if at > len {
+            return None;
+        }
+        match &chunk[..4] {
+            b"fmt " if size >= 16 => {
+                let mut fmt = [0; 12];
+                file.read_exact(&mut fmt).ok()?;
+                rate = Some(u32::from_le_bytes(fmt[8..].try_into().ok()?)).filter(|r| *r > 0);
+            }
+            b"data" if size > 0 => return Some(size as f64 / rate? as f64),
+            _ => (),
+        }
+        at += size % 2;
+    }
+    None
+}
+
+fn bounded_output(mut cmd: Command, deadline: Instant, limit: u64) -> Option<Vec<u8>> {
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     // Read concurrently so a full pipe cannot stall the child or the timeout.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let result = stdout.take(MAX_FRAME).read_to_end(&mut bytes);
+        let result = stdout.take(limit).read_to_end(&mut bytes);
         let _ = tx.send(result.map(|_| bytes));
     });
     let status = loop {
@@ -1566,16 +1720,25 @@ fn video_frame(path: &Path, seek: Option<&str>, deadline: Instant) -> Option<Vec
             }
         }
     };
-    let bytes = rx.recv_timeout(Duration::from_secs(1)).ok()?.ok()?;
-    (status.success() && bytes.starts_with(&[0xff, 0xd8, 0xff])).then_some(bytes)
+    let bytes = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
+        .ok()?;
+    status.success().then_some(bytes)
 }
 
 fn needs_thumb(a: &CanvasArtifact) -> bool {
-    a.thumb_path.is_none() && valid_artifact_id(&a.id) && a.mime_type != "image/gif"
+    a.media_kind != MediaKind::Audio
+        && a.thumb_path.is_none()
+        && valid_artifact_id(&a.id)
+        && a.mime_type != "image/gif"
 }
 
 /// Small images are shown as they are. Every video needs a poster.
 fn thumb_worthwhile(kind: MediaKind, width: u32, height: u32, len: u64) -> bool {
+    if kind == MediaKind::Audio {
+        return false;
+    }
     kind == MediaKind::Video || width.max(height) > THUMB_MAX_EDGE || len > THUMB_MIN_BYTES as u64
 }
 
@@ -1871,6 +2034,11 @@ fn scan_files(
             "mp4" | "m4v" => "video/mp4",
             "mov" => "video/quicktime",
             "webm" => "video/webm",
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "ogg" => "audio/ogg",
+            "flac" => "audio/flac",
+            "m4a" => "audio/mp4",
             "txt" | "md" | "json" | "jsonl" | "py" | "sh" | "ps1" | "bat" | "csv" | "toml"
             | "yaml" | "yml" | "js" | "ts" | "html" | "css" | "rs" | "log" => "text/plain",
             _ => "application/octet-stream",
@@ -1885,7 +2053,9 @@ fn scan_files(
             file_path: path.to_string_lossy().into_owned(),
             scope: scope.into(),
             mime_type: mime.into(),
-            is_media: mime.starts_with("image/") || mime.starts_with("video/"),
+            is_media: mime.starts_with("audio/")
+                || mime.starts_with("image/")
+                || mime.starts_with("video/"),
             size_bytes: meta.len(),
             modified_at: modified.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
         });
@@ -1893,7 +2063,11 @@ fn scan_files(
     Ok(())
 }
 
-pub(crate) fn card_size(width: u32, height: u32, video: bool) -> (f64, f64) {
+pub(crate) fn card_size(width: u32, height: u32, kind: MediaKind) -> (f64, f64) {
+    if kind == MediaKind::Audio {
+        return (AUDIO_WIDTH as f64, AUDIO_HEIGHT as f64);
+    }
+    let video = kind == MediaKind::Video;
     if width == 0 || height == 0 {
         return if video { (384., 216.) } else { (320., 320.) };
     }

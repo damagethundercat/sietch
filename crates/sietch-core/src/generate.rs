@@ -158,6 +158,7 @@ impl Backend {
             let kind = match a.media_kind {
                 MediaKind::Image => "image",
                 MediaKind::Video => "video",
+                MediaKind::Audio => "audio",
                 MediaKind::Mask => "mask",
             };
             let accepted = if spec.accepted_reference_kinds.is_empty() {
@@ -316,7 +317,7 @@ impl Backend {
                 .find(|a| a.id == *id)
                 .context("Unknown reference")?;
             ensure!(
-                a.media_kind != MediaKind::Video,
+                !matches!(a.media_kind, MediaKind::Video | MediaKind::Audio),
                 "Image references required"
             );
             refs.push((a, fs::read(&a.file_path)?))

@@ -22,7 +22,7 @@ export type AliasPins = Record<string, string>;
 /** Every canvas item with its alias: the selection first, in order, then the rest of the board. */
 export function canvasReferences(board: SpaceBoard, selection: SelectionSnapshot, pins: AliasPins = {}): CanvasReference[] {
   const pinned = new Map(Object.entries(pins).map(([alias, id]) => [id, alias]));
-  const counts = { image: 0, video: 0, mask: 0, note: 0 };
+  const counts = { image: 0, video: 0, mask: 0, audio: 0, note: 0 };
   const alias = (id: string, kind: RunReference["kind"]) => {
     const kept = pinned.get(id);
     if (kept) return kept;
@@ -54,7 +54,7 @@ export function canvasReferences(board: SpaceBoard, selection: SelectionSnapshot
 }
 
 /** A Korean particle may follow directly (`@image1의`). A longer word or number is another token. */
-const MENTION = /(^|[^\w@])(@(?:image|video|mask|note)\d+)(?![a-z0-9_])/gi;
+const MENTION = /(^|[^\w@])(@(?:image|video|mask|audio|note)\d+)(?![a-z0-9_])/gi;
 
 /** Aliases mentioned in a prompt, lowercase, in order and without repeats. */
 export function mentionedAliases(text: string): string[] {

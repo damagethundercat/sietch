@@ -659,19 +659,21 @@ tokio::task_local! { static DELEGATED: bool; }
 const SUBAGENT: &str = "You are a delegated subagent. Complete the assigned task yourself, commit any visual outputs via sietch-bridge, do not spawn further subagents, and finish with a concise summary + verification.";
 
 fn selection_references(b: &SpaceBoard, s: &SelectionSnapshot) -> Vec<RunReference> {
-    let mut counts = [0; 3];
+    let mut counts = [0; 4];
     s.artifact_ids
         .iter()
         .filter_map(|id| {
             let a = b.artifacts.iter().find(|a| a.id == *id)?;
-            let i = if a.media_kind == MediaKind::Video {
+            let i = if a.media_kind == MediaKind::Audio {
+                3
+            } else if a.media_kind == MediaKind::Video {
                 1
             } else if a.media_kind == MediaKind::Mask || a.mask_for_id.is_some() {
                 2
             } else {
                 0
             };
-            let kind = ["image", "video", "mask"][i];
+            let kind = ["image", "video", "mask", "audio"][i];
             counts[i] += 1;
             Some(RunReference {
                 alias: format!("@{kind}{}", counts[i]),
@@ -1095,14 +1097,17 @@ pub(crate) fn context(
         else {
             continue;
         };
+        let mut value = json!({"ref":r.alias,"id":a.id,"mediaKind":a.media_kind,
+            "width":a.width,"height":a.height});
+        if let Some(seconds) = a.duration_secs {
+            value["durationSecs"] = json!(seconds);
+        }
         if blind_mode {
-            selected.push(json!({
-                "ref": r.alias, "id": a.id, "mediaKind": a.media_kind,
-                "width": a.width, "height": a.height, "blindRedacted": true
-            }));
+            value["blindRedacted"] = json!(true);
+            selected.push(value);
             continue;
         }
-        let eligible = a.media_kind != MediaKind::Video
+        let eligible = !matches!(a.media_kind, MediaKind::Video | MediaKind::Audio)
             && Path::new(&a.file_path).is_file()
             && (provider == AgentProvider::Codex || inline_image(&a.file_path).unwrap_or(false));
         let previous = eligible
@@ -1112,7 +1117,13 @@ pub(crate) fn context(
         if eligible && !previous {
             candidates.push((r.explicit == Some(true), selected.len(), &a.file_path));
         }
-        selected.push(json!({"ref":r.alias,"id":a.id,"filePath":a.file_path,"mediaKind":a.media_kind,"maskForId":a.mask_for_id,"attached":false,"previouslyAttached":previous,"width":a.width,"height":a.height,"label":a.label,"thumbPath":a.thumb_path}));
+        value["filePath"] = json!(a.file_path);
+        value["maskForId"] = json!(a.mask_for_id);
+        value["attached"] = json!(false);
+        value["previouslyAttached"] = json!(previous);
+        value["label"] = json!(a.label);
+        value["thumbPath"] = json!(a.thumb_path);
+        selected.push(value);
     }
     candidates.sort_by_key(|(explicit, _, _)| !*explicit);
     let extra_images = if blind_mode { &[][..] } else { extra_images };

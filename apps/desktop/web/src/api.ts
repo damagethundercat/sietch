@@ -399,19 +399,32 @@ export async function pickFolder(title = "폴더 선택"): Promise<string | null
   return typeof res === "string" ? res : null;
 }
 
+/** Audio files the canvas takes, by extension. */
+const AUDIO_MIME: Record<string, string> = { mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", ogg: "audio/ogg", flac: "audio/flac" };
+/** For `<input accept>`: the OS does not always map these extensions to an audio type. */
+export const AUDIO_ACCEPT = Object.keys(AUDIO_MIME).map((ext) => `.${ext}`).join(",");
+
+/** The MIME type of a file. Audio often arrives without a type or with a legacy one, so its extension decides. */
+export function mediaMime(name: string, type = ""): string {
+  const ext = name.split(".").pop()!.toLowerCase();
+  const audio = Object.hasOwn(AUDIO_MIME, ext) ? AUDIO_MIME[ext] : undefined;
+  return audio && !/^(image|video)\//.test(type) ? audio : type || "application/octet-stream";
+}
+export const isMediaMime = (mime: string) => /^(image|video|audio)\//.test(mime);
+
 /** Native multi-file picker for media. Returns null in browser preview (caller falls back to <input type=file>). */
 export async function pickMediaFiles(): Promise<string[] | null> {
   if (!isTauri) return null;
   const res = await openDialog({
     multiple: true,
     title: "파일 가져오기",
-    filters: [{ name: "이미지·영상", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "webm", "mov"] }],
+    filters: [{ name: "이미지·영상·오디오", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "webm", "mov", ...Object.keys(AUDIO_MIME)] }],
   });
   if (!res) return [];
   return Array.isArray(res) ? res : [res];
 }
 
-/** Resolve an on-disk artifact path into a URL usable by <img>/<video>. */
+/** Resolve an on-disk artifact path into a URL usable by <img>/<video>/<audio>. */
 export function mediaSrc(filePath: string): string {
   if (isTauri) return convertFileSrc(filePath);
   return mock.media.get(filePath) ?? filePath;
@@ -441,8 +454,8 @@ export function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-export function mediaKindForMime(mime: string): MediaKind {
-  return mime.startsWith("video/") ? "video" : "image";
+export function mediaKindForMime(mime: string): "image" | "video" | "audio" {
+  return mime.startsWith("video/") ? "video" : mime.startsWith("audio/") ? "audio" : "image";
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +477,24 @@ function cardSize(width: number, height: number) {
   const w = Math.round(330 * scale);
   const h = Math.round(330 / scale);
   return { w, h };
+}
+
+/** Card size of audio, as in the backend. */
+const AUDIO_CARD = { width: 320, height: 112 };
+
+function measureAudio(url: string): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    const audio = new Audio();
+    const done = () => {
+      window.clearTimeout(timer);
+      resolve(Number.isFinite(audio.duration) ? audio.duration : undefined);
+    };
+    const timer = window.setTimeout(done, 4000);
+    audio.preload = "metadata";
+    audio.onloadedmetadata = done;
+    audio.onerror = done;
+    audio.src = url;
+  });
 }
 
 function measureMedia(url: string, kind: MediaKind): Promise<{ width: number; height: number }> {
@@ -990,8 +1021,9 @@ class MockBackend {
       height?: number;
     },
   ): Promise<CanvasArtifact> {
-    const dims = opts.width && opts.height ? { width: opts.width, height: opts.height } : await measureMedia(url, mediaKind);
-    const { w, h } = cardSize(dims.width, dims.height);
+    const audio = mediaKind === "audio";
+    const dims = audio ? AUDIO_CARD : opts.width && opts.height ? { width: opts.width, height: opts.height } : await measureMedia(url, mediaKind);
+    const { w, h } = audio ? { w: dims.width, h: dims.height } : cardSize(dims.width, dims.height);
     const pos = opts.x !== undefined && opts.y !== undefined ? { x: opts.x, y: opts.y } : this.placeBeside(b, opts.parentIds, w);
     const id = uid("art");
     const filePath = `${b.assetsDir}/${id}-${filename}`;
@@ -1010,6 +1042,7 @@ class MockBackend {
       h,
       parentIds: opts.parentIds ?? [],
       maskForId: opts.maskForId,
+      durationSecs: audio ? await measureAudio(url) : undefined,
       label: opts.label,
       recipe: opts.recipe ?? { createdBy: "user" },
       createdAt: new Date().toISOString(),

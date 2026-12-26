@@ -1,10 +1,11 @@
 import { AgentPlanPill } from "./AgentPlanPill";
 import { MarkdownView } from "./MarkdownView";
+import { MediaThumb } from "./MediaThumb";
 import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
-import { Minimize2, ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
+import { Minimize2, ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Music, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { api, blobToBase64, errorText, mediaSrc } from "../api";
-import { artifactCaption, useArtifactSrc } from "../lib/artifact";
+import { artifactCaption, audioFormat, formatDuration } from "../lib/artifact";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
 import { compactTokens, contextUsage, pct } from "../lib/usage";
 import { HoverCard, SlimBar, useHoverCard } from "./HoverCard";
@@ -25,7 +26,8 @@ export interface AgentPanelHandle {
 export interface PreviewMediaFile {
   filePath: string;
   name: string;
-  mediaKind: "image" | "video";
+  mediaKind: "image" | "video" | "audio";
+  durationSecs?: number;
 }
 
 interface Props {
@@ -648,7 +650,7 @@ function AttachMenu({ board, active, onAttach, onToggle }: Pick<Props, "board" |
   return (
     <Menu title="첨부" trigger={<Plus size={17} />} chevron={false} className="icon-btn rounded-full!" onOpen={() => setOpen(true)} onClose={() => setOpen(false)}>
       <button className="menu-item" disabled={!board} onClick={onAttach}>
-        <ImageUp size={14} />이미지·영상 첨부
+        <ImageUp size={14} />이미지·영상·오디오 첨부
       </button>
       {recent.length > 0 && (
         <div role="group" aria-label="캔버스에서 첨부" onClick={(e) => e.stopPropagation()}>
@@ -702,10 +704,10 @@ function RefChip({ r, active, spaceDir, onClick, onRemove }: {
   );
 }
 
-/** Videos show an icon: a decoder per listed video would stall the webview. */
+/** Videos without a poster show an icon: a decoder per listed video would stall the webview. */
 function RefThumb({ r, size, spaceDir }: { r: CanvasReference; size: number; spaceDir?: string }) {
-  if (r.artifact && r.kind !== "video") return <Thumb a={r.artifact} size={size} spaceDir={spaceDir} />;
-  const Icon = r.kind === "note" ? StickyNote : Film;
+  if (r.artifact) return <Thumb a={r.artifact} size={size} spaceDir={spaceDir} still />;
+  const Icon = r.kind === "note" ? StickyNote : r.kind === "audio" ? Music : Film;
   return (
     <span className="flex shrink-0 items-center justify-center rounded-[4px] bg-tint/[0.08] text-fg-muted" style={{ width: size, height: size }}>
       <Icon size={Math.round(size * 0.55)} />
@@ -713,24 +715,14 @@ function RefThumb({ r, size, spaceDir }: { r: CanvasReference; size: number; spa
   );
 }
 
-function Thumb({ a, size, spaceDir }: { a: CanvasArtifact; size: number; spaceDir?: string }) {
-  const { src, onError } = useArtifactSrc(a, false, spaceDir);
+function Thumb({ a, size, spaceDir, still }: { a: CanvasArtifact; size: number; spaceDir?: string; still?: boolean }) {
   return (
     <span
       className={`relative block shrink-0 overflow-hidden rounded-[4px] ${a.mediaKind === "mask" ? "checker" : "bg-layer-1"}`}
       style={{ width: size, height: size }}
     >
-      {a.mediaKind === "video" ? (
-        <video src={src} muted playsInline preload="metadata" className="h-full w-full object-cover" />
-      ) : (
-        <img
-          src={src}
-          onError={onError}
-          alt=""
-          draggable={false}
-          className={`h-full w-full object-cover ${a.mediaKind === "mask" ? "opacity-80" : ""}`}
-        />
-      )}
+      <MediaThumb a={a} spaceDir={spaceDir} still={still} iconSize={Math.round(size * (size > 30 ? 0.4 : 0.6))}
+        className={`h-full w-full ${a.mediaKind === "mask" ? "opacity-80" : ""}`} />
       {a.mediaKind === "mask" && <span className="absolute inset-0 bg-danger/25 mix-blend-multiply" />}
     </span>
   );
@@ -760,7 +752,7 @@ function SentRef({ r, className = "", board, onFocusArtifact, onPreviewFile }: I
         else if (r.artifactId) onFocusArtifact(r.artifactId);
       }}
     >
-      {r.filePath ? <FileThumb filePath={r.filePath} size={16} /> : a ? <Thumb a={a} size={16} spaceDir={board?.spaceDir} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : null}
+      {r.filePath ? <FileThumb filePath={r.filePath} size={16} /> : a ? <Thumb a={a} size={16} spaceDir={board?.spaceDir} /> : r.kind === "note" ? <StickyNote size={12} className="ml-0.5" /> : r.kind === "audio" ? <Music size={12} className="ml-0.5" /> : null}
       {refLabel(r)}
       {r.kind === "mask" && !r.alias && <span className="text-fg-muted">마스크</span>}
     </button>
@@ -1207,7 +1199,20 @@ const CARD_H = 116;
 /** An item the run put on the canvas, as a preview card in its own proportions. */
 function ArtifactChip({ a, board, onFocusArtifact }: ItemProps & { a: CanvasArtifact }) {
   const caption = artifactCaption(a);
-  const { src, onError } = useArtifactSrc(a, false, board?.spaceDir);
+  if (a.mediaKind === "audio") return (
+    <button
+      data-artifact-chip
+      className={`flex h-[52px] w-[240px] max-w-full shrink-0 items-center gap-2.5 rounded-[10px] border-[0.5px] border-line-2 bg-layer-1 px-2 text-left transition-colors hover:border-line-3 ${QUIET_FOCUS}`}
+      onClick={() => onFocusArtifact(a.id)}
+      aria-label={`캔버스에서 보기 · ${caption}`}
+    >
+      <MediaThumb a={a} className="size-[36px] shrink-0 rounded-[7px]" iconSize={16} />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[12.5px] leading-[17px] text-fg">{caption}</span>
+        <span className="block truncate text-[11px] leading-[15px] text-fg-muted tabular-nums">{[audioFormat(a.filename, a.mimeType), formatDuration(a.durationSecs)].filter(Boolean).join(" · ")}</span>
+      </span>
+    </button>
+  );
   const mask = a.mediaKind === "mask";
   const width = Math.round(Math.max(96, Math.min(196, (CARD_H * a.width) / a.height || CARD_H)));
   return (
@@ -1218,9 +1223,7 @@ function ArtifactChip({ a, board, onFocusArtifact }: ItemProps & { a: CanvasArti
       onClick={() => onFocusArtifact(a.id)}
       aria-label={`캔버스에서 보기 · ${caption}`}
     >
-      {a.mediaKind === "video"
-        ? <video src={src} muted playsInline preload="metadata" className="h-full w-full object-cover" />
-        : <img src={src} onError={onError} alt="" loading="lazy" draggable={false} className={`h-full w-full object-cover ${mask ? "opacity-80" : ""}`} />}
+      <MediaThumb a={a} spaceDir={board?.spaceDir} lazy className={`h-full w-full ${mask ? "opacity-80" : ""}`} />
       {mask && <span className="absolute inset-0 bg-danger/25 mix-blend-multiply" />}
       {a.mediaKind === "video" && (
         <span className="absolute inset-0 m-auto flex size-[30px] items-center justify-center rounded-full bg-black/55 text-white">

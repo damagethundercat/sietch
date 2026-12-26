@@ -6,7 +6,7 @@ All JSON field names use `camelCase`.
 ## Core Data Types
 
 ```ts
-export type MediaKind = "image" | "video" | "mask";
+export type MediaKind = "image" | "video" | "audio" | "mask";
 
 export type ArtifactStage = "draft" | "final";
 
@@ -26,7 +26,7 @@ export interface WorkspaceFileEntry {
   filePath: string;       // absolute path on disk
   scope: "scratch" | "assets";
   mimeType: string;
-  isMedia: boolean;       // true for supported image/video files
+  isMedia: boolean;       // true for supported image/video/audio files
   sizeBytes: number;
   modifiedAt: string;     // ISO-8601
 }
@@ -101,7 +101,7 @@ export interface PluginGeneratorSpec {
   mediaKind: MediaKind;
   /** Defaults to true. Disabled generators remain visible in plugin diagnostics only. */
   available?: boolean;
-  /** False rejects all references. Otherwise omitted/empty kinds allow image and video, plus mask when supportsMask is true. */
+  /** False rejects all references. Otherwise omitted/empty kinds allow image, video and audio, plus mask when supportsMask is true. */
   supportsReferences: boolean;
   acceptedReferenceKinds?: string[];
   /** Total input count including masks. Omitted means no declared limit. */
@@ -372,8 +372,8 @@ export interface RunLogEntry {
 }
 
 export interface RunReference {
-  alias: string;             // e.g. "@image1", "@video1", "@mask1", "@note1"
-  kind: "image" | "video" | "mask" | "note";
+  alias: string;             // e.g. "@image1", "@video1", "@audio1", "@mask1", "@note1"
+  kind: "image" | "video" | "audio" | "mask" | "note";
   artifactId?: string;
   noteId?: string;
   explicit?: boolean;
@@ -438,6 +438,9 @@ export interface SpaceStorageSummary {
   scratchEntries: ScratchEntry[];
 }
 
+/** Audio artifacts (MP3, WAV, M4A, Ogg, FLAC) start at 320 x 112 with no poster.
+ * @audioN references are numbered from 1 and supplied by path, never as inline images.
+ */
 export interface CanvasArtifact {
   id: string;
   filename: string;
@@ -445,6 +448,7 @@ export interface CanvasArtifact {
   thumbPath?: string;        // Optional lightweight canvas thumbnail (<spaceDir>/thumbs/<id>.*)
   mimeType: string;
   mediaKind: MediaKind;
+  durationSecs?: number;     // Audio duration in seconds, omitted when unknown
   width: number;             // Natural width if known, else card default
   height: number;
   x: number;

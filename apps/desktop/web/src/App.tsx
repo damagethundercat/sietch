@@ -12,7 +12,7 @@ import { TopbarWidgets } from "./components/TopbarWidgets";
 import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
 import { isTerminalId, panelSpecs } from "./lib/tileTree";
 import { isAgentId, useAgentSession } from "./agentSession";
-import { api, blobToBase64, errorText, isTauri, mediaKindForMime, onAgentEvent, onBoardChanged, onOpenPanelRequest, onPluginsChanged, pickMediaFiles } from "./api";
+import { api, AUDIO_ACCEPT, blobToBase64, errorText, isMediaMime, isTauri, mediaKindForMime, mediaMime, onAgentEvent, onBoardChanged, onOpenPanelRequest, onPluginsChanged, pickMediaFiles } from "./api";
 import { AgentPanel, type PreviewMediaFile, type AgentPanelHandle } from "./components/AgentPanel";
 import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
 import { LightboxModal, recipePanel } from "./components/LightboxModal";
@@ -410,8 +410,8 @@ export default function App() {
       const imported: CanvasArtifact[] = [];
       for (let i = 0; i < files.length; i++) {
         const { blob, name } = files[i];
-        const mime = blob.type || "application/octet-stream";
-        if (!mime.startsWith("image/") && !mime.startsWith("video/")) continue;
+        const mime = mediaMime(name, blob.type);
+        if (!isMediaMime(mime)) continue;
         try {
           const a = await api.importBytes({
             spaceDir: b.spaceDir,
@@ -502,10 +502,10 @@ export default function App() {
       if (!!agentPopout) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
-      const files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/") || f.type.startsWith("video/"));
+      const files = Array.from(e.clipboardData?.files ?? []).filter((f) => isMediaMime(mediaMime(f.name, f.type)));
       if (!files.length) return;
       e.preventDefault();
-      const ext = (m: string) => m.split("/")[1]?.replace("jpeg", "jpg").replace(/\+.*/, "") || "png";
+      const ext = (m: string) => m.replace("audio/mpeg", "audio/mp3").split("/")[1]?.replace("x-", "").replace("jpeg", "jpg").replace(/\+.*/, "") || "png";
       void importBlobs(
         files.map((f, i) => ({ blob: f, name: f.name && f.name !== "image.png" ? f.name : `paste-${Date.now()}-${i}.${ext(f.type)}` })),
         canvasRef.current?.viewportCenter(),
@@ -1041,7 +1041,7 @@ export default function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*,video/*"
+        accept={`image/*,video/*,audio/*,${AUDIO_ACCEPT}`}
         multiple
         className="hidden"
         onChange={(e) => {

@@ -2,8 +2,9 @@ import katex from "katex";
 import "katex/dist/katex.min.css";
 import { memo, useState, type ReactNode } from "react";
 import { api, errorText } from "../api";
-import { artifactCaption, useArtifactSrc } from "../lib/artifact";
+import { artifactCaption } from "../lib/artifact";
 import type { CanvasArtifact, SpaceBoard } from "../types";
+import { MediaThumb } from "./MediaThumb";
 
 interface Context {
   board?: SpaceBoard | null;
@@ -12,10 +13,8 @@ interface Context {
 }
 
 export function AssetChip({ a, onFocusArtifact, spaceDir }: { a: CanvasArtifact; onFocusArtifact?: (id: string) => void; spaceDir?: string }) {
-  const Media = a.mediaKind === "video" ? "video" : "img";
-  const { src, onError } = useArtifactSrc(a, false, spaceDir);
   return <button className="asset-chip" onClick={() => onFocusArtifact?.(a.id)} title="캔버스에서 보기">
-    <Media className="size-4 shrink-0 rounded object-cover" src={src} onError={onError} />
+    <MediaThumb a={a} spaceDir={spaceDir} className="size-4 shrink-0 rounded" iconSize={11} />
     <span className="truncate">{artifactCaption(a)}</span>
   </button>;
 }

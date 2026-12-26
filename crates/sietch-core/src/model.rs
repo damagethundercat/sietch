@@ -6,6 +6,7 @@ pub enum MediaKind {
     #[default]
     Image,
     Video,
+    Audio,
     Mask,
 }
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -69,6 +70,8 @@ pub struct CanvasArtifact {
     pub thumb_path: Option<String>,
     pub mime_type: String,
     pub media_kind: MediaKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
     pub width: u32,
     pub height: u32,
     pub x: f64,
