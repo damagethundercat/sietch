@@ -380,6 +380,30 @@ async fn skill_read(
         }
     })
 }
+fn strip_prompts(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|key, _| {
+                !matches!(
+                    key.as_str(),
+                    "prompt"
+                        | "negativePrompt"
+                        | "negative_prompt"
+                        | "positive"
+                        | "negative"
+                        | "positivePrompt"
+                        | "positive_prompt"
+                        | "caption"
+                        | "text"
+                )
+            });
+            fields.values_mut().for_each(strip_prompts);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_prompts),
+        _ => {}
+    }
+}
+
 async fn context(
     State(app): State<App>,
     headers: HeaderMap,
@@ -392,21 +416,42 @@ async fn context(
         Some((
             log.space_dir.clone(),
             log.references.clone(),
+            log.blind_mode,
             SelectionSnapshot {
                 artifact_ids: log.selected_artifact_ids.clone(),
                 note_ids: log.selected_note_ids.clone(),
             },
         ))
     });
-    let (dir, references, s) = match snapshot {
+    let (dir, references, blind_mode, s) = match snapshot {
         Some(pair) => pair,
         None => {
             let dir = q.target.dir(&app);
             let selection = app.store.selection(&dir).map_err(bad)?;
-            (dir, vec![], selection)
+            (dir, vec![], false, selection)
         }
     };
-    let b = app.store.board(&dir).map_err(bad)?;
+    let mut b = app.store.board(&dir).map_err(bad)?;
+    // Redact the local snapshot once for both selected and full-board views.
+    if blind_mode {
+        for artifact in &mut b.artifacts {
+            artifact.filename.clear();
+            artifact.file_path.clear();
+            artifact.thumb_path = None;
+            artifact.label = Some(String::new());
+            if let Some(recipe) = &mut artifact.recipe {
+                recipe.prompt = None;
+                recipe.summary = None;
+                recipe.command = None;
+                for value in [&mut recipe.params, &mut recipe.metadata]
+                    .into_iter()
+                    .flatten()
+                {
+                    strip_prompts(value);
+                }
+            }
+        }
+    }
     let arts: Vec<_> = s
         .artifact_ids
         .iter()
@@ -435,6 +480,13 @@ async fn context(
     }
     if matches!(q.all.as_deref(), Some("1" | "true")) {
         payload["board"] = json!(b);
+        if blind_mode {
+            payload["board"]["assetsDir"] = Value::Null;
+        }
+    }
+    if blind_mode {
+        payload["blindMode"] = json!(true);
+        payload["assetsDir"] = Value::Null;
     }
     Ok(Json(payload))
 }

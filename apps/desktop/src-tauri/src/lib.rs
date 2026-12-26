@@ -1491,6 +1491,7 @@ async fn run_agent(
     reasoning_effort: Option<String>,
     provider: Option<AgentProvider>,
     fast_mode: Option<bool>,
+    blind_mode: Option<bool>,
     access_mode: Option<AgentAccessMode>,
     handoff_context: Option<String>,
     extra_images: Option<Vec<String>>,
@@ -1500,6 +1501,7 @@ async fn run_agent(
     auto_failover: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let options = AgentRunOptions {
+        blind_mode: blind_mode.unwrap_or_default(),
         extra_images: extra_images.unwrap_or_default(),
         account_id,
         profile_id,

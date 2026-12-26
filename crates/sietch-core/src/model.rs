@@ -462,6 +462,8 @@ pub struct SteerResult {
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunOptions {
     #[serde(default)]
+    pub blind_mode: bool,
+    #[serde(default)]
     pub extra_images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_mode: Option<bool>,
@@ -646,6 +648,8 @@ pub struct UsageSnapshot {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLogEntry {
+    #[serde(default)]
+    pub blind_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

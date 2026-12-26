@@ -348,6 +348,7 @@ export interface SpaceStorageSummary {
 }
 
 export interface RunLogEntry {
+  blindMode?: boolean;
   runId: string;
   parentRunId?: string;
   rootRunId?: string;
@@ -686,6 +687,7 @@ export type AgentEvent =
   | { kind: "error"; runId: string; message: string; errorKind?: AgentErrorKind };
 
 export interface AgentOptions {
+  blindMode?: boolean;
   provider?: AgentProvider;
   model?: string;
   reasoningEffort?: string;
