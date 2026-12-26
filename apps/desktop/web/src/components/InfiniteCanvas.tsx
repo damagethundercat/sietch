@@ -1227,8 +1227,8 @@ export function InfiniteCanvas({
 
   // Keep all board geometry available to fit, marquee and wires. Only skip card DOM.
   const { w: vw, h: vh } = sizeRef.current;
-  const padX = Math.min(4096, Math.max(400, vw / 2) / view.z);
-  const padY = Math.min(4096, Math.max(400, vh / 2) / view.z);
+  const padX = Math.min(1280, Math.max(240, vw * 0.35) / view.z);
+  const padY = Math.min(1280, Math.max(240, vh * 0.35) / view.z);
   const visible = vw && vh ? {
     x: -view.x / view.z - padX, y: -view.y / view.z - padY,
     w: vw / view.z + 2 * padX, h: vh / view.z + 2 * padY,
@@ -1663,7 +1663,9 @@ function DragPill({ artifact, spaceDir, count, x, y }: { artifact: CanvasArtifac
   return (
     <div data-artifact-drag-pill className="pointer-events-none fixed top-0 left-0 z-[80] flex items-center gap-2 rounded-[10px] border-[0.5px] border-line-2 bg-base p-1 pr-3 text-[12px] whitespace-nowrap text-fg shadow-lg"
       style={{ transform: `translate(${x + 12}px, ${y + 12}px)` }}>
-      {artifact.mediaKind === "video"
+      {artifact.mediaKind === "video" && artifact.thumbPath
+        ? <img src={mediaSrc(artifact.thumbPath)} alt="" draggable={false} className={thumb} />
+        : artifact.mediaKind === "video"
         ? <video src={src} muted preload="metadata" className={thumb} />
         : <img src={src} onError={onError} alt="" draggable={false} className={thumb} />}
       {count > 1 ? `${count}장 참조로 놓기` : "참조로 놓기"}

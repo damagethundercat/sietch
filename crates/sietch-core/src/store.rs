@@ -8,9 +8,11 @@ use chrono::Utc;
 use std::{
     collections::HashMap,
     fs,
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 const MAX_PASTE: usize = 16 * 1024 * 1024;
@@ -30,6 +32,20 @@ pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
             Ok(_) => return Ok(()),
             Err(e) => {
                 file = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(25))
+            }
+        }
+    }
+    file.persist(path)?;
+    Ok(())
+}
+/// The rename step of `atomic`, for a file that is already staged.
+fn persist(mut file: tempfile::TempPath, path: &Path) -> Result<()> {
+    for _ in 0..4 {
+        match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                file = e.path;
                 std::thread::sleep(std::time::Duration::from_millis(25))
             }
         }
@@ -783,13 +799,9 @@ impl Store {
             .collect();
         let recipe = opt.recipe.as_mut().context("Missing commit recipe")?;
         ensure!(path.is_file(), "Expected an existing media file");
-        let data = fs::read(path)?;
         if matches!(recipe.stage, Some(ArtifactStage::Final)) {
             for parent in &parents {
-                if fs::metadata(&parent.file_path)
-                    .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
-                    && fs::read(&parent.file_path).is_ok_and(|bytes| bytes == data)
-                {
+                if files_equal(Path::new(&parent.file_path), path).unwrap_or(false) {
                     return self.update(d, |b| {
                         let a = b
                             .artifacts
@@ -850,21 +862,21 @@ impl Store {
                 }
             }
         }
-        self.commit(
-            d,
-            path.file_name().unwrap().to_string_lossy().into(),
-            data,
-            opt,
-        )
+        self.file(d, path, opt)
     }
     pub fn file(&self, d: &str, path: &Path, opt: Import) -> Result<CanvasArtifact> {
         ensure!(path.is_file(), "Expected an existing media file");
-        self.commit(
-            d,
-            path.file_name().unwrap().to_string_lossy().into(),
-            fs::read(path)?,
-            opt,
-        )
+        // Reject unsupported sources before copying what may be gigabytes.
+        media_kind(media_from_file(path)?.0, opt.media_kind)?;
+        let mut source = std::io::BufReader::with_capacity(1024 * 1024, fs::File::open(path)?);
+        let mut staged = stage(d)?;
+        std::io::copy(&mut source, &mut staged)?;
+        staged.as_file().sync_all()?;
+        let staged = staged.into_temp_path();
+        // The source may have changed during the copy, so describe what was copied.
+        let info = media_from_file(&staged)?;
+        let name = path.file_name().unwrap().to_string_lossy().into();
+        self.commit_staged(d, name, staged, info, opt)
     }
     pub fn commit(
         &self,
@@ -873,7 +885,23 @@ impl Store {
         data: Vec<u8>,
         opt: Import,
     ) -> Result<CanvasArtifact> {
-        let (mime, width, height) = media(&data)?;
+        let info = media(&data)?;
+        media_kind(info.0, opt.media_kind)?;
+        let mut staged = stage(d)?;
+        staged.write_all(&data)?;
+        staged.as_file().sync_all()?;
+        self.commit_staged(d, name, staged.into_temp_path(), info, opt)
+    }
+    /// Publishes a complete file already staged in the assets directory. Decoding happens before
+    /// the board is locked.
+    fn commit_staged(
+        &self,
+        d: &str,
+        name: String,
+        staged: tempfile::TempPath,
+        (mime, width, height): (&'static str, u32, u32),
+        opt: Import,
+    ) -> Result<CanvasArtifact> {
         let mime = if mime == "video/mp4"
             && Path::new(&name)
                 .extension()
@@ -884,12 +912,8 @@ impl Store {
             mime
         };
         let video = mime.starts_with("video/");
-        let kind = opt.media_kind.unwrap_or(if video {
-            MediaKind::Video
-        } else {
-            MediaKind::Image
-        });
-        ensure!(video == (kind == MediaKind::Video), "Media kind mismatch");
+        let kind = media_kind(mime, opt.media_kind)?;
+        let len = fs::metadata(&staged)?.len();
         let (w, h) = card_size(width, height, video);
         let uid = id();
         let stem = Path::new(&name)
@@ -905,7 +929,15 @@ impl Store {
             _ => mime.rsplit('/').next().unwrap(),
         };
         let filename = format!("{stem}-{uid}.{ext}");
-        let thumb = build_thumb(&data, mime, width, height, kind);
+        let thumb = if !thumb_worthwhile(kind, width, height, len) {
+            None
+        } else if kind == MediaKind::Video {
+            build_video_thumb(&staged)
+        } else if mime != "image/gif" && len <= MAX_SOURCE {
+            build_thumb(&fs::read(&staged)?, mime, width, height, kind)
+        } else {
+            None
+        };
         let mut written = None;
         let mut written_thumb = None;
         let mut negative = None;
@@ -927,7 +959,7 @@ impl Store {
                 opt.section_id.as_deref().or(generated.as_deref()),
             )?;
             let file_path = path_for(&b.assets_dir, &filename);
-            atomic(Path::new(&file_path), &data)?;
+            persist(staged, Path::new(&file_path))?;
             written = Some(file_path.clone());
             let thumb_path = if let Some((ext, bytes)) = &thumb {
                 let tp = thumb_path(&thumbs_dir(&b.space_dir, true)?, &uid, ext)?;
@@ -957,9 +989,7 @@ impl Store {
                 recipe: opt.recipe,
                 created_at: Utc::now().to_rfc3339(),
             };
-            if needs_thumb(&a)
-                && (width.max(height) > THUMB_MAX_EDGE || data.len() > THUMB_MIN_BYTES)
-            {
+            if needs_thumb(&a) && thumb_worthwhile(kind, width, height, len) {
                 if let Ok(modified) = fs::metadata(&a.file_path).and_then(|m| m.modified()) {
                     negative = Some((self.session(&b.space_dir), a.id.clone(), modified));
                 }
@@ -969,11 +999,7 @@ impl Store {
         });
         if result.is_ok() {
             if let Some((session, id, modified)) = negative {
-                session
-                    .lock()
-                    .unwrap()
-                    .negative
-                    .insert(id, (data.len() as u64, modified));
+                session.lock().unwrap().negative.insert(id, (len, modified));
             }
         } else {
             if let Some(p) = written {
@@ -988,6 +1014,42 @@ impl Store {
 }
 fn path_for(d: &str, name: &str) -> String {
     Path::new(d).join(name).to_string_lossy().into()
+}
+fn stage(d: &str) -> Result<tempfile::NamedTempFile> {
+    let assets = Path::new(&absolute(Path::new(d))?).join("assets");
+    Ok(tempfile::NamedTempFile::new_in(assets)?)
+}
+fn media_kind(mime: &str, requested: Option<MediaKind>) -> Result<MediaKind> {
+    let video = mime.starts_with("video/");
+    let kind = requested.unwrap_or(if video {
+        MediaKind::Video
+    } else {
+        MediaKind::Image
+    });
+    ensure!(video == (kind == MediaKind::Video), "Media kind mismatch");
+    Ok(kind)
+}
+fn files_equal(a: &Path, b: &Path) -> Result<bool> {
+    const CHUNK: u64 = 64 * 1024;
+    let (ma, mb) = (fs::metadata(a)?, fs::metadata(b)?);
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    loop {
+        x.clear();
+        y.clear();
+        // `read_to_end` fills whole chunks, so short reads cannot misalign the streams.
+        Read::by_ref(&mut a).take(CHUNK).read_to_end(&mut x)?;
+        Read::by_ref(&mut b).take(CHUNK).read_to_end(&mut y)?;
+        if x != y {
+            return Ok(false);
+        }
+        if x.is_empty() {
+            return Ok(true);
+        }
+    }
 }
 // Box sizes include their headers. A zero size extends to the end of the parent.
 fn boxes_of<'a>(mut data: &'a [u8], kind: &'static [u8; 4]) -> impl Iterator<Item = &'a [u8]> {
@@ -1026,8 +1088,10 @@ fn track_size(data: &[u8]) -> Option<(u32, u32)> {
     Some(if swap { (h, w) } else { (w, h) })
 }
 fn mp4_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    boxes_of(data, b"moov")
-        .flat_map(|m| boxes_of(m, b"trak"))
+    tracks_dimensions(boxes_of(data, b"moov").flat_map(|m| boxes_of(m, b"trak")))
+}
+fn tracks_dimensions<'a>(tracks: impl Iterator<Item = &'a [u8]>) -> Option<(u32, u32)> {
+    tracks
         .filter_map(|trak| {
             let handler = boxes_of(trak, b"mdia")
                 .flat_map(|m| boxes_of(m, b"hdlr"))
@@ -1114,15 +1178,99 @@ pub(crate) fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
         let (w, h) = webm_dimensions(data).unwrap_or((320, 180));
         return Ok(("video/webm", w, h));
     }
-    let format = image::guess_format(data)?;
+    image_info(Cursor::new(data), supported_image(data)?)
+}
+fn supported_image(head: &[u8]) -> Result<image::ImageFormat> {
     use image::ImageFormat::*;
+    let format = image::guess_format(head)?;
     ensure!(
         matches!(format, Png | Jpeg | WebP | Gif),
         "Unsupported format"
     );
-    let (w, h) = image::ImageReader::with_format(Cursor::new(data), format).into_dimensions()?;
+    Ok(format)
+}
+fn image_info(
+    source: impl std::io::BufRead + Seek,
+    format: image::ImageFormat,
+) -> Result<(&'static str, u32, u32)> {
+    let (w, h) = image::ImageReader::with_format(source, format).into_dimensions()?;
     ensure!(w > 0 && h > 0, "Empty image");
     Ok((format.to_mime_type(), w, h))
+}
+/// Walks the top-level boxes without reading media data. Returns the `moov` payload of a file that
+/// has both `moov` and `mdat`; it is empty when too large to inspect.
+fn mp4_moov(file: &mut fs::File) -> Result<Option<Vec<u8>>> {
+    const MAX_MOOV: u64 = 32 * 1024 * 1024;
+    const MAX_BOXES: usize = 4096;
+    let len = file.metadata()?.len();
+    let (mut at, mut mdat, mut moov) = (0u64, false, None);
+    for _ in 0..MAX_BOXES {
+        file.seek(SeekFrom::Start(at))?;
+        let mut head = Vec::with_capacity(16);
+        Read::by_ref(file).take(16).read_to_end(&mut head)?;
+        if head.len() < 8 {
+            break;
+        }
+        let (header, size) = match u32::from_be_bytes(head[..4].try_into()?) {
+            0 => (8, len.saturating_sub(at)),
+            1 if head.len() == 16 => (16, u64::from_be_bytes(head[8..].try_into()?)),
+            1 => break,
+            n => (8, u64::from(n)),
+        };
+        if size < header {
+            break;
+        }
+        match &head[4..8] {
+            b"mdat" => mdat = true,
+            b"moov" if moov.is_none() => {
+                let mut payload = Vec::new();
+                if size - header <= MAX_MOOV {
+                    file.seek(SeekFrom::Start(at + header))?;
+                    Read::by_ref(file)
+                        .take(size - header)
+                        .read_to_end(&mut payload)?;
+                }
+                moov = Some(payload);
+            }
+            _ => (),
+        }
+        if mdat && moov.is_some() {
+            return Ok(moov);
+        }
+        // Sizes are at least 8, so this always advances.
+        at = match at.checked_add(size) {
+            Some(next) if next < len => next,
+            _ => break,
+        };
+    }
+    Ok(None)
+}
+/// Like `media`, but bounded in memory however large the file is.
+pub(crate) fn media_from_file(path: &Path) -> Result<(&'static str, u32, u32)> {
+    const WEBM_PREFIX: u64 = 512 * 1024;
+    let mut file = fs::File::open(path)?;
+    let mut head = Vec::new();
+    Read::by_ref(&mut file).take(4096).read_to_end(&mut head)?;
+    if head.len() >= 24 && &head[4..8] == b"ftyp" {
+        if let Some(moov) = mp4_moov(&mut file)? {
+            let (w, h) = tracks_dimensions(boxes_of(&moov, b"trak")).unwrap_or((320, 180));
+            let mime = if &head[8..12] == b"qt  " {
+                "video/quicktime"
+            } else {
+                "video/mp4"
+            };
+            return Ok((mime, w, h));
+        }
+    }
+    if head.starts_with(b"\x1a\x45\xdf\xa3") {
+        Read::by_ref(&mut file)
+            .take(WEBM_PREFIX - head.len() as u64)
+            .read_to_end(&mut head)?;
+        return media(&head);
+    }
+    let format = supported_image(&head)?;
+    file.rewind()?;
+    image_info(std::io::BufReader::new(file), format)
 }
 const THUMB_MAX_EDGE: u32 = 768;
 const THUMB_MIN_BYTES: usize = 256 * 1024;
@@ -1153,7 +1301,8 @@ pub(crate) fn linked(meta: &fs::Metadata) -> bool {
 }
 
 // Always derive the path from the board filename, never a persisted absolute path.
-fn open_asset(dir: &str, filename: &str) -> Result<Option<fs::File>> {
+// Videos have no size limit, because ffmpeg reads them from the returned path.
+fn open_asset(dir: &str, filename: &str, kind: MediaKind) -> Result<Option<(PathBuf, fs::File)>> {
     ensure!(
         Path::new(filename).file_name() == Some(filename.as_ref()),
         "Invalid asset filename"
@@ -1170,7 +1319,7 @@ fn open_asset(dir: &str, filename: &str) -> Result<Option<fs::File>> {
     let file = fs::File::open(&path)?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && meta.len() <= MAX_SOURCE,
+        meta.is_file() && (kind == MediaKind::Video || meta.len() <= MAX_SOURCE),
         "Invalid or oversized thumbnail source"
     );
     ensure!(
@@ -1178,7 +1327,7 @@ fn open_asset(dir: &str, filename: &str) -> Result<Option<fs::File>> {
             && !is_linked_dir(&assets)?,
         "Unsafe asset path"
     );
-    Ok(Some(file))
+    Ok(Some((path, file)))
 }
 fn read_asset(file: fs::File) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -1198,22 +1347,30 @@ fn repair_one(dir: &str, id: &str, session: &Mutex<Session>) -> Result<Option<St
         return Ok(None);
     };
     thumbs_dir(dir, true)?;
-    if a.media_kind == MediaKind::Video || a.mime_type == "image/gif" {
+    if a.mime_type == "image/gif" {
         return Ok(None);
     }
-    let Some(file) = open_asset(dir, &a.filename)? else {
+    let Some((path, file)) = open_asset(dir, &a.filename, a.media_kind)? else {
         return Ok(None);
     };
-    let data = read_asset(file)?;
-    let (mime, w, h) = media(&data)?;
-    if !mime.starts_with("image/") || mime == "image/gif" {
-        return Ok(None);
-    }
+    let image = if a.media_kind == MediaKind::Video {
+        None
+    } else {
+        let data = read_asset(file)?;
+        let (mime, w, h) = media(&data)?;
+        if !mime.starts_with("image/") || mime == "image/gif" {
+            return Ok(None);
+        }
+        Some((data, mime, w, h))
+    };
     #[cfg(test)]
     {
         session.lock().unwrap().attempts += 1;
     }
-    let result = build_thumb(&data, mime, w, h, a.media_kind);
+    let result = match &image {
+        Some((data, mime, w, h)) => build_thumb(data, mime, *w, *h, a.media_kind),
+        None => build_video_thumb(&path),
+    };
     let mut guard = session.lock().unwrap();
     if !board_artifact(dir, id)?
         .is_some_and(|now| now.filename == a.filename && now.media_kind == a.media_kind)
@@ -1354,11 +1511,72 @@ fn build_thumb(
     (buf.len() < data.len()).then_some((ext, buf))
 }
 
+/// Extracts a poster frame with ffmpeg, which reads the file from disk.
+fn build_video_thumb(path: &Path) -> Option<(&'static str, Vec<u8>)> {
+    // Shared by both attempts, so a stuck decoder cannot take twice as long.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // Frame 0 is often black, but very short clips have nothing later.
+    let jpeg =
+        video_frame(path, Some("0.1"), deadline).or_else(|| video_frame(path, None, deadline))?;
+    Some(("jpg", jpeg))
+}
+
+fn video_frame(path: &Path, seek: Option<&str>, deadline: Instant) -> Option<Vec<u8>> {
+    const MAX_FRAME: u64 = 16 * 1024 * 1024;
+    let mut cmd = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args(["-protocol_whitelist", "file"]);
+    if let Some(seek) = seek {
+        cmd.args(["-ss", seek]);
+    }
+    let edge = THUMB_MAX_EDGE;
+    let scale =
+        format!("scale='min({edge},iw)':'min({edge},ih)':force_original_aspect_ratio=decrease");
+    cmd.arg("-i")
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", &scale, "-q:v", "4"])
+        .args(["-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    // Read concurrently so a full pipe cannot stall the child or the timeout.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.take(MAX_FRAME).read_to_end(&mut bytes);
+        let _ = tx.send(result.map(|_| bytes));
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let bytes = rx.recv_timeout(Duration::from_secs(1)).ok()?.ok()?;
+    (status.success() && bytes.starts_with(&[0xff, 0xd8, 0xff])).then_some(bytes)
+}
+
 fn needs_thumb(a: &CanvasArtifact) -> bool {
-    a.thumb_path.is_none()
-        && valid_artifact_id(&a.id)
-        && a.media_kind != MediaKind::Video
-        && a.mime_type != "image/gif"
+    a.thumb_path.is_none() && valid_artifact_id(&a.id) && a.mime_type != "image/gif"
+}
+
+/// Small images are shown as they are. Every video needs a poster.
+fn thumb_worthwhile(kind: MediaKind, width: u32, height: u32, len: u64) -> bool {
+    kind == MediaKind::Video || width.max(height) > THUMB_MAX_EDGE || len > THUMB_MIN_BYTES as u64
 }
 
 fn backfill_thumbs(
@@ -1369,30 +1587,36 @@ fn backfill_thumbs(
 ) {
     let mut created = false;
     for a in artifacts.iter().filter(|a| needs_thumb(a)) {
-        let Ok(Some(file)) = open_asset(dir, &a.filename) else {
+        let Ok(Some((path, file))) = open_asset(dir, &a.filename, a.media_kind) else {
             continue;
         };
         let Ok(meta) = file.metadata() else {
             continue;
         };
-        if !meta.is_file()
-            || (a.width.max(a.height) <= THUMB_MAX_EDGE && meta.len() <= THUMB_MIN_BYTES as u64)
-        {
+        if !meta.is_file() || !thumb_worthwhile(a.media_kind, a.width, a.height, meta.len()) {
             continue;
         }
         let stamp = meta.modified().ok().map(|m| (meta.len(), m));
         if stamp.is_some() && session.lock().unwrap().negative.get(&a.id).copied() == stamp {
             continue;
         }
-        let Ok(data) = read_asset(file) else {
-            continue;
+        let data = if a.media_kind == MediaKind::Video {
+            None
+        } else {
+            let Ok(data) = read_asset(file) else {
+                continue;
+            };
+            Some(data)
         };
         #[cfg(test)]
         {
             session.lock().unwrap().attempts += 1;
         }
-        let Some((ext, bytes)) = build_thumb(&data, &a.mime_type, a.width, a.height, a.media_kind)
-        else {
+        let thumb = match &data {
+            Some(data) => build_thumb(data, &a.mime_type, a.width, a.height, a.media_kind),
+            None => build_video_thumb(&path),
+        };
+        let Some((ext, bytes)) = thumb else {
             if let Some(stamp) = stamp {
                 session.lock().unwrap().negative.insert(a.id.clone(), stamp);
             }
