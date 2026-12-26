@@ -494,6 +494,85 @@ dialog a:hover {
   color: var(--text-fg-soft);
 }
 
+/* Keep the quick controls and action visible while the tools scroll. */
+#loraDialog .dialogHead {
+  padding: 8px 8px 6px 12px;
+}
+#loraTitle {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.35;
+  overflow: hidden;
+}
+#loraDialog .dialogBody {
+  gap: 7px;
+  padding: 2px 12px 6px;
+  grid-auto-rows: max-content;
+}
+#loraDialog .dialogFoot {
+  padding: 8px 12px;
+}
+#loraDialog .summary {
+  gap: 10px;
+  align-items: center;
+}
+#loraDialog .art {
+  width: clamp(88px, 24vw, 104px);
+  aspect-ratio: 1;
+}
+#loraDialog .summary > :last-child {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+#loraDialog .summary :is(small, .pill) {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#loraDialog .summary .wrap {
+  max-width: 100%;
+  gap: 3px;
+}
+.quickControls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+}
+.quickControls .check {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.quickControls input[type="range"] {
+  flex: 1;
+  min-width: 0;
+}
+#loraDialog .words {
+  max-height: 64px;
+  overflow-y: auto;
+  gap: 4px;
+}
+#loraDialog summary {
+  padding: 7px 2px 1px;
+  border: 0;
+  border-top: 0.5px solid var(--border-line);
+  border-radius: 0;
+  background: transparent;
+}
+#loraDialog summary small {
+  margin-left: auto;
+  font-size: 11px;
+}
+#loraDialog details section {
+  padding: 8px 0;
+}
+#loraDialog details section > button {
+  justify-self: end;
+}
+
 /* Recipe editor rows */
 .loraRows {
   display: grid;
