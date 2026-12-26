@@ -15,7 +15,7 @@ import {
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { api, errorText, isTauri, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
-import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, mergeProgress, trackGenerationEnd, trackGenerationStart, useCancellingJobs, type ProgressState } from "../lib/activity";
+import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, mergeProgress, trackGenerationEnd, trackGenerationStart, useCancellingJobs, useLocalGenerationActive, type ProgressState } from "../lib/activity";
 import { useArtifactSrc } from "../lib/artifact";
 import { endArtifactDrag, moveArtifactDrag } from "../lib/artifactDrag";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
@@ -253,6 +253,8 @@ export function InfiniteCanvas({
   }, [menu]);
   const pendingPosRef = useRef(new Map<string, { x: number; y: number }>());
   const [jobs, setJobs] = useState<Pending[]>([]);
+  const localGenerationActive = useLocalGenerationActive();
+  const vramSaver = localGenerationActive || jobs.some((job) => !!job.pluginId);
   const pending = useMemo(() => jobs.filter((p) => p.spaceDir === board.spaceDir), [jobs, board.spaceDir]);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceRef = useRef({ held: false, used: false });
@@ -449,7 +451,11 @@ export function InfiniteCanvas({
       const seen = sizeRef.current;
       if (!size.w || !size.h || (size.w === seen.w && size.h === seen.h)) return;
       sizeRef.current = size;
-      if (dragRef.current?.kind === "pan") return;
+      if (dragRef.current?.kind === "pan") {
+        // Keep the drag origin, but refresh culling for the new tile dimensions.
+        flushSync(() => setView({ ...viewRef.current }));
+        return;
+      }
       const { view: from, size: old, mode } = baseRef.current;
       const { artifacts, notes, sections = [] } = boardRef.current;
       const { artifactIds, noteIds } = selRef.current;
@@ -1219,6 +1225,16 @@ export function InfiniteCanvas({
     ? board.artifacts.map((a) => a.id === artifactResize.id ? { ...a, ...artifactResize } : a)
     : board.artifacts, [board.artifacts, artifactResize]);
 
+  // Keep all board geometry available to fit, marquee and wires. Only skip card DOM.
+  const { w: vw, h: vh } = sizeRef.current;
+  const padX = Math.min(4096, Math.max(400, vw / 2) / view.z);
+  const padY = Math.min(4096, Math.max(400, vh / 2) / view.z);
+  const visible = vw && vh ? {
+    x: -view.x / view.z - padX, y: -view.y / view.z - padY,
+    w: vw / view.z + 2 * padX, h: vh / view.z + 2 * padY,
+  } : null;
+  const menuId = menu?.kind === "artifact" || menu?.kind === "note" ? menu.id : null;
+
   const wires = useMemo(() => {
     const byId = new Map(artifacts.map((a) => [a.id, a]));
     const out: { key: string; d: string; hot: boolean; mask: boolean; pending?: boolean; x2: number; y2: number }[] = [];
@@ -1331,6 +1347,9 @@ export function InfiniteCanvas({
         {board.notes.map((n) => {
           const p = pos("n", n);
           const size = resize?.id === n.id ? resize : n;
+          if (visible && !selNotes.has(n.id) && hoverId !== n.id && menuId !== n.id &&
+              editingNote !== n.id && resize?.id !== n.id && !moveDelta?.nIds.has(n.id) &&
+              !intersects(visible, { ...p, w: size.w, h: size.h })) return null;
           return (
             <NoteCard
               key={n.id}
@@ -1355,8 +1374,11 @@ export function InfiniteCanvas({
 
         {artifacts.map((a) => {
           const p = pos("a", a);
+          if (visible && !selIndex.has(a.id) && hoverId !== a.id && menuId !== a.id &&
+              editingAnnotationId !== a.id && artifactResize?.id !== a.id && !moveDelta?.aIds.has(a.id) &&
+              !intersects(visible, { ...p, w: a.w, h: a.h })) return null;
           const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-          const preferFullRes = Math.max(a.w, a.h) * view.z * dpr > 768;
+          const preferFullRes = !vramSaver && Math.max(a.w, a.h) * view.z * dpr > 768;
           return (
             <ArtifactCard
               key={a.id}
@@ -1364,6 +1386,7 @@ export function InfiniteCanvas({
               w={a.w}
               h={a.h}
               preferFullRes={preferFullRes}
+              staticVideo={a.mediaKind === "video" && (vramSaver || a.w * view.z < 96)}
               spaceDir={board.spaceDir}
               onResizeStart={onArtifactResizeStart}
               x={p.x}
