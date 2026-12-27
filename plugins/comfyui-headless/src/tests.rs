@@ -502,7 +502,7 @@ fn lora_catalog_and_studio() -> Result<()> {
     let folder = Path::new("sub").join("nested");
     assert_eq!(
         list,
-        json!({"items":[{"name":folder.join("a.safetensors"),"folder":"sub","label":"a.safetensors","trainedWords":[],"hasPreview":false,"modelName":null,"baseModel":null}],"folders":["sub"],"baseModels":[],"returned":1,"total":2,"truncated":true})
+        json!({"items":[{"name":folder.join("a.safetensors"),"folder":"sub","folderBaseModel":"sub","label":"a.safetensors","trainedWords":[],"hasPreview":false,"modelName":null,"baseModel":"sub"}],"folders":["sub"],"baseModels":["sub"],"returned":1,"total":2,"truncated":true})
     );
     let d = catalog::query(&c, "describe", &V::Null)?;
     assert_eq!(
@@ -2192,6 +2192,193 @@ fn manager_library_and_edit() -> Result<()> {
     assert_eq!(m["sha256"], "ABCD");
     assert_eq!(m["preview_url"], "old");
     assert_eq!(m["civitai"]["unknown"], true);
+    Ok(())
+}
+#[test]
+fn base_model_names() {
+    let name = |raw: &str, folder: &str| normalize_base_model(Some(raw), folder);
+    for (family, aliases) in [
+        (
+            "MOSS",
+            &[
+                "MOSS",
+                " moss image ",
+                "MOSS Image Base",
+                "MOSS-Image",
+                "MOSS-Image-SFT-v2",
+                "MOSS SFT 8B",
+            ][..],
+        ),
+        (
+            "MiniMax H3",
+            &[
+                "H3",
+                "minimax h3",
+                "MiniMax-H3",
+                "MiniMaxH3",
+                "H3 Ref2VA",
+                "H3_FL2VA",
+            ],
+        ),
+        ("Krea 2", &["Krea2", "Krea 2", "krea-2", "krea_2", "Kroma"]),
+        (
+            "Qwen 2.1",
+            &[
+                "Qwen2.1",
+                "Qwen 2.1",
+                "Qwen-Image",
+                "qwen_image",
+                "Qwen-Image-2.1",
+                "Qwen Image 2.1",
+            ],
+        ),
+        (
+            "Anima",
+            &[
+                "anima",
+                "Anima Base",
+                "Anima 29B",
+                "Anima/style",
+                r"Anima\style",
+            ],
+        ),
+        ("LTX 2.5", &["LTX-2.5", "LTX 2.5", "LTX2.5"]),
+        (
+            "Ideogram 4.6",
+            &["Ideogram 4.6", "Ideogram4.6", "Ideogram 4"],
+        ),
+    ] {
+        for alias in aliases {
+            assert_eq!(name(alias, "").as_deref(), Some(family), "{alias}");
+            assert_eq!(
+                normalize_base_model(None, alias).as_deref(),
+                Some(family),
+                "{alias}"
+            );
+        }
+    }
+    for other in [
+        "SDXL 1.0",
+        "Pony",
+        "Illustrious",
+        "Flux.1 D",
+        "Wan Video 2.2",
+        "Animagine XL",
+        "Qwen 2",
+        "Krea 1",
+        "LTX 2.3",
+    ] {
+        assert_eq!(name(&format!(" {other} "), "MOSS").as_deref(), Some(other));
+    }
+    for generic in ["", " ", "unknown", "Other", "CUSTOM", "Unspecified"] {
+        assert_eq!(name(generic, "MOSS/sub").as_deref(), Some("MOSS"));
+        assert_eq!(name(generic, r"Anima\style").as_deref(), Some("Anima"));
+        assert_eq!(name(generic, "mine/x").as_deref(), Some("mine"));
+        let rootless = (!generic.trim().is_empty()).then_some("Unknown");
+        assert_eq!(name(generic, "").as_deref(), rootless);
+        assert_eq!(name(generic, "other").as_deref(), rootless);
+    }
+    assert_eq!(normalize_base_model(None, ""), None);
+    assert_eq!(
+        resolve_base_model(&[Some("Unknown"), None, Some("Pony")], "MOSS").as_deref(),
+        Some("Pony")
+    );
+    assert!(matches_base_model(None, None));
+    assert!(matches_base_model(Some("moss image"), Some("MOSS")));
+    assert!(matches_base_model(Some("sdxl 1.0"), Some("SDXL 1.0")));
+    assert!(!matches_base_model(Some("Other"), Some("MOSS")));
+    assert!(!matches_base_model(Some("MOSS"), None));
+}
+#[test]
+fn base_model_filters() -> Result<()> {
+    let tmp = tempdir()?;
+    let c = studio_config(tmp.path())?;
+    let root = tmp.path().join("models/loras");
+    for (file, base) in [
+        ("MOSS/a", Some("MOSS Image")),
+        ("MOSS/b", Some("MOSS Image Base")),
+        ("MOSS/c", Some("Unknown")),
+        ("MOSS/sub/d", None),
+        ("H3/e", Some("MiniMax H3")),
+        ("H3/f", Some("Other")),
+        ("Anima/style/g", None),
+        ("Anima/h", Some("SDXL 1.0")),
+        ("loose", None),
+        ("odd", Some("Unknown")),
+    ] {
+        let path = root.join(format!("{file}.safetensors"));
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, "")?;
+        if let Some(base) = base {
+            fs::write(
+                path.with_extension("metadata.json"),
+                json!({"base_model":base}).to_string(),
+            )?;
+        }
+    }
+    let run = |action, p| catalog::query(&c, action, &p);
+    let all = json!(["Anima", "MOSS", "MiniMax H3", "SDXL 1.0", "Unknown"]);
+    for action in ["list_loras", "list_lora_library"] {
+        assert_eq!(run(action, json!({}))?["baseModels"], all, "{action}");
+        for (base, total) in [
+            ("MOSS", 4),
+            ("MOSS Image", 4),
+            ("h3", 2),
+            ("Anima/style", 1),
+            ("Unknown", 1),
+            ("Other", 1),
+            ("Pony", 0),
+        ] {
+            let found = run(action, json!({"baseModel":base}))?;
+            assert_eq!(found["total"], total, "{action} {base}");
+        }
+    }
+    let library = run("list_lora_library", json!({"query":"loose"}))?;
+    assert_eq!(library["items"][0]["baseModel"], "");
+    // The picker only offers the families inside the selected folder.
+    let picker = |p| run("list_loras", p);
+    assert_eq!(
+        picker(json!({"folder":"MOSS","baseModel":"Pony"}))?["baseModels"],
+        json!(["MOSS"])
+    );
+    assert_eq!(
+        picker(json!({"folder":"Anima"}))?["baseModels"],
+        json!(["Anima", "SDXL 1.0"])
+    );
+    let detail = run("lora_detail", json!({"name":"MOSS/sub/d.safetensors"}))?;
+    assert_eq!(detail["baseModel"], "MOSS");
+
+    // Edits and recipes keep the given name on disk.
+    let edited = run(
+        "update_lora_metadata",
+        json!({"name":"loose.safetensors","baseModel":"MOSS-Image"}),
+    )?;
+    assert_eq!(edited["item"]["baseModel"], "MOSS");
+    let raw = |path: PathBuf| -> Result<V> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+    assert_eq!(
+        raw(root.join("loose.metadata.json"))?["base_model"],
+        "MOSS-Image"
+    );
+    let stack = json!([{"localPath":"MOSS/a.safetensors"}]);
+    let saved = run(
+        "save_lora_recipe",
+        json!({"title":"Old","baseModel":"MOSS Image","loras":stack}),
+    )?;
+    assert_eq!(saved["recipe"]["baseModel"], "MOSS");
+    let id = saved["recipe"]["id"].as_str().unwrap();
+    run(
+        "save_lora_recipe",
+        json!({"id":id,"title":"Renamed","loras":stack}),
+    )?;
+    assert_eq!(
+        raw(root.join(format!("recipes/{id}.recipe.json")))?["base_model"],
+        "MOSS Image"
+    );
+    for (base, total) in [("MOSS", 1), ("MOSS Image", 1), ("Anima", 0)] {
+        let list = run("list_lora_recipes", json!({"baseModel":base}))?;
+        assert_eq!(list["items"].as_array().unwrap().len(), total);
+        assert_eq!(list["baseModels"], json!(["MOSS"]));
+    }
     Ok(())
 }
 #[test]

@@ -255,7 +255,8 @@ fn enrich(root: &Path, rel: PathBuf) -> V {
         .and_then(|s| s.to_str())
         .unwrap_or("");
     json!({"name":rel,"label":rel.file_name().unwrap().to_string_lossy(),"folder":folder,
- "baseModel":field(&info,"base_model").or_else(||field(civ,"baseModel")),
+ "folderBaseModel":normalize_base_model(None,folder),
+ "baseModel":resolve_base_model(&[field(&info,"base_model"),field(civ,"baseModel")],folder),
  "modelName":field(&info,"model_name").or_else(||field(&civ["model"],"name")),
  "trainedWords":words,"hasPreview":sibling(root,&path,IMAGES).is_some()})
 }
@@ -302,14 +303,16 @@ pub fn local(c: &V, action: &str, p: &V) -> Result<V> {
                 if let Some(f) = field(&item, "folder") {
                     folders.insert(f.to_owned());
                 }
+                if field(p, "folder").is_some_and(|s| {
+                    field(&item, "folder").unwrap_or("").to_lowercase() != s.to_lowercase()
+                }) {
+                    continue;
+                }
+                // Only the families inside the selected folder are useful as a second filter.
                 if let Some(b) = field(&item, "baseModel") {
                     bases.insert(b.to_owned());
                 }
-                if ["folder", "baseModel"].iter().any(|k| {
-                    field(p, k).is_some_and(|s| {
-                        field(&item, k).unwrap_or("").to_lowercase() != s.to_lowercase()
-                    })
-                }) {
+                if !matches_base_model(field(p, "baseModel"), field(&item, "baseModel")) {
                     continue;
                 }
                 if !["name", "label", "modelName"]

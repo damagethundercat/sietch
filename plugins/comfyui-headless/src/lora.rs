@@ -286,10 +286,15 @@ pub fn detail(comfy: &Path, root: &Path, file: &Path, fetch: bool) -> Result<V> 
             trained.push(word)
         }
     }
-    let base = field(&meta, "ss_base_model_version")
-        .or_else(|| field(&meta, "modelspec.architecture"))
-        .or_else(|| field(&local, "baseModel"))
-        .or_else(|| field(&remote, "baseModel"));
+    let base = resolve_base_model(
+        &[
+            field(&meta, "ss_base_model_version"),
+            field(&meta, "modelspec.architecture"),
+            field(&local, "baseModel"),
+            field(&remote, "baseModel"),
+        ],
+        &rel.parent().unwrap_or(Path::new("")).to_string_lossy(),
+    );
     let title = field(&meta, "ss_output_name")
         .or_else(|| field(&meta, "modelspec.title"))
         .or_else(|| field(&local["model"], "name"))

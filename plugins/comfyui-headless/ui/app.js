@@ -1755,10 +1755,14 @@ for (const key of Object.keys(filters)) {
     { passive: false },
   );
 }
+/** A second row only helps while the selected folder mixes several base models. */
+function baseChoices({ baseModels = [] }) {
+  return filters.folder && baseModels.length < 2 ? [] : baseModels;
+}
 function renderFilters(data) {
   for (const [key, list, label] of [
     ["folder", data.folders, "전체"],
-    ["baseModel", data.baseModels, "전체"],
+    ["baseModel", baseChoices(data), "전체"],
   ]) {
     const bar = $(key);
     const left = bar.scrollLeft;
@@ -1807,7 +1811,8 @@ function resultRow(entry) {
   const name = add.firstElementChild;
   name.className = "name";
   name.textContent = describeModel(entry.name).label;
-  const note = [entry.folder, entry.baseModel].filter(Boolean).join(" · ");
+  const sameFamily = entry.baseModel && entry.folderBaseModel === entry.baseModel;
+  const note = [!sameFamily && entry.folder, entry.baseModel].filter(Boolean).join(" · ");
   if (note) name.append(el("small", note));
   const image = thumbnail(entry);
   if (image) add.prepend(image);
@@ -1853,6 +1858,11 @@ function search(delay = 150) {
           filters.folder = best;
           return search(0);
         }
+      }
+      // A filter without a visible pill could not be cleared again.
+      if (filters.baseModel && !baseChoices(data).includes(filters.baseModel)) {
+        filters.baseModel = "";
+        return search(0);
       }
       renderFilters(data);
       rows = data.items.map(resultRow);

@@ -75,6 +75,11 @@ const stem = (path) =>
 const findLora = (name) => library.find((l) => pathKey(l.name) === pathKey(name));
 const unique = (values) => [...new Set(values.filter(Boolean))];
 const folderLabel = (folder) => folder || "루트";
+/** Empty when a top-level folder only repeats the base model. */
+const folderNote = ({ folder, folderBaseModel, baseModel }) =>
+  folder === baseModel || (folder && !folder.includes("/") && folderBaseModel === baseModel)
+    ? ""
+    : folderLabel(folder);
 const round = (n) => Math.round(n * 100) / 100;
 function formatSize(bytes) {
   if (!(bytes > 0)) return "";
@@ -477,7 +482,7 @@ function loraCard(item) {
       box(
         "meta",
         item.baseModel && el("span", item.baseModel, "pill"),
-        item.folder !== item.baseModel && el("small", folderLabel(item.folder)),
+        folderNote(item) && el("small", folderNote(item)),
       ),
     ),
   );
@@ -897,6 +902,7 @@ function openLora(item) {
       if (!Object.keys(changes).length) return setState(state, "변경 없음");
       const { item: saved } = await action("update_lora_metadata", { name: item.name, ...changes });
       item = saved;
+      base.value = item.baseModel || "";
       drawFile();
       setState(state, "저장했습니다");
       reloadSoon();
@@ -1129,7 +1135,7 @@ function openRecipe(source) {
         .map((l) => ({
           value: l,
           label: l.title,
-          note: unique([folderLabel(l.folder), l.baseModel]).join(" · "),
+          note: unique([folderNote(l), l.baseModel]).join(" · "),
         })),
     (item) => {
       loras = [...loras, fromLibrary(item)];
@@ -1239,6 +1245,8 @@ function openRecipe(source) {
         })),
       };
       if (id) params.id = id;
+      // The field shows the canonical name, so an untouched one must not replace the saved name.
+      if (id && draft.baseModel === (recipe.baseModel || "")) delete params.baseModel;
       if (image) params.previewBase64 = image;
       else if (id && cleared) params.clearPreview = true;
       const result = await action("save_lora_recipe", params);

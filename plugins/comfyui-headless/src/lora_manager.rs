@@ -275,9 +275,8 @@ fn item(root: &Path, path: &Path) -> Result<V> {
     let title = field(&m, "model_name")
         .or_else(|| field(&cv["model"], "name"))
         .unwrap_or(&stem);
-    let base = field(&m, "base_model")
-        .or_else(|| field(&cv, "baseModel"))
-        .unwrap_or(&folder);
+    let base = resolve_base_model(&[field(&m, "base_model"), field(&cv, "baseModel")], &folder)
+        .unwrap_or_default();
     let preview = SIDECARS[4..]
         .iter()
         .any(|ext| check(&path.with_extension(ext), false).unwrap_or(false));
@@ -285,7 +284,7 @@ fn item(root: &Path, path: &Path) -> Result<V> {
         .or_else(|| primary(&cv).ok().and_then(hash))
         .unwrap_or_default();
     Ok(
-        json!({"name":name,"fileName":stem,"folder":folder,"title":title,"baseModel":base,"sizeBytes":file.len(),
+        json!({"name":name,"fileName":stem,"folder":folder,"folderBaseModel":normalize_base_model(None,&folder),"title":title,"baseModel":base,"sizeBytes":file.len(),
  "modified":file.modified().map(timestamp).unwrap_or(0),"sha256":hash,"trainedWords":words(&cv["trainedWords"]).unwrap_or_default(),
  "notes":text(&m,"notes"),"hasPreview":preview,"civitai":{"modelId":mid,"versionId":vid,"versionName":text(&cv,"name"),"url":url}}),
     )
@@ -294,7 +293,7 @@ fn bases(items: &[V]) -> BTreeSet<&str> {
     items.iter().filter_map(|i| field(i, "baseModel")).collect()
 }
 fn matches_base(p: &V, i: &V) -> bool {
-    field(p, "baseModel").is_none_or(|s| s.eq_ignore_ascii_case(text(i, "baseModel")))
+    matches_base_model(field(p, "baseModel"), field(i, "baseModel"))
 }
 fn contains(v: &V, q: &str) -> bool {
     match v {
@@ -513,7 +512,7 @@ fn recipe(id: &str, r: &V, index: &Index) -> Result<V> {
  "exclude":l["exclude"]==true,"localPath":path,"missing":path.is_none()}))
     }
     Ok(
-        json!({"id":id,"title":r["title"],"modified":r["modified"],"createdDate":r["created_date"],"baseModel":text(r,"base_model"),"tags":words(&r["tags"]).unwrap_or_default(),
+        json!({"id":id,"title":r["title"],"modified":r["modified"],"createdDate":r["created_date"],"baseModel":normalize_base_model(field(r,"base_model"),"").unwrap_or_default(),"tags":words(&r["tags"]).unwrap_or_default(),
  "prompt":text(&r["gen_params"],"prompt"),"negativePrompt":text(&r["gen_params"],"negative_prompt"),"loras":loras,"hasPreview":field(r,"file_path").is_some()}),
     )
 }
@@ -1038,7 +1037,7 @@ impl Civitai {
             let hash = hash(file).unwrap_or_default();
             let preview = preview_url(v);
             let mut entry = json!({
-                "versionId":id,"name":v["name"],"baseModel":v["baseModel"],
+                "versionId":id,"name":v["name"],"baseModel":normalize_base_model(field(v,"baseModel"),""),
                 "trainedWords":words(&v["trainedWords"]).unwrap_or_default(),
                 "fileName":file["name"],"sizeBytes":size(file),"sha256":hash,
                 "downloadUrl":self.download_url(v,file,id),
