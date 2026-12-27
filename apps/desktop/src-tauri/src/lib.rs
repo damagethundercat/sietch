@@ -1,842 +1,16 @@
-use sietch_core::{
-    bridge::Backend,
-    settings::Settings,
-    store::{list_spaces as scan, Store},
-    terminal::TerminalManager,
-    *,
-};
+mod local_host;
+use local_host::{DaemonStatus, LocalFiles, LocalHost};
+use sietch_core::*;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, State};
-#[tauri::command]
-async fn spawn_terminal(
-    app: tauri::AppHandle,
-    terminals: State<'_, Arc<TerminalManager>>,
-    id: Option<String>,
-    cwd: String,
-    cols: u16,
-    rows: u16,
-    shell: Option<String>,
-) -> Result<TerminalInfo, String> {
-    let output = app.clone();
-    terminals
-        .spawn(
-            id,
-            &cwd,
-            cols,
-            rows,
-            shell.as_deref(),
-            Arc::new(move |event| {
-                let _ = output.emit("sietch:terminal-data", event);
-            }),
-            Arc::new(move |event| {
-                let _ = app.emit("sietch:terminal-exit", event);
-            }),
-        )
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn write_terminal(
-    terminals: State<'_, Arc<TerminalManager>>,
-    id: String,
-    data: String,
-) -> Result<(), String> {
-    terminals.write(&id, &data).map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn resize_terminal(
-    terminals: State<'_, Arc<TerminalManager>>,
-    id: String,
-    cols: u16,
-    rows: u16,
-) -> Result<(), String> {
-    terminals.resize(&id, cols, rows).map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn close_terminal(
-    terminals: State<'_, Arc<TerminalManager>>,
-    id: String,
-) -> Result<(), String> {
-    terminals.close(&id);
-    Ok(())
-}
-#[tauri::command]
-fn get_plugin_panel_session(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-    panel_id: String,
-) -> Result<PluginPanelSessionInfo, String> {
-    app.panel_session(&plugin_id, &panel_id)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-fn get_panel_storage(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    plugin_id: String,
-    scope: Option<String>,
-) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
-    app.panel_storage(&space_dir, &plugin_id, scope.as_deref(), None)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-fn set_panel_storage(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    plugin_id: String,
-    key: String,
-    value: serde_json::Value,
-    scope: Option<String>,
-) -> Result<(), String> {
-    app.panel_storage(&space_dir, &plugin_id, scope.as_deref(), Some((key, value)))
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-fn list_plugin_docs(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    plugin_id: String,
-) -> Result<Vec<String>, String> {
-    app.list_plugin_docs(&space_dir, &plugin_id)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-fn read_plugin_doc(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    plugin_id: String,
-    path: String,
-) -> Result<Option<PluginDocSnapshot>, String> {
-    app.read_plugin_doc(&space_dir, &plugin_id, &path)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-fn write_plugin_doc(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    plugin_id: String,
-    path: String,
-    content: String,
-    expected_revision: Option<String>,
-) -> Result<PluginDocSnapshot, String> {
-    app.write_plugin_doc(
-        &space_dir,
-        &plugin_id,
-        &path,
-        &content,
-        expected_revision.as_deref(),
-    )
-    .map_err(|e| e.to_string())
-}
-#[tauri::command]
-fn watch_space_docs(app: State<'_, Arc<Backend>>, space_dir: String) -> Result<(), String> {
-    app.watch_space_docs(&space_dir).map_err(|e| e.to_string())
-}
-#[tauri::command]
-fn report_panel_diagnostics(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    plugin_id: String,
-    panel_id: String,
-    doc_path: Option<String>,
-    ok: bool,
-    errors: Vec<String>,
-    fps: Option<f64>,
-    uniforms: Option<serde_json::Value>,
-) -> Result<(), String> {
-    app.report_panel_diagnostics(PanelDiagnosticsReport {
-        space_dir,
-        plugin_id,
-        panel_id,
-        doc_path,
-        ok,
-        errors,
-        fps,
-        uniforms,
-        updated_at: String::new(),
-    });
-    Ok(())
-}
-#[tauri::command]
-async fn add_provider_account(
-    app: State<'_, Arc<Backend>>,
-    provider: AgentProvider,
-    label: String,
-) -> Result<AppSettings, String> {
-    app.settings
-        .add_account(provider, label)
-        .map_err(|e| e.to_string())?;
-    get_settings(app).await
-}
-#[tauri::command]
-async fn update_provider_account(
-    app: State<'_, Arc<Backend>>,
-    id: String,
-    label: Option<String>,
-    enabled: Option<bool>,
-    is_default: Option<bool>,
-) -> Result<AppSettings, String> {
-    app.update_account(&id, label, enabled, is_default)
-        .await
-        .map_err(|e| e.to_string())?;
-    get_settings(app).await
-}
-#[tauri::command]
-async fn remove_provider_account(
-    app: State<'_, Arc<Backend>>,
-    id: String,
-) -> Result<AppSettings, String> {
-    app.remove_account(&id).await.map_err(|e| e.to_string())?;
-    get_settings(app).await
-}
-#[tauri::command]
-async fn upsert_agent_profile(
-    app: State<'_, Arc<Backend>>,
-    profile: AgentProfile,
-) -> Result<AppSettings, String> {
-    app.settings
-        .upsert_profile(profile)
-        .map_err(|e| e.to_string())?;
-    get_settings(app).await
-}
-#[tauri::command]
-async fn delete_agent_profile(
-    app: State<'_, Arc<Backend>>,
-    id: String,
-) -> Result<AppSettings, String> {
-    app.settings
-        .delete_profile(&id)
-        .map_err(|e| e.to_string())?;
-    get_settings(app).await
-}
-#[tauri::command]
-async fn login_account_oauth(
-    app: State<'_, Arc<Backend>>,
-    account_id: String,
-) -> Result<ProviderAccountAuthStatus, String> {
-    app.login_account_oauth(&account_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn logout_account_oauth(
-    app: State<'_, Arc<Backend>>,
-    account_id: String,
-) -> Result<ProviderAccountAuthStatus, String> {
-    app.logout_account_oauth(&account_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn get_accounts_auth(
-    app: State<'_, Arc<Backend>>,
-) -> Result<Vec<ProviderAccountAuthStatus>, String> {
-    Ok(app.settings.get_accounts_auth().await)
-}
-#[tauri::command]
-async fn get_accounts_usage(
-    app: State<'_, Arc<Backend>>,
-) -> Result<Vec<ProviderAccountUsage>, String> {
-    let backend = app.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || backend.settings.get_accounts_usage())
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn get_provider_auth(app: State<'_, Arc<Backend>>) -> Result<ProviderAuthSnapshot, String> {
-    Ok(app.settings.provider_auth().await)
-}
-#[tauri::command]
-async fn login_provider_oauth(
-    app: State<'_, Arc<Backend>>,
-    provider: AgentProvider,
-) -> Result<ProviderAuthStatus, String> {
-    app.login_provider_oauth(provider)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn logout_provider_oauth(
-    app: State<'_, Arc<Backend>>,
-    provider: AgentProvider,
-) -> Result<ProviderAuthStatus, String> {
-    app.logout_provider_oauth(provider)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn get_provider_usage(app: State<'_, Arc<Backend>>) -> Result<UsageSnapshot, String> {
-    let backend = app.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || backend.settings.usage())
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn repair_thumbnail(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    artifact_id: String,
-) -> Result<Option<String>, String> {
-    let backend = app.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        backend.store.repair_thumbnail(&space_dir, &artifact_id)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
-}
-type AppState = Arc<Backend>;
-#[tauri::command]
-async fn preview_agent_harness(
-    state: State<'_, AppState>,
-    space_dir: Option<String>,
-    provider: Option<AgentProvider>,
-    profile_id: Option<String>,
-    blind_mode: Option<bool>,
-    resuming: Option<bool>,
-) -> Result<HarnessPreview, String> {
-    state
-        .preview_agent_harness(space_dir, provider, profile_id, blind_mode, resuming)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn get_settings(app: State<'_, Arc<Backend>>) -> Result<AppSettings, String> {
-    async { app.settings.get().await }
-        .await
-        .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn update_settings(
-    app: State<'_, Arc<Backend>>,
-    update: SettingsUpdate,
-) -> Result<AppSettings, String> {
-    async {
-        app.update_settings(update).await?;
-        app.settings.get().await
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn list_spaces(app: State<'_, Arc<Backend>>) -> Result<Vec<SpaceSummary>, String> {
-    async {
-        let c = app.settings.config()?;
-        scan(c.spaces_root.as_ref(), c.recent)
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn create_space(
-    app: State<'_, Arc<Backend>>,
-    title: String,
-    custom_dir: Option<String>,
-) -> Result<SpaceBoard, String> {
-    async {
-        let name = title.trim();
-        anyhow::ensure!(
-            !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\', ':']),
-            "Invalid space name"
-        );
-        let p = match custom_dir.filter(|s| !s.is_empty()) {
-            Some(p) => PathBuf::from(p),
-            None => PathBuf::from(app.settings.config()?.spaces_root).join(name),
-        };
-        let b = app.store.open(&p, Some(title))?;
-        app.settings.remember(&b.space_dir)?;
-        Ok(b)
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn open_space(app: State<'_, Arc<Backend>>, space_dir: String) -> Result<SpaceBoard, String> {
-    async {
-        let b = app.store.open(space_dir.as_ref(), None)?;
-        app.settings.remember(&b.space_dir)?;
-        Ok(b)
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn rename_space(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    title: String,
-) -> Result<SpaceBoard, String> {
-    async {
-        app.store.update(&space_dir, |b| {
-            anyhow::ensure!(!title.trim().is_empty(), "Empty title");
-            b.title = title;
-            Ok(b.clone())
-        })
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn set_space_local_only(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    local_only: bool,
-) -> Result<SpaceBoard, String> {
-    app.store
-        .set_local_only(&space_dir, local_only)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn get_board(app: State<'_, Arc<Backend>>, space_dir: String) -> Result<SpaceBoard, String> {
-    async { app.store.board(&space_dir) }
-        .await
-        .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn import_files(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    paths: Vec<String>,
-    x: Option<f64>,
-    y: Option<f64>,
-) -> Result<Vec<CanvasArtifact>, String> {
-    async {
-        paths
-            .into_iter()
-            .map(|p| {
-                app.store.file(
-                    &space_dir,
-                    p.as_ref(),
-                    Import {
-                        x,
-                        y,
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect::<anyhow::Result<Vec<_>>>()
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn import_bytes(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    filename: String,
-    mime_type: String,
-    bytes_base64: String,
-    x: Option<f64>,
-    y: Option<f64>,
-    media_kind: Option<MediaKind>,
-    parent_ids: Option<Vec<String>>,
-    mask_for_id: Option<String>,
-    label: Option<String>,
-) -> Result<CanvasArtifact, String> {
-    async {
-        app.store.bytes(
-            &space_dir,
-            filename,
-            mime_type,
-            bytes_base64,
-            Import {
-                section_id: None,
-                x,
-                y,
-                media_kind,
-                parent_ids,
-                mask_for_id,
-                label,
-                recipe: None,
-            },
-        )
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn move_artifacts(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    moves: Vec<Move>,
-) -> Result<SpaceBoard, String> {
-    async { app.store.edit(&space_dir, false, moves, vec![]) }
-        .await
-        .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn delete_artifacts(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    ids: Vec<String>,
-) -> Result<SpaceBoard, String> {
-    async { app.store.edit(&space_dir, false, vec![], ids) }
-        .await
-        .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn move_notes(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    moves: Vec<Move>,
-) -> Result<SpaceBoard, String> {
-    async { app.store.edit(&space_dir, true, moves, vec![]) }
-        .await
-        .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn delete_notes(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    ids: Vec<String>,
-) -> Result<SpaceBoard, String> {
-    async { app.store.edit(&space_dir, true, vec![], ids) }
-        .await
-        .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn upsert_note(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    id: Option<String>,
-    text: String,
-    x: f64,
-    y: f64,
-    w: Option<f64>,
-    h: Option<f64>,
-) -> Result<CanvasNote, String> {
-    async {
-        app.store.note(
-            &space_dir,
-            Move {
-                id: id.unwrap_or_default(),
-                x,
-                y,
-                w,
-                h,
-            },
-            text,
-        )
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn upsert_section(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    id: Option<String>,
-    title: String,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    color: Option<String>,
-) -> Result<CanvasSection, String> {
-    app.store
-        .section(
-            &space_dir,
-            Move {
-                id: id.unwrap_or_default(),
-                x,
-                y,
-                w: Some(w),
-                h: Some(h),
-            },
-            title,
-            color,
-        )
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn move_sections(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    moves: Vec<Move>,
-) -> Result<SpaceBoard, String> {
-    app.store
-        .edit_sections(&space_dir, moves, vec![])
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn delete_sections(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    ids: Vec<String>,
-) -> Result<SpaceBoard, String> {
-    app.store
-        .edit_sections(&space_dir, vec![], ids)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn generate_session_title(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    provider: AgentProvider,
-    prompt: String,
-    response_snippet: Option<String>,
-) -> Result<String, String> {
-    title::generate(
-        app.inner(),
-        &space_dir,
-        provider,
-        &prompt,
-        response_snippet.as_deref(),
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn get_space_storage_summary(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-) -> Result<SpaceStorageSummary, String> {
-    let backend = app.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || backend.store.storage_summary(&space_dir))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn cleanup_space_caches(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    options: CacheCleanupOptions,
-) -> Result<SpaceStorageSummary, String> {
-    let backend = app.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || backend.cleanup_space_caches(&space_dir, options))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn compress_space_assets(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    request: CompressAssetsRequest,
-) -> Result<CompressAssetsResult, String> {
-    let backend = app.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || backend.compress_space_assets(&space_dir, request))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn delete_scratch_paths(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    relative_paths: Vec<String>,
-) -> Result<SpaceStorageSummary, String> {
-    let backend = app.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        backend
-            .store
-            .delete_scratch_paths(&space_dir, relative_paths)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn sync_selection(
-    handle: tauri::AppHandle,
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    selection: SelectionSnapshot,
-) -> Result<(), String> {
-    app.store
-        .select(&space_dir, selection.clone())
-        .map_err(|e| e.to_string())?;
-    handle
-        .emit(
-            "sietch:selection-changed",
-            SelectionChangedEvent {
-                space_dir,
-                selection,
-            },
-        )
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn get_selection(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-) -> Result<SelectionSnapshot, String> {
-    app.store.selection(&space_dir).map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn list_run_logs(space_dir: String) -> Result<Vec<RunLogEntry>, String> {
-    runs::list(&space_dir).map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn get_run_log(space_dir: String, run_id: String) -> Result<RunLogEntry, String> {
-    runs::get(&space_dir, &run_id).map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn get_sessions(space_dir: String) -> Result<Option<serde_json::Value>, String> {
-    runs::read_sessions(&space_dir).map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn save_sessions(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    data: serde_json::Value,
-) -> Result<(), String> {
-    runs::write_sessions(&space_dir, &data, &app.token).map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn list_workspace_files(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-) -> Result<Vec<WorkspaceFileEntry>, String> {
-    app.store
-        .list_workspace_files(&space_dir)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn get_workspaces(space_dir: String) -> Result<Option<serde_json::Value>, String> {
-    store::read_workspaces(&space_dir).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn save_workspaces(space_dir: String, data: serde_json::Value) -> Result<(), String> {
-    store::write_workspaces(&space_dir, &data).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn list_skills(
-    app: State<'_, Arc<Backend>>,
-    space_dir: Option<String>,
-) -> Result<Vec<SkillEntry>, String> {
-    skills::list(&app.settings.dir().join("skills"), space_dir.as_deref())
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn read_skill(
-    app: State<'_, Arc<Backend>>,
-    space_dir: Option<String>,
-    scope: Option<SkillScope>,
-    slug: String,
-) -> Result<SkillDetail, String> {
-    skills::read(
-        &app.settings.dir().join("skills"),
-        space_dir.as_deref(),
-        scope,
-        &slug,
-    )
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn save_skill(
-    app: State<'_, Arc<Backend>>,
-    space_dir: Option<String>,
-    scope: SkillScope,
-    slug: String,
-    content: String,
-) -> Result<SkillDetail, String> {
-    skills::save(
-        &app.settings.dir().join("skills"),
-        space_dir.as_deref(),
-        scope,
-        &slug,
-        &content,
-    )
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn delete_skill(
-    app: State<'_, Arc<Backend>>,
-    space_dir: Option<String>,
-    scope: SkillScope,
-    slug: String,
-) -> Result<(), String> {
-    skills::delete(
-        &app.settings.dir().join("skills"),
-        space_dir.as_deref(),
-        scope,
-        &slug,
-    )
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn copy_skill(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    from: SkillScope,
-    to: SkillScope,
-    slug: String,
-    overwrite: bool,
-) -> Result<SkillEntry, String> {
-    skills::copy_skill(
-        &app.settings.dir().join("skills"),
-        &space_dir,
-        from,
-        to,
-        &slug,
-        overwrite,
-    )
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn set_skill_enabled(space_dir: String, slug: String, enabled: bool) -> Result<(), String> {
-    skills::set_enabled(&space_dir, &slug, enabled).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn import_skills_local(
-    app: State<'_, Arc<Backend>>,
-    space_dir: Option<String>,
-    scope: SkillScope,
-    source_dir: String,
-    overwrite: bool,
-) -> Result<Vec<SkillEntry>, String> {
-    skills::import_local(
-        &app.settings.dir().join("skills"),
-        space_dir.as_deref(),
-        scope,
-        std::path::Path::new(&source_dir),
-        overwrite,
-    )
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn import_skills_github(
-    app: State<'_, Arc<Backend>>,
-    space_dir: Option<String>,
-    scope: SkillScope,
-    url: String,
-    overwrite: bool,
-) -> Result<Vec<SkillEntry>, String> {
-    skills::import_github(
-        &app.settings.dir().join("skills"),
-        space_dir.as_deref(),
-        scope,
-        &url,
-        overwrite,
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn list_external_skill_sources() -> Result<Vec<ExternalSkillSource>, String> {
-    Ok(skills::list_external_sources())
-}
 
 #[tauri::command]
 async fn open_skills_folder(
-    app: State<'_, Arc<Backend>>,
+    app: State<'_, LocalFiles>,
     scope: SkillScope,
     space_dir: Option<String>,
     slug: Option<String>,
@@ -853,11 +27,6 @@ async fn open_skills_folder(
 }
 
 #[tauri::command]
-async fn list_space_skills(space_dir: String) -> Result<Vec<SpaceSkillEntry>, String> {
-    store::list_space_skills(&space_dir).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn open_space_skills_folder(space_dir: String) -> Result<String, String> {
     let path = store::ensure_space_skills_dir(&space_dir).map_err(|e| e.to_string())?;
     open_default(&path)?;
@@ -865,7 +34,7 @@ async fn open_space_skills_folder(space_dir: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn open_space_folder(app: State<'_, Arc<Backend>>, space_dir: String) -> Result<(), String> {
+async fn open_space_folder(app: State<'_, LocalFiles>, space_dir: String) -> Result<(), String> {
     let board = app.store.board(&space_dir).map_err(|e| e.to_string())?;
     let canonical = std::fs::canonicalize(&board.space_dir).map_err(|e| e.to_string())?;
     if !canonical.is_dir() {
@@ -884,7 +53,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn open_artifact_external(
-    app: State<'_, Arc<Backend>>,
+    app: State<'_, LocalFiles>,
     space_dir: String,
     artifact_id: String,
 ) -> Result<(), String> {
@@ -893,7 +62,7 @@ async fn open_artifact_external(
 }
 
 fn resolve_artifact_asset_path(
-    app: &Backend,
+    app: &LocalFiles,
     space_dir: &str,
     artifact_id: &str,
 ) -> Result<PathBuf, String> {
@@ -905,32 +74,8 @@ fn resolve_artifact_asset_path(
 }
 
 #[tauri::command]
-async fn update_artifact_label(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    artifact_id: String,
-    label: Option<String>,
-) -> Result<SpaceBoard, String> {
-    app.store
-        .update_artifact_label(&space_dir, &artifact_id, label)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn update_artifact_annotation(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    artifact_id: String,
-    annotation: Option<String>,
-) -> Result<SpaceBoard, String> {
-    app.store
-        .update_artifact_annotation(&space_dir, &artifact_id, annotation)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn reveal_artifact_in_folder(
-    app: State<'_, Arc<Backend>>,
+    app: State<'_, LocalFiles>,
     space_dir: String,
     artifact_id: String,
 ) -> Result<(), String> {
@@ -978,7 +123,7 @@ fn powershell(script: &str) -> std::process::Command {
 
 #[tauri::command]
 async fn copy_artifact_file_to_clipboard(
-    app: State<'_, Arc<Backend>>,
+    app: State<'_, LocalFiles>,
     space_dir: String,
     artifact_id: String,
 ) -> Result<(), String> {
@@ -1054,7 +199,7 @@ fn notify_completion(title: String, body: String) -> Result<(), String> {
     }
     #[cfg(windows)]
     let icon = {
-        let settings = Settings::home().map_err(|e| e.to_string())?;
+        let settings = settings::Settings::home().map_err(|e| e.to_string())?;
         let path = settings.dir().join("sietch-icon.png");
         if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(SIETCH_ICON_PNG.len() as u64) {
             std::fs::create_dir_all(settings.dir()).map_err(|e| e.to_string())?;
@@ -1457,335 +602,129 @@ async fn broadcast_focus_artifact(
         )
         .map_err(|e| e.to_string())
 }
-#[tauri::command]
-async fn generate_image(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    model_id: String,
-    prompt: String,
-    aspect_ratio: Option<String>,
-    image_size: Option<String>,
-    parent_ids: Option<Vec<String>>,
-    target_x: Option<f64>,
-    target_y: Option<f64>,
-    params: Option<serde_json::Value>,
-    job_id: Option<String>,
-) -> Result<CanvasArtifact, String> {
-    async {
-        app.generate(
-            &space_dir,
-            Generate {
-                section_id: None,
-                guide_rev: None,
-                model_id: Some(model_id),
-                prompt,
-                aspect_ratio,
-                image_size,
-                parent_ids,
-                target_x,
-                target_y,
-                params,
-                job_id,
-                stage: None,
-                summary: None,
-            },
-            false,
-        )
-        .await
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
-#[tauri::command]
-async fn save_pasted_image(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    filename: Option<String>,
-    mime_type: String,
-    bytes_base64: String,
-) -> Result<WorkspaceFileEntry, String> {
-    app.store
-        .save_pasted_image_base64(&space_dir, filename.as_deref(), &mime_type, &bytes_base64)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn steer_agent(
-    app: State<'_, Arc<Backend>>,
-    run_id: String,
-    prompt: String,
-    extra_images: Option<Vec<String>>,
-) -> Result<SteerResult, String> {
-    app.steer_agent(&run_id, prompt, extra_images.unwrap_or_default())
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn compact_agent_thread(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    thread_id: String,
-    options: AgentRunOptions,
-) -> Result<serde_json::Value, String> {
-    app.compact_agent_thread(space_dir, thread_id, options)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn run_agent(
-    app: State<'_, Arc<Backend>>,
-    space_dir: String,
-    prompt: String,
-    thread_id: Option<String>,
-    selection: SelectionSnapshot,
-    model: Option<String>,
-    reasoning_effort: Option<String>,
-    provider: Option<AgentProvider>,
-    fast_mode: Option<bool>,
-    blind_mode: Option<bool>,
-    creator_mode: Option<bool>,
-    access_mode: Option<AgentAccessMode>,
-    handoff_context: Option<String>,
-    extra_images: Option<Vec<String>>,
-    references: Option<Vec<RunReference>>,
-    account_id: Option<String>,
-    profile_id: Option<String>,
-    auto_failover: Option<bool>,
-) -> Result<serde_json::Value, String> {
-    let options = AgentRunOptions {
-        blind_mode: blind_mode.unwrap_or_default(),
-        creator_mode: creator_mode.unwrap_or_default(),
-        extra_images: extra_images.unwrap_or_default(),
-        account_id,
-        profile_id,
-        auto_failover,
-        references: references.unwrap_or_default(),
-        handoff_context,
-        provider,
-        model,
-        reasoning_effort,
-        access_mode,
-        fast_mode,
-        ..Default::default()
-    };
-    let id = app
-        .inner()
-        .run(space_dir, prompt, thread_id, selection, options)
-        .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({"runId": id}))
-}
-#[tauri::command]
-async fn cancel_agent(app: State<'_, Arc<Backend>>, run_id: String) -> Result<(), String> {
-    async {
-        app.cancel(&run_id);
-        Ok(())
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
-}
 
 #[tauri::command]
-fn get_plugin_widget_url(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-    widget_id: String,
-    popover: Option<bool>,
-) -> Result<String, String> {
-    app.widget_url(&plugin_id, &widget_id, popover.unwrap_or_default())
+fn get_daemon_status(host: State<'_, LocalHost>) -> DaemonStatus {
+    host.status()
 }
-#[tauri::command]
-fn get_plugin_panel_url(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-    panel_id: String,
-) -> Result<String, String> {
-    app.panel_url(&plugin_id, &panel_id)
+
+// Both transports use the core argument decoder.
+macro_rules! host_commands {
+    ($($name:ident),* $(,)?) => {$(
+        #[tauri::command]
+        async fn $name(
+            host: State<'_, LocalHost>,
+            request: tauri::ipc::Request<'_>,
+        ) -> Result<serde_json::Value, String> {
+            let tauri::ipc::InvokeBody::Json(params) = request.body() else {
+                return Err("Expected JSON arguments".into());
+            };
+            host.call(stringify!($name), params.clone()).await
+        }
+    )*}
 }
-#[tauri::command]
-async fn list_plugins(
-    app: State<'_, Arc<Backend>>,
-    startup: State<'_, Arc<tauri::async_runtime::Mutex<()>>>,
-) -> Result<Vec<PluginInfo>, String> {
-    // The initial snapshot authorizes the dock to discard unavailable saved tiles.
-    let _ready = startup.lock().await;
-    Ok(app.plugins.list())
-}
-#[tauri::command]
-async fn list_marketplace_plugins(
-    app: State<'_, Arc<Backend>>,
-    registry_url: Option<String>,
-    refresh: Option<bool>,
-) -> Result<marketplace::MarketplaceCatalog, String> {
-    marketplace::list_catalog(
-        app.settings.dir(),
-        &app.plugins,
-        registry_url.as_deref(),
-        refresh.unwrap_or(false),
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn install_marketplace_plugin(
-    app: State<'_, Arc<Backend>>,
-    handle: tauri::AppHandle,
-    item_id: String,
-    registry_url: Option<String>,
-) -> Result<PluginInfo, String> {
-    marketplace::install_from_marketplace(
-        app.settings.dir(),
-        &app.plugins,
-        &item_id,
-        registry_url.as_deref(),
-        |event| {
-            let _ = handle.emit("sietch:marketplace-progress", event);
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn uninstall_marketplace_plugin(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-) -> Result<(), String> {
-    marketplace::uninstall_managed(app.settings.dir(), &app.plugins, &plugin_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn install_plugin(app: State<'_, Arc<Backend>>, path: PathBuf) -> Result<PluginInfo, String> {
-    app.plugins.install(&path).await.map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn remove_plugin(app: State<'_, Arc<Backend>>, plugin_id: String) -> Result<(), String> {
-    app.plugins
-        .remove(&plugin_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn set_plugin_enabled(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-    enabled: bool,
-) -> Result<PluginInfo, String> {
-    app.plugins
-        .set_enabled(&plugin_id, enabled)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn reload_plugin(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-) -> Result<PluginInfo, String> {
-    app.plugins
-        .reload(&plugin_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn diagnose_plugin(app: State<'_, Arc<Backend>>, id: String) -> Result<PluginInfo, String> {
-    app.plugins.diagnose(&id).await.map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn update_plugin_config(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-    config: serde_json::Value,
-) -> Result<PluginInfo, String> {
-    app.plugins
-        .update_config(&plugin_id, config)
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn get_plugin_logs(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-) -> Result<Vec<String>, String> {
-    app.plugins.logs(&plugin_id).map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn run_plugin_action(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-    action: String,
-    params: Option<serde_json::Value>,
-    space_dir: Option<String>,
-) -> Result<serde_json::Value, String> {
-    app.plugins
-        .run_action(
-            &plugin_id,
-            &action,
-            params.unwrap_or_else(|| serde_json::json!({})),
-            space_dir,
-        )
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn cancel_plugin_job(
-    app: State<'_, Arc<Backend>>,
-    plugin_id: String,
-    job_id: String,
-) -> Result<(), String> {
-    app.plugins
-        .cancel_job(&plugin_id, &job_id)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
+host_commands!(
+    spawn_terminal,
+    write_terminal,
+    resize_terminal,
+    close_terminal,
+    get_plugin_panel_session,
+    get_panel_storage,
+    set_panel_storage,
+    list_plugin_docs,
+    read_plugin_doc,
+    write_plugin_doc,
+    watch_space_docs,
+    report_panel_diagnostics,
+    add_provider_account,
+    update_provider_account,
+    remove_provider_account,
+    upsert_agent_profile,
+    delete_agent_profile,
+    login_account_oauth,
+    logout_account_oauth,
+    get_accounts_auth,
+    get_accounts_usage,
+    get_provider_auth,
+    login_provider_oauth,
+    logout_provider_oauth,
+    get_provider_usage,
+    repair_thumbnail,
+    preview_agent_harness,
+    get_settings,
+    update_settings,
+    list_spaces,
+    create_space,
+    open_space,
+    rename_space,
+    set_space_local_only,
+    get_board,
+    import_files,
+    import_bytes,
+    move_artifacts,
+    delete_artifacts,
+    move_notes,
+    delete_notes,
+    upsert_note,
+    upsert_section,
+    move_sections,
+    delete_sections,
+    generate_session_title,
+    get_space_storage_summary,
+    cleanup_space_caches,
+    compress_space_assets,
+    delete_scratch_paths,
+    sync_selection,
+    get_selection,
+    list_run_logs,
+    get_run_log,
+    get_sessions,
+    save_sessions,
+    list_workspace_files,
+    get_workspaces,
+    save_workspaces,
+    list_skills,
+    read_skill,
+    save_skill,
+    delete_skill,
+    copy_skill,
+    set_skill_enabled,
+    import_skills_local,
+    import_skills_github,
+    list_external_skill_sources,
+    list_space_skills,
+    update_artifact_label,
+    update_artifact_annotation,
+    generate_image,
+    save_pasted_image,
+    steer_agent,
+    compact_agent_thread,
+    run_agent,
+    cancel_agent,
+    get_plugin_widget_url,
+    get_plugin_panel_url,
+    list_plugins,
+    list_marketplace_plugins,
+    install_marketplace_plugin,
+    uninstall_marketplace_plugin,
+    install_plugin,
+    remove_plugin,
+    set_plugin_enabled,
+    reload_plugin,
+    diagnose_plugin,
+    update_plugin_config,
+    get_plugin_logs,
+    run_plugin_action,
+    cancel_plugin_job,
+    list_active_runs,
+    get_host_info
+);
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let board = app.handle().clone();
-            let agent = board.clone();
-            let changes = board.clone();
-            let progress = board.clone();
-            let store = Store::new(Arc::new(move |b| {
-                let _ = board.emit("sietch:board-changed", &b);
-            }));
-            let backend = tauri::async_runtime::block_on(Backend::start_with_callbacks(
-                store,
-                Settings::home()?,
-                Arc::new(move |e| {
-                    let _ = agent.emit("sietch:agent-event", &e);
-                }),
-                Arc::new(move |list| {
-                    let _ = changes.emit("sietch:plugins-changed", list);
-                }),
-                Arc::new(move |event| {
-                    let _ = progress.emit("sietch:plugin-progress", event);
-                }),
-            ))?;
-            let docs = app.handle().clone();
-            let snapshot = docs.clone();
-            let gpu = docs.clone();
-            let panels = docs.clone();
-            let _ = backend.panels.open_request.set(Arc::new(move |event| {
-                let _ = panels.emit("sietch:open-panel-request", event);
-            }));
-            let _ = backend.panels.changed.set(Arc::new(move |event| {
-                let _ = docs.emit("sietch:plugin-doc-changed", event);
-            }));
-            let _ = backend.panels.request.set(Arc::new(move |event| {
-                let _ = snapshot.emit("sietch:panel-snapshot-request", event);
-            }));
-            *backend.plugins.gpu.lock().unwrap() = Some(Arc::new(move |event| {
-                let _ = gpu.emit("sietch:gpu-busy", event);
-            }));
-            let plugins = backend.plugins.clone();
-            let startup = Arc::new(tauri::async_runtime::Mutex::new(()));
-            let starting = startup.clone().try_lock_owned().unwrap();
-            app.manage(startup);
-            tauri::async_runtime::spawn(async move {
-                plugins.start_all().await;
-                drop(starting);
-            });
-            app.manage(Arc::new(TerminalManager::default()));
-            app.manage(backend);
+            local_host::setup(app)?;
             let main = if let Some(win) = app.get_webview_window("main") {
                 Some(win)
             } else if let Some(cfg) = app.config().app.windows.first() {
@@ -1815,6 +754,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_daemon_status,
+            list_active_runs,
+            get_host_info,
             get_plugin_panel_session,
             get_panel_storage,
             set_panel_storage,
@@ -1924,10 +866,7 @@ pub fn run() {
         .expect("Sietch startup failed")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                app.state::<Arc<TerminalManager>>().close_all();
-                let backend = app.state::<Arc<Backend>>();
-                tauri::async_runtime::block_on(backend.shutdown());
-                tauri::async_runtime::block_on(backend.plugins.stop_all());
+                local_host::exit(app);
             }
         });
 }

@@ -2,12 +2,14 @@
 name = "sietch-desktop"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
+tokio = { version="1", features=["time"] }
 sietch-core = { path = "../../../crates/sietch-core" }
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"

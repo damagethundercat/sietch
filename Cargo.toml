@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/sietch-core", "crates/sietch-bridge", "apps/desktop/src-tauri"]
+members = ["crates/sietch-daemon", "crates/sietch-core", "crates/sietch-bridge", "apps/desktop/src-tauri"]
 
 [workspace.package]
+rust-version = "1.89"
 edition = "2021"
 version = "0.1.0"
 

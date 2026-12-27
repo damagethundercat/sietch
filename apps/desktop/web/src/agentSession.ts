@@ -389,14 +389,15 @@ function sanitizeItem(raw: unknown): AssistantItem | null {
   }
 }
 
-function sanitizeSubagent(raw: unknown): SubagentRun | null {
+function sanitizeSubagent(raw: unknown, active: ReadonlySet<string>): SubagentRun | null {
   if (!raw || typeof raw !== "object") return null;
   const w = raw as Record<string, unknown>;
   const text = (v: unknown) => (typeof v === "string" && v ? v : undefined);
   const runId = text(w.runId);
   const parentRunId = text(w.parentRunId);
   if (!runId || !parentRunId) return null;
-  const interrupted = w.status === "running";
+  const running = w.status === "running" && active.has(runId);
+  const interrupted = w.status === "running" && !running;
   return {
     runId,
     parentRunId,
@@ -405,7 +406,7 @@ function sanitizeSubagent(raw: unknown): SubagentRun | null {
     provider: w.provider === "antigravity" || w.provider === "claude" ? w.provider : "codex",
     model: text(w.model),
     profileId: text(w.profileId),
-    status: w.status === "done" || w.status === "cancelled" ? w.status : "error",
+    status: running ? "running" : w.status === "done" || w.status === "cancelled" ? w.status : "error",
     items: Array.isArray(w.items) ? w.items.map(sanitizeItem).filter((x): x is AssistantItem => x !== null) : [],
     committedArtifactIds: Array.isArray(w.committedArtifactIds) ? w.committedArtifactIds.filter((x): x is string => typeof x === "string") : [],
     startedAt: text(w.startedAt) ?? "",
@@ -428,7 +429,7 @@ function timedTurn(turn: Assistant, byRun: Map<string, RunLogEntry>): Assistant 
   return subagents?.some((w, i) => w !== turn.subagents![i]) ? { ...timed, subagents } : timed;
 }
 
-function sanitizeTurn(raw: unknown): Turn | null {
+function sanitizeTurn(raw: unknown, active: ReadonlySet<string>): Turn | null {
   if (!raw || typeof raw !== "object") return null;
   const t = raw as Record<string, unknown>;
   const id = typeof t.id === "string" && t.id ? t.id : nid();
@@ -444,12 +445,12 @@ function sanitizeTurn(raw: unknown): Turn | null {
     let status: "running" | "done" | "error" = t.status === "error" ? "error" : t.status === "running" ? "running" : "done";
     const startedAt = isoTime(t.startedAt);
     let finishedAt = isoTime(t.finishedAt);
-    if (status === "running") {
+    if (status === "running" && !(typeof t.runId === "string" && active.has(t.runId))) {
       status = "error";
       finishedAt ??= new Date().toISOString();
       if (items.at(-1)?.type !== "error") items.push({ type: "error", message: INTERRUPTED });
     }
-    const subagents = Array.isArray(t.subagents) ? t.subagents.map(sanitizeSubagent).filter((x): x is SubagentRun => x !== null) : [];
+    const subagents = Array.isArray(t.subagents) ? t.subagents.map(w => sanitizeSubagent(w, active)).filter((x): x is SubagentRun => x !== null) : [];
     return {
       id, role: "assistant", plan: sanitizePlan(t.plan), runId: typeof t.runId === "string" ? t.runId : null, items, status,
       ...(subagents.length > 0 && { subagents }),
@@ -459,7 +460,7 @@ function sanitizeTurn(raw: unknown): Turn | null {
   return null;
 }
 
-function sanitizeLoaded(raw: unknown): State | null {
+export function sanitizeLoaded(raw: unknown, active: ReadonlySet<string>): State | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   if (!Array.isArray(obj.sessions)) return null;
@@ -473,7 +474,7 @@ function sanitizeLoaded(raw: unknown): State | null {
     const provider: AgentProvider = s.provider === "antigravity" || s.provider === "claude" ? s.provider : "codex";
     const title = typeof s.title === "string" && s.title ? s.title : agentTitle(s.id);
     const threadId = typeof s.threadId === "string" && s.threadId ? s.threadId : undefined;
-    const turns = Array.isArray(s.turns) ? s.turns.map(sanitizeTurn).filter((x): x is Turn => x !== null) : [];
+    const turns = Array.isArray(s.turns) ? s.turns.map(t => sanitizeTurn(t, active)).filter((x): x is Turn => x !== null) : [];
     const lastActiveAt = typeof s.lastActiveAt === "string" ? s.lastActiveAt : undefined;
     const titleCustomized = s.titleCustomized === true || undefined;
     const accountId = typeof s.accountId === "string" && s.accountId ? s.accountId : undefined;
@@ -481,7 +482,8 @@ function sanitizeLoaded(raw: unknown): State | null {
     const profileId = typeof s.profileId === "string" && s.profileId ? s.profileId : undefined;
     const last = turns.at(-1);
     const plan = last?.role === "assistant" ? last.plan : undefined;
-    sessions.push({ id: s.id, slotOptions: s.slotOptions as Chat["slotOptions"], plan, provider, accountId, profileId, fastMode, blindMode: s.blindMode === true, creatorMode: s.creatorMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
+    const runId = last?.role === "assistant" && last.status === "running" ? last.runId : null;
+    sessions.push({ id: s.id, slotOptions: s.slotOptions as Chat["slotOptions"], plan, provider, accountId, profileId, fastMode, blindMode: s.blindMode === true, creatorMode: s.creatorMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId, running: !!runId });
   }
   if (!sessions.length) return null;
   const activeSessionId =
@@ -510,6 +512,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
   const early = new Map<string, AgentEvent[]>();
   let pending = 0;
   let hydrating = false;
+  const duringHydration: AgentEvent[] = [];
   let dirty = false;
   const ready = () => state.hydration === "ready";
   let saveTimer: number | undefined;
@@ -661,6 +664,10 @@ function createSpaceSessions(dir: string, detached: boolean) {
   }
   function handleEvent(e: AgentEvent) {
     if (detached) return;
+    if (hydrating) {
+      duringHydration.push(e);
+      return;
+    }
     if (e.kind === "user_steered") {
       const own = steering.filter((s) => s.runId === e.runId);
       const entry = own.find((s) => s.sent.trim() === e.text.trim()) ?? own.find((s) => !s.shown);
@@ -891,8 +898,13 @@ function createSpaceSessions(dir: string, detached: boolean) {
     hydrating = true;
     try {
       const raw = await api.getSessions(dir);
+      const active = new Set(raw ? await api.listActiveRuns(dir) : []);
+      // A terminal event can race the snapshot. Replay it after restoring its owner.
+      for (const event of duringHydration) {
+        if (event.kind === "finished" || event.kind === "error") active.add(event.runId);
+      }
       const openedAt = new Date().toISOString();
-      const loaded = sanitizeLoaded(raw);
+      const loaded = sanitizeLoaded(raw, active);
       // A missing file (`null`) is a fresh Space: ready, and new sessions may save.
       if (!loaded) return publish({ ...state, hydration: "ready" });
       for (const chat of loaded.sessions) count = Math.max(count, Number(chat.id.slice(6)));
@@ -919,6 +931,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       publish({ ...state, hydration: "error" });
     } finally {
       hydrating = false;
+      duringHydration.splice(0).forEach(handleEvent);
       if (ready()) {
         followDefault();
         void hydrateUsage();

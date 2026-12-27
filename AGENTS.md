@@ -48,7 +48,7 @@ cargo fmt --all -- --check
 cargo test --workspace
 
 # 릴리즈 실행 파일 빌드 (sietch-desktop.exe + 네이티브 sietch-bridge.exe)
-cargo build --release -p sietch-desktop -p sietch-bridge
+cargo build --release -p sietch-desktop -p sietch-bridge -p sietch-daemon
 ```
 
 ### macOS (Apple Silicon)

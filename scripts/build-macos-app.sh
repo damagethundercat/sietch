@@ -7,6 +7,7 @@ BUNDLE_DIR="$ROOT/target/release/bundle/macos"
 APP_DIR="$BUNDLE_DIR/$APP_NAME.app"
 BIN="$ROOT/target/release/sietch-desktop"
 BRIDGE="$ROOT/target/release/sietch-bridge"
+DAEMON="$ROOT/target/release/sietchd"
 ICON="$ROOT/apps/desktop/src-tauri/icons/icon.icns"
 
 INSTALL=0
@@ -26,7 +27,7 @@ npm run build
 
 echo "[2/3] Building Rust release binaries..."
 cd "$ROOT"
-cargo build --release -p sietch-desktop -p sietch-bridge
+cargo build --release -p sietch-desktop -p sietch-bridge -p sietch-daemon
 
 echo "[3/3] Assembling $APP_NAME.app..."
 rm -rf "$APP_DIR"
@@ -34,7 +35,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN" "$APP_DIR/Contents/MacOS/sietch-desktop"
 chmod +x "$APP_DIR/Contents/MacOS/sietch-desktop"
 cp "$BRIDGE" "$APP_DIR/Contents/MacOS/sietch-bridge"
+cp "$DAEMON" "$APP_DIR/Contents/MacOS/sietchd"
 chmod +x "$APP_DIR/Contents/MacOS/sietch-bridge"
+chmod +x "$APP_DIR/Contents/MacOS/sietchd"
 cp "$ICON" "$APP_DIR/Contents/Resources/icon.icns"
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
@@ -91,12 +94,16 @@ if [ "$INSTALL" -eq 1 ]; then
   ditto "$APP_DIR" "$stage"
   test -x "$stage/Contents/MacOS/sietch-desktop"
   test -x "$stage/Contents/MacOS/sietch-bridge"
+  test -x "$stage/Contents/MacOS/sietchd"
   diff -qr "$APP_DIR" "$stage"
   if command -v codesign >/dev/null 2>&1; then
     codesign --verify --deep --strict "$stage"
   fi
   if [ -e "$dest" ] || [ -L "$dest" ]; then
     test -d "$dest" && test ! -L "$dest" || exit 1
+    if [ -x "$dest/Contents/MacOS/sietchd" ]; then
+      "$dest/Contents/MacOS/sietchd" stop || true
+    fi
     # Darwin swaps both names atomically. Failure leaves the old app in place,
     # success leaves it at the staging path for the EXIT trap.
     xcrun swift - "$stage" "$dest" <<'SWIFT'

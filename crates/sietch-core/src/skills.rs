@@ -600,13 +600,13 @@ pub(crate) fn disclosure(global_root: &Path, space: &str, prompt: &str, resuming
                 out.push_str("\nInvoked skills:\n");
             }
             seen.insert(&e.slug);
-            d.content.truncate(d.content.floor_char_boundary(16384));
+            truncate_utf8(&mut d.content, 16384);
             out.push_str(&format!(
                 "\nSkill: {} (directory: {})\n{}\n",
                 e.slug, e.path, d.content
             ));
             if out.len() >= budget {
-                out.truncate(out.floor_char_boundary(budget));
+                truncate_utf8(&mut out, budget);
                 break;
             }
             if seen.len() == 5 {
@@ -615,6 +615,15 @@ pub(crate) fn disclosure(global_root: &Path, space: &str, prompt: &str, resuming
         }
     }
     out
+}
+
+// str::floor_char_boundary requires Rust 1.91.
+fn truncate_utf8(text: &mut String, limit: usize) {
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    text.truncate(end);
 }
 
 #[cfg(test)]

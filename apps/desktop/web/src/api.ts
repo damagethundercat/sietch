@@ -151,6 +151,7 @@ export interface SietchApi {
   savePastedImage(spaceDir: string, mimeType: string, bytesBase64: string, filename?: string): Promise<WorkspaceFileEntry>;
   listRunLogs(spaceDir: string): Promise<RunLogEntry[]>;
   getRunLog(spaceDir: string, runId: string): Promise<RunLogEntry>;
+  listActiveRuns(spaceDir: string): Promise<string[]>;
   getSessions(spaceDir: string): Promise<unknown | null>;
   saveSessions(spaceDir: string, data: unknown): Promise<void>;
   /** A short title written by a lightweight model of the provider. */
@@ -310,6 +311,7 @@ const tauriApi: SietchApi = {
   savePastedImage: (spaceDir, mimeType, bytesBase64, filename) => invoke("save_pasted_image", { spaceDir, filename, mimeType, bytesBase64 }),
   listRunLogs: (spaceDir) => invoke("list_run_logs", { spaceDir }),
   getRunLog: (spaceDir, runId) => invoke("get_run_log", { spaceDir, runId }),
+  listActiveRuns: (spaceDir) => invoke("list_active_runs", { spaceDir }),
   getSessions: (spaceDir) => invoke("get_sessions", { spaceDir }),
   saveSessions: (spaceDir, data) => invoke("save_sessions", { spaceDir, data }),
   generateSessionTitle: (spaceDir, provider, prompt, responseSnippet) =>
@@ -363,6 +365,7 @@ function subscribe<T>(event: string) {
   return (cb: (payload: T) => void): Promise<UnlistenFn> =>
     isTauri ? listen<T>(event, (e) => cb(e.payload)) : Promise.resolve(mock.subscribe(event, cb as Listener));
 }
+export const onDaemonResync = subscribe<null>("sietch:daemon-resync");
 export const onPluginsChanged = subscribe<PluginInfo[]>("sietch:plugins-changed");
 export const onPluginProgress = subscribe<PluginProgressEvent>("sietch:plugin-progress");
 export const onMarketplaceProgress = subscribe<MarketplaceProgressEvent>("sietch:marketplace-progress");
@@ -1635,6 +1638,7 @@ class MockBackend {
       if (!log || log.spaceDir !== dir) throw new Error("실행 기록을 찾을 수 없습니다");
       return structuredClone(log);
     },
+    listActiveRuns: async () => [],
     getSessions: async (dir) => {
       try {
         const raw = localStorage.getItem("sietch.mockSessions." + dir);

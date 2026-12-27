@@ -260,6 +260,44 @@ impl Store {
     pub(crate) fn fail_next_write(&self, d: &str) {
         self.session(d).lock().unwrap().fail_write = true;
     }
+    /// Resolve only direct, regular files from the board, including cached thumbnails.
+    pub fn media_path(&self, dir: &str, id: &str, thumb: bool) -> Result<PathBuf> {
+        let space = Path::new(dir);
+        ensure!(
+            valid_artifact_id(id)
+                && space.is_absolute()
+                && !space
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "Invalid media request"
+        );
+        ensure!(
+            !is_linked_dir(space)? && !linked(&fs::symlink_metadata(space.join("board.json"))?),
+            "Linked space"
+        );
+        let artifact = self
+            .board(dir)?
+            .artifacts
+            .into_iter()
+            .find(|a| a.id == id)
+            .context("Unknown artifact")?;
+        let root = space.join(if thumb { "thumbs" } else { "assets" });
+        ensure!(!is_linked_dir(&root)?, "Linked media directory");
+        let path = PathBuf::from(if thumb {
+            artifact.thumb_path.context("No thumbnail")?
+        } else {
+            artifact.file_path
+        });
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(
+            meta.is_file()
+                && !linked(&meta)
+                && path.canonicalize()?.parent() == Some(root.canonicalize()?.as_path()),
+            "Unsafe media file"
+        );
+        Ok(contained_file(&root, &path)?.into())
+    }
+
     pub fn external_artifact_path(&self, dir: &str, id: &str) -> Result<String> {
         let artifact = self
             .board(dir)?

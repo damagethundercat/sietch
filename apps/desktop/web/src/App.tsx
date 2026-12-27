@@ -12,7 +12,7 @@ import { TopbarWidgets } from "./components/TopbarWidgets";
 import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
 import { isTerminalId, panelSpecs } from "./lib/tileTree";
 import { isAgentId, useAgentSession } from "./agentSession";
-import { api, AUDIO_ACCEPT, blobToBase64, errorText, isMediaMime, isTauri, mediaKindForMime, mediaMime, onAgentEvent, onBoardChanged, onOpenPanelRequest, onPluginsChanged, pickMediaFiles } from "./api";
+import { api, AUDIO_ACCEPT, blobToBase64, errorText, isMediaMime, isTauri, mediaKindForMime, mediaMime, onAgentEvent, onBoardChanged, onDaemonResync, onOpenPanelRequest, onPluginsChanged, pickMediaFiles } from "./api";
 import { AgentPanel, type PreviewMediaFile, type AgentPanelHandle } from "./components/AgentPanel";
 import { InfiniteCanvas, type CanvasHandle } from "./components/InfiniteCanvas";
 import { LightboxModal, recipePanel } from "./components/LightboxModal";
@@ -139,14 +139,28 @@ export default function App() {
       revision++;
       if (live) setPlugins(list);
     }).catch(err => { if (live) toast(errorText(err), "error"); });
-    void listener.then(async () => {
+    const refreshPlugins = async () => {
       const before = revision;
       const list = await api.listPlugins();
       if (!live) return;
       if (before === revision) setPlugins(list);
       setPanelsReady(true);
-    }).catch(err => { if (live) toast(errorText(err), "error"); });
-    return () => { live = false; void listener.then(stop => stop?.()); };
+    };
+    const report = (err: unknown) => { if (live) toast(errorText(err), "error"); };
+    void listener.then(refreshPlugins).catch(report);
+    const resync = onDaemonResync(() => {
+      if (!live) return;
+      void refreshPlugins().catch(report);
+      const dir = boardRef.current?.spaceDir;
+      if (dir) void api.getBoard(dir).then(snapshot => {
+        if (live) setBoardState(current => current?.spaceDir === dir && current.seq <= snapshot.seq ? snapshot : current);
+      }).catch(report);
+    }).catch(report);
+    return () => {
+      live = false;
+      void listener.then(stop => stop?.());
+      void resync.then(stop => stop?.());
+    };
   }, [toast, setPlugins]);
 
   const dock = useDock(popout ? undefined : board?.spaceDir, toast, session, panelsReady);

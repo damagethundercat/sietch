@@ -728,6 +728,10 @@ export type AgentEvent =
 
 ## Tauri Commands (`invoke`)
 
+Read-only `get_daemon_status()` returns `{ mode: "daemon" | "embedded", serverId, hostname, platform, version, pid?, url?, bridgeUrl? }` without credentials.
+
+`list_active_runs({ spaceDir })` returns active run IDs for session restoration. Omitting `spaceDir` queries the whole host for desktop upgrade checks.
+
 1. **`get_settings`** `()` -> `AppSettings`
 2. **`update_settings`** `({ update: SettingsUpdate })` -> `AppSettings`
 3. **`list_spaces`** `()` -> `SpaceSummary[]`
@@ -830,6 +834,8 @@ export type AgentEvent =
 Storage totals include thumbnails. Plugin job bytes and duplicate bytes are subsets of scratch. Duplicate paths are scratch-relative. Candidates are live PNG/BMP/TIFF images ≥ 512 KiB and MP4/MOV/WebM/MKV videos ≥ 3 MiB, largest first, excluding masks. Estimated savings are approximate. Compression counts unique requested IDs, with failures reported separately from skips.
 
 ## Tauri Events (`listen`)
+
+`sietch:daemon-resync` carries `null` after lag or reconnect. Refresh the active board and plugin list.
 
 - **`sietch:board-changed`**: payload `SpaceBoard` (broadcast to all windows on any UI or HTTP bridge mutation)
 - **`sietch:selection-changed`**: payload `SelectionChangedEvent` (broadcast to all windows on `sync_selection`)
