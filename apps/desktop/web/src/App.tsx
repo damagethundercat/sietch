@@ -1256,6 +1256,7 @@ export default function App() {
       )}
       {pairing && (
         <PairRemoteHostModal
+          onToast={toast}
           onClose={() => setPairing(false)}
           onPaired={(host) => {
             setPairing(false);

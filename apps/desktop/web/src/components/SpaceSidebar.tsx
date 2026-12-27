@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type PointerEvent as ReactPointerEvent, type ReactNode, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronRight, Copy, Ellipsis, Folder, FolderMinus, FolderOpen, FolderPlus, Laptop, Loader2, Monitor, Pencil, Pin, PinOff, Plus, RefreshCw, Server, Unplug, X } from "lucide-react";
+import { Check, ChevronRight, Copy, Ellipsis, Folder, FolderMinus, FolderOpen, FolderPlus, Loader2, Pencil, Pin, PinOff, Plus, RefreshCw, Unplug, X } from "lucide-react";
 import { api, apiFor, errorText, isTauri, pickFolder } from "../api";
 import { copyText } from "../lib/clipboard";
 import { LOCAL_HOST_ID, osLabel } from "../lib/hosts";
@@ -377,6 +377,11 @@ export function SpaceSidebar({ hosts, hostSpaces, activeHostId, activeDir: shown
           <button className={`icon-btn h-[26px]! w-[26px]! ${FOCUS}`} title="새 그룹" onClick={() => setEdit({ kind: "new-group" })}>
             <FolderPlus size={15} />
           </button>
+          {!remotes.length && (
+            <button className={`icon-btn h-[26px]! w-[26px]! ${FOCUS}`} title="새 Space" onClick={() => setEdit({ kind: "new-space" })}>
+              <Plus size={15} />
+            </button>
+          )}
           <button
             className={`icon-btn h-[26px]! w-[26px]! ${FOCUS}`}
             title={isTauri ? "폴더 열기" : "데스크톱 앱에서 사용 가능"}
@@ -391,16 +396,13 @@ export function SpaceSidebar({ hosts, hostSpaces, activeHostId, activeDir: shown
         </div>
       </div>
       <div ref={list} className="scroll-thin flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pt-1.5 pb-2">
-        <div className="flex h-[30px] shrink-0 items-center gap-1.5 pr-1 pl-1.5">
-          {local && <HostIcon platform={local.platform} />}
-          <span className="min-w-0 truncate text-[12.5px] font-medium text-fg-soft" title={local?.hostname || undefined}>이 기기</span>
-          {local && <span className="shrink-0 text-[11px] text-fg-faint">{osLabel(local.platform)}</span>}
-          <StatusDot status={local?.status ?? "online"} />
-          {local?.gpuBusy && <GpuPill />}
-          <button className={`icon-btn ml-auto size-[24px]! ${FOCUS}`} title="새 Space" aria-label="이 기기에 새 Space" onClick={() => setEdit({ kind: "new-space" })}>
-            <Plus size={14} />
-          </button>
-        </div>
+        {remotes.length > 0 && (
+          <div className="flex h-[26px] shrink-0 items-center gap-1.5 px-2 text-[12px] text-fg-muted" title={local && hostDetail(local)}>
+            이 기기
+            {local && local.status !== "online" && <StatusDot status={local.status} />}
+            {local?.gpuBusy && <GpuBusy />}
+          </div>
+        )}
         {pinned.length > 0 && (
           <section aria-label="고정된 Space" className="mb-1 shrink-0 space-y-px border-b-[0.5px] border-line-2 pb-1">
             {pinned.map((s) => spaceRow(s, PINNED))}
@@ -430,7 +432,7 @@ export function SpaceSidebar({ hosts, hostSpaces, activeHostId, activeDir: shown
       </div>
       <div className="shrink-0 border-t-[0.5px] border-line px-2 py-1.5">
         <button className={`session-row text-fg-muted! ${FOCUS}`} onClick={onPair}>
-          <Plus size={15} className="shrink-0" /> 원격 호스트 연결
+          <Plus size={15} className="shrink-0" /> 원격 기기 연결
         </button>
       </div>
 
@@ -559,12 +561,6 @@ function SpaceMenu({ dir, x, y, groups, pinned, onClose, onPin, onCopyPath, onOp
 
 // ------------------------------------------------------------------ hosts
 
-const HOST_ICONS: Record<string, typeof Monitor> = { windows: Monitor, macos: Laptop };
-function HostIcon({ platform }: { platform: string }) {
-  const Icon = HOST_ICONS[platform.toLowerCase()] ?? Server;
-  return <Icon size={14} className="shrink-0 text-fg-muted" aria-hidden />;
-}
-
 const STATUS: Record<HostStatus, { label: string; dot: string }> = {
   online: { label: "온라인", dot: "bg-emerald-400" },
   connecting: { label: "연결 중", dot: "pulse-dot bg-fg-muted" },
@@ -574,12 +570,11 @@ const STATUS: Record<HostStatus, { label: string; dot: string }> = {
 const StatusDot = ({ status }: { status: HostStatus }) => (
   <span role="img" aria-label={STATUS[status].label} title={STATUS[status].label} className={`size-[6px] shrink-0 rounded-full ${STATUS[status].dot}`} />
 );
-const HOST_BADGE = "shrink-0 rounded-[4px] border-[0.5px] border-line-2 px-1 text-[10.5px] leading-[15px] font-normal text-fg-muted";
-const GpuPill = () => (
-  <span className={`${HOST_BADGE} flex items-center gap-1 text-fg-soft!`} title="GPU 사용 중">
-    <span className="pulse-dot size-1 rounded-full bg-fg" />GPU
-  </span>
-);
+const GpuBusy = () => <span className="ml-auto shrink-0 text-[10.5px] font-normal text-fg-muted" title="GPU 사용 중">GPU</span>;
+/** What the narrow row has no room for. */
+const hostDetail = (host: HostEntry) => [
+  osLabel(host.platform), host.transport === "relay" ? "Relay" : host.transport === "direct" && "Direct", host.version && `v${host.version}`,
+].filter(Boolean).join(" · ");
 
 const COLLAPSED_KEY = "sietch.collapsedHosts";
 function readCollapsed(): string[] {
@@ -638,7 +633,7 @@ function RemoteHostSection({ host, spaces, activeDir, edit, setEdit, editor, onO
     collapse(false);
     setEdit({ kind: "new-space", hostId: host.id });
   };
-  const detail = [host.hostname, osLabel(host.platform), host.version && `v${host.version}`, STATUS[host.status].label].filter(Boolean).join(" · ");
+  const detail = hostDetail(host);
 
   return (
     <section aria-label={host.name} data-host-id={host.id} className="relative mt-2 shrink-0 border-t-[0.5px] border-line pt-1.5">
@@ -656,13 +651,9 @@ function RemoteHostSection({ host, spaces, activeDir, edit, setEdit, editor, onO
             onClick={() => collapse(!collapsed)}
           >
             <ChevronRight size={14} className={`shrink-0 transition-transform ${collapsed ? "" : "rotate-90"}`} />
-            <HostIcon platform={host.platform} />
-            <span className="min-w-0 truncate">{host.name}</span>
             <StatusDot status={busy ? "connecting" : host.status} />
-            <span className="ml-auto flex shrink-0 items-center gap-1 group-hover:hidden group-focus-within:hidden">
-              {host.gpuBusy && <GpuPill />}
-              {online && host.transport !== "local" && <span className={HOST_BADGE}>{host.transport === "relay" ? "Relay" : "Direct"}</span>}
-            </span>
+            <span className="min-w-0 truncate">{host.name}</span>
+            {host.gpuBusy && <span className="ml-auto flex group-focus-within:hidden group-hover:hidden"><GpuBusy /></span>}
           </button>
           <div className="absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
             {online && (
@@ -702,9 +693,8 @@ function RemoteHostSection({ host, spaces, activeDir, edit, setEdit, editor, onO
         </div>
       ) : (
         <div className="flex items-center gap-2 pt-0.5 pr-1 pb-1.5 pl-[26px] text-[12px] leading-[17px] text-fg-muted">
-          <span role="status" className="line-clamp-3 min-w-0 flex-1 [overflow-wrap:anywhere]" title={host.error}>
-            {connecting ? "연결하는 중…" : host.status === "error" ? "연결하지 못했습니다" : "오프라인 상태입니다"}
-            {!connecting && host.error && <span className="block text-[11px] text-fg-faint">{host.error}</span>}
+          <span role="status" className="min-w-0 flex-1 truncate" title={connecting ? undefined : host.error}>
+            {connecting ? "연결 중…" : host.status === "error" ? "연결 실패" : "오프라인"}
           </span>
           {!connecting && <button className={`pill-btn h-[24px]! shrink-0 ${FOCUS}`} onClick={reconnect}><RefreshCw size={12} />재연결</button>}
         </div>
@@ -721,6 +711,7 @@ function RemoteHostSection({ host, spaces, activeDir, edit, setEdit, editor, onO
             </>
           ) : (
             <>
+              <div className="truncate px-2 pt-1 pb-1.5 text-[11px] text-fg-muted">{detail}</div>
               <button className={MENU_ITEM} disabled={connecting} onClick={reconnect}><RefreshCw {...MENU_ICON} />재연결</button>
               <button className={MENU_ITEM} onClick={() => setEdit({ kind: "rename-host", hostId: host.id })}><Pencil {...MENU_ICON} />이름 변경</button>
               <div className="menu-sep" />
