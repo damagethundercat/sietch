@@ -1,3 +1,4 @@
+mod base_model;
 mod catalog;
 mod client;
 mod discovery;
@@ -8,6 +9,7 @@ mod recipes;
 mod server;
 mod sha256;
 mod tags;
+use base_model::{matches_base_model, normalize_base_model, resolve_base_model};
 use client::generate;
 #[cfg(test)]
 mod tests;

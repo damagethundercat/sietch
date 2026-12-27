@@ -70,4 +70,6 @@ Select a recipe, edit its prompt, and press Ctrl+Enter or Cmd+Enter to generate.
 
 Use `list_loras` with an optional case-insensitive `query` and `limit` (50 by default, up to 200). Pass the returned relative `name` unchanged in each `params.loras` entry, together with a numeric `strength` from −5 to 5 and optional boolean `enabled`. Omit the array to inherit `defaults.loras`. An explicit empty array disables injection. Embedded adapters remain part of the graph.
 
+LoRA listings report one canonical `baseModel` per family, so `MOSS Image Base` is `MOSS` and `H3` is `MiniMax H3`. Missing or generic metadata (`Unknown`, `Other`) falls back to the top-level folder. Filters accept the old names too, and the values saved on disk stay unchanged. The `baseModels` of `list_loras` cover the selected `folder` only.
+
 For ambiguous graphs, set `loraHook` on the recipe to an object with a `model` output and optional `clip` output. Each output is a pair of node ID string and zero-based slot number. Omitting `clip` on an explicit hook selects model-only injection. The plugin redirects every consumer of those outputs through the stack in array order.
