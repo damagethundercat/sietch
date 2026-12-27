@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, errorText, onGpuBusy, onPanelSnapshotRequest, onPluginDocChanged, onPluginProgress } from "../api";
+import { errorText, onGpuBusy, onPanelSnapshotRequest, onPluginDocChanged, onPluginProgress } from "../api";
 import type { CanvasArtifact, PluginDocSnapshot, PluginInfo, PluginPanelSessionInfo, PluginPanelSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import type { QuickGenerateRequest } from "./canvas/QuickPopover";
 import { markJobCancelling } from "../lib/activity";
 import { registerDropTarget, useArtifactDrag } from "../lib/artifactDrag";
 import { useTheme } from "../lib/theme";
+import { useHostApi } from "../lib/useHostApi";
 
 /** A request to reopen a source document, or the settings a card was made with. Each request object is delivered once. */
 export interface OpenDocRequest {
@@ -128,6 +129,7 @@ export function themeVariables(theme: string) {
 }
 
 export function PluginPanelFrame({ panel, plugin, plugins, board, selection, theme, generate, focusArtifact, toast, visible = true, openDoc, onDocOpened }: Props) {
+  const api = useHostApi();
   const themeSettings = useTheme();
   const peerMap = useMemo(() => new Map(plugins
     .filter(p => p.enabled && p.id !== plugin.id && panel.peerPlugins?.includes(p.id))

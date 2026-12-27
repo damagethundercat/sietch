@@ -1,10 +1,11 @@
 import { AudioStage } from "./AudioPlayer";
 import { ModalSurface } from "./ModalSurface";
-import { Brush, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, FolderOpen, Minus, PanelsTopLeft, Plus, X } from "lucide-react";
+import { Brush, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, Film, FolderOpen, Link2, Minus, PanelsTopLeft, Plus, X } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { api, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact, PluginPanelSpec } from "../types";
 import { artifactCaption, formatDuration } from "../lib/artifact";
+import { copyText } from "../lib/clipboard";
 import { recipeSheet, type ParamRow } from "../lib/recipeParams";
 
 /** Prefer the recorded panel, then the producer's own panels, then declared peers. */
@@ -231,6 +232,8 @@ function FilePreview({ file, onClose, onAdd }: FileProps) {
 interface Props {
   artifact: CanvasArtifact;
   spaceDir: string;
+  /** The file is on another machine, so there is no folder to show here. */
+  isRemote?: boolean;
   /** Ordered browse list (canvas reading order). Arrow navigation is enabled when it holds more than one item. */
   artifacts?: CanvasArtifact[];
   onSelect?: (id: string) => void;
@@ -282,7 +285,7 @@ function DetailRow({ row }: { row: ParamRow }) {
   );
 }
 
-function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onClose, onOpenMask, onToast, onOpenPanel }: Props) {
+function ArtifactPreview({ artifact: a, spaceDir, isRemote, artifacts = [], onSelect, onClose, onOpenMask, onToast, onOpenPanel }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | undefined>(undefined);
   // Measured natural size is keyed by artifact id so a stale measurement never leaks into the next item.
@@ -371,6 +374,10 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
 
   const reveal = () => {
     api.revealArtifactInFolder(spaceDir, a.id).catch((err) => onToast(`폴더를 열지 못했습니다: ${errorText(err)}`, "error"));
+  };
+
+  const copyPath = () => {
+    copyText(a.filePath).then(() => onToast("경로를 복사했습니다"), (err) => onToast(`경로를 복사하지 못했습니다: ${errorText(err)}`, "error"));
   };
 
   const copyFile = async () => {
@@ -476,9 +483,15 @@ function ArtifactPreview({ artifact: a, spaceDir, artifacts = [], onSelect, onCl
       <aside className="glass-panel flex w-[320px] shrink-0 flex-col border-l border-line bg-band">
         <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line pr-2 pl-4">
           <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{artifactCaption(a)}</span>
-          <button className="icon-btn" onClick={reveal} title="폴더에서 보기" aria-label="폴더에서 보기">
-            <FolderOpen size={15} />
-          </button>
+          {isRemote ? (
+            <button className="icon-btn" onClick={copyPath} title={`원격 경로 복사\n${a.filePath}`} aria-label="원격 경로 복사">
+              <Link2 size={15} />
+            </button>
+          ) : (
+            <button className="icon-btn" onClick={reveal} title="폴더에서 보기" aria-label="폴더에서 보기">
+              <FolderOpen size={15} />
+            </button>
+          )}
           <button className="icon-btn" onClick={() => void copyFile()} title={fileCopied === a.id ? "복사됨" : "파일 복사"} aria-label="파일 복사">
             {fileCopied === a.id ? <Check size={15} /> : <Copy size={15} />}
           </button>

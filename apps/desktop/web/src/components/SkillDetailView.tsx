@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { ArrowLeft, Ellipsis, FolderOpen } from "lucide-react";
-import { api, errorText } from "../api";
+import { api, errorText, isRemoteHost } from "../api";
 import { notifySkillsChanged, skillBody, skillTemplate, useSkillsVersion } from "../lib/skills";
 import type { SkillDetail, SkillEntry, SkillScope } from "../types";
 import { Menu } from "./AgentControls";
@@ -112,7 +112,7 @@ export function SkillDetailView({ scope, slug, initialEditing = false, spaceDir,
         </div>
         {spaceDir && !shadowed && <Switch on={s.enabled} label={s.name + " 사용"} title={s.enabled ? "이 Space에서 끄기" : "이 Space에서 켜기"} disabled={busy} onClick={() => toggle(s)} />}
         <Menu below align="right" title={s.name + " 작업"} className={iconButton} trigger={<Ellipsis size={16} />}>
-          <button type="button" className="menu-item disabled:opacity-40" disabled={busy} onClick={openFolder}>폴더 열기</button>
+          {!isRemoteHost() && <button type="button" className="menu-item disabled:opacity-40" disabled={busy} onClick={openFolder}>폴더 열기</button>}
           {spaceDir && <button type="button" className="menu-item disabled:opacity-40" disabled={busy} onClick={() => replaces ? setConfirming("copy") : copy(false)}>
             {other === "global" ? "전역으로 복사" : "현재 Space로 복사"}
           </button>}
@@ -159,7 +159,7 @@ export function SkillDetailView({ scope, slug, initialEditing = false, spaceDir,
     {files.length > 0 && <section>
       <div className="mb-2 flex items-center gap-2">
         <h4 className={heading}>포함된 파일</h4>
-        <button className={linkButton + " ml-auto px-1 disabled:opacity-45"} disabled={busy} onClick={openFolder}><FolderOpen size={12} />폴더 열기</button>
+        {!isRemoteHost() && <button className={linkButton + " ml-auto px-1 disabled:opacity-45"} disabled={busy} onClick={openFolder}><FolderOpen size={12} />폴더 열기</button>}
       </div>
       <ul className={rows + " scroll-thin max-h-64 overflow-y-auto"}>
         {files.map(path => <li key={path} className="px-4 py-2 font-mono text-[11.5px] leading-[18px] text-fg-soft select-text [overflow-wrap:anywhere]">{path}</li>)}

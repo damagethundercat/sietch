@@ -19,6 +19,7 @@ pub mod store;
 pub mod swarm;
 pub mod terminal;
 pub mod title;
+pub mod tunnel;
 pub use model::*;
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { FolderOpen, X } from "lucide-react";
-import { errorText, isTauri, pickFile, pickFolder } from "../api";
+import { canPickPath, errorText, pickFile, pickFolder } from "../api";
 import type { PluginFieldSchema, RecipeLora } from "../types";
 import { Picker } from "./AgentControls";
 import { field, iconButton, Switch } from "./pluginUi";
@@ -102,7 +102,7 @@ export function SchemaFields({ schema, values, change, rowClassName = "py-1" }: 
                 title={path && value ? String(value) : undefined} spellCheck={path ? false : undefined}
                 min={f.min} max={f.max} step={f.step ?? "any"} placeholder={f.placeholder} required={f.required}
                 value={String(value ?? "")} onChange={e => set(numeric ? (e.target.value === "" ? undefined : e.target.valueAsNumber) : e.target.value)} />
-              {isTauri && path && <button type="button" className={iconButton} title={f.kind === "folder" ? "폴더 선택" : "파일 선택"}
+              {canPickPath() && path && <button type="button" className={iconButton} title={f.kind === "folder" ? "폴더 선택" : "파일 선택"}
                 aria-label={f.label + (f.kind === "folder" ? " 폴더 선택" : " 파일 선택")} onClick={browse}><FolderOpen size={15} /></button>}
             </div>}
         </div>

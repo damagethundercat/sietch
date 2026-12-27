@@ -260,6 +260,49 @@ impl Store {
     pub(crate) fn fail_next_write(&self, d: &str) {
         self.session(d).lock().unwrap().fail_write = true;
     }
+    /// Allow nested scratch and asset paths, but never follow a link in the path.
+    pub fn space_file_path(&self, dir: &str, file_path: &str) -> Result<PathBuf> {
+        let space = Path::new(dir);
+        ensure!(
+            space.is_absolute()
+                && !space
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "Invalid space"
+        );
+        ensure!(!is_linked_dir(space)?, "Linked space");
+        let board = fs::symlink_metadata(space.join("board.json"))?;
+        ensure!(board.is_file() && !linked(&board), "Invalid board");
+        let file = Path::new(file_path);
+        let rel = if file.is_absolute() {
+            file.strip_prefix(space)?
+        } else {
+            file
+        };
+        let mut parts = rel.components();
+        ensure!(
+            matches!(
+                parts.next().and_then(|p| p.as_os_str().to_str()),
+                Some("assets" | "thumbs" | "scratch")
+            ),
+            "Outside space storage"
+        );
+        let mut path = space.to_owned();
+        for part in rel.components() {
+            ensure!(
+                matches!(part, std::path::Component::Normal(_))
+                    && !part.as_os_str().to_string_lossy().contains([':', '\\']),
+                "Invalid path"
+            );
+            path.push(part);
+            ensure!(!linked(&fs::symlink_metadata(&path)?), "Linked file")
+        }
+        ensure!(
+            path.is_file() && path.canonicalize()?.starts_with(space.canonicalize()?),
+            "Unsafe file"
+        );
+        Ok(path)
+    }
     /// Resolve only direct, regular files from the board, including cached thumbnails.
     pub fn media_path(&self, dir: &str, id: &str, thumb: bool) -> Result<PathBuf> {
         let space = Path::new(dir);
@@ -1278,6 +1321,9 @@ fn webm_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 }
 pub(crate) fn media(data: &[u8]) -> Result<(&'static str, u32, u32)> {
     media_named(data, Path::new(""))
+}
+pub fn import_mime(data: &[u8], name: &Path) -> Result<&'static str> {
+    Ok(media_named(data, name)?.0)
 }
 fn media_named(data: &[u8], name: &Path) -> Result<MediaInfo> {
     if let Some(info) = audio_header(data, name) {

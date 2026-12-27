@@ -2,21 +2,27 @@ import { access, accessOptions, agentOptions, effortLabels, hasFastMode, Menu, P
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   BookOpen, Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Keyboard,
-  Pencil, Plug, Plus, Puzzle, RefreshCw, RotateCcw, SlidersHorizontal, Trash2, X, Zap,
+  Pencil, Plug, Plus, Puzzle, Radio, RefreshCw, RotateCcw, SlidersHorizontal, Trash2, X, Zap,
 } from "lucide-react";
-import { api, errorText, isTauri, mediaSrc, pickFolder, pickMediaFiles } from "../api";
+import { api, errorText, getActiveHostId, isTauri, localMediaSrc, pickFolder, pickMediaFiles } from "../api";
 import { HarnessSettings } from "./HarnessSettings";
 import { PluginsSettings } from "./PluginsSettings";
+import { RemoteSettings } from "./RemoteSettings";
 import { SkillsSettings } from "./SkillsSettings";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
-import type { PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
+import type { HostEntry, PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
 import { compactTokens, defaultContextWindow, pct, refreshUsage, resetClock, resetCountdown, useUsage } from "../lib/usage";
 import { QuotaWindowToggle } from "./QuotaRings";
 import { UI_SCALES, setUiScale, useUiScale, setQuotaPosition, setToggle, useQuotaPosition, useToggle, type TogglePref } from "../lib/prefs";
 import { ModalSurface } from "./ModalSurface";
+import { osLabel } from "../lib/hosts";
 
 interface Props {
+  /** The remote host these settings belong to, or null when it is unknown. Missing for this device. */
+  remoteHost?: HostEntry | null;
+  /** Back to this device, on the same page. */
+  onGoLocal: (category: Category) => void;
   plugins: PluginInfo[];
   /** The open Space, for its own skills. */
   spaceDir?: string;
@@ -30,7 +36,7 @@ interface Props {
 }
 
 const categories = [
-  ["일반", SlidersHorizontal], ["프로바이더", Plug], ["에이전트", Bot], ["스킬", BookOpen], ["플러그인", Puzzle], ["단축키", Keyboard],
+  ["일반", SlidersHorizontal], ["프로바이더", Plug], ["에이전트", Bot], ["스킬", BookOpen], ["플러그인", Puzzle], ["원격 접속", Radio], ["단축키", Keyboard],
 ] as const;
 export type Category = (typeof categories)[number][0];
 const folders = [
@@ -75,13 +81,16 @@ const keycap = "rounded-[5px] border-[0.5px] border-line-2 bg-layer-1 px-1.5 py-
 const badge = "shrink-0 rounded-full border-[0.5px] border-line-2 px-1.5 text-[11px] leading-[17px] text-fg-muted";
 
 type AuthJob = { accountId: string; kind: "login" | "logout"; done: Promise<void> };
-/** A browser login can outlive this modal, so reopening Settings must still see it. */
-let authJob: AuthJob | null = null;
+/** A browser login can outlive this modal, so reopening Settings must still see it. By host, one each. */
+const authJobs = new Map<string, AuthJob>();
 
 /** Drains a request sent before the accounts changed, then reads the new numbers. */
 const reloadUsage = () => void refreshUsage(Infinity).then(() => refreshUsage(0));
 
-export function SettingsModal({ plugins, spaceDir, initialCategory = "일반", initialSkill, settings, onChange, onClose, onToast }: Props) {
+export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initialCategory = "일반", initialSkill, settings, onChange, onClose, onToast }: Props) {
+  const isRemote = remoteHost !== undefined;
+  // A switch of the host opens a new modal.
+  const [hostId] = useState(getActiveHostId);
   const [category, setCategory] = useState<Category>(initialCategory);
   const [skill, setSkill] = useState(initialSkill);
   const [rootDraft, setRootDraft] = useState<string>();
@@ -95,7 +104,7 @@ export function SettingsModal({ plugins, spaceDir, initialCategory = "일반", i
   // Null until the first probe answers: "not logged in" is never assumed.
   const [auth, setAuth] = useState<ProviderAccountAuthStatus[] | null>(null);
   const [authFailed, setAuthFailed] = useState(false);
-  const [job, setJob] = useState<AuthJob | null>(authJob);
+  const [job, setJob] = useState<AuthJob | null>(authJobs.get(hostId) ?? null);
   const authProbe = useRef(0);
   const providers = [
     { id: "codex", name: "Codex", title: "Codex", available: settings?.codexAvailable, version: settings?.codexVersion },
@@ -153,7 +162,7 @@ export function SettingsModal({ plugins, spaceDir, initialCategory = "일반", i
   }
 
   function changeAuth(account: ProviderAccount, kind: AuthJob["kind"]) {
-    if (authJob) return;
+    if (authJobs.has(hostId)) return;
     const name = `${providerNames[account.provider]} · ${account.label}`;
     const run = async () => {
       try {
@@ -165,13 +174,15 @@ export function SettingsModal({ plugins, spaceDir, initialCategory = "일반", i
       } catch (err) {
         onToast(`${name} · ${errorText(err)}`, "error");
       } finally {
-        authJob = null;
+        authJobs.delete(hostId);
       }
+      if (hostId !== getActiveHostId()) return;
       reloadUsage();
       api.getSettings().then(onChange, () => {});
     };
-    authJob = { accountId: account.id, kind, done: run() };
-    setJob(authJob);
+    const next = { accountId: account.id, kind, done: run() };
+    authJobs.set(hostId, next);
+    setJob(next);
   }
 
   function refresh() {
@@ -271,10 +282,17 @@ export function SettingsModal({ plugins, spaceDir, initialCategory = "일반", i
               <button className={`icon-btn ${quiet}`} title="닫기 (Esc)" aria-label="닫기" onClick={onClose}><X size={16} /></button>
             </div>
           </header>
+          {isRemote && (
+            <div role="note" className="flex shrink-0 items-center justify-between gap-3 border-b-[0.5px] border-line bg-band/65 px-8 py-2 text-[12px] text-fg-muted max-sm:px-4">
+              <span className="min-w-0 [overflow-wrap:anywhere]">{`원격 호스트 · ${remoteHost ? `${remoteHost.name} (${osLabel(remoteHost.platform)})` : "알 수 없음"}의 설정을 보고 있습니다`}</span>
+              <button className={`shrink-0 rounded-[6px] px-1.5 py-0.5 text-fg-soft hover:bg-hover hover:text-fg ${quiet}`} onClick={() => onGoLocal(category)}>로컬로 돌아가기</button>
+            </div>
+          )}
           <div key={category} ref={pane} className="scroll-thin @container flex-1 space-y-6 overflow-y-auto px-8 py-6 max-sm:px-4">
+            {category === "원격 접속" && <RemoteSettings onToast={onToast} />}
             {category === "플러그인" && <PluginsSettings plugins={plugins} onToast={onToast} pane={pane} back={detailBack} />}
             {category === "스킬" && <SkillsSettings spaceDir={spaceDir} initialSkill={skill} onToast={onToast} pane={pane} back={detailBack} />}
-            {!settings && category !== "스킬" && category !== "플러그인" && category !== "단축키" && (
+            {!settings && category !== "스킬" && category !== "플러그인" && category !== "원격 접속" && category !== "단축키" && (
               <Card><div className={row}>{locked ? "설정을 불러오는 중…" : "설정을 불러오지 못했습니다."}{retry}</div></Card>
             )}
             {category === "일반" && <Appearance onToast={onToast} />}
@@ -288,14 +306,14 @@ export function SettingsModal({ plugins, spaceDir, initialCategory = "일반", i
             {settings && category === "일반" && (
               <>
                 <Card title="저장 공간">
-                  <PathRow title="Space 기본 폴더" description="새 Space를 저장할 위치입니다." value={root}
+                  <PathRow title="Space 기본 폴더" description={isRemote ? "새 Space를 저장할 원격 호스트의 경로입니다." : "새 Space를 저장할 위치입니다."} value={root}
                     disabled={locked} dirty={!!root.trim() && root.trim() !== settings.spacesRoot}
                     onChange={setRootDraft} onSave={async () => {
                       if (await save({ spacesRoot: root.trim() }, "기본 폴더를 저장했습니다")) setRootDraft(undefined);
                     }}>
-                    <button type="button" className={button} disabled={!isTauri || locked} onClick={browse}>
+                    {!isRemote && <button type="button" className={button} disabled={!isTauri || locked} onClick={browse}>
                       <FolderOpen size={14} /> 찾아보기
-                    </button>
+                    </button>}
                   </PathRow>
                 </Card>
                 <Card title="작업 공간 구조">
@@ -464,7 +482,7 @@ function Appearance({ onToast }: { onToast: Props["onToast"] }) {
         {THEMES.map(({ id, label, hint }) => {
           const sw = SWATCH[id];
           const bg = sw.glass
-            ? `${toCssUrl(id === theme && customWallpaper ? mediaSrc(customWallpaper) : bundledWallpaper(id))} center / cover, ${id === "liquid-glass" ? "#0d1324" : "#0c0c11"}`
+            ? `${toCssUrl(id === theme && customWallpaper ? localMediaSrc(customWallpaper) : bundledWallpaper(id))} center / cover, ${id === "liquid-glass" ? "#0d1324" : "#0c0c11"}`
             : sw.bg;
           const tile = {
             background: sw.tile,

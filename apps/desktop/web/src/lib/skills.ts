@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { onActiveHostChanged } from "../api";
 import type { SkillEntry } from "../types";
 
 let version = 0;
@@ -10,6 +11,8 @@ function changed() {
   listeners.forEach((fn) => fn());
 }
 if (bus) bus.onmessage = changed;
+// Another host has skills of its own.
+onActiveHostChanged(changed);
 
 /** Call after creating, editing, importing, deleting or toggling a skill, so every list of skills loads again. */
 export function notifySkillsChanged() {

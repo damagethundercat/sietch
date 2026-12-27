@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { api, errorText } from "../api";
+import { errorText } from "../api";
+import { useHostApi } from "../lib/useHostApi";
 import { useHiddenWidgets } from "../lib/prefs";
 import { useTheme } from "../lib/theme";
 import type { PluginInfo, PluginWidgetSlot, PluginWidgetSpec, SpaceBoard } from "../types";
@@ -57,6 +58,7 @@ function WidgetFrame({ widget, plugin, popover = false, board, theme, toast, onR
   onResize?: (width: number) => void;
   onToggle: (open?: boolean) => void;
 }) {
+  const api = useHostApi();
   const themeSettings = useTheme();
   const gpuBusy = useGpuBusy();
   const frame = useRef<HTMLIFrameElement>(null);

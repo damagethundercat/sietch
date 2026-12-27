@@ -736,10 +736,12 @@ export interface ExternalSkillSource {
 }
 
 export interface SpaceChangedEvent {
+  hostId?: string;
   spaceDir: string;
 }
 
 export interface FocusArtifactEvent {
+  hostId?: string;
   spaceDir: string;
   artifactId: string;
 }
@@ -844,6 +846,7 @@ export interface PanelWindowArgs {
   panelId: string;
   instanceId?: string;
   title: string;
+  hostId?: string;
   spaceDir: string;
   width?: number;
   height?: number;
@@ -952,4 +955,61 @@ export interface MarketplaceProgressEvent {
   stage: MarketplaceStage;
   message: string;
   percent?: number;
+}
+
+export type HostStatus = "online" | "connecting" | "offline" | "error";
+export type HostTransport = "local" | "direct" | "relay";
+
+export interface HostEntry {
+  id: string;                // "local" or remote serverId
+  name: string;
+  isLocal: boolean;
+  serverId: string;
+  platform: string;          // "windows" | "macos" | "linux"
+  hostname: string;
+  version: string;
+  status: HostStatus;
+  transport: HostTransport;
+  gpuBusy: boolean;
+  error?: string;
+  directUrls?: string[];
+  relayUrl?: string | null;
+  pairedAt?: string;
+}
+
+export interface HostEventEnvelope {
+  hostId: string;
+  event: string;
+  payload: unknown;
+}
+
+export interface ProxyInfo {
+  baseUrl: string;
+  nonce: string;
+}
+
+export interface PairedClientInfo {
+  clientId: string;
+  name: string;
+  platform: string;
+  publicKeyFingerprint: string;
+  pairedAt: string;
+  lastSeenAt?: string;
+}
+
+export interface RemoteDaemonStatus {
+  enabled: boolean;
+  port: number;
+  listenAddr?: string;
+  directUrls: string[];
+  daemonPubKey: string;
+  relayUrl?: string | null;
+  error?: string;
+  pairedClients: PairedClientInfo[];
+}
+
+export interface PairingOfferResponse {
+  offerUri: string;
+  expiresAt: string;
+  directUrls: string[];
 }

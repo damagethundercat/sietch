@@ -11,12 +11,13 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 pub struct LocalFiles {
     pub store: Store,
     pub settings: Settings,
 }
+#[derive(Clone)]
 pub enum LocalHost {
     Daemon(Arc<LocalDaemon>),
     Embedded(Arc<HostRuntime>),
@@ -25,7 +26,7 @@ pub enum LocalHost {
 pub struct DaemonStatus {
     mode: &'static str,
     #[serde(flatten)]
-    info: DaemonInfo,
+    pub info: DaemonInfo,
 }
 struct Connection {
     task: tokio::task::JoinHandle<()>,
@@ -88,16 +89,17 @@ async fn connect(settings: Settings) -> Result<LocalHost> {
     )))
 }
 
-fn emit(app: &AppHandle, event: HostEvent) {
-    if let Ok(mut data) = serde_json::to_value(event) {
-        if let Some(name) = data["event"].as_str().map(str::to_owned) {
-            let _ = app.emit(&name, data["payload"].take());
-        }
-    }
+fn emit(r: &crate::HostRegistry, event: HostEvent) {
+    r.event("local", event)
 }
 pub fn setup(app: &mut tauri::App) -> Result<()> {
     let host = tauri::async_runtime::block_on(connect(Settings::home()?))?;
-    let handle = app.handle().clone();
+    let handle = tauri::async_runtime::block_on(crate::HostRegistry::start(
+        app.handle().clone(),
+        host.clone(),
+        Settings::home()?.dir().to_owned(),
+    ))?;
+    app.manage(handle.clone());
     let connection = tauri::async_runtime::block_on(async {
         let task = match &host {
             LocalHost::Embedded(h) => {
@@ -127,10 +129,12 @@ pub fn setup(app: &mut tauri::App) -> Result<()> {
                                 emit(&handle, event);
                             }
                         }
+                        handle.local_connected(false);
                         tokio::time::sleep(delay).await;
                         delay = (delay * 2).min(Duration::from_secs(10));
                         match d.reconnect(&client, |event| emit(&handle, event)).await {
                             Ok((next, ws)) => {
+                                handle.local_connected(true);
                                 client = next;
                                 stream = Some(ws);
                             }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { Check, ChevronRight, CircleAlert, FolderOpen, RefreshCw } from "lucide-react";
-import { api, errorText, isTauri, onMarketplaceProgress, pickFolder } from "../api";
+import { api, canPickPath, errorText, isRemoteHost, onMarketplaceProgress, pickFolder } from "../api";
 import type {
   MarketplaceCatalog, MarketplaceCategory, MarketplaceItem, MarketplaceProgressEvent, MarketplaceStage, PluginInfo,
 } from "../types";
@@ -330,9 +330,9 @@ function DeveloperInstall({ run, registryUrl, applyRegistry }: {
       <div className="space-y-2">
         <p className="text-fg-muted">sietch-plugin.json이 있는 신뢰하는 폴더를 선택하세요.</p>
         <div className="flex flex-wrap gap-2">
-          {!isTauri && <input className={field + " flex-1"} aria-label="플러그인 폴더" placeholder="미리보기용 폴더 경로" value={path} onChange={e => setPath(e.target.value)} />}
-          <button className={button} disabled={!isTauri && !path.trim()} onClick={() => run(async () => {
-            const folder = isTauri ? await pickFolder("플러그인 폴더 선택") : path.trim();
+          {!canPickPath() && <input className={field + " flex-1"} aria-label="플러그인 폴더" placeholder={isRemoteHost() ? "원격 호스트의 폴더 경로" : "미리보기용 폴더 경로"} value={path} onChange={e => setPath(e.target.value)} />}
+          <button className={button} disabled={!canPickPath() && !path.trim()} onClick={() => run(async () => {
+            const folder = canPickPath() ? await pickFolder("플러그인 폴더 선택") : path.trim();
             if (folder) { await api.installPlugin(folder); setPath(""); }
           })}><FolderOpen size={14} /> 폴더에서 설치</button>
         </div>

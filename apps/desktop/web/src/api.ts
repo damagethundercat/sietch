@@ -1,10 +1,17 @@
 import { DEFAULT_GUARD } from "./lib/contextGuard";
+import { formatPairingOffer, LOCAL_HOST_ID, parsePairingOffer, spaceKey } from "./lib/hosts";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   PluginInfo, PluginProgressEvent, AgentEvent, RunLogEntry,
   GpuBusyEvent,
+  HostEntry,
+  HostEventEnvelope,
+  PairedClientInfo,
+  PairingOfferResponse,
+  ProxyInfo,
+  RemoteDaemonStatus,
   PanelDiagnosticsReport,
   PanelOpenRequestEvent,
   PanelSnapshotRequestEvent,
@@ -71,10 +78,76 @@ export type PanelStorageScope = "space" | "global";
 export const isTauri: boolean = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 // ---------------------------------------------------------------------------
+// Active host
+// ---------------------------------------------------------------------------
+
+/** The host this window shows. Pop-outs of a remote Space start on it through `?host=`. */
+let activeHostId = (typeof window !== "undefined" && new URLSearchParams(window.location?.search).get("host")) || LOCAL_HOST_ID;
+let activeSpaceDir: string | null = null;
+let proxyInfo: ProxyInfo | null = null;
+const hostListeners = new Set<(hostId: string) => void>();
+
+export const getActiveHostId = (): string => activeHostId;
+export const isRemoteHost = (): boolean => activeHostId !== LOCAL_HOST_ID;
+
+/** From here on `api`, `mediaSrc` and every host event belong to this host. */
+export function setActiveHostId(hostId: string): void {
+  if (hostId === activeHostId) return;
+  activeHostId = hostId;
+  activeSpaceDir = null;
+  hostListeners.forEach((fn) => fn(hostId));
+  // The end of a job on the previous host is no longer heard here, so start from what is known of this one.
+  const busy = !!knownHosts.find((h) => h.id === hostId)?.gpuBusy;
+  dispatchHostEvent({ hostId, event: "sietch:gpu-busy", payload: { busy, resourceGroup: "gpu-vram" } satisfies GpuBusyEvent });
+}
+
+export function setActiveSpaceContext(hostId: string, spaceDir: string | null): void {
+  setActiveHostId(hostId);
+  activeSpaceDir = spaceDir;
+}
+
+/** For stores that hold data of the active host. Runs before anything of the new host arrives. */
+export function onActiveHostChanged(fn: (hostId: string) => void): () => void {
+  hostListeners.add(fn);
+  return () => {
+    hostListeners.delete(fn);
+  };
+}
+
+/** Loads the address of the local media proxy once. Remote media needs it. A failure can be retried. */
+export async function initProxyInfo(): Promise<ProxyInfo | null> {
+  if (!isTauri || proxyInfo) return proxyInfo;
+  try {
+    proxyInfo = await invoke<ProxyInfo>("get_proxy_info");
+  } catch (err) {
+    console.warn("[sietch] media proxy unavailable:", errorText(err));
+  }
+  return proxyInfo;
+}
+
+/** Calls a command on a host, the active one unless named. */
+export function hostInvoke<T>(cmd: string, args?: Record<string, unknown>, hostId?: string): Promise<T> {
+  return invoke<T>(cmd, { ...args, _hostId: hostId ?? activeHostId });
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
 export interface SietchApi {
+  /** This device first, then every paired remote host. */
+  listHosts(): Promise<HostEntry[]>;
+  pairRemoteHost(offerUri: string, name?: string): Promise<HostEntry>;
+  removeRemoteHost(hostId: string): Promise<void>;
+  reconnectRemoteHost(hostId: string): Promise<HostEntry>;
+  renameRemoteHost(hostId: string, name: string): Promise<HostEntry>;
+  listHostSpaces(hostId: string): Promise<SpaceSummary[]>;
+  getProxyInfo(): Promise<ProxyInfo>;
+  /** How other devices reach the host. */
+  getRemoteDaemonStatus(): Promise<RemoteDaemonStatus>;
+  setRemoteAccess(opts: { enabled: boolean; port?: number; relayUrl?: string | null }): Promise<RemoteDaemonStatus>;
+  createPairingOffer(ttlSecs?: number): Promise<PairingOfferResponse>;
+  revokePairedClient(clientId: string): Promise<RemoteDaemonStatus>;
   getSettings(): Promise<AppSettings>;
   updateSettings(update: SettingsUpdate): Promise<AppSettings>;
   /** Exactly what Sietch adds to an agent's prompt with the current settings. */
@@ -237,146 +310,217 @@ export interface SpawnTerminalArgs {
   shell?: string;
 }
 
-const tauriApi: SietchApi = {
-  getSettings: () => invoke("get_settings"),
-  updateSettings: (update) => invoke("update_settings", { update }),
-  previewAgentHarness: (opts) => invoke<HarnessPreview>("preview_agent_harness", {
-    spaceDir: opts?.spaceDir ?? null, provider: opts?.provider ?? null, profileId: opts?.profileId ?? null,
-    blindMode: opts?.blindMode ?? null, resuming: opts?.resuming ?? null,
-  }),
-  listSpaces: () => invoke("list_spaces"),
-  createSpace: (title, customDir) => invoke("create_space", { title, customDir }),
-  openSpace: (spaceDir) => invoke("open_space", { spaceDir }),
-  renameSpace: (spaceDir, title) => invoke("rename_space", { spaceDir, title }),
-  setSpaceLocalOnly: (spaceDir, localOnly) => invoke("set_space_local_only", { spaceDir, localOnly }),
-  getBoard: (spaceDir) => invoke("get_board", { spaceDir }),
-  importFiles: (spaceDir, paths, x, y) => invoke("import_files", { spaceDir, paths, x, y }),
-  importBytes: (args) => invoke("import_bytes", { ...args }),
-  moveArtifacts: (spaceDir, moves) => invoke("move_artifacts", { spaceDir, moves }),
-  deleteArtifacts: (spaceDir, ids) => invoke("delete_artifacts", { spaceDir, ids }),
-  upsertNote: (args) => invoke("upsert_note", { ...args }),
-  moveNotes: (spaceDir, moves) => invoke("move_notes", { spaceDir, moves }),
-  deleteNotes: (spaceDir, ids) => invoke("delete_notes", { spaceDir, ids }),
-  upsertSection: (args) => invoke("upsert_section", { ...args }),
-  moveSections: (spaceDir, moves) => invoke("move_sections", { spaceDir, moves }),
-  deleteSections: (spaceDir, ids) => invoke("delete_sections", { spaceDir, ids }),
-  syncSelection: (spaceDir, selection) => invoke("sync_selection", { spaceDir, selection }),
-  getSelection: (spaceDir) => invoke("get_selection", { spaceDir }),
-  listWorkspaceFiles: (spaceDir) => invoke("list_workspace_files", { spaceDir }),
-  cleanupSpaceCaches: (spaceDir, options) => invoke("cleanup_space_caches", { spaceDir, options }),
-  compressSpaceAssets: (spaceDir, request) => invoke("compress_space_assets", { spaceDir, request }),
-  getSpaceStorageSummary: (spaceDir) => invoke("get_space_storage_summary", { spaceDir }),
-  deleteScratchPaths: (spaceDir, relativePaths) => invoke("delete_scratch_paths", { spaceDir, relativePaths }),
-  openPanelWindow: ({ x, y, instanceId, ...args }) => invoke("open_panel_window", { ...args, instanceId, x, y }),
+/** Commands of this device and its windows. They never go to a remote host. */
+const clientApi = {
+  listHosts: async () => (knownHosts = await invoke<HostEntry[]>("list_hosts")),
+  pairRemoteHost: (offerUri, name) => invoke("pair_remote_host", { offerUri, name }),
+  removeRemoteHost: (hostId) => invoke("remove_remote_host", { hostId }),
+  reconnectRemoteHost: (hostId) => invoke("reconnect_remote_host", { hostId }),
+  renameRemoteHost: (hostId, name) => invoke("rename_remote_host", { hostId, name }),
+  listHostSpaces: (hostId) => invoke("list_host_spaces", { hostId }),
+  getProxyInfo: () => invoke("get_proxy_info"),
   closePanelWindow: (panelId, instanceId) => invoke("close_panel_window", { panelId, instanceId }),
-  broadcastActiveSpace: (spaceDir) => invoke("broadcast_active_space", { spaceDir }),
-  broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { spaceDir, artifactId }),
-  getPluginPanelUrl: (pluginId, panelId) => invoke("get_plugin_panel_url", { pluginId, panelId }),
-  getPluginPanelSession: (pluginId, panelId) => invoke("get_plugin_panel_session", { pluginId, panelId }),
-  getPluginWidgetUrl: (pluginId, widgetId, popover) => invoke<string>("get_plugin_widget_url", { pluginId, widgetId, popover: !!popover }),
-  getPanelStorage: (spaceDir, pluginId, scope) => invoke("get_panel_storage", { spaceDir, pluginId, scope }),
-  setPanelStorage: (spaceDir, pluginId, key, value, scope) =>
-    invoke("set_panel_storage", { spaceDir, pluginId, key, value: value ?? null, scope }),
-  listPluginDocs: (spaceDir, pluginId) => invoke("list_plugin_docs", { spaceDir, pluginId }),
-  readPluginDoc: (spaceDir, pluginId, path) => invoke("read_plugin_doc", { spaceDir, pluginId, path }),
-  writePluginDoc: (spaceDir, pluginId, path, content, expectedRevision) =>
-    invoke("write_plugin_doc", { spaceDir, pluginId, path, content, expectedRevision }),
-  reportPanelDiagnostics: (report) => invoke("report_panel_diagnostics", { ...report }),
-  watchSpaceDocs: (spaceDir) => invoke("watch_space_docs", { spaceDir }),
-  invokePluginAction: (...args) => tauriApi.runPluginAction(...args),
-  listPlugins: () => invoke("list_plugins"),
-  installPlugin: (path) => invoke("install_plugin", { path }),
-  removePlugin: (pluginId) => invoke("remove_plugin", { pluginId }),
-  setPluginEnabled: (pluginId, enabled) => invoke("set_plugin_enabled", { pluginId, enabled }),
-  diagnosePlugin: (id) => invoke("diagnose_plugin", { id }),
-  reloadPlugin: (pluginId) => invoke("reload_plugin", { pluginId }),
-  updatePluginConfig: (pluginId, config) => invoke("update_plugin_config", { pluginId, config }),
-  getPluginLogs: (pluginId) => invoke("get_plugin_logs", { pluginId }),
-  listMarketplacePlugins: ({ registryUrl, refresh } = {}) => invoke("list_marketplace_plugins", { registryUrl, refresh }),
-  installMarketplacePlugin: (itemId, registryUrl) => invoke("install_marketplace_plugin", { itemId, registryUrl }),
-  uninstallMarketplacePlugin: (pluginId) => invoke("uninstall_marketplace_plugin", { pluginId }),
-  runPluginAction: (pluginId, action, params, spaceDir) => invoke("run_plugin_action", { pluginId, action, params, spaceDir }),
-  cancelPluginJob: (pluginId, jobId) => invoke("cancel_plugin_job", { pluginId, jobId }),
-  generateImage: (args) => invoke("generate_image", { ...args }),
-  compactAgentThread: (spaceDir, threadId, options) => invoke("compact_agent_thread", { spaceDir, threadId, options }),
-  runAgent: (spaceDir, prompt, threadId, selection, options) =>
-    invoke("run_agent", {
-      spaceDir, prompt, threadId, selection,
-      provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode, blindMode: options?.blindMode, creatorMode: options?.creatorMode,
-      handoffContext: options?.handoffContext, references: options?.references,
-      extraImages: options?.extraImages?.length ? options.extraImages : undefined,
-      accountId: options?.accountId, profileId: options?.profileId, autoFailover: options?.autoFailover,
-    }),
-  steerAgent: (runId, prompt, extraImages) => invoke("steer_agent", { runId, prompt, extraImages: extraImages?.length ? extraImages : undefined }),
-  savePastedImage: (spaceDir, mimeType, bytesBase64, filename) => invoke("save_pasted_image", { spaceDir, filename, mimeType, bytesBase64 }),
-  listRunLogs: (spaceDir) => invoke("list_run_logs", { spaceDir }),
-  getRunLog: (spaceDir, runId) => invoke("get_run_log", { spaceDir, runId }),
-  listActiveRuns: (spaceDir) => invoke("list_active_runs", { spaceDir }),
-  getSessions: (spaceDir) => invoke("get_sessions", { spaceDir }),
-  saveSessions: (spaceDir, data) => invoke("save_sessions", { spaceDir, data }),
-  generateSessionTitle: (spaceDir, provider, prompt, responseSnippet) =>
-    invoke("generate_session_title", { spaceDir, provider, prompt, responseSnippet }),
-  getWorkspaces: (spaceDir) => invoke("get_workspaces", { spaceDir }),
-  saveWorkspaces: (spaceDir, data) => invoke("save_workspaces", { spaceDir, data }),
-  listSpaceSkills: (spaceDir) => invoke("list_space_skills", { spaceDir }),
-  openSpaceSkillsFolder: (spaceDir) => invoke("open_space_skills_folder", { spaceDir }),
-  listSkills: (spaceDir) => invoke("list_skills", { spaceDir: spaceDir ?? null }),
-  readSkill: (slug, options) => invoke("read_skill", { spaceDir: options?.spaceDir ?? null, scope: options?.scope ?? null, slug }),
-  saveSkill: (scope, slug, content, spaceDir) => invoke("save_skill", { spaceDir: spaceDir ?? null, scope, slug, content }),
-  deleteSkill: (scope, slug, spaceDir) => invoke("delete_skill", { spaceDir: spaceDir ?? null, scope, slug }),
-  copySkill: (spaceDir, from, to, slug, overwrite) => invoke("copy_skill", { spaceDir, from, to, slug, overwrite: overwrite ?? false }),
-  setSkillEnabled: (spaceDir, slug, enabled) => invoke("set_skill_enabled", { spaceDir, slug, enabled }),
-  importSkillsLocal: (scope, sourceDir, options) =>
-    invoke("import_skills_local", { spaceDir: options?.spaceDir ?? null, scope, sourceDir, overwrite: options?.overwrite ?? false }),
-  importSkillsGithub: (scope, url, options) =>
-    invoke("import_skills_github", { spaceDir: options?.spaceDir ?? null, scope, url, overwrite: options?.overwrite ?? false }),
-  listExternalSkillSources: () => invoke("list_external_skill_sources"),
-  openSkillsFolder: (scope, options) => invoke("open_skills_folder", { scope, spaceDir: options?.spaceDir ?? null, slug: options?.slug ?? null }),
-  cancelAgent: (runId) => invoke("cancel_agent", { runId }),
-  getProviderUsage: () => invoke("get_provider_usage"),
-  getProviderAuth: () => invoke("get_provider_auth"),
-  loginProviderOAuth: (provider) => invoke("login_provider_oauth", { provider }),
-  logoutProviderOAuth: (provider) => invoke("logout_provider_oauth", { provider }),
-  addProviderAccount: (provider, label) => invoke("add_provider_account", { provider, label }),
-  updateProviderAccount: (id, patch) => invoke("update_provider_account", { id, ...patch }),
-  removeProviderAccount: (id) => invoke("remove_provider_account", { id }),
-  getAccountsAuth: () => invoke("get_accounts_auth"),
-  loginAccountOAuth: (accountId) => invoke("login_account_oauth", { accountId }),
-  logoutAccountOAuth: (accountId) => invoke("logout_account_oauth", { accountId }),
-  getAccountsUsage: () => invoke("get_accounts_usage"),
-  upsertAgentProfile: (profile) => invoke("upsert_agent_profile", { profile }),
-  deleteAgentProfile: (id) => invoke("delete_agent_profile", { id }),
-  repairThumbnail: (spaceDir, artifactId) => invoke("repair_thumbnail", { spaceDir, artifactId }),
   openExternalUrl: (url) => invoke("open_external_url", { url }),
-  openArtifactExternal: (spaceDir, artifactId) => invoke("open_artifact_external", { spaceDir, artifactId }),
-  updateArtifactLabel: (spaceDir, artifactId, label) => invoke("update_artifact_label", { spaceDir, artifactId, label }),
-  updateArtifactAnnotation: (spaceDir, artifactId, annotation) => invoke("update_artifact_annotation", { spaceDir, artifactId, annotation }),
-  revealArtifactInFolder: (spaceDir, artifactId) => invoke("reveal_artifact_in_folder", { spaceDir, artifactId }),
-  openSpaceFolder: (spaceDir) => invoke("open_space_folder", { spaceDir }),
-  copyArtifactFileToClipboard: (spaceDir, artifactId) => invoke("copy_artifact_file_to_clipboard", { spaceDir, artifactId }),
   notifyCompletion: (title, body) => invoke("notify_completion", { title, body }),
-  spawnTerminal: (args) => invoke("spawn_terminal", { ...args }),
-  writeTerminal: (id, data) => invoke("write_terminal", { id, data }),
-  resizeTerminal: (id, cols, rows) => invoke("resize_terminal", { id, cols, rows }),
-  closeTerminal: (id) => invoke("close_terminal", { id }),
-};
+} satisfies Partial<SietchApi>;
 
-function subscribe<T>(event: string) {
-  return (cb: (payload: T) => void): Promise<UnlistenFn> =>
-    isTauri ? listen<T>(event, (e) => cb(e.payload)) : Promise.resolve(mock.subscribe(event, cb as Listener));
+function createTauriApi(host: () => string): SietchApi {
+  const call = <T>(cmd: string, args?: Record<string, unknown>) => hostInvoke<T>(cmd, args, host());
+  const self: SietchApi = {
+    ...clientApi,
+    getRemoteDaemonStatus: () => call("get_remote_daemon_status"),
+    setRemoteAccess: (opts) => call("set_remote_access", { ...opts }),
+    createPairingOffer: (ttlSecs) => call("create_pairing_offer", { ttlSecs }),
+    revokePairedClient: (clientId) => call("revoke_paired_client", { clientId }),
+    getSettings: () => call("get_settings"),
+    updateSettings: (update) => call("update_settings", { update }),
+    previewAgentHarness: (opts) => call<HarnessPreview>("preview_agent_harness", {
+      spaceDir: opts?.spaceDir ?? null, provider: opts?.provider ?? null, profileId: opts?.profileId ?? null,
+      blindMode: opts?.blindMode ?? null, resuming: opts?.resuming ?? null,
+    }),
+    listSpaces: () => call("list_spaces"),
+    createSpace: (title, customDir) => call("create_space", { title, customDir }),
+    openSpace: (spaceDir) => call("open_space", { spaceDir }),
+    renameSpace: (spaceDir, title) => call("rename_space", { spaceDir, title }),
+    setSpaceLocalOnly: (spaceDir, localOnly) => call("set_space_local_only", { spaceDir, localOnly }),
+    getBoard: (spaceDir) => call("get_board", { spaceDir }),
+    importFiles: (spaceDir, paths, x, y) => call("import_files", { spaceDir, paths, x, y }),
+    importBytes: (args) => call("import_bytes", { ...args }),
+    moveArtifacts: (spaceDir, moves) => call("move_artifacts", { spaceDir, moves }),
+    deleteArtifacts: (spaceDir, ids) => call("delete_artifacts", { spaceDir, ids }),
+    upsertNote: (args) => call("upsert_note", { ...args }),
+    moveNotes: (spaceDir, moves) => call("move_notes", { spaceDir, moves }),
+    deleteNotes: (spaceDir, ids) => call("delete_notes", { spaceDir, ids }),
+    upsertSection: (args) => call("upsert_section", { ...args }),
+    moveSections: (spaceDir, moves) => call("move_sections", { spaceDir, moves }),
+    deleteSections: (spaceDir, ids) => call("delete_sections", { spaceDir, ids }),
+    syncSelection: (spaceDir, selection) => call("sync_selection", { spaceDir, selection }),
+    getSelection: (spaceDir) => call("get_selection", { spaceDir }),
+    listWorkspaceFiles: (spaceDir) => call("list_workspace_files", { spaceDir }),
+    cleanupSpaceCaches: (spaceDir, options) => call("cleanup_space_caches", { spaceDir, options }),
+    compressSpaceAssets: (spaceDir, request) => call("compress_space_assets", { spaceDir, request }),
+    getSpaceStorageSummary: (spaceDir) => call("get_space_storage_summary", { spaceDir }),
+    deleteScratchPaths: (spaceDir, relativePaths) => call("delete_scratch_paths", { spaceDir, relativePaths }),
+    openPanelWindow: (args) => invoke("open_panel_window", { ...args, hostId: args.hostId ?? host() }),
+    broadcastActiveSpace: (spaceDir) => invoke("broadcast_active_space", { hostId: host(), spaceDir }),
+    broadcastFocusArtifact: (spaceDir, artifactId) => invoke("broadcast_focus_artifact", { hostId: host(), spaceDir, artifactId }),
+    getPluginPanelUrl: (pluginId, panelId) => call("get_plugin_panel_url", { pluginId, panelId }),
+    getPluginPanelSession: (pluginId, panelId) => call("get_plugin_panel_session", { pluginId, panelId }),
+    getPluginWidgetUrl: (pluginId, widgetId, popover) => call<string>("get_plugin_widget_url", { pluginId, widgetId, popover: !!popover }),
+    getPanelStorage: (spaceDir, pluginId, scope) => call("get_panel_storage", { spaceDir, pluginId, scope }),
+    setPanelStorage: (spaceDir, pluginId, key, value, scope) =>
+      call("set_panel_storage", { spaceDir, pluginId, key, value: value ?? null, scope }),
+    listPluginDocs: (spaceDir, pluginId) => call("list_plugin_docs", { spaceDir, pluginId }),
+    readPluginDoc: (spaceDir, pluginId, path) => call("read_plugin_doc", { spaceDir, pluginId, path }),
+    writePluginDoc: (spaceDir, pluginId, path, content, expectedRevision) =>
+      call("write_plugin_doc", { spaceDir, pluginId, path, content, expectedRevision }),
+    reportPanelDiagnostics: (report) => call("report_panel_diagnostics", { ...report }),
+    watchSpaceDocs: (spaceDir) => call("watch_space_docs", { spaceDir }),
+    invokePluginAction: (...args) => self.runPluginAction(...args),
+    listPlugins: () => call("list_plugins"),
+    installPlugin: (path) => call("install_plugin", { path }),
+    removePlugin: (pluginId) => call("remove_plugin", { pluginId }),
+    setPluginEnabled: (pluginId, enabled) => call("set_plugin_enabled", { pluginId, enabled }),
+    diagnosePlugin: (id) => call("diagnose_plugin", { id }),
+    reloadPlugin: (pluginId) => call("reload_plugin", { pluginId }),
+    updatePluginConfig: (pluginId, config) => call("update_plugin_config", { pluginId, config }),
+    getPluginLogs: (pluginId) => call("get_plugin_logs", { pluginId }),
+    listMarketplacePlugins: ({ registryUrl, refresh } = {}) => call("list_marketplace_plugins", { registryUrl, refresh }),
+    installMarketplacePlugin: (itemId, registryUrl) => call("install_marketplace_plugin", { itemId, registryUrl }),
+    uninstallMarketplacePlugin: (pluginId) => call("uninstall_marketplace_plugin", { pluginId }),
+    runPluginAction: (pluginId, action, params, spaceDir) => call("run_plugin_action", { pluginId, action, params, spaceDir }),
+    cancelPluginJob: (pluginId, jobId) => call("cancel_plugin_job", { pluginId, jobId }),
+    generateImage: (args) => call("generate_image", { ...args }),
+    compactAgentThread: (spaceDir, threadId, options) => call("compact_agent_thread", { spaceDir, threadId, options }),
+    runAgent: (spaceDir, prompt, threadId, selection, options) =>
+      call("run_agent", {
+        spaceDir, prompt, threadId, selection,
+        provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode, blindMode: options?.blindMode, creatorMode: options?.creatorMode,
+        handoffContext: options?.handoffContext, references: options?.references,
+        extraImages: options?.extraImages?.length ? options.extraImages : undefined,
+        accountId: options?.accountId, profileId: options?.profileId, autoFailover: options?.autoFailover,
+      }),
+    steerAgent: (runId, prompt, extraImages) => call("steer_agent", { runId, prompt, extraImages: extraImages?.length ? extraImages : undefined }),
+    savePastedImage: (spaceDir, mimeType, bytesBase64, filename) => call("save_pasted_image", { spaceDir, filename, mimeType, bytesBase64 }),
+    listRunLogs: (spaceDir) => call("list_run_logs", { spaceDir }),
+    getRunLog: (spaceDir, runId) => call("get_run_log", { spaceDir, runId }),
+    listActiveRuns: (spaceDir) => call("list_active_runs", { spaceDir }),
+    getSessions: (spaceDir) => call("get_sessions", { spaceDir }),
+    saveSessions: (spaceDir, data) => call("save_sessions", { spaceDir, data }),
+    generateSessionTitle: (spaceDir, provider, prompt, responseSnippet) =>
+      call("generate_session_title", { spaceDir, provider, prompt, responseSnippet }),
+    getWorkspaces: (spaceDir) => call("get_workspaces", { spaceDir }),
+    saveWorkspaces: (spaceDir, data) => call("save_workspaces", { spaceDir, data }),
+    listSpaceSkills: (spaceDir) => call("list_space_skills", { spaceDir }),
+    openSpaceSkillsFolder: (spaceDir) => call("open_space_skills_folder", { spaceDir }),
+    listSkills: (spaceDir) => call("list_skills", { spaceDir: spaceDir ?? null }),
+    readSkill: (slug, options) => call("read_skill", { spaceDir: options?.spaceDir ?? null, scope: options?.scope ?? null, slug }),
+    saveSkill: (scope, slug, content, spaceDir) => call("save_skill", { spaceDir: spaceDir ?? null, scope, slug, content }),
+    deleteSkill: (scope, slug, spaceDir) => call("delete_skill", { spaceDir: spaceDir ?? null, scope, slug }),
+    copySkill: (spaceDir, from, to, slug, overwrite) => call("copy_skill", { spaceDir, from, to, slug, overwrite: overwrite ?? false }),
+    setSkillEnabled: (spaceDir, slug, enabled) => call("set_skill_enabled", { spaceDir, slug, enabled }),
+    importSkillsLocal: (scope, sourceDir, options) =>
+      call("import_skills_local", { spaceDir: options?.spaceDir ?? null, scope, sourceDir, overwrite: options?.overwrite ?? false }),
+    importSkillsGithub: (scope, url, options) =>
+      call("import_skills_github", { spaceDir: options?.spaceDir ?? null, scope, url, overwrite: options?.overwrite ?? false }),
+    listExternalSkillSources: () => call("list_external_skill_sources"),
+    openSkillsFolder: (scope, options) => call("open_skills_folder", { scope, spaceDir: options?.spaceDir ?? null, slug: options?.slug ?? null }),
+    cancelAgent: (runId) => call("cancel_agent", { runId }),
+    getProviderUsage: () => call("get_provider_usage"),
+    getProviderAuth: () => call("get_provider_auth"),
+    loginProviderOAuth: (provider) => call("login_provider_oauth", { provider }),
+    logoutProviderOAuth: (provider) => call("logout_provider_oauth", { provider }),
+    addProviderAccount: (provider, label) => call("add_provider_account", { provider, label }),
+    updateProviderAccount: (id, patch) => call("update_provider_account", { id, ...patch }),
+    removeProviderAccount: (id) => call("remove_provider_account", { id }),
+    getAccountsAuth: () => call("get_accounts_auth"),
+    loginAccountOAuth: (accountId) => call("login_account_oauth", { accountId }),
+    logoutAccountOAuth: (accountId) => call("logout_account_oauth", { accountId }),
+    getAccountsUsage: () => call("get_accounts_usage"),
+    upsertAgentProfile: (profile) => call("upsert_agent_profile", { profile }),
+    deleteAgentProfile: (id) => call("delete_agent_profile", { id }),
+    repairThumbnail: (spaceDir, artifactId) => call("repair_thumbnail", { spaceDir, artifactId }),
+    openArtifactExternal: (spaceDir, artifactId) => call("open_artifact_external", { spaceDir, artifactId }),
+    updateArtifactLabel: (spaceDir, artifactId, label) => call("update_artifact_label", { spaceDir, artifactId, label }),
+    updateArtifactAnnotation: (spaceDir, artifactId, annotation) => call("update_artifact_annotation", { spaceDir, artifactId, annotation }),
+    revealArtifactInFolder: (spaceDir, artifactId) => call("reveal_artifact_in_folder", { spaceDir, artifactId }),
+    openSpaceFolder: (spaceDir) => call("open_space_folder", { spaceDir }),
+    copyArtifactFileToClipboard: (spaceDir, artifactId) => call("copy_artifact_file_to_clipboard", { spaceDir, artifactId }),
+    spawnTerminal: (args) => call("spawn_terminal", { ...args }),
+    writeTerminal: (id, data) => call("write_terminal", { id, data }),
+    resizeTerminal: (id, cols, rows) => call("resize_terminal", { id, cols, rows }),
+    closeTerminal: (id) => call("close_terminal", { id }),
+  };
+  return self;
 }
-export const onDaemonResync = subscribe<null>("sietch:daemon-resync");
-export const onPluginsChanged = subscribe<PluginInfo[]>("sietch:plugins-changed");
-export const onPluginProgress = subscribe<PluginProgressEvent>("sietch:plugin-progress");
-export const onMarketplaceProgress = subscribe<MarketplaceProgressEvent>("sietch:marketplace-progress");
-export const onPluginDocChanged = subscribe<PluginDocChangedEvent>("sietch:plugin-doc-changed");
-export const onGpuBusy = subscribe<GpuBusyEvent>("sietch:gpu-busy");
-export const onPanelSnapshotRequest = subscribe<PanelSnapshotRequestEvent>("sietch:panel-snapshot-request");
-/** An agent asked to open or focus a plugin panel tile. */
-export const onOpenPanelRequest = subscribe<PanelOpenRequestEvent>("sietch:open-panel-request");
 
-export const onTerminalData = subscribe<TerminalDataEvent>("sietch:terminal-data");
-export const onTerminalExit = subscribe<TerminalExitEvent>("sietch:terminal-exit");
+type Listener = (payload: unknown) => void;
+
+function addListener(map: Map<string, Set<Listener>>, event: string, cb: Listener): UnlistenFn {
+  // Each subscription counts on its own, even for the same callback.
+  const entry: Listener = (payload) => cb(payload);
+  let set = map.get(event);
+  if (!set) map.set(event, (set = new Set()));
+  set.add(entry);
+  return () => {
+    set.delete(entry);
+  };
+}
+
+/** Events of this device's windows and host list. */
+const clientSubscribers = new Map<string, Set<Listener>>();
+function subscribeGlobal<T>(event: string) {
+  return (cb: (payload: T) => void): Promise<UnlistenFn> =>
+    isTauri ? listen<T>(event, (e) => cb(e.payload)) : Promise.resolve(addListener(clientSubscribers, event, cb as Listener));
+}
+
+const hostSubscribers = new Map<string, Set<Listener>>();
+let hostEvents: Promise<unknown> | undefined;
+
+/** Only the active host is heard. It is compared on arrival, so long-lived subscribers follow every switch. */
+function dispatchHostEvent({ hostId, event, payload }: HostEventEnvelope) {
+  if (hostId !== activeHostId) return;
+  for (const cb of [...(hostSubscribers.get(event) ?? [])]) {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error(`[sietch] ${event} listener failed:`, err);
+    }
+  }
+}
+
+/** Events of a host. They share one Tauri listener, which is attached by the time this resolves. */
+function subscribeHost<T>(event: string) {
+  return async (cb: (payload: T) => void): Promise<UnlistenFn> => {
+    const off = addListener(hostSubscribers, event, cb as Listener);
+    if (!isTauri) return off;
+    hostEvents ??= listen<HostEventEnvelope>("sietch:host-event", (e) => dispatchHostEvent(e.payload));
+    try {
+      await hostEvents;
+    } catch (err) {
+      hostEvents = undefined;
+      off();
+      throw err;
+    }
+    return off;
+  };
+}
+
+/** The last known hosts, for what a host switch must show at once. */
+let knownHosts: HostEntry[] = [];
+export const onHostsChanged = subscribeGlobal<HostEntry[]>("sietch:hosts-changed");
+export const onDaemonResync = subscribeHost<null>("sietch:daemon-resync");
+export const onPluginsChanged = subscribeHost<PluginInfo[]>("sietch:plugins-changed");
+export const onPluginProgress = subscribeHost<PluginProgressEvent>("sietch:plugin-progress");
+export const onMarketplaceProgress = subscribeHost<MarketplaceProgressEvent>("sietch:marketplace-progress");
+export const onPluginDocChanged = subscribeHost<PluginDocChangedEvent>("sietch:plugin-doc-changed");
+export const onGpuBusy = subscribeHost<GpuBusyEvent>("sietch:gpu-busy");
+export const onPanelSnapshotRequest = subscribeHost<PanelSnapshotRequestEvent>("sietch:panel-snapshot-request");
+/** An agent asked to open or focus a plugin panel tile. */
+export const onOpenPanelRequest = subscribeHost<PanelOpenRequestEvent>("sietch:open-panel-request");
+
+export const onTerminalData = subscribeHost<TerminalDataEvent>("sietch:terminal-data");
+export const onTerminalExit = subscribeHost<TerminalExitEvent>("sietch:terminal-exit");
 
 export async function pickFile(title = "파일 선택"): Promise<string | null> {
   if (!isTauri) return null;
@@ -384,16 +528,16 @@ export async function pickFile(title = "파일 선택"): Promise<string | null> 
   return typeof res === "string" ? res : null;
 }
 
-export const onBoardChanged = subscribe<SpaceBoard>(BOARD_CHANGED_EVENT);
-export const onAgentEvent = subscribe<AgentEvent>(AGENT_EVENT);
-export const onSelectionChanged = subscribe<SelectionChangedEvent>("sietch:selection-changed");
-export const onPanelWindow = subscribe<PanelWindowEvent>("sietch:panel-window");
+export const onBoardChanged = subscribeHost<SpaceBoard>(BOARD_CHANGED_EVENT);
+export const onAgentEvent = subscribeHost<AgentEvent>(AGENT_EVENT);
+export const onSelectionChanged = subscribeHost<SelectionChangedEvent>("sietch:selection-changed");
+export const onPanelWindow = subscribeGlobal<PanelWindowEvent>("sietch:panel-window");
 /** A popped-out panel is dragged over (or away from) the main window. */
-export const onPanelDockHover = subscribe<PanelDockEvent>("sietch:panel-dock-hover");
+export const onPanelDockHover = subscribeGlobal<PanelDockEvent>("sietch:panel-dock-hover");
 /** A popped-out panel was dropped back on the main window. Its window closes right after. */
-export const onPanelRedock = subscribe<PanelDockEvent>("sietch:panel-redock");
-export const onSpaceChanged = subscribe<SpaceChangedEvent>("sietch:space-changed");
-export const onFocusArtifact = subscribe<FocusArtifactEvent>("sietch:focus-artifact");
+export const onPanelRedock = subscribeGlobal<PanelDockEvent>("sietch:panel-redock");
+export const onSpaceChanged = subscribeGlobal<SpaceChangedEvent>("sietch:space-changed");
+export const onFocusArtifact = subscribeGlobal<FocusArtifactEvent>("sietch:focus-artifact");
 
 /** Native folder picker. Returns null when cancelled or unavailable (browser preview). */
 export async function pickFolder(title = "폴더 선택"): Promise<string | null> {
@@ -401,6 +545,9 @@ export async function pickFolder(title = "폴더 선택"): Promise<string | null
   const res = await openDialog({ directory: true, multiple: false, title });
   return typeof res === "string" ? res : null;
 }
+
+/** The native pickers browse this device, so a path on a remote host has to be typed. */
+export const canPickPath = () => isTauri && !isRemoteHost();
 
 /** Audio files the canvas takes, by extension. */
 const AUDIO_MIME: Record<string, string> = { mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", ogg: "audio/ogg", flac: "audio/flac" };
@@ -427,10 +574,19 @@ export async function pickMediaFiles(): Promise<string[] | null> {
   return Array.isArray(res) ? res : [res];
 }
 
-/** Resolve an on-disk artifact path into a URL usable by <img>/<video>/<audio>. */
-export function mediaSrc(filePath: string): string {
+/** A file of this device, whichever host is active. */
+export function localMediaSrc(filePath: string): string {
   if (isTauri) return convertFileSrc(filePath);
-  return mock.media.get(filePath) ?? filePath;
+  return mockBackend(LOCAL_HOST_ID).media.get(filePath) ?? filePath;
+}
+
+/** Resolve an artifact path of the active host into a URL usable by <img>/<video>/<audio>. */
+export function mediaSrc(filePath: string): string {
+  if (!isTauri) return mockBackend(activeHostId).media.get(filePath) ?? filePath;
+  if (!isRemoteHost()) return convertFileSrc(filePath);
+  // A remote path means nothing on this disk, so there is no address without the proxy.
+  if (!proxyInfo) return "";
+  return `${proxyInfo.baseUrl}/proxy/${proxyInfo.nonce}/hosts/${encodeURIComponent(activeHostId)}/file?space=${encodeURIComponent(activeSpaceDir ?? "")}&path=${encodeURIComponent(filePath)}`;
 }
 
 export function errorText(err: unknown): string {
@@ -464,8 +620,6 @@ export function mediaKindForMime(mime: string): "image" | "video" | "audio" {
 // ---------------------------------------------------------------------------
 // In-memory browser preview backend (plain Vite, no Tauri)
 // ---------------------------------------------------------------------------
-
-type Listener = (payload: unknown) => void;
 
 function uid(prefix: string) {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
@@ -684,12 +838,68 @@ Use sietch-bridge for canvas and generation work. It handles auth and runId; nev
 const MOCK_BRIDGE_GUIDE = `sietch-bridge generate --prompt "..." --model MODEL | pending | progress | commit <path> | tools [id]
 Before slow work create a pending card, then commit the result to it.`;
 
+/** Pairing and host list of the preview. Remote hosts are further in-memory backends that live until a reload. */
+const mockHosts: HostEntry[] = [{
+  id: LOCAL_HOST_ID, name: "이 기기", isLocal: true, serverId: "mock-local", platform: "windows", hostname: "PREVIEW",
+  version: "0.2.0", status: "online", transport: "local", gpuBusy: false,
+}];
+function mockHost(id: string) {
+  const host = mockHosts.find((h) => h.id === id && !h.isLocal);
+  if (!host) throw new Error("원격 호스트를 찾을 수 없습니다");
+  return host;
+}
+function patchMockHost(id: string, patch: Partial<HostEntry>) {
+  const host = Object.assign(mockHosts.find((h) => h.id === id) ?? mockHost(id), patch);
+  emitClient("sietch:hosts-changed", structuredClone(mockHosts));
+  return structuredClone(host);
+}
+const emitClient = (event: string, payload: unknown) => clientSubscribers.get(event)?.forEach((cb) => cb(payload));
+
+const mockClientApi = {
+  listHosts: async () => structuredClone(mockHosts),
+  pairRemoteHost: async (offerUri, name) => {
+    const offer = parsePairingOffer(offerUri);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { serverId: id } = offer;
+    if (mockHosts.some((h) => h.serverId === id && h.isLocal)) throw new Error("이 기기의 페어링 코드입니다");
+    const label = name?.trim() || offer.name || "원격 호스트";
+    if (!mockHosts.some((h) => h.id === id)) {
+      mockHosts.push({
+        id, name: label, isLocal: false, serverId: id, platform: offer.platform ?? "windows", hostname: offer.name ?? label,
+        version: "0.2.0", status: "online", transport: "direct", gpuBusy: false,
+        directUrls: ["ws://192.168.0.42:4790/ws/remote"], relayUrl: null, pairedAt: new Date().toISOString(),
+      });
+      await mockBackend(id).api.createSpace("원격 렌더 작업");
+      await mockBackend(id).api.createSpace("LoRA 테스트");
+    }
+    return patchMockHost(id, { name: label, status: "online" });
+  },
+  removeRemoteHost: async (id) => {
+    mockHosts.splice(mockHosts.indexOf(mockHost(id)), 1);
+    mockBackends.delete(id);
+    emitClient("sietch:hosts-changed", structuredClone(mockHosts));
+  },
+  reconnectRemoteHost: async (id) => {
+    patchMockHost(mockHost(id).id, { status: "connecting", error: undefined });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return patchMockHost(id, { status: "online" });
+  },
+  renameRemoteHost: async (id, name) => patchMockHost(mockHost(id).id, { name: name.trim() || mockHost(id).hostname }),
+  listHostSpaces: async (id) => {
+    if (id !== LOCAL_HOST_ID && mockHost(id).status !== "online") throw new Error("원격 호스트가 오프라인입니다");
+    return mockBackend(id).api.listSpaces();
+  },
+  getProxyInfo: async () => ({ baseUrl: location.origin, nonce: "mock" }),
+} satisfies Partial<SietchApi>;
+
+const CLIENT_EVENTS = new Set(["sietch:space-changed", "sietch:focus-artifact"]);
+
 class MockBackend {
+  constructor(private readonly hostId: string) {}
   media = new Map<string, string>();
   private selections = new Map<string, SelectionSnapshot>();
   private boards = new Map<string, SpaceBoard>();
   private updatedAt = new Map<string, string>();
-  private listeners = new Map<string, Set<Listener>>();
   private settings: AppSettings = {
     spacesRoot: "D:\\Projects\\Spaces",
     agyPath: "",
@@ -875,12 +1085,13 @@ class MockBackend {
   /** Messages steered into a run, answered before its final reply. */
   private steered = new Map<string, string[]>();
 
-  subscribe(event: string, cb: Listener): UnlistenFn {
-    let set = this.listeners.get(event);
-    if (!set) this.listeners.set(event, (set = new Set()));
-    set.add(cb);
-    return () => set!.delete(cb);
-  }
+  private remote: RemoteDaemonStatus = {
+    enabled: false, port: 4790, directUrls: [], daemonPubKey: "bW9jay1kYWVtb24tcHVibGljLWtleS1mb3ItcHJldmlldw", relayUrl: null,
+    pairedClients: [{
+      clientId: "mock-client", name: "작업실 MacBook", platform: "macos", publicKeyFingerprint: "7F:3A:91:C4:0E:5D:B2:68",
+      pairedAt: "2026-12-20T09:00:00Z", lastSeenAt: "2026-12-27T12:30:00Z",
+    }] satisfies PairedClientInfo[],
+  };
 
   private async playSwarm(lead: RunLogEntry) {
     const { runId: parentRunId, spaceDir } = lead;
@@ -972,7 +1183,9 @@ class MockBackend {
   }
 
   private emit(event: string, payload: unknown) {
-    this.listeners.get(event)?.forEach((cb) => cb(payload));
+    if (CLIENT_EVENTS.has(event)) return emitClient(event, payload);
+    if (event === "sietch:gpu-busy" && mockHosts.some((h) => h.id === this.hostId)) patchMockHost(this.hostId, { gpuBusy: (payload as GpuBusyEvent).busy });
+    dispatchHostEvent({ hostId: this.hostId, event, payload });
   }
 
   private board(spaceDir: string): SpaceBoard {
@@ -1203,6 +1416,30 @@ class MockBackend {
   }
 
   api: SietchApi = {
+    ...mockClientApi,
+    getRemoteDaemonStatus: async () => structuredClone(this.remote),
+    setRemoteAccess: async ({ enabled, port = this.remote.port, relayUrl = this.remote.relayUrl }) => {
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("포트는 1–65535 사이여야 합니다");
+      Object.assign(this.remote, {
+        enabled, port, relayUrl, listenAddr: enabled ? `0.0.0.0:${port}` : undefined,
+        directUrls: enabled ? [`ws://192.168.0.10:${port}/ws/remote`] : [],
+      });
+      return structuredClone(this.remote);
+    },
+    createPairingOffer: async (ttlSecs = 300) => {
+      if (!this.remote.enabled) throw new Error("먼저 원격 접속을 허용하세요");
+      const expiresAt = new Date(Date.now() + ttlSecs * 1000).toISOString();
+      const { directUrls, daemonPubKey, relayUrl } = this.remote;
+      // A made-up peer, so the preview can pair with its own code.
+      const offerUri = formatPairingOffer({
+        v: 1, serverId: uid("host"), name: "STUDIO-PC", platform: "windows", daemonPubKey, directUrls, relayUrl, pairingToken: uid("token"), expiresAt,
+      });
+      return { offerUri, expiresAt, directUrls: [...directUrls] };
+    },
+    revokePairedClient: async (clientId) => {
+      this.remote.pairedClients = this.remote.pairedClients.filter((c) => c.clientId !== clientId);
+      return structuredClone(this.remote);
+    },
     getPluginPanelUrl: async (plugin, panel) => new URL(`/plugin-ui/mock/${plugin}/${panel}/index.html`, location.origin).href,
     getPluginPanelSession: async (plugin, panel) => {
       const at = (path: string) => new URL(path, location.origin).href;
@@ -1592,8 +1829,8 @@ class MockBackend {
       throw new Error("별도 창 분리는 데스크톱 앱에서 지원됩니다");
     },
     closePanelWindow: async () => {},
-    broadcastActiveSpace: async (spaceDir) => this.emit("sietch:space-changed", { spaceDir }),
-    broadcastFocusArtifact: async (spaceDir, artifactId) => this.emit("sietch:focus-artifact", { spaceDir, artifactId }),
+    broadcastActiveSpace: async (spaceDir) => this.emit("sietch:space-changed", { hostId: this.hostId, spaceDir }),
+    broadcastFocusArtifact: async (spaceDir, artifactId) => this.emit("sietch:focus-artifact", { hostId: this.hostId, spaceDir, artifactId }),
     generateImage: async (a) => {
       if (this.board(a.spaceDir).localOnly && !a.modelId.includes(":")) throw new Error("로컬 전용 Space에서는 클라우드 모델을 사용할 수 없습니다");
       const pluginId = a.modelId.includes(":") ? a.modelId.split(":")[0] : undefined;
@@ -1638,10 +1875,10 @@ class MockBackend {
       if (!log || log.spaceDir !== dir) throw new Error("실행 기록을 찾을 수 없습니다");
       return structuredClone(log);
     },
-    listActiveRuns: async () => [],
+    listActiveRuns: async (dir) => [...this.logs.values()].filter((r) => r.spaceDir === dir && r.status === "running").map((r) => r.runId),
     getSessions: async (dir) => {
       try {
-        const raw = localStorage.getItem("sietch.mockSessions." + dir);
+        const raw = localStorage.getItem("sietch.mockSessions." + spaceKey(this.hostId, dir));
         return raw ? JSON.parse(raw) : null;
       } catch {
         return null;
@@ -1649,7 +1886,7 @@ class MockBackend {
     },
     saveSessions: async (dir, data) => {
       try {
-        localStorage.setItem("sietch.mockSessions." + dir, JSON.stringify(data));
+        localStorage.setItem("sietch.mockSessions." + spaceKey(this.hostId, dir), JSON.stringify(data));
       } catch {
         /* ignore quota errors in preview */
       }
@@ -1995,6 +2232,31 @@ class MockBackend {
   };
 }
 
-const mock = new MockBackend();
+const mockBackends = new Map<string, MockBackend>();
+function mockBackend(hostId: string): MockBackend {
+  let backend = mockBackends.get(hostId);
+  if (!backend) mockBackends.set(hostId, (backend = new MockBackend(hostId)));
+  return backend;
+}
 
-export const api: SietchApi = isTauri ? tauriApi : mock.api;
+const boundApis = new Map<string, SietchApi>();
+/**
+ * The API of one host, whichever is active. Work that can outlive a host switch, such as a delayed save or a
+ * request already under way, must use this: `api` would send it to the new host.
+ */
+export function apiFor(hostId: string): SietchApi {
+  if (!isTauri) return mockBackend(hostId).api;
+  let bound = boundApis.get(hostId);
+  if (!bound) boundApis.set(hostId, (bound = createTauriApi(() => hostId)));
+  return bound;
+}
+
+/** Follows the active host with every call. */
+export const api: SietchApi = isTauri
+  ? createTauriApi(getActiveHostId)
+  : new Proxy({} as SietchApi, { get: (_, method) => mockBackend(activeHostId).api[method as keyof SietchApi] });
+
+/** Keeps the host list known to this module fresh from the moment the app starts. */
+void onHostsChanged((hosts) => {
+  knownHosts = hosts;
+}).catch((err) => console.warn("[sietch] host list listener failed:", errorText(err)));

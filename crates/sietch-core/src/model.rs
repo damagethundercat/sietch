@@ -610,12 +610,16 @@ pub struct PanelWindowEvent {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpaceChangedEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub space_dir: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FocusArtifactEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub space_dir: String,
     pub artifact_id: String,
 }
@@ -1319,4 +1323,93 @@ pub struct CompressAssetsResult {
     pub saved_bytes: u64,
     pub errors: Vec<String>,
     pub summary: SpaceStorageSummary,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostEntry {
+    pub id: String,
+    pub name: String,
+    pub is_local: bool,
+    pub server_id: String,
+    pub platform: String,
+    pub hostname: String,
+    pub version: String,
+    pub status: HostStatus,
+    pub transport: HostTransport,
+    pub gpu_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_urls: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostEventEnvelope {
+    pub host_id: String,
+    pub event: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyInfo {
+    pub base_url: String,
+    pub nonce: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedClientInfo {
+    pub client_id: String,
+    pub name: String,
+    pub platform: String,
+    pub public_key_fingerprint: String,
+    pub paired_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDaemonStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub enabled: bool,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    pub direct_urls: Vec<String>,
+    pub daemon_pub_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    pub paired_clients: Vec<PairedClientInfo>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingOfferResponse {
+    pub offer_uri: String,
+    pub expires_at: String,
+    pub direct_urls: Vec<String>,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum HostStatus {
+    Online,
+    Connecting,
+    Offline,
+    Error,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum HostTransport {
+    Local,
+    Direct,
+    Relay,
 }

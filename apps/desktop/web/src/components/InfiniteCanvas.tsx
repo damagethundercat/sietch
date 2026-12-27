@@ -14,7 +14,9 @@ import {
   type Ref,
 } from "react";
 import { createPortal, flushSync } from "react-dom";
-import { api, errorText, isTauri, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
+import { copyText } from "../lib/clipboard";
+import { useHostApi } from "../lib/useHostApi";
+import { errorText, isTauri, onAgentEvent, onPluginProgress, mediaSrc } from "../api";
 import { formatProgressStatus, isCancelError, isCancelling, markJobCancelling, mergeProgress, trackGenerationEnd, trackGenerationStart, useCancellingJobs, useLocalGenerationActive, type ProgressState } from "../lib/activity";
 import { endArtifactDrag, moveArtifactDrag } from "../lib/artifactDrag";
 import { isAudioPlaying } from "../lib/audio";
@@ -41,6 +43,8 @@ interface Props {
   setBoard: (fn: (b: SpaceBoard) => SpaceBoard) => void;
   selection: SelectionSnapshot;
   setSelection: (s: SelectionSnapshot) => void;
+  /** The files are on another machine, so there is no folder to show here. */
+  isRemote?: boolean;
   /** Height covered by the floating tile header. Overlays and fitting stay below it. */
   topInset?: number;
   shortcutsEnabled: boolean;
@@ -190,6 +194,7 @@ function isEditable(t: EventTarget | null) {
 export function InfiniteCanvas({
   ref,
   board,
+  isRemote,
   setBoard,
   selection,
   setSelection,
@@ -261,6 +266,7 @@ export function InfiniteCanvas({
   const spaceRef = useRef({ held: false, used: false });
   const [panning, setPanning] = useState(false);
 
+  const api = useHostApi();
   const spaceDir = board.spaceDir;
   const sections = board.sections ?? NO_SECTIONS;
 
@@ -1587,8 +1593,13 @@ export function InfiniteCanvas({
               <div className="menu-sep" />
               <MenuItem icon={<Pencil size={15} />} label={artifactsById.get(menu.id)?.annotation ? "주석 편집" : "주석 추가"} onClick={() => (setMenu(null), setEditingAnnotationId(menu.id))} />
               <MenuItem icon={<Frame size={15} />} label="섹션으로 묶기" kbd="F" onClick={wrapSelection} />
-              <MenuItem icon={<FolderOpen size={15} />} label="폴더에서 보기"
-                onClick={() => fileAction(api.revealArtifactInFolder(spaceDir, menu.id), "폴더를 열지 못했습니다")} />
+              {isRemote ? (
+                <MenuItem icon={<Copy size={15} />} label="원격 경로 복사"
+                  onClick={() => fileAction(copyText(artifactsById.get(menu.id)?.filePath ?? ""), "경로를 복사하지 못했습니다", "경로를 복사했습니다")} />
+              ) : (
+                <MenuItem icon={<FolderOpen size={15} />} label="폴더에서 보기"
+                  onClick={() => fileAction(api.revealArtifactInFolder(spaceDir, menu.id), "폴더를 열지 못했습니다")} />
+              )}
               <MenuItem icon={<Copy size={15} />} label="파일 복사"
                 onClick={() => fileAction(api.copyArtifactFileToClipboard(spaceDir, menu.id), "파일을 복사하지 못했습니다", "파일을 클립보드에 복사했습니다")} />
               <MenuItem icon={<ExternalLink size={15} />} label="외부 앱으로 열기"

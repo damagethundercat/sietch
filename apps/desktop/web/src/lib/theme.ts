@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { mediaSrc } from "../api";
+import { localMediaSrc } from "../api";
 import type { AppTheme } from "../types";
 import glassWallpaper from "../assets/wallpaper-glass.webp";
 import liquidWallpaper from "../assets/wallpaper-liquid.webp";
@@ -72,7 +72,7 @@ let brokenWallpaper = "";
 let probe = 0;
 
 function wallpaperUrl(s: ThemeState) {
-  return s.customWallpaper && s.customWallpaper !== brokenWallpaper ? mediaSrc(s.customWallpaper) : bundledWallpaper(s.theme);
+  return s.customWallpaper && s.customWallpaper !== brokenWallpaper ? localMediaSrc(s.customWallpaper) : bundledWallpaper(s.theme);
 }
 
 function apply(s: ThemeState) {

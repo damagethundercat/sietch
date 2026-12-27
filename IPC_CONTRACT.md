@@ -732,6 +732,24 @@ Read-only `get_daemon_status()` returns `{ mode: "daemon" | "embedded", serverId
 
 `list_active_runs({ spaceDir })` returns active run IDs for session restoration. Omitting `spaceDir` queries the whole host for desktop upgrade checks.
 
+### Multi-Host & Remote Daemon Commands (Phase 2)
+All host-routed commands accept an optional `_hostId?: string` field in their JSON arguments (default `"local"`).
+- **`list_hosts`** `()` -> `HostEntry[]`
+- **`pair_remote_host`** `({ offerUri: string, name?: string })` -> `HostEntry`
+- **`remove_remote_host`** `({ hostId: string })` -> `void`
+- **`reconnect_remote_host`** `({ hostId: string })` -> `HostEntry`
+- **`rename_remote_host`** `({ hostId: string, name: string })` -> `HostEntry`
+- **`list_host_spaces`** `({ hostId: string })` -> `SpaceSummary[]`
+- **`get_proxy_info`** `()` -> `ProxyInfo` (`{ baseUrl: string, nonce: string }`)
+- **`get_remote_daemon_status`** `({ _hostId?: string })` -> `RemoteDaemonStatus`
+- **`set_remote_access`** `({ _hostId?: string, enabled: boolean, port?: number, relayUrl?: string | null })` -> `RemoteDaemonStatus`
+- **`create_pairing_offer`** `({ _hostId?: string, ttlSecs?: number })` -> `PairingOfferResponse`
+- **`revoke_paired_client`** `({ _hostId?: string, clientId: string })` -> `RemoteDaemonStatus`
+
+Multi-host events:
+- **`sietch:hosts-changed`**: payload `HostEntry[]`
+- **`sietch:host-event`**: payload `HostEventEnvelope` (`{ hostId: string, event: string, payload: unknown }`)
+
 1. **`get_settings`** `()` -> `AppSettings`
 2. **`update_settings`** `({ update: SettingsUpdate })` -> `AppSettings`
 3. **`list_spaces`** `()` -> `SpaceSummary[]`

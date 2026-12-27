@@ -1,8 +1,9 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { decideCompaction, TURN_SETTLE_MS } from "./lib/contextGuard";
 import { compactTokens } from "./lib/usage";
 import type { ContextGuardConfig } from "./types";
-import { api, errorText } from "./api";
+import { apiFor, errorText, type SietchApi } from "./api";
+import { LOCAL_HOST_ID, spaceKey } from "./lib/hosts";
 import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, PlanStep, PlanStepStatus, CanvasArtifact, MediaKind, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
@@ -344,6 +345,7 @@ function buildHandoff(turns: Turn[]): string | undefined {
 
 const DEFAULT_WORKER_TITLE = "서브에이전트";
 const INTERRUPTED = "앱 종료로 중단되었습니다";
+const MISSED_END = "연결이 끊긴 동안 실행이 종료되었습니다";
 /** Max stored command output per item, so huge logs never bloat sessions.json. */
 const MAX_COMMAND_OUTPUT = 4096;
 
@@ -499,7 +501,8 @@ function mergeTurns(saved: Turn[], live: Turn[]): Turn[] {
   return [...saved, ...live.filter((t) => !ids.has(t.id))];
 }
 
-function createSpaceSessions(dir: string, detached: boolean) {
+/** `api` is the host of the Space. Saves and queued messages can run after the app has moved on to another host. */
+function createSpaceSessions(api: SietchApi, key: string, dir: string, detached: boolean) {
   let count = 1;
   const create = (id: string, provider: AgentProvider = "codex"): Chat => ({
     provider,
@@ -938,6 +941,33 @@ function createSpaceSessions(dir: string, detached: boolean) {
       }
     }
   }
+  /** Closes runs that ended while nobody listened: the app was on another host, or the connection was down. */
+  async function resync() {
+    if (detached || !dir || !ready()) return;
+    const running = state.sessions.flatMap((s) => (s.runId ? [{ id: s.id, runId: s.runId }] : []));
+    if (!running.length) return;
+    try {
+      const active = new Set(await api.listActiveRuns(dir));
+      for (const { id, runId } of running) {
+        if (active.has(runId)) continue;
+        const log = await api.getRunLog(dir, runId).catch(() => null);
+        // Its own end may have arrived meanwhile.
+        const chat = find(id);
+        const last = chat?.turns.at(-1);
+        if (chat?.runId !== runId || last?.role !== "assistant") continue;
+        const replied = last.items.some((it) => it.type === "text" && !it.streaming && it.text === log?.responseText);
+        if (log?.responseText && !replied) handleEvent({ kind: "message_done", runId, text: log.responseText });
+        const end: AgentEvent = log?.status === "done"
+          ? { kind: "finished", runId, threadId: log.threadId, accountId: log.accountId, usage: log.usage }
+          : { kind: "error", runId, message: log?.status === "cancelled" ? "중단했습니다" : MISSED_END, errorKind: log?.status === "cancelled" ? "cancelled" : undefined };
+        // A lead ends after its subagents.
+        patchWorkers((t) => t.runId === runId, (workers) => workers.map((w) => applyWorkerEvent(w, { ...end, runId: w.runId })));
+        handleEvent(end);
+      }
+    } catch (err) {
+      console.warn(`[sietch] failed to resync runs of ${dir}: ${errorText(err)}`);
+    }
+  }
   async function dispatch(action: Action) {
     if (detached) return bus?.postMessage(action);
     if (action.kind === "request") return publish(state);
@@ -1145,8 +1175,11 @@ function createSpaceSessions(dir: string, detached: boolean) {
   }
 
   return {
+    dir,
     handleEvent,
     dispatch,
+    resync,
+    cancelRun: (runId: string) => api.cancelAgent(runId),
     read: () => state,
     get: find,
     setDefaultProfile(profile: AgentProfile | undefined) {
@@ -1188,7 +1221,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
       window.addEventListener("beforeunload", onUnload);
       if (typeof BroadcastChannel !== "undefined") {
         // The main window owns IPC and the pop-out sends actions, avoiding duplicate deltas.
-        bus = new BroadcastChannel("sietch.agent." + dir);
+        bus = new BroadcastChannel("sietch.agent." + key);
         bus.onmessage = ({ data }: MessageEvent<Action | { kind: "snapshot"; state: State }>) => {
           if (data.kind === "snapshot") {
             if (detached) {
@@ -1214,15 +1247,19 @@ function createSpaceSessions(dir: string, detached: boolean) {
 }
 
 /** New conversations start with `defaultProfile`. */
-export function useAgentSession(spaceDir = "", detached = false, defaultProfile?: AgentProfile, guard?: ContextGuardConfig) {
-  const [spaces] = useState(() => new Map<string, ReturnType<typeof createSpaceSessions>>());
-  if (!spaces.has(spaceDir)) spaces.set(spaceDir, createSpaceSessions(spaceDir, detached));
-  const store = spaces.get(spaceDir)!;
+export function useAgentSession(hostId = LOCAL_HOST_ID, spaceDir = "", detached = false, defaultProfile?: AgentProfile, guard?: ContextGuardConfig) {
+  const [spaces] = useState(() => new Map<string, ReturnType<typeof createSpaceSessions> & { hostId: string }>());
+  const key = spaceKey(hostId, spaceDir);
+  if (!spaces.has(key)) spaces.set(key, { ...createSpaceSessions(apiFor(hostId), key, spaceDir, detached), hostId });
+  const store = spaces.get(key)!;
   const [spaceOfRun] = useState(() => (runId: string) => {
-    for (const [dir, s] of spaces)
-      if (s.read().sessions.some((c) => c.turns.some((t) => t.role === "assistant" && (t.runId === runId || t.subagents?.some((w) => w.runId === runId))))) return dir;
+    for (const s of spaces.values())
+      if (s.read().sessions.some((c) => c.turns.some((t) => t.role === "assistant" && (t.runId === runId || t.subagents?.some((w) => w.runId === runId))))) return s.dir;
   });
   const [handleEvent] = useState(() => (event: AgentEvent) => spaces.forEach((s) => s.handleEvent(event)));
+  const resync = useCallback(() => spaces.forEach((s) => s.hostId === hostId && void s.resync()), [spaces, hostId]);
+  // Events of a host only arrive while it is active.
+  useEffect(resync, [resync]);
   useEffect(() => store.setGuard(guard), [store, guard]);
   useEffect(store.connect, [store]);
   useEffect(() => store.setDefaultProfile(defaultProfile), [store, defaultProfile]);
@@ -1232,6 +1269,8 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     ...state,
     ...active,
     handleEvent,
+    /** Catches up on runs whose end was missed. */
+    resync,
     /** The Space whose conversation started this run, or the lead of this subagent. */
     spaceOfRun,
     get: store.get,
@@ -1260,7 +1299,7 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     /** Stops the current run and sends this message next. The others keep waiting in line. */
     interruptAndSendQueued: (id: string, queueId: string) => store.dispatch({ kind: "interrupt", id, queueId }),
     /** Stops one subagent. Its lead and the others go on. */
-    cancelSubagent: (subRunId: string): Promise<void> => api.cancelAgent(subRunId),
+    cancelSubagent: (subRunId: string): Promise<void> => store.cancelRun(subRunId),
     compactFor: (id: string) => store.dispatch({ kind: "compact", id }),
     cancelFor: (id: string) => store.dispatch({ kind: "cancel", id }),
     sendFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>

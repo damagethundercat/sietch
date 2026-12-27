@@ -162,18 +162,94 @@ All endpoints except `GET /api/health` require `Authorization: Bearer <token>`:
 
 ---
 
-## 5. Subsequent Phases Summary
+## 5. Phase 2 Specification: E2EE Protocol (`sietch-protocol`), Pairing, Local Proxy & Multi-Host Direct
 
-### Phase 2: `sietch-protocol` (Noise E2EE + Multiplexing) + Direct Remote & Multi-Host UI
-- `Noise_NK_25519_ChaChaPoly_SHA256` handshake + multiplexed RPC/event/media/panel streams.
-- Persistent X25519 daemon keypair (`daemon-keypair.json`, `0600`), 5-minute single-use pairing offers (`sietchd pair`), revocable `authorized_clients.json`.
-- `HostRegistry` + local caching loopback proxy in `apps/desktop/src-tauri` for remote media & plugin panels.
-- Frontend Paseo-style Host-grouped sidebar (`(hostId, spaceDir)`), remote upload/download bridges, pairing dialog.
+### 5.1 New Crate: `crates/sietch-protocol`
+Pure Rust wire protocol shared by `sietch-daemon` and `apps/desktop/src-tauri` (and reused by `sietch-relay` in Phase 3):
+- **Cryptography (`Noise_IK_25519_ChaChaPoly_SHA256` via `snow`)**:
+  - Daemon persists a static X25519 keypair in `<home>/daemon-keypair.json` (`0600` on Unix).
+  - Client persists a static X25519 keypair in `<home>/client-keypair.json` (`0600` on Unix).
+  - **1-RTT Mutual Authentication Handshake**:
+    - Message 1 (`client -> daemon`, Noise_IK `-> e, es, s, ss`): encrypts client's static public key + JSON `ClientHello { clientName, platform, version, pairingToken? }` to the daemon's static public key (known from the pairing offer).
+    - Daemon verifies `client_static_pubkey`:
+      - If present in `<home>/authorized-clients.json` -> authenticated.
+      - Else if `pairingToken` matches an unexpired single-use pairing token -> registers client in `authorized-clients.json`, consumes token, authenticated.
+      - Else -> closes connection with auth rejection.
+    - Message 2 (`daemon -> client`, Noise_IK `<- e, ee, se`): encrypts JSON `ServerHello { serverId, hostname, platform, version, buildId, clientId }`.
+- **Multiplexed Encrypted Framing (over WebSocket Binary messages)**:
+  - Each Noise transport ciphertext is bounded to `<= 65535` bytes; payloads larger than `48 KiB` are transparently split into chunk frames and reassembled on the receiver.
+  - Multiplexed frame types:
+    - `RpcRequest { id: u64, method: String, params: Value }` (chunked automatically for large payloads like `import_bytes`, up to 256 MiB)
+    - `RpcResponse { id: u64, ok: bool, result?: Value, error?: String }`
+    - `Event { event: HostEvent }` (daemon -> client push)
+    - `HttpOpen { streamId: u32, method: String, target: String, headers: Vec<(String, String)> }` (tunneled HTTP for `/api/file`, `/api/media`, and `/bridge/...`)
+    - `HttpResponseHead { streamId: u32, status: u16, headers: Vec<(String, String)> }`
+    - `HttpBody { streamId: u32, data: Vec<u8>, eof: bool }` (bidirectional chunked streaming)
+    - `StreamCancel { streamId: u32 }`
+    - `Ping` / `Pong`
+- **Pairing Offer URI (`sietch://pair#offer=<base64url-json>`)**:
+  ```json
+  {
+    "v": 1,
+    "serverId": "<uuid>",
+    "name": "MY-WINDOWS-GPU",
+    "platform": "windows",
+    "daemonPubKey": "<base64url-32B>",
+    "directUrls": ["ws://192.168.1.42:4790/ws/remote"],
+    "relayUrl": null,
+    "pairingToken": "<one-time-secret>",
+    "expiresAt": "2026-12-27T15:10:00Z"
+  }
+  ```
+
+### 5.2 Daemon Remote Listener & Space File/Bridge Tunneling (`crates/sietch-daemon`)
+- Local loopback control listener (`127.0.0.1:4789`) remains strictly loopback-only and unchanged.
+- Optional **Remote E2EE Listener** configured in `<home>/remote.json` (`{ enabled: false, port: 4790, relayUrl: null }` by default):
+  - Can be toggled live without restarting `sietchd` via `set_remote_access` RPC or CLI `sietchd remote enable|disable|status`.
+  - Binds `0.0.0.0:<port>` and serves **ONLY** `GET /ws/remote` (Noise_IK E2EE) and minimal `GET /health` (`{ ok, serverId, version, platform }`).
+- CLI additions:
+  - `sietchd remote status|enable|disable [--port 4790] [--home <dir>]`
+  - `sietchd pair [--ttl 300] [--home <dir>]`
+- Safe Space file & bridge tunneling inside authenticated Noise sessions (`HttpOpen`):
+  - `/api/file?space=<spaceDir>&path=<filePath>`: strictly validated by `Store::space_file_path` (regular non-symlink file inside `<spaceDir>/{assets,thumbs,scratch}`, no linked dirs/traversal), supports HTTP `Range` (`206 Partial Content`), `ETag`, `If-None-Match` (`304`).
+  - `/api/media/{artifactId}?space=<spaceDir>&thumb=<0|1>`: same Range/ETag semantics.
+  - `/bridge/{*rest}`: forwards to the daemon's local `Backend` loopback URL (for remote plugin UI, `/plugin-media/...`, `/plugin-commit/...`, `/plugin-snapshot/...`).
+- Host RPCs added to `HostRuntime` / daemon control layer:
+  - `get_remote_daemon_status()` -> `RemoteDaemonStatus`
+  - `set_remote_access({ enabled: bool, port?: u16, relayUrl?: Option<String> })` -> `RemoteDaemonStatus`
+  - `create_pairing_offer({ ttlSecs?: u64 })` -> `PairingOfferResponse`
+  - `revoke_paired_client({ clientId: String })` -> `RemoteDaemonStatus` (immediately disconnects active sessions of that client)
+
+### 5.3 Desktop `HostRegistry` & Local Caching Loopback Proxy (`apps/desktop/src-tauri`)
+- **`HostRegistry`** persists paired remote hosts in `<home>/hosts.json` (`0600` on Unix) and client keypair in `<home>/client-keypair.json` (`0600` on Unix):
+  - Always includes `"local"` (local `sietchd` or embedded fallback).
+  - Maintains persistent Noise_IK connections to each paired remote host with exponential-backoff reconnect, ping/pong liveness, `gpuBusy` tracking, and `sietch:hosts-changed` broadcasts.
+- **Unified Host Routing**:
+  - Every `host_commands!` Tauri command inspects optional `_hostId?: string` in the JSON body (default `"local"`), strips `_hostId`, and routes to the target host!
+  - All host events are emitted on `sietch:host-event` (`{ hostId, event, payload }`) AND legacy local events continue working seamlessly via `api.ts` active-host filtering.
+- **Local Loopback Proxy (`127.0.0.1:<ephemeral>`, nonce-scoped `/proxy/<nonce>/...`)**:
+  - `GET /plugin-sdk/v2/sietch-panel.js` & `.css`: served directly from embedded `sietch-core` SDK assets so remote plugin panel iframes load `/plugin-sdk/v2/...` same-origin.
+  - `GET /proxy/{nonce}/hosts/{hostId}/file?space=...&path=...`: tunnels `/api/file` over Noise_IK with HTTP `Range` + `ETag` + lightweight disk cache for thumbnails under `<home>/remote-cache/<hostId>/`.
+  - `ANY /proxy/{nonce}/hosts/{hostId}/bridge/{*rest}`: tunnels plugin panel UI, `/plugin-media/...`, `/plugin-commit/...`, `/plugin-snapshot/...` over Noise_IK.
+  - `get_plugin_panel_url`, `get_plugin_panel_session`, `get_plugin_widget_url`: for remote hosts, transparently rewrite the remote loopback bridge URLs to `http://127.0.0.1:<proxyPort>/proxy/<nonce>/hosts/<hostId>/bridge/...`.
+- **Remote-Aware Hybrid Client Commands**:
+  - `import_files`: when `_hostId !== "local"`, reads local client files and imports bytes to the target remote host.
+  - `open_artifact_external` & `copy_artifact_file_to_clipboard`: when `_hostId !== "local"`, fetches the artifact to `<home>/remote-cache/<hostId>/` first, then opens/copies on the client OS.
+  - `open_space_folder`, `reveal_artifact_in_folder`, `open_space_skills_folder`, `open_skills_folder`: when `_hostId !== "local"`, returns a clear localized error.
+
+### 5.4 Frontend Multi-Host UX (`apps/desktop/web`)
+- `api.ts` tracks `activeHostId` (initialized from `?host=` in popout windows, else `"local"`), caches `get_proxy_info()`, attaches `_hostId` to all host commands, filters `sietch:host-event` by `activeHostId`, and resolves `mediaSrc(filePath)` via the local proxy when `activeHostId !== "local"` (while `localMediaSrc(filePath)` keeps local wallpapers working).
+- Paseo-style Host-Grouped Sidebar (`SpaceSidebar.tsx`): shows local host + paired remote hosts with online/connecting/offline status dots, `Direct`/`Relay` badge, `GPU` busy indicator, per-host Spaces list (`list_host_spaces`), per-host `+ 새 스페이스`, reconnect/rename/remove actions, and `+ 원격 호스트 연결` pairing modal.
+- Settings → `원격 접속` tab (`RemoteSettings.tsx`): toggle remote access, set port, generate 5-minute pairing offer URI with copy & countdown, view and revoke paired clients.
+
+---
+
+## 6. Subsequent Phases Summary
 
 ### Phase 3: `crates/sietch-relay` (Untrusted Blind Relay) + External Access
 - Stateless Rust/Axum WS relay with Ed25519/X25519 challenge-response `serverId` registration, Dockerfile + deployment templates.
-- Outbound relay connector in `sietch-daemon`, automatic Direct <-> Relay fallback, Settings UI for pairing & paired device management.
+- Outbound relay connector in `sietch-daemon`, automatic Direct <-> Relay fallback, relay URL configuration in Settings UI.
 
 ### Phase 4: OS Background Services & Remote Media Polish
 - Windows auto-start/tray & macOS LaunchAgent (`sietchd service install/uninstall/status`).
-- Remote thumbnail LRU disk cache, resumable large uploads, sleep/wake auto-reconnect, cross-host artifact copy.
+- Remote thumbnail LRU disk cache eviction, resumable large uploads, sleep/wake auto-reconnect, cross-host artifact copy.

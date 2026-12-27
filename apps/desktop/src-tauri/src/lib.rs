@@ -1,5 +1,7 @@
 mod local_host;
+mod registry;
 use local_host::{DaemonStatus, LocalFiles, LocalHost};
+use registry::HostRegistry;
 use sietch_core::*;
 use std::{
     path::PathBuf,
@@ -10,11 +12,15 @@ use tauri::{Emitter, Manager, State};
 
 #[tauri::command]
 async fn open_skills_folder(
+    request: tauri::ipc::Request<'_>,
     app: State<'_, LocalFiles>,
     scope: SkillScope,
     space_dir: Option<String>,
     slug: Option<String>,
 ) -> Result<String, String> {
+    if request_host(&request)? != "local" {
+        return Err("원격 호스트의 로컬 폴더는 직접 열 수 없습니다".into());
+    }
     let path = skills::ensure_dir(
         &app.settings.dir().join("skills"),
         scope,
@@ -27,14 +33,27 @@ async fn open_skills_folder(
 }
 
 #[tauri::command]
-async fn open_space_skills_folder(space_dir: String) -> Result<String, String> {
+async fn open_space_skills_folder(
+    request: tauri::ipc::Request<'_>,
+    space_dir: String,
+) -> Result<String, String> {
+    if request_host(&request)? != "local" {
+        return Err("원격 호스트의 로컬 폴더는 직접 열 수 없습니다".into());
+    }
     let path = store::ensure_space_skills_dir(&space_dir).map_err(|e| e.to_string())?;
     open_default(&path)?;
     Ok(path)
 }
 
 #[tauri::command]
-async fn open_space_folder(app: State<'_, LocalFiles>, space_dir: String) -> Result<(), String> {
+async fn open_space_folder(
+    request: tauri::ipc::Request<'_>,
+    app: State<'_, LocalFiles>,
+    space_dir: String,
+) -> Result<(), String> {
+    if request_host(&request)? != "local" {
+        return Err("원격 호스트의 로컬 폴더는 직접 열 수 없습니다".into());
+    }
     let board = app.store.board(&space_dir).map_err(|e| e.to_string())?;
     let canonical = std::fs::canonicalize(&board.space_dir).map_err(|e| e.to_string())?;
     if !canonical.is_dir() {
@@ -53,11 +72,21 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn open_artifact_external(
+    registry: State<'_, Arc<HostRegistry>>,
+    request: tauri::ipc::Request<'_>,
     app: State<'_, LocalFiles>,
     space_dir: String,
     artifact_id: String,
 ) -> Result<(), String> {
-    let path = resolve_artifact_asset_path(&app, &space_dir, &artifact_id)?;
+    let id = request_host(&request)?;
+    let path = if id == "local" {
+        resolve_artifact_asset_path(&app, &space_dir, &artifact_id)?
+    } else {
+        registry
+            .download(id, &space_dir, &artifact_id)
+            .await
+            .map_err(|e| e.to_string())?
+    };
     open_default(path.to_str().ok_or("Invalid path")?)
 }
 
@@ -75,10 +104,14 @@ fn resolve_artifact_asset_path(
 
 #[tauri::command]
 async fn reveal_artifact_in_folder(
+    request: tauri::ipc::Request<'_>,
     app: State<'_, LocalFiles>,
     space_dir: String,
     artifact_id: String,
 ) -> Result<(), String> {
+    if request_host(&request)? != "local" {
+        return Err("원격 호스트의 로컬 폴더는 직접 열 수 없습니다".into());
+    }
     let path = resolve_artifact_asset_path(&app, &space_dir, &artifact_id)?;
     #[cfg(windows)]
     let mut command = {
@@ -123,11 +156,21 @@ fn powershell(script: &str) -> std::process::Command {
 
 #[tauri::command]
 async fn copy_artifact_file_to_clipboard(
+    registry: State<'_, Arc<HostRegistry>>,
+    request: tauri::ipc::Request<'_>,
     app: State<'_, LocalFiles>,
     space_dir: String,
     artifact_id: String,
 ) -> Result<(), String> {
-    let path = resolve_artifact_asset_path(&app, &space_dir, &artifact_id)?;
+    let id = request_host(&request)?;
+    let path = if id == "local" {
+        resolve_artifact_asset_path(&app, &space_dir, &artifact_id)?
+    } else {
+        registry
+            .download(id, &space_dir, &artifact_id)
+            .await
+            .map_err(|e| e.to_string())?
+    };
     tauri::async_runtime::spawn_blocking(move || copy_file(&path))
         .await
         .map_err(|e| e.to_string())?
@@ -469,6 +512,7 @@ fn poll_dock(app: tauri::AppHandle, panel: PanelWindowEvent, drag: Arc<Mutex<Doc
 
 #[tauri::command]
 async fn open_panel_window(
+    host_id: Option<String>,
     handle: tauri::AppHandle,
     panel_id: String,
     instance_id: Option<String>,
@@ -495,6 +539,9 @@ async fn open_panel_window(
             encode_space(&event.panel_id),
             encode_space(&space_dir)
         );
+        if let Some(id) = host_id {
+            path.push_str(&format!("&host={}", encode_space(&id)));
+        }
         if let Some(inst) = &event.instance_id {
             path.push_str("&instance=");
             path.push_str(&encode_space(inst));
@@ -581,13 +628,21 @@ async fn close_panel_window(
 }
 
 #[tauri::command]
-async fn broadcast_active_space(handle: tauri::AppHandle, space_dir: String) -> Result<(), String> {
+async fn broadcast_active_space(
+    host_id: Option<String>,
+    handle: tauri::AppHandle,
+    space_dir: String,
+) -> Result<(), String> {
     handle
-        .emit("sietch:space-changed", SpaceChangedEvent { space_dir })
+        .emit(
+            "sietch:space-changed",
+            SpaceChangedEvent { space_dir, host_id },
+        )
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
 async fn broadcast_focus_artifact(
+    host_id: Option<String>,
     handle: tauri::AppHandle,
     space_dir: String,
     artifact_id: String,
@@ -596,6 +651,7 @@ async fn broadcast_focus_artifact(
         .emit(
             "sietch:focus-artifact",
             FocusArtifactEvent {
+                host_id,
                 space_dir,
                 artifact_id,
             },
@@ -613,17 +669,26 @@ macro_rules! host_commands {
     ($($name:ident),* $(,)?) => {$(
         #[tauri::command]
         async fn $name(
-            host: State<'_, LocalHost>,
+            host: State<'_, Arc<HostRegistry>>,
             request: tauri::ipc::Request<'_>,
         ) -> Result<serde_json::Value, String> {
             let tauri::ipc::InvokeBody::Json(params) = request.body() else {
                 return Err("Expected JSON arguments".into());
             };
-            host.call(stringify!($name), params.clone()).await
+            let id = request_host(&request)?;
+            let mut params = params.clone();
+            if let Some(obj) = params.as_object_mut() {
+                obj.remove("_hostId");
+            }
+            host.call(id, stringify!($name), params).await
         }
     )*}
 }
 host_commands!(
+    get_remote_daemon_status,
+    set_remote_access,
+    create_pairing_offer,
+    revoke_paired_client,
     spawn_terminal,
     write_terminal,
     resize_terminal,
@@ -755,6 +820,17 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_daemon_status,
+            list_hosts,
+            pair_remote_host,
+            remove_remote_host,
+            reconnect_remote_host,
+            rename_remote_host,
+            list_host_spaces,
+            get_proxy_info,
+            get_remote_daemon_status,
+            set_remote_access,
+            create_pairing_offer,
+            revoke_paired_client,
             list_active_runs,
             get_host_info,
             get_plugin_panel_session,
@@ -905,4 +981,59 @@ fn panel_identifiers_and_paths() {
         encode_space(r"D:\A b&+#%/한~"),
         "D%3A%5CA%20b%26%2B%23%25%2F%ED%95%9C~"
     );
+}
+fn request_host<'a>(req: &'a tauri::ipc::Request<'_>) -> Result<&'a str, String> {
+    let tauri::ipc::InvokeBody::Json(v) = req.body() else {
+        return Err("Expected JSON".into());
+    };
+    match v.get("_hostId") {
+        None | Some(serde_json::Value::Null) => Ok("local"),
+        Some(id) => id.as_str().ok_or("Invalid host".into()),
+    }
+}
+#[tauri::command]
+fn list_hosts(r: State<'_, Arc<HostRegistry>>) -> Vec<HostEntry> {
+    r.list()
+}
+#[tauri::command]
+fn get_proxy_info(r: State<'_, Arc<HostRegistry>>) -> ProxyInfo {
+    r.proxy.clone()
+}
+#[tauri::command]
+async fn pair_remote_host(
+    r: State<'_, Arc<HostRegistry>>,
+    offer_uri: String,
+    name: Option<String>,
+) -> Result<HostEntry, String> {
+    r.pair(offer_uri, name).await.map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn remove_remote_host(r: State<'_, Arc<HostRegistry>>, host_id: String) -> Result<(), String> {
+    r.remove(&host_id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn reconnect_remote_host(
+    r: State<'_, Arc<HostRegistry>>,
+    host_id: String,
+) -> Result<HostEntry, String> {
+    r.launch(&host_id, None).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn rename_remote_host(
+    r: State<'_, Arc<HostRegistry>>,
+    host_id: String,
+    name: String,
+) -> Result<HostEntry, String> {
+    r.rename(&host_id, name).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn list_host_spaces(
+    r: State<'_, Arc<HostRegistry>>,
+    host_id: String,
+) -> Result<Vec<SpaceSummary>, String> {
+    serde_json::from_value(
+        r.call(&host_id, "list_spaces", serde_json::json!({}))
+            .await?,
+    )
+    .map_err(|e| e.to_string())
 }

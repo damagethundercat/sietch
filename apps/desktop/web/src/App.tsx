@@ -1,7 +1,8 @@
 import { ActivityDrawer, Files, InlineEditor } from "./components/Drawers";
 import { CommandPalette } from "./components/CommandPalette";
 import { WorkspaceDock, useDock, isInstanceId, isPanel, panelTitle, TILE_HEADER_H, tileTitle } from "./components/WorkspaceDock";
-import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
+import { apiFor, getActiveHostId, initProxyInfo, onHostsChanged, onSelectionChanged, onSpaceChanged, onFocusArtifact, setActiveSpaceContext, type SietchApi } from "./api";
+import { fallbackLocalHost, LOCAL_HOST_ID, spaceKey } from "./lib/hosts";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
@@ -24,9 +25,15 @@ import { moveSpace, updateSpaceGroups, useQuotaPosition, UI_SCALES, readUiScale,
 import { SpaceSidebar, type SidebarEdit } from "./components/SpaceSidebar";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { SettingsModal, type Category } from "./components/SettingsModal";
-import type { PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
+import { PairRemoteHostModal } from "./components/PairRemoteHostModal";
+import type { HostEntry, PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
 
+/** The last Space of this device. It stays when a remote one is opened, to fall back on. */
 const LS_LAST_SPACE = "sietch.lastSpaceDir";
+/** `{ hostId, spaceDir }` while a remote Space is the last one opened. */
+const LS_LAST_REMOTE = "sietch.lastRemoteSpace";
+/** Remote hosts connect while the app starts. The last Space waits this long for its host. */
+const HOST_WAIT_MS = 5000;
 const query = new URLSearchParams(window.location.search);
 const requested = query.get("popout");
 const popout = requested === "agent" ? "agent-1" : isPanel(requested) ? requested : null;
@@ -50,6 +57,48 @@ interface Toast {
   id: number;
   msg: string;
   kind: "info" | "error";
+}
+
+function lastRemote(): { hostId: string; spaceDir: string } | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS_LAST_REMOTE) ?? "null");
+    return typeof raw?.hostId === "string" && typeof raw.spaceDir === "string" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Resolves once a host that is still connecting has settled. False when it is gone, offline or too slow. */
+async function hostReady(hosts: HostEntry[], id: string): Promise<boolean> {
+  const status = hosts.find((h) => h.id === id)?.status;
+  if (status !== "connecting") return status === "online";
+  let settle = (_: boolean) => {};
+  const settled = new Promise<boolean>((resolve) => (settle = resolve));
+  const check = (list: HostEntry[]) => {
+    const now = list.find((h) => h.id === id)?.status;
+    if (now !== "connecting") settle(now === "online");
+  };
+  const timer = window.setTimeout(() => settle(false), HOST_WAIT_MS);
+  const off = onHostsChanged(check);
+  // It may have settled before the listener was there.
+  void off.then(() => api.listHosts()).then(check).catch(() => settle(false));
+  const ready = await settled;
+  window.clearTimeout(timer);
+  void off.then((stop) => stop(), () => {});
+  return ready;
+}
+
+/** The Space opened last on this device, else any other, else a new one. */
+async function openAnySpace(target: SietchApi): Promise<SpaceBoard> {
+  const list = await target.listSpaces();
+  const last = localStorage.getItem(LS_LAST_SPACE);
+  const first = list.find((x) => x.spaceDir === last) ?? list[0];
+  if (!first) return target.createSpace(DEFAULT_SPACE_TITLE);
+  try {
+    return await target.openSpace(first.spaceDir);
+  } catch {
+    return list.length > 1 ? target.openSpace(list.find((x) => x !== first)!.spaceDir) : target.createSpace(DEFAULT_SPACE_TITLE);
+  }
 }
 
 function sameSel(a: SelectionSnapshot, b: SelectionSnapshot) {
@@ -83,7 +132,14 @@ export default function App() {
   }, []);
 
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [spaces, setSpaces] = useState<SpaceSummary[]>([]);
+  /** The host of `board`. Both change in the same render. */
+  const [hostId, setHostId] = useState(getActiveHostId);
+  const isRemote = hostId !== LOCAL_HOST_ID;
+  /** Null until the first answer. */
+  const [knownHosts, setHosts] = useState<HostEntry[] | null>(null);
+  const hosts = useMemo(() => knownHosts ?? [fallbackLocalHost()], [knownHosts]);
+  const [hostSpaces, setHostSpaces] = useState<Record<string, SpaceSummary[]>>({});
+  const [pairing, setPairing] = useState(false);
   const [board, setBoardState] = useState<SpaceBoard | null>(null);
   const boardRef = useRef<SpaceBoard | null>(null);
   boardRef.current = board;
@@ -111,7 +167,7 @@ export default function App() {
   const agentRefs = useRef(new Map<string, AgentPanelHandle>());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const importAtRef = useRef<{ x: number; y: number } | undefined>(undefined);
-  const session = useAgentSession(popout && !agentPopout ? undefined : board?.spaceDir, !!agentPopout,
+  const session = useAgentSession(hostId, popout && !agentPopout ? undefined : board?.spaceDir, !!agentPopout,
     settings?.agentProfiles.find((p) => p.id === settings.defaultProfileId), settings?.contextGuard);
 
   // ------------------------------------------------------------------ helpers
@@ -122,6 +178,7 @@ export default function App() {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 6000 : 2800);
   }, []);
 
+  const switchVersion = useRef(0);
   const [plugins, setPluginList] = useState<PluginInfo[]>([]);
   const [panelsReady, setPanelsReady] = useState(false);
   const setPlugins = useCallback((list: PluginInfo[]) => {
@@ -141,8 +198,10 @@ export default function App() {
     }).catch(err => { if (live) toast(errorText(err), "error"); });
     const refreshPlugins = async () => {
       const before = revision;
+      const host = getActiveHostId();
       const list = await api.listPlugins();
-      if (!live) return;
+      // A host switch brings the plugins of the new host along.
+      if (!live || host !== getActiveHostId()) return;
       if (before === revision) setPlugins(list);
       setPanelsReady(true);
     };
@@ -151,9 +210,11 @@ export default function App() {
     const resync = onDaemonResync(() => {
       if (!live) return;
       void refreshPlugins().catch(report);
+      session.resync();
+      const host = getActiveHostId();
       const dir = boardRef.current?.spaceDir;
       if (dir) void api.getBoard(dir).then(snapshot => {
-        if (live) setBoardState(current => current?.spaceDir === dir && current.seq <= snapshot.seq ? snapshot : current);
+        if (live && host === getActiveHostId()) setBoardState(current => current?.spaceDir === dir && current.seq <= snapshot.seq ? snapshot : current);
       }).catch(report);
     }).catch(report);
     return () => {
@@ -161,55 +222,102 @@ export default function App() {
       void listener.then(stop => stop?.());
       void resync.then(stop => stop?.());
     };
-  }, [toast, setPlugins]);
+  }, [toast, setPlugins, session.resync]);
 
-  const dock = useDock(popout ? undefined : board?.spaceDir, toast, session, panelsReady);
+  const dock = useDock(hostId, popout ? undefined : board?.spaceDir, toast, session, panelsReady);
   useEffect(() => {
     if (agentPopout && board && session.hydrated) session.ensure(agentPopout);
-  }, [board?.spaceDir, session.ensure, session.hydrated]);
+  }, [hostId, board?.spaceDir, session.ensure, session.hydrated]);
   const writes = useRef(Promise.resolve());
   const revision = useRef(0);
   function update(update: SettingsUpdate) {
     const version = ++revision.current;
+    // The write waits in line, maybe past a host switch.
+    const target = apiFor(hostId);
     setSettings((s) => (s ? { ...s, ...update } : s));
     writes.current = writes.current.then(async () => {
       try {
-        const saved = await api.updateSettings(update);
+        const saved = await target.updateSettings(update);
         if (version === revision.current) setSettings(saved);
       } catch (e) {
         toast(errorText(e), "error");
-        const saved = await api.getSettings().catch(() => null);
+        const saved = await target.getSettings().catch(() => null);
         if (saved && version === revision.current) setSettings(saved);
       }
     });
   }
   useEffect(() => {
-    const refresh = () => void writes.current.then(() => api.getSettings()).then(setSettings, () => {});
+    const refresh = () => void writes.current.then(() => {
+      const host = getActiveHostId();
+      return api.getSettings().then((s) => { if (host === getActiveHostId()) setSettings(s); });
+    }).catch(() => {});
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
   }, []);
+  // Both belong to one host: a late answer for the previous one must not touch the new board.
   const setBoard = useCallback((fn: (b: SpaceBoard) => SpaceBoard) => {
-    setBoardState((b) => (b ? fn(b) : b));
-  }, []);
+    if (hostId === getActiveHostId()) setBoardState((b) => (b ? fn(b) : b));
+  }, [hostId]);
 
   const setSelection = useCallback((s: SelectionSnapshot) => {
-    setSelectionState((prev) => (sameSel(prev, s) ? prev : s));
+    if (hostId === getActiveHostId()) setSelectionState((prev) => (sameSel(prev, s) ? prev : s));
+  }, [hostId]);
+
+  const refreshSpaces = useCallback((host: string = getActiveHostId()) => {
+    if (popout) return;
+    api.listHostSpaces(host).then((list) => setHostSpaces((all) => ({ ...all, [host]: list })), () => {});
   }, []);
 
-  const refreshSpaces = useCallback(() => {
-    api.listSpaces().then(setSpaces, () => {});
+  // ------------------------------------------------------------------ hosts
+
+  useEffect(() => {
+    let live = true;
+    const off = onHostsChanged((list) => { if (live) setHosts(list); });
+    const refresh = () => api.listHosts().then((list) => { if (live && list.length) setHosts(list); });
+    off.then(refresh).catch((err) => console.warn("[sietch] could not list hosts:", errorText(err)));
+    return () => {
+      live = false;
+      void off.then((stop) => stop(), () => {});
+    };
   }, []);
+  const online = hosts.filter((h) => h.status === "online").map((h) => h.id).join("\n");
+  const seenOnline = useRef(new Set<string>());
+  useEffect(() => {
+    const ids = new Set(online.split("\n").filter(Boolean));
+    for (const id of ids) if (!seenOnline.current.has(id)) refreshSpaces(id);
+    seenOnline.current = ids;
+  }, [online, refreshSpaces]);
+  // Only the active host reports changes, so the other lists catch up when the window comes back.
+  useEffect(() => {
+    const refresh = () => seenOnline.current.forEach((id) => refreshSpaces(id));
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [refreshSpaces]);
+  const hostName = (id: string) => hosts.find((h) => h.id === id)?.name ?? "원격 호스트";
 
   // The active Space's count is derived from the live board, so a late listSpaces() can't revert it.
   const liveDir = board?.spaceDir;
   const liveCount = board?.artifacts.length;
   const shownSpaces = useMemo(
-    () => (liveDir === undefined ? spaces : spaces.map((s) => (s.spaceDir === liveDir && s.artifactCount !== liveCount ? { ...s, artifactCount: liveCount! } : s))),
-    [spaces, liveDir, liveCount],
+    () => (liveDir === undefined || !hostSpaces[hostId] ? hostSpaces : {
+      ...hostSpaces,
+      [hostId]: hostSpaces[hostId].map((s) => (s.spaceDir === liveDir && s.artifactCount !== liveCount ? { ...s, artifactCount: liveCount! } : s)),
+    }),
+    [hostSpaces, hostId, liveDir, liveCount],
   );
 
+  /** Shows a board. One of another host comes with that host's settings and plugins, so nothing mixes for a moment. */
   const activate = useCallback(
-    (b: SpaceBoard) => {
+    (host: string, b: SpaceBoard, loaded?: { settings: AppSettings; plugins: PluginInfo[] }) => {
+      // First of all: every call, event and media address below belongs to this host.
+      setActiveSpaceContext(host, b.spaceDir);
+      setHostId(host);
+      if (loaded) {
+        revision.current++;
+        setSettings(loaded.settings);
+        setPlugins(loaded.plugins);
+        setPanelsReady(true);
+      }
       boardRef.current = b;
       setBoardState(b);
       setMaskFor(null);
@@ -227,56 +335,95 @@ export default function App() {
         () => {},
       );
       if (!popout) {
-        localStorage.setItem(LS_LAST_SPACE, b.spaceDir);
-        refreshSpaces();
+        if (host === LOCAL_HOST_ID) {
+          localStorage.setItem(LS_LAST_SPACE, b.spaceDir);
+          localStorage.removeItem(LS_LAST_REMOTE);
+        } else localStorage.setItem(LS_LAST_REMOTE, JSON.stringify({ hostId: host, spaceDir: b.spaceDir }));
+        refreshSpaces(host);
         void api.broadcastActiveSpace(b.spaceDir).catch((e) => toast(errorText(e), "error"));
       }
     },
-    [refreshSpaces, toast],
+    [refreshSpaces, setPlugins, toast],
   );
 
-  const openSpace = useCallback(
-    async (spaceDir: string) => {
+  /**
+   * Opens a Space through its own host and only then moves over, so a slow or failing host leaves the current
+   * board in place and working. False when a later switch overtook this one.
+   */
+  const switchTo = useCallback(
+    async (host: string, open: (target: SietchApi) => Promise<SpaceBoard>, crossing = host !== getActiveHostId()) => {
+      const version = ++switchVersion.current;
+      const target = apiFor(host);
+      if (host !== LOCAL_HOST_ID && isTauri && !(await initProxyInfo())) throw new Error("원격 미디어 연결을 준비하지 못했습니다");
+      const [b, loaded] = await Promise.all([
+        open(target),
+        crossing ? Promise.all([target.getSettings(), target.listPlugins()]).then(([settings, plugins]) => ({ settings, plugins })) : undefined,
+      ]);
+      if (version !== switchVersion.current) return false;
+      activate(host, b, loaded);
+      // Changes made between that answer and the switch were announced before anyone here listened.
+      if (crossing) void target.getBoard(b.spaceDir).then((next) => {
+        if (host === getActiveHostId()) setBoardState((cur) => (cur?.spaceDir === next.spaceDir && cur.seq < next.seq ? next : cur));
+      }, () => {});
+      return true;
+    },
+    [activate],
+  );
+
+  const switchSpace = useCallback(
+    async (host: string, spaceDir: string) => {
       try {
-        activate(await api.openSpace(spaceDir));
+        await switchTo(host, (target) => target.openSpace(spaceDir));
       } catch (err) {
         toast(`Space를 열지 못했습니다: ${errorText(err)}`, "error");
       }
     },
-    [activate, toast],
+    [switchTo, toast],
   );
+  const goLocal = useCallback(
+    () => switchTo(LOCAL_HOST_ID, openAnySpace).catch((err) => toast(`Space를 열지 못했습니다: ${errorText(err)}`, "error")),
+    [switchTo, toast],
+  );
+  // A host that was disconnected for good takes its board along.
+  const hostGone = isRemote && !!board && !!knownHosts && !knownHosts.some((h) => h.id === hostId);
+  useEffect(() => {
+    if (hostGone && !popout) void goLocal();
+  }, [hostGone, goLocal]);
 
   const createSpace = useCallback(
-    async (title: string, targetGroupId?: string) => {
+    async (host: string, title: string, targetGroupId?: string) => {
       try {
-        const b = await api.createSpace(title);
-        if (targetGroupId) updateSpaceGroups((v) => moveSpace(v, b.spaceDir, { section: targetGroupId }));
-        activate(b);
+        await switchTo(host, async (target) => {
+          const b = await target.createSpace(title);
+          if (targetGroupId) updateSpaceGroups((v) => moveSpace(v, b.spaceDir, { section: targetGroupId }));
+          refreshSpaces(host);
+          return b;
+        });
       } catch (err) {
         toast(`Space를 만들지 못했습니다: ${errorText(err)}`, "error");
       }
     },
-    [activate, toast],
+    [switchTo, refreshSpaces, toast],
   );
 
   const renameSpace = useCallback(
-    async (dir: string, title: string) => {
+    async (host: string, dir: string, title: string) => {
       const t = title.trim();
-      const cur = spaces.find((s) => s.spaceDir === dir)?.title ?? (boardRef.current?.spaceDir === dir ? boardRef.current.title : undefined);
+      const isActive = () => host === getActiveHostId() && boardRef.current?.spaceDir === dir;
+      const cur = hostSpaces[host]?.find((s) => s.spaceDir === dir)?.title ?? (isActive() ? boardRef.current?.title : undefined);
       if (!t || t === cur) return;
-      const isActive = boardRef.current?.spaceDir === dir;
-      setSpaces((list) => list.map((s) => (s.spaceDir === dir ? { ...s, title: t } : s)));
-      if (isActive) setBoardState((b) => (b && b.spaceDir === dir ? { ...b, title: t } : b));
+      setHostSpaces((all) => ({ ...all, [host]: (all[host] ?? []).map((s) => (s.spaceDir === dir ? { ...s, title: t } : s)) }));
+      if (isActive()) setBoardState((b) => (b && b.spaceDir === dir ? { ...b, title: t } : b));
       try {
-        const nb = await api.renameSpace(dir, t);
-        if (isActive) setBoardState((b) => (b && b.spaceDir === dir ? { ...b, title: nb.title } : b));
+        const nb = await apiFor(host).renameSpace(dir, t);
+        if (isActive()) setBoardState((b) => (b && b.spaceDir === dir ? { ...b, title: nb.title } : b));
       } catch (err) {
         toast(`이름을 바꾸지 못했습니다: ${errorText(err)}`, "error");
       } finally {
-        refreshSpaces();
+        refreshSpaces(host);
       }
     },
-    [spaces, refreshSpaces, toast],
+    [hostSpaces, refreshSpaces, toast],
   );
 
   // ------------------------------------------------------------------ boot
@@ -287,31 +434,23 @@ export default function App() {
       try {
         const dir = query.get("space");
         if (popout && dir) {
-          const [s, b] = await Promise.all([api.getSettings(), api.getBoard(dir).catch(() => api.openSpace(dir))]);
-          if (!cancelled) {
-            setSettings(s);
-            if (!boardRef.current) activate(b);
-          }
+          await switchTo(getActiveHostId(), (target) => target.getBoard(dir).catch(() => target.openSpace(dir)), true);
           return;
         }
-        const [s, list] = await Promise.all([api.getSettings(), api.listSpaces()]);
+        // Remote media needs the proxy, but this device works without it.
+        const [known] = await Promise.all([api.listHosts().catch(() => []), initProxyInfo()]);
         if (cancelled) return;
-        setSettings(s);
-        setSpaces(list);
-        const last = localStorage.getItem(LS_LAST_SPACE);
-        const target = list.find((x) => x.spaceDir === last) ?? list[0];
-        let b: SpaceBoard;
-        if (target) {
+        const last = lastRemote();
+        if (last && (await hostReady(known, last.hostId)) && !cancelled) {
           try {
-            b = await api.openSpace(target.spaceDir);
-          } catch {
-            b = list.length > 1 ? await api.openSpace(list.find((x) => x !== target)!.spaceDir) : await api.createSpace(DEFAULT_SPACE_TITLE);
+            await switchTo(last.hostId, (target) => target.openSpace(last.spaceDir), true);
+            return;
+          } catch (err) {
+            console.warn("[sietch] could not reopen the last remote Space:", errorText(err));
           }
-        } else {
-          b = await api.createSpace(DEFAULT_SPACE_TITLE);
         }
         if (cancelled) return;
-        activate(b);
+        await switchTo(LOCAL_HOST_ID, openAnySpace, true);
       } catch (err) {
         if (!cancelled) setBootError(errorText(err));
       } finally {
@@ -326,8 +465,8 @@ export default function App() {
 
   // ------------------------------------------------------------------ live events
 
-  const spacesRef = useRef(spaces);
-  spacesRef.current = spaces;
+  const spacesRef = useRef<SpaceSummary[]>([]);
+  spacesRef.current = hostSpaces[hostId] ?? [];
   const notifyDone = useCallback((dir: string | undefined, body: string, kind: DoneKind) => {
     const b = boardRef.current;
     const title = !dir || dir === b?.spaceDir ? b?.title : spacesRef.current.find((s) => s.spaceDir === dir)?.title;
@@ -387,7 +526,6 @@ export default function App() {
 
   useEffect(() => {
     let live = true;
-    let version = 0;
     const listeners = [
       onSelectionChanged((e) => {
         if (!live || e.spaceDir !== boardRef.current?.spaceDir) return;
@@ -397,13 +535,14 @@ export default function App() {
       }),
       onSpaceChanged(async (e) => {
         if (!live || !popout) return;
-        const current = ++version;
-        if (e.spaceDir === boardRef.current?.spaceDir) return;
+        const host = e.hostId ?? LOCAL_HOST_ID;
+        if (host === getActiveHostId() && e.spaceDir === boardRef.current?.spaceDir) {
+          // Back again: whatever is still loading is no longer wanted.
+          switchVersion.current++;
+          return;
+        }
         try {
-          const b = await api.getBoard(e.spaceDir).catch(() => api.openSpace(e.spaceDir));
-          if (live && version === current) {
-            activate(b);
-          }
+          await switchTo(host, (target) => target.getBoard(e.spaceDir).catch(() => target.openSpace(e.spaceDir)));
         } catch (err) {
           if (live) toast(errorText(err), "error");
         }
@@ -413,7 +552,7 @@ export default function App() {
       live = false;
       listeners.forEach((p) => void p.then((f) => f()));
     };
-  }, [activate, setSelection, toast]);
+  }, [switchTo, setSelection, toast]);
 
   // ------------------------------------------------------------------ import (dialog / drop / paste)
 
@@ -421,13 +560,14 @@ export default function App() {
     async (files: { blob: Blob; name: string }[], at?: { x: number; y: number }) => {
       const b = boardRef.current;
       if (!b || !files.length) return;
+      const target = apiFor(hostId);
       const imported: CanvasArtifact[] = [];
       for (let i = 0; i < files.length; i++) {
         const { blob, name } = files[i];
         const mime = mediaMime(name, blob.type);
         if (!isMediaMime(mime)) continue;
         try {
-          const a = await api.importBytes({
+          const a = await target.importBytes({
             spaceDir: b.spaceDir,
             filename: name,
             mimeType: mime,
@@ -441,12 +581,12 @@ export default function App() {
           toast(`${name} 가져오기 실패: ${errorText(err)}`, "error");
         }
       }
-      if (imported.length && b.spaceDir === boardRef.current?.spaceDir) {
+      if (imported.length && hostId === getActiveHostId() && b.spaceDir === boardRef.current?.spaceDir) {
         setBoard((cur) => ({ ...cur, artifacts: [...cur.artifacts, ...imported.filter((a) => !cur.artifacts.some((x) => x.id === a.id))] }));
         setSelection({ artifactIds: imported.map((a) => a.id), noteIds: [] });
       }
     },
-    [setBoard, setSelection, toast],
+    [hostId, setBoard, setSelection, toast],
   );
 
   const importPaths = useCallback(
@@ -454,15 +594,15 @@ export default function App() {
       const b = boardRef.current;
       if (!b || !paths.length) return;
       try {
-        const arts = await api.importFiles(b.spaceDir, paths, at ? Math.round(at.x - 140) : undefined, at ? Math.round(at.y - 140) : undefined);
-        if (b.spaceDir !== boardRef.current?.spaceDir) return;
+        const arts = await apiFor(hostId).importFiles(b.spaceDir, paths, at ? Math.round(at.x - 140) : undefined, at ? Math.round(at.y - 140) : undefined);
+        if (hostId !== getActiveHostId() || b.spaceDir !== boardRef.current?.spaceDir) return;
         setBoard((cur) => ({ ...cur, artifacts: [...cur.artifacts, ...arts.filter((a) => !cur.artifacts.some((x) => x.id === a.id))] }));
         if (arts.length) setSelection({ artifactIds: arts.map((a) => a.id), noteIds: [] });
       } catch (err) {
         toast(`가져오기 실패: ${errorText(err)}`, "error");
       }
     },
-    [setBoard, setSelection, toast],
+    [hostId, setBoard, setSelection, toast],
   );
 
   const importViaPicker = useCallback(
@@ -535,7 +675,7 @@ export default function App() {
     if (popout === "canvas") {
       if (!isTauri || typeof BroadcastChannel === "undefined") return;
       const bus = new BroadcastChannel("sietch.focus-agent");
-      bus.postMessage(spaceDir);
+      bus.postMessage(spaceDir && spaceKey(hostId, spaceDir));
       bus.close();
       return;
     }
@@ -546,13 +686,15 @@ export default function App() {
     }
     requestAnimationFrame(() => agentRefs.current.get(id)?.focus());
   };
+  /** The Space on screen, for messages between windows. */
+  const hereKey = () => boardRef.current && spaceKey(getActiveHostId(), boardRef.current.spaceDir);
   const focusRef = useRef(focusAgent);
   focusRef.current = focusAgent;
   useEffect(() => {
     if (popout || !isTauri || typeof BroadcastChannel === "undefined") return;
     const bus = new BroadcastChannel("sietch.focus-agent");
     bus.onmessage = (e) => {
-      if (e.data === boardRef.current?.spaceDir) focusRef.current();
+      if (e.data && e.data === hereKey()) focusRef.current();
     };
     return () => bus.close();
   }, []);
@@ -569,7 +711,7 @@ export default function App() {
   showRef.current = showArtifact;
   useEffect(() => {
     const off = onFocusArtifact((e) => {
-      if (e.spaceDir === boardRef.current?.spaceDir) showRef.current(e.artifactId);
+      if ((e.hostId ?? LOCAL_HOST_ID) === getActiveHostId() && e.spaceDir === boardRef.current?.spaceDir) showRef.current(e.artifactId);
     });
     return () => {
       void off.then((f) => f());
@@ -612,7 +754,7 @@ export default function App() {
       // Only the main window owns a dock.
       if (!isTauri || typeof BroadcastChannel === "undefined") return;
       const bus = new BroadcastChannel("sietch.open-recipe");
-      bus.postMessage({ spaceDir: board.spaceDir, artifactId });
+      bus.postMessage({ space: spaceKey(hostId, board.spaceDir), artifactId });
       bus.close();
       return;
     }
@@ -625,7 +767,7 @@ export default function App() {
     if (popout || !isTauri || typeof BroadcastChannel === "undefined") return;
     const bus = new BroadcastChannel("sietch.open-recipe");
     bus.onmessage = (e) => {
-      if (e.data?.spaceDir === boardRef.current?.spaceDir) openRecipeRef.current(e.data.artifactId);
+      if (e.data?.space && e.data.space === hereKey()) openRecipeRef.current(e.data.artifactId);
     };
     return () => bus.close();
   }, []);
@@ -676,7 +818,7 @@ export default function App() {
   const lightboxArtifacts = lightboxArtifact && board
     ? [...board.artifacts].sort((p, q) => p.x - q.x || p.y - q.y || p.createdAt.localeCompare(q.createdAt) || p.id.localeCompare(q.id))
     : [];
-  const modalOpen = !!previewFile || !!settingsOpen || !!maskArtifact || !!lightboxArtifact || dock.palette;
+  const modalOpen = pairing || !!previewFile || !!settingsOpen || !!maskArtifact || !!lightboxArtifact || dock.palette;
   const naming = !!sidebarEdit || titleEditing;
   // Ctrl+K works everywhere in the main window, also in text fields and terminals. By physical key, for any layout or IME.
   useEffect(() => {
@@ -714,7 +856,7 @@ export default function App() {
     const panel = panelSpecs.get(popout ?? dock.panelOf(id));
     const plugin = plugins.find(p => p.id === panel?.pluginId);
     if (!board || !panel || !plugin) return <div className="p-4 text-xs text-fg-muted">{panelsReady ? "사용할 수 없는 패널입니다." : "패널 준비 중…"}</div>;
-    return <PluginPanelFrame key={JSON.stringify([board.spaceDir, id, panel.entry])}
+    return <PluginPanelFrame key={JSON.stringify([hostId, board.spaceDir, id, panel.entry])}
       {...{ panel, plugin, plugins, board, selection, theme, toast, focusArtifact }}
       visible={visible}
       openDoc={openDoc?.tileId === id && openDoc.spaceDir === board.spaceDir ? openDoc.request : undefined}
@@ -723,7 +865,7 @@ export default function App() {
         if (canvasRef.current) {
           await canvasRef.current.generate(req);
           // The canvas reports completion only. Resolve the artifact by its job.
-          const latest = await api.getBoard(board.spaceDir).catch(() => null);
+          const latest = await apiFor(hostId).getBoard(board.spaceDir).catch(() => null);
           return latest?.artifacts.find(a => a.recipe?.jobId === req.jobId);
         }
         const activity = trackGenerationStart({ ...req, spaceDir: board.spaceDir });
@@ -746,6 +888,8 @@ export default function App() {
   };
   const canvas = board && (
     <InfiniteCanvas
+      key={hostId}
+      isRemote={isRemote}
       ref={canvasRef}
       board={board}
       setBoard={setBoard}
@@ -774,7 +918,7 @@ export default function App() {
   };
   const agent = (id: string, onPreviewFile: (file: PreviewMediaFile) => void = setPreviewFile, onOpenSubagent = openSubagent) => (
     <AgentPanel
-      key={spaceDir}
+      key={spaceDir && spaceKey(hostId, spaceDir)}
       panelButtons={[...panelSpecs.values()].map(p => (
         <button key={p.id} className="pill-btn mt-1 mr-1" onClick={() => {
           if (popout && spaceDir) void api.openPanelWindow({ panelId: p.id, title: p.title, spaceDir }).catch(e => toast(errorText(e), "error"));
@@ -803,7 +947,7 @@ export default function App() {
     />
   );
   const terminal = (id: string) => board && (
-    <TerminalPanel key={board.spaceDir} tileId={id} spaceDir={board.spaceDir} theme={theme} topInset={popout ? 0 : TILE_HEADER_H}
+    <TerminalPanel key={spaceKey(hostId, board.spaceDir)} tileId={id} spaceDir={board.spaceDir} theme={theme} topInset={popout ? 0 : TILE_HEADER_H}
       onClose={() => (popout ? returnPanel() : dock.hide(id))} />
   );
   const returnPanel = () => {
@@ -865,26 +1009,26 @@ export default function App() {
                   className="ml-[3px] h-[24px] min-w-0 w-[168px] text-[13px] font-medium"
                   onDone={(t) => {
                     setTitleEditing(false);
-                    if (t !== null) void renameSpace(board.spaceDir, t);
+                    if (t !== null) void renameSpace(hostId, board.spaceDir, t);
                   }}
                 />
               ) : (
                 <span
                   data-tauri-drag-region="false"
                   className="ml-[calc(0.125rem+4px)] flex min-w-0 shrink-[99] rounded-[6px] px-1.5 py-[3px] text-[13px] font-medium text-fg-soft hover:bg-hover"
-                  title="더블클릭해서 이름 변경"
+                  title={isRemote ? `${hostName(hostId)} · 더블클릭해서 이름 변경` : "더블클릭해서 이름 변경"}
                   onDoubleClick={() => setTitleEditing(true)}
                 >
                   <span className="truncate">{board.title}</span>
                 </span>
               ))}
             {quotaPosition === "topbar" && quota}
-            <TopbarWidgets slot="topbar-left" {...{ plugins, board, theme, toast }} />
+            <TopbarWidgets key={hostId} slot="topbar-left" {...{ plugins, board, theme, toast }} />
           </div>
         )}
         <div className="flex justify-center">{!popout && dock.switcher}</div>
         <div className="flex h-full min-w-0 items-center justify-end">
-          {!popout && <TopbarWidgets slot="topbar-right" {...{ plugins, board, theme, toast }} />}
+          {!popout && <TopbarWidgets key={hostId} slot="topbar-right" {...{ plugins, board, theme, toast }} />}
           <div className="flex h-full shrink-0 items-center gap-0.5 pr-1.5">
             {popout ? (
               <>
@@ -964,8 +1108,9 @@ export default function App() {
                 {drawer === 1 ? (
                   board && (
                     <Files
-                      key={board.spaceDir}
+                      key={spaceKey(hostId, board.spaceDir)}
                       board={board}
+                      isRemote={isRemote}
                       onPreviewFile={setPreviewFile}
                       onOpenSkill={openSkills}
                       promote={(paths) =>
@@ -978,13 +1123,17 @@ export default function App() {
                 ) : (
                   <>
                     <SpaceSidebar
-                      spaces={shownSpaces}
+                      hosts={hosts}
+                      hostSpaces={shownSpaces}
+                      activeHostId={hostId}
                       activeDir={board?.spaceDir}
                       edit={sidebarEdit}
                       setEdit={setSidebarEdit}
-                      onOpen={(dir) => void openSpace(dir)}
-                      onCreate={(title, groupId) => void createSpace(title, groupId)}
-                      onRename={(dir, title) => void renameSpace(dir, title)}
+                      onOpen={(host, dir) => void switchSpace(host, dir)}
+                      onCreate={(host, title, groupId) => void createSpace(host, title, groupId)}
+                      onRename={(host, dir, title) => void renameSpace(host, dir, title)}
+                      onHosts={setHosts}
+                      onPair={() => setPairing(true)}
                       onToast={toast}
                     />
                   </>
@@ -1081,7 +1230,7 @@ export default function App() {
       )}
       {previewFile && (
         <LightboxModal file={previewFile} onClose={() => setPreviewFile(null)}
-          onAdd={board && !board.artifacts.some(a => a.filePath === previewFile.filePath) ? () => {
+          onAdd={board && !isRemote && !board.artifacts.some(a => a.filePath === previewFile.filePath) ? () => {
             void importPaths([previewFile.filePath], canvasRef.current?.viewportCenter());
             setPreviewFile(null);
           } : undefined} />
@@ -1090,6 +1239,7 @@ export default function App() {
         <LightboxModal
           artifact={lightboxArtifact}
           spaceDir={board!.spaceDir}
+          isRemote={isRemote}
           artifacts={lightboxArtifacts}
           onSelect={setLightboxFor}
           onClose={() => setLightboxFor(null)}
@@ -1104,8 +1254,23 @@ export default function App() {
       {dock.palette && !popout && (
         <CommandPalette dock={dock} onOpenSettings={(category) => setSettingsOpen({ category })} onToggleDrawer={() => toggleDrawer(1)} />
       )}
-      {settingsOpen && <SettingsModal plugins={plugins} spaceDir={board?.spaceDir} initialCategory={settingsOpen.category} initialSkill={settingsOpen.skill}
-        settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(null)} onToast={toast} />}
+      {pairing && (
+        <PairRemoteHostModal
+          onClose={() => setPairing(false)}
+          onPaired={(host) => {
+            setPairing(false);
+            toast(`${host.name}에 연결했습니다`);
+            void api.listHosts().then(setHosts, () => {});
+            refreshSpaces(host.id);
+          }}
+        />
+      )}
+      {settingsOpen && <SettingsModal key={hostId} remoteHost={isRemote ? hosts.find((h) => h.id === hostId) ?? null : undefined}
+        onGoLocal={(category) => {
+          setSettingsOpen({ category });
+          void goLocal();
+        }} plugins={plugins} spaceDir={board?.spaceDir} initialCategory={settingsOpen.category} initialSkill={settingsOpen.skill}
+        settings={settings} onChange={(s) => { if (hostId === getActiveHostId()) setSettings(s); }} onClose={() => setSettingsOpen(null)} onToast={toast} />}
     </div>
   );
 }

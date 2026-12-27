@@ -1,6 +1,6 @@
 import type { QuotaWindow } from "./prefs";
 import { useSyncExternalStore } from "react";
-import { api, errorText } from "../api";
+import { api, errorText, onActiveHostChanged } from "../api";
 import type { AgentProfile, AgentProvider, ProviderAccountUsage, ProviderUsage, RunLogUsage, UsageWindow } from "../types";
 
 interface UsageState {
@@ -21,6 +21,13 @@ function set(patch: Partial<UsageState>) {
   state = { ...state, ...patch };
   listeners.forEach((fn) => fn());
 }
+
+// The accounts live on the host. An answer still under way from the previous one is dropped.
+onActiveHostChanged(() => {
+  inflight = null;
+  set({ accounts: null, loading: false, error: null, fetchedAt: 0 });
+  if (listeners.size) void refreshUsage(0);
+});
 
 const allWindows = () => state.accounts?.flatMap((a) => a.windows) ?? [];
 
@@ -56,18 +63,19 @@ export function refreshUsage(maxAgeMs = 60_000): Promise<void> {
   if (inflight) return inflight;
   if (state.accounts && Date.now() - state.fetchedAt < maxAgeMs && !resetElapsed()) return Promise.resolve();
   set({ loading: true });
-  inflight = api
+  const request: Promise<void> = api
     .getAccountsUsage()
     .then(
-      (accounts) => set({ accounts, error: null, fetchedAt: Date.now() }),
-      (err) => set({ error: errorText(err), fetchedAt: Date.now() }),
+      (accounts) => { if (inflight === request) set({ accounts, error: null, fetchedAt: Date.now() }); },
+      (err) => { if (inflight === request) set({ error: errorText(err), fetchedAt: Date.now() }); },
     )
     .finally(() => {
+      if (inflight !== request) return;
       inflight = null;
       set({ loading: false });
       scheduleResetRefresh();
     });
-  return inflight;
+  return (inflight = request);
 }
 
 function onVisible() {

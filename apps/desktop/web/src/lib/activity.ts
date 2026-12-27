@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { api, errorText, onAgentEvent, onBoardChanged, onGpuBusy, onPluginProgress } from "../api";
+import { api, errorText, getActiveHostId, onActiveHostChanged, onAgentEvent, onBoardChanged, onGpuBusy, onPluginProgress } from "../api";
 import { IMAGE_MODELS, type CanvasArtifact, type PluginInfo } from "../types";
 
 /** Live generation jobs of this app: plugin jobs, cloud requests and generations run by agents. */
@@ -78,8 +78,8 @@ function end(id: string) {
 /** Other windows (a popped-out canvas) run their own requests, so starts and ends are shared. */
 const bus = typeof BroadcastChannel === "undefined" ? undefined : new BroadcastChannel("sietch.activity");
 const own = new Set<string>();
-bus?.addEventListener("message", ({ data }: MessageEvent<{ start?: ActivityJob; end?: string }>) => {
-  if (data.start) start(data.start);
+bus?.addEventListener("message", ({ data }: MessageEvent<{ start?: ActivityJob; hostId?: string; end?: string }>) => {
+  if (data.start && data.hostId === getActiveHostId()) start(data.start);
   if (data.end) end(data.end);
 });
 if (typeof window !== "undefined") window.addEventListener("pagehide", () => own.forEach((id) => bus?.postMessage({ end: id })));
@@ -103,7 +103,7 @@ export function trackGenerationStart(req: {
   };
   own.add(job.id);
   start(job);
-  bus?.postMessage({ start: job });
+  bus?.postMessage({ start: job, hostId: getActiveHostId() });
   return job.id;
 }
 
@@ -161,6 +161,13 @@ export async function cancelActivity(job: ActivityJob) {
 }
 
 // ------------------------------------------------------------------ host events
+
+// Jobs of the previous host go on, but nothing here would hear them end.
+onActiveHostChanged(() => {
+  timers.forEach((timer) => clearTimeout(timer));
+  timers.clear();
+  publish({ jobs: [], gpu: { busy: false } });
+});
 
 const warn = (err: unknown) => console.warn("[sietch] activity listener failed:", errorText(err));
 

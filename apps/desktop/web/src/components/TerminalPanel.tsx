@@ -3,7 +3,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { RotateCcw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { api, errorText, onTerminalData, onTerminalExit } from "../api";
+import { useHostApi } from "../lib/useHostApi";
+import { errorText, onTerminalData, onTerminalExit } from "../api";
 import { isGlassTheme } from "../lib/theme";
 import type { AppTheme } from "../types";
 
@@ -50,6 +51,7 @@ function enqueue(id: string, job: () => Promise<void>) {
 }
 
 export function TerminalPanel({ tileId, spaceDir, theme, topInset = 0, onClose }: Props) {
+  const api = useHostApi();
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
   const restart = useRef(() => {});

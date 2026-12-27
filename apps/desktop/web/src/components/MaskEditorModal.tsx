@@ -1,7 +1,8 @@
 import { ModalSurface } from "./ModalSurface";
 import { Brush, Eraser, Loader2, Trash, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
-import { api, blobToBase64, errorText, mediaSrc } from "../api";
+import { useHostApi } from "../lib/useHostApi";
+import { blobToBase64, errorText, mediaSrc } from "../api";
 import type { CanvasArtifact } from "../types";
 import { artifactCaption } from "../lib/artifact";
 
@@ -57,6 +58,7 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
   const current = useRef<Stroke | null>(null);
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
   const [saving, setSaving] = useState(false);
+  const api = useHostApi();
   const src = mediaSrc(artifact.filePath);
 
   // Fit the natural-size stage into the available viewport.

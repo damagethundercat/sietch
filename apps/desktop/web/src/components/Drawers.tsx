@@ -1,6 +1,8 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Check, File, Film, Folder, FolderOpen, Music, Plus, RefreshCw, SlidersHorizontal, Square } from "lucide-react";
-import { api, errorText, isMediaMime, mediaKindForMime, mediaMime, mediaSrc } from "../api";
+import { Check, Copy, File, Film, Folder, FolderOpen, Music, Plus, RefreshCw, SlidersHorizontal, Square } from "lucide-react";
+import { copyText } from "../lib/clipboard";
+import { useHostApi } from "../lib/useHostApi";
+import { errorText, isMediaMime, mediaKindForMime, mediaMime, mediaSrc } from "../api";
 import type { CacheCleanupOptions, CompressAssetsRequest, CompressAssetsResult, CanvasArtifact, PluginInfo, SkillEntry, SpaceBoard, SpaceStorageSummary, WorkspaceFileEntry } from "../types";
 import {
   canCancel,
@@ -72,6 +74,7 @@ const PANE_BODY = "scroll-thin -mr-1 min-h-0 flex-1 overflow-y-auto pr-1 pb-2";
 
 /** The skills agents can use in this Space, its own first. */
 function useSpaceSkills(spaceDir: string) {
+  const api = useHostApi();
   const version = useSkillsVersion();
   const [skills, setSkills] = useState<SkillEntry[] | null>(null);
   const [error, setError] = useState("");
@@ -89,9 +92,10 @@ function useSpaceSkills(spaceDir: string) {
 }
 
 /** `onOpen` without a slug opens the whole list. */
-function Skills({ spaceDir, state: { skills, error, setError }, onOpen }: {
-  spaceDir: string; state: ReturnType<typeof useSpaceSkills>; onOpen?: (slug?: string) => void;
+function Skills({ spaceDir, isRemote, state: { skills, error, setError }, onOpen }: {
+  spaceDir: string; isRemote?: boolean; state: ReturnType<typeof useSpaceSkills>; onOpen?: (slug?: string) => void;
 }) {
+  const api = useHostApi();
   const [limit, setLimit] = useState(SKILLS_PAGE);
   const act = async (task: () => Promise<unknown>) => {
     setError("");
@@ -112,9 +116,11 @@ function Skills({ spaceDir, state: { skills, error, setError }, onOpen }: {
               <SlidersHorizontal size={14} />
             </button>
           )}
-          <button className="icon-btn" title="폴더 열기" aria-label="스킬 폴더 열기" onClick={() => void act(() => api.openSkillsFolder("space", { spaceDir }))}>
-            <FolderOpen size={14} />
-          </button>
+          {!isRemote && (
+            <button className="icon-btn" title="폴더 열기" aria-label="스킬 폴더 열기" onClick={() => void act(() => api.openSkillsFolder("space", { spaceDir }))}>
+              <FolderOpen size={14} />
+            </button>
+          )}
           <button className="icon-btn" title="새로고침" aria-label="스킬 새로고침" onClick={() => void act(async () => {})}>
             <RefreshCw size={14} />
           </button>
@@ -375,13 +381,15 @@ const SCOPES = {
 } satisfies Record<FileScope, { name: string; kinds: [string, (f: WorkspaceFileEntry) => boolean][] }>;
 
 /** One folder of the Space: its size, a filter and its files. */
-function FilePane({ cleanup, compress, scope, files, summary, onReload, onOpenFolder, onClean, onAdd, onPreviewFile }: Optimize & {
+function FilePane({ isRemote, cleanup, compress, scope, files, summary, onReload, onOpenFolder, onClean, onAdd, onPreviewFile }: Optimize & {
   scope: FileScope;
   /** Null until loaded. */
   files: WorkspaceFileEntry[] | null;
   summary: SpaceStorageSummary | null;
   onReload: () => void;
+  /** Copies the path instead when the files are on another machine. */
   onOpenFolder: () => void;
+  isRemote?: boolean;
   onClean?: (paths: string[]) => Promise<void>;
   onAdd?: (path: string) => void;
   onPreviewFile?: PreviewFile;
@@ -410,8 +418,8 @@ function FilePane({ cleanup, compress, scope, files, summary, onReload, onOpenFo
             onClick={() => setCleaning(!cleaning)}>{onClean ? "정리" : "압축"}</button>
         )}
         <span className="flex">
-          <button className="icon-btn" title="Space 폴더 열기" aria-label="Space 폴더 열기" onClick={onOpenFolder}>
-            <FolderOpen size={14} />
+          <button className="icon-btn" title={isRemote ? "Space 경로 복사" : "Space 폴더 열기"} aria-label={isRemote ? "Space 경로 복사" : "Space 폴더 열기"} onClick={onOpenFolder}>
+            {isRemote ? <Copy size={14} /> : <FolderOpen size={14} />}
           </button>
           <button className="icon-btn" title="새로고침" aria-label="파일 새로고침" onClick={onReload}>
             <RefreshCw size={14} />
@@ -460,7 +468,8 @@ type Tab = (typeof TABS)[number][0];
 /** The drawer unmounts when it closes, and comes back on the same tab. */
 let lastTab: Tab = "scratch";
 
-export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPreviewFile?: PreviewFile; onOpenSkill?: (slug?: string) => void; board: SpaceBoard; promote: (paths: string[]) => void }) {
+export function Files({ board, isRemote, promote, onPreviewFile, onOpenSkill }: { onPreviewFile?: PreviewFile; onOpenSkill?: (slug?: string) => void; board: SpaceBoard; isRemote?: boolean; promote: (paths: string[]) => void }) {
+  const api = useHostApi();
   const { spaceDir } = board;
   const [files, setFiles] = useState<WorkspaceFileEntry[] | null>(null);
   const [summary, setSummary] = useState<SpaceStorageSummary | null>(null);
@@ -543,14 +552,15 @@ export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPrevie
       </div>
       <div role="tabpanel" aria-label={TABS.find(([id]) => id === tab)![1]} className="flex min-h-0 flex-1 flex-col">
         {tab !== "skills" && error && <p role="alert" className="px-1 pt-2 text-danger [overflow-wrap:anywhere]">{error}</p>}
-        {tab === "skills" ? <Skills spaceDir={spaceDir} state={skills} onOpen={onOpenSkill} /> : (
+        {tab === "skills" ? <Skills spaceDir={spaceDir} isRemote={isRemote} state={skills} onOpen={onOpenSkill} /> : (
           <FilePane
             key={tab}
             scope={tab}
             files={byScope[tab]}
             summary={summary}
             onReload={reload}
-            onOpenFolder={() => void api.openSpaceFolder(spaceDir).catch((e) => setError(errorText(e)))}
+            isRemote={isRemote}
+            onOpenFolder={() => void (isRemote ? copyText(spaceDir) : api.openSpaceFolder(spaceDir)).catch((e) => setError(errorText(e)))}
             cleanup={async options => {
               try {
                 setSummary(await api.cleanupSpaceCaches(spaceDir, options));
@@ -566,7 +576,8 @@ export function Files({ board, promote, onPreviewFile, onOpenSkill }: { onPrevie
               return result;
             }}
             onClean={tab === "scratch" ? clean : undefined}
-            onAdd={tab === "scratch" ? add : undefined}
+            // Importing reads files of this device, never those of a remote host.
+            onAdd={tab === "scratch" && !isRemote ? add : undefined}
             onPreviewFile={onPreviewFile}
           />
         )}

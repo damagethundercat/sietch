@@ -1,6 +1,7 @@
 import { type CSSProperties, type PointerEvent, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, ChevronDown, Images, LayoutGrid, PictureInPicture2, Pencil, Plus, Puzzle, Search, Terminal, Trash2, X } from "lucide-react";
-import { api, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow } from "../api";
+import { api, apiFor, errorText, isTauri, onPanelDockHover, onPanelRedock, onPanelWindow } from "../api";
+import { LOCAL_HOST_ID, spaceKey } from "../lib/hosts";
 import { agentTitle, byRecency, chatSubagents, chatTitle, isAgentId, type AgentSession, type Chat } from "../agentSession";
 import type { PanelDockEvent, SpaceBoard, SpaceWorkspaceItem, SpaceWorkspacesState } from "../types";
 import { Menu } from "./AgentControls";
@@ -214,7 +215,7 @@ interface DockState {
 }
 type Save = { dir: string; data: Data; json: string; timer: number };
 
-export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?: "error") => void, session: AgentSession, panelsReady: boolean) {
+export function useDock(hostId: string, spaceDir: string | undefined, toast: (msg: string, kind?: "error") => void, session: AgentSession, panelsReady: boolean) {
   const [state, setState] = useState<DockState>({ data: null, savable: false, recent: [], popped: [], scratchpad: { open: false, items: [], activeId: null } });
   // Callbacks run between renders (IPC events, awaits), so they read and write through this ref.
   const latest = useRef(state);
@@ -224,8 +225,13 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     latest.current = next;
     setState(next);
   }
-  const dirRef = useRef(spaceDir);
-  dirRef.current = spaceDir;
+  const hostApi = apiFor(hostId);
+  /** Every layout in here is filed under this. Only backend calls take the bare path. */
+  const key = spaceDir && spaceKey(hostId, spaceDir);
+  const dirRef = useRef(key);
+  dirRef.current = key;
+  /** How to save a layout, also after the app moved to another host. */
+  const savers = useRef(new Map<string, (data: Data) => Promise<void>>());
   const [overview, setOverview] = useState(false);
   const [palette, setPalette] = useState(false);
   /** The last workspace switch: tiles slide in from this side (-1 left, 1 right). */
@@ -251,7 +257,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     if (saved.current.get(dir) === json) return;
     saved.current.set(dir, json);
     writes.current = writes.current
-      .then(() => api.saveWorkspaces(dir, data))
+      .then(() => savers.current.get(dir)?.(data))
       .then(() => {
         if (legacyOwner.current === dir) localStorage.removeItem(LEGACY_KEY);
       })
@@ -287,7 +293,8 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     const version = ++loadVersion.current;
     flush();
     setOverview(false);
-    if (!spaceDir) return;
+    if (!spaceDir || !key) return;
+    savers.current.set(key, (data) => hostApi.saveWorkspaces(spaceDir, data));
     function swap(dir: string, data: Data, savable: boolean) {
       // Pop-out windows follow the active Space, so their tiles stay out of the new layout too.
       const popped = latest.current.popped.map((p) => {
@@ -298,15 +305,15 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       const taken = new Set([...data.workspaces.flatMap((w) => leaves(w.tree).map((l) => l.id)), ...popped.map((p) => p.id)]);
       commit({ dir, data, savable, recent: [data.activeWorkspaceId], popped, scratchpad: readScratchpad(dir, taken) });
     }
-    const known = cache.current.get(spaceDir);
-    if (known) swap(spaceDir, known, true);
+    const known = cache.current.get(key);
+    if (known) swap(key, known, true);
     else
       void (async () => {
         let data: Data | null = null;
         let savable = true;
         try {
           await writes.current;
-          const raw = await api.getWorkspaces(spaceDir);
+          const raw = await hostApi.getWorkspaces(spaceDir);
           if (raw) data = readWorkspaces(raw);
         } catch (e) {
           savable = false;
@@ -314,25 +321,25 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
             toast("워크스페이스를 불러오지 못해 이번 변경은 저장되지 않습니다: " + errorText(e), "error");
         }
         if (version !== loadVersion.current) return;
-        if (data) saved.current.set(spaceDir, JSON.stringify(data));
+        if (data) saved.current.set(key, JSON.stringify(data));
         else {
-          saved.current.delete(spaceDir);
-          const legacy = savable ? readLegacy() : null;
-          if (legacy) legacyOwner.current = spaceDir;
+          saved.current.delete(key);
+          const legacy = savable && hostId === LOCAL_HOST_ID ? readLegacy() : null;
+          if (legacy) legacyOwner.current = key;
           const id = newWorkspaceId();
           data = { version: 1, activeWorkspaceId: id, workspaces: [{ id, name: "기본", tree: legacy ?? preset() }] };
         }
-        swap(spaceDir, data, savable);
+        swap(key, data, savable);
       })();
     return () => {
       loadVersion.current++;
     };
-  }, [spaceDir]);
+  }, [key]);
 
   // ---------------------------------------------------------------- derived view
 
   /** False while the shown layout still belongs to the previous Space. It is displayed but not editable then. */
-  const ready = !!state.data && !!spaceDir && state.dir === spaceDir;
+  const ready = !!state.data && !!key && state.dir === key;
   const current = ready ? state.data : null;
   const workspaces = state.data?.workspaces ?? [];
   const workspace = state.data ? activeOf(state.data) : null;
@@ -375,9 +382,9 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   const reconciled = useRef(new Set<string>());
   useEffect(() => {
     // Ensuring tiles before sessions.json loads would mint blank sessions that shadow saved chats.
-    if (!spaceDir || !current || !session.hydrated) return;
-    if (!reconciled.current.has(spaceDir)) {
-      reconciled.current.add(spaceDir);
+    if (!key || !current || !session.hydrated) return;
+    if (!reconciled.current.has(key)) {
+      reconciled.current.add(key);
       const next = reconcileTiles(current, session, new Set([...popped, ...scratchpad.items].map((p) => p.id)));
       if (next) {
         edit(() => next.data);
@@ -387,7 +394,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     }
     const ids = [...current.workspaces.flatMap((w) => leaves(w.tree).map((l) => l.id)), ...[...popped, ...scratchpad.items].map((p) => p.id)];
     for (const id of ids) if (isAgentId(id)) session.ensure(id);
-  }, [state, spaceDir, session.ensure, session.hydrated]);
+  }, [state, key, session.ensure, session.hydrated]);
   useEffect(() => {
     if (!panelsReady || !current) return;
     for (const { id, panelId } of scratchpad.items)
@@ -581,7 +588,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
   async function createSession(from?: string) {
     const id = await session.create(session.get(from ?? "")?.provider ?? session.provider);
     if (!id) toast("대화 기록을 불러오는 중입니다. 잠시 후 다시 시도하세요");
-    return id && dirRef.current === spaceDir ? id : null;
+    return id && dirRef.current === key ? id : null;
   }
   /** Opens an agent tile: the latest closed conversation, or a new one when all are on screen. */
   async function add(target = focused) {
@@ -620,7 +627,7 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
       return error(e);
     }
     const next = id === tileId ? closedSession(id) ?? (await createSession(tileId)) : null;
-    if ((id === tileId && !next) || dirRef.current !== spaceDir) return;
+    if ((id === tileId && !next) || dirRef.current !== key) return;
     // Layouts first: a tile left behind would bring the session back as an empty one.
     if (next) switchSession(tileId, next);
     edit((d) => ({

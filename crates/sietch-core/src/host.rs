@@ -73,7 +73,11 @@ fn identity(settings: &Settings) -> anyhow::Result<String> {
     let data: Value = serde_json::from_reader(std::fs::File::open(path)?)?;
     Ok(uuid::Uuid::parse_str(data["serverId"].as_str().unwrap_or_default())?.to_string())
 }
+pub trait RemoteControl: Send + Sync {
+    fn control(&self, method: &str, params: Value) -> Result<Value, String>;
+}
 pub struct HostRuntime {
+    pub remote: Option<Arc<dyn RemoteControl>>,
     pub backend: Arc<Backend>,
     terminals: Arc<TerminalManager>,
     events: broadcast::Sender<HostEvent>,
@@ -126,6 +130,7 @@ impl HostRuntime {
             started_at: chrono::Utc::now().to_rfc3339(),
         };
         Ok(Self {
+            remote: None,
             backend,
             info,
             events,
@@ -158,6 +163,14 @@ impl HostRuntime {
         }
         match method {
             "list_active_runs" => call!(list_active_runs, space_dir: Option<String>),
+            "get_remote_daemon_status"
+            | "set_remote_access"
+            | "create_pairing_offer"
+            | "revoke_paired_client" => self
+                .remote
+                .as_ref()
+                .ok_or("Remote control unavailable in embedded mode")?
+                .control(method, params),
             "get_host_info" => Ok(json!(self.info)),
             "spawn_terminal" => {
                 call!(spawn_terminal, id: Option<String>, cwd: String, cols: u16, rows: u16, shell: Option<String>)

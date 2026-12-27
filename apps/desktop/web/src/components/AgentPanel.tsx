@@ -4,7 +4,8 @@ import { MediaThumb } from "./MediaThumb";
 import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
 import { Minimize2, ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Music, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
-import { api, blobToBase64, errorText, mediaSrc } from "../api";
+import { api, blobToBase64, errorText, getActiveHostId, mediaSrc } from "../api";
+import { spaceKey } from "../lib/hosts";
 import { artifactCaption, audioFormat, formatDuration } from "../lib/artifact";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
 import { compactTokens, contextUsage, pct } from "../lib/usage";
@@ -135,7 +136,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   // Fast Mode set by hand wins over the profile and leaves the rest of it alone.
   const profile = savedProfile && fastMode !== undefined ? { ...savedProfile, fastMode } : savedProfile;
   const chatSettings = settings && profileSettings(settings, profile);
-  const draftKey = JSON.stringify([board?.spaceDir, id]);
+  const draftKey = JSON.stringify([board && spaceKey(getActiveHostId(), board.spaceDir), id]);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const draft = drafts[draftKey] ?? savedDrafts.get(draftKey) ?? EMPTY_DRAFT;
   const { text: input, attached, pins } = draft;

@@ -34,14 +34,14 @@ fn sdk_asset(mime: &'static str, body: &'static str) -> impl axum::response::Int
     )
 }
 
-pub(crate) async fn sdk_js() -> impl axum::response::IntoResponse {
+pub async fn sdk_js() -> impl axum::response::IntoResponse {
     sdk_asset(
         "application/javascript; charset=utf-8",
         include_str!("../assets/sietch-panel.js"),
     )
 }
 
-pub(crate) async fn sdk_css() -> impl axum::response::IntoResponse {
+pub async fn sdk_css() -> impl axum::response::IntoResponse {
     sdk_asset(
         "text/css; charset=utf-8",
         include_str!("../assets/sietch-panel.css"),
@@ -704,4 +704,37 @@ async fn request_snapshot(
         result["diagnostics"] = json!(d)
     }
     Ok(Json(result))
+}
+#[test]
+fn sdk_upload_panel_id_is_independent_of_proxy_prefix() {
+    let script = r#"
+        const assert = require('node:assert/strict');
+        const events = {};
+        global.window = { parent: { postMessage() {} }, addEventListener(type, fn) { events[type] = fn; } };
+        global.document = { referrer: '', documentElement: { dataset: {} } };
+        global.fetch = async (_, options) => ({
+            ok: true,
+            json: () => JSON.parse(decodeURIComponent(options.headers['X-Sietch-Meta']))
+        });
+        require('./assets/sietch-panel.js');
+        const sdk = window.SietchPanel.connect();
+        events.message({ source: window.parent, origin: 'https://localhost', data: {
+            type: 'sietch:context', sdkVersion: 2, spaceDir: '/space', plugin: { id: 'plugin' },
+            urls: { commitUrl: '/commit', snapshotUrl: '/snapshot' }
+        }});
+        (async () => {
+            for (const prefix of ['', '/proxy/nonce/hosts/host-id/bridge']) {
+                global.location = new URL('http://127.0.0.1' + prefix + '/plugin-ui/key/plugin/panel%20id/index.html');
+                for (const upload of [sdk.commit, sdk.snapshot]) {
+                    assert.equal((await upload({}, {})).panelId, 'panel id');
+                }
+            }
+        })().catch(e => { console.error(e); process.exitCode = 1; });
+    "#;
+    let status = std::process::Command::new("node")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["-e", script])
+        .status()
+        .expect("Node.js is required for SDK tests");
+    assert!(status.success());
 }

@@ -24,7 +24,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod remote;
 struct Server {
+    remote: Arc<remote::RemoteController>,
     host: HostRuntime,
     token: String,
     stop: watch::Sender<bool>,
@@ -51,6 +53,12 @@ async fn run() -> Result<()> {
     } else {
         "run".into()
     };
+    let action = if command == "remote" {
+        args.next().context("Expected status, enable or disable")?
+    } else {
+        String::new()
+    };
+    let mut ttl = 300u64;
     let mut home = None;
     let mut addr: IpAddr = "127.0.0.1".parse()?;
     let mut port = None;
@@ -63,7 +71,8 @@ async fn run() -> Result<()> {
                 ))
             }
             "--host" if command == "run" => addr = args.next().context("Expected IP")?.parse()?,
-            "--port" if command == "run" => {
+            "--ttl" if command == "pair" => ttl = args.next().context("Expected TTL")?.parse()?,
+            "--port" if command == "run" || command == "remote" => {
                 port = Some(args.next().context("Expected port")?.parse::<u16>()?)
             }
             "--json" if command == "status" => json_output = true,
@@ -88,6 +97,33 @@ async fn run() -> Result<()> {
                     "sietchd {} running at {} (PID {})",
                     client.info.version, client.info.url, client.info.pid
                 )
+            }
+            return Ok(());
+        }
+        "pair" | "remote" => {
+            let client = DaemonClient::read(&dir).context("Start sietchd first")?;
+            client.verify().await?;
+            let (method, params) = match (command.as_str(), action.as_str()) {
+                ("pair", _) => ("create_pairing_offer", json!({"ttlSecs":ttl})),
+                (_, "status") => ("get_remote_daemon_status", json!({})),
+                (_, "enable" | "disable") => (
+                    "set_remote_access",
+                    json!({"enabled":action=="enable","port":port}),
+                ),
+                _ => anyhow::bail!("Expected status, enable or disable"),
+            };
+            let v = client
+                .call(method, params)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            if command == "pair" {
+                println!(
+                    "{}\nExpires {}",
+                    v["offerUri"].as_str().unwrap(),
+                    v["expiresAt"]
+                )
+            } else {
+                println!("{v}")
             }
             return Ok(());
         }
@@ -144,7 +180,15 @@ async fn run() -> Result<()> {
         },
     )?;
     let (stop, mut rx) = watch::channel(false);
-    let state = Arc::new(Server { host, token, stop });
+    let remote = remote::RemoteController::new(dir.clone())?;
+    host.remote = Some(remote.clone());
+    let state = Arc::new(Server {
+        host,
+        token,
+        stop,
+        remote: remote.clone(),
+    });
+    remote.start(&state)?;
     let app = Router::new()
         .route(
             "/api/info",

@@ -9,6 +9,12 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
+sietch-protocol={path="../../../crates/sietch-protocol"}
+chrono="0.4"
+futures-util="0.3"
+tokio-stream="0.1"
+url="2"
+
 tokio = { version="1", features=["time"] }
 sietch-core = { path = "../../../crates/sietch-core" }
 tauri = { version = "2", features = ["protocol-asset"] }
@@ -17,5 +23,11 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 
+axum="0.8"
+uuid={version="1",features=["v4"]}
+hostname="0.4"
+base64="0.22"
+mime_guess="2"
+tempfile="3"
 [build-dependencies]
 tauri-build = "2"

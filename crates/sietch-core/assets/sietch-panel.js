@@ -80,9 +80,11 @@
       if (!url || new URL(url, location.href).origin !== location.origin) {
         throw new Error("Missing or invalid Sietch upload URL");
       }
+      const parts = location.pathname.split("/");
+      const ui = parts.indexOf("plugin-ui");
+      const panelId = ui >= 0 ? decodeURIComponent(parts[ui + 3] || "") : "";
       const info = {
-        panelId: decodeURIComponent(location.pathname.split("/")[4] || ""),
-        ...meta, spaceDir: context.spaceDir, pluginId: context.plugin.id
+        ...meta, panelId, spaceDir: context.spaceDir, pluginId: context.plugin.id
       };
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);

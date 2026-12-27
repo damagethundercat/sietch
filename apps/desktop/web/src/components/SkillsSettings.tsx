@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { ChevronRight, Download, FolderOpen, Plus, RefreshCw } from "lucide-react";
-import { api, errorText, isTauri, pickFolder } from "../api";
+import { api, canPickPath, errorText, isRemoteHost, pickFolder } from "../api";
 import { notifySkillsChanged, skillTemplate, useSkillsVersion, validSkillSlug } from "../lib/skills";
 import type { ExternalSkillSource, SkillEntry, SkillScope } from "../types";
 import { alert, button, field, iconButton, list, pill, PluginAvatar, rowButton, rows, SearchField, Segmented, Switch, type Run, type Toast } from "./pluginUi";
@@ -261,7 +261,7 @@ function ImportPanel({ spaceDir, busy, importFrom }: {
   const repoValid = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/.test(repo);
   const pickLocal = async () => {
     try {
-      const dir = isTauri ? await pickFolder("스킬 폴더 선택") : path.trim();
+      const dir = canPickPath() ? await pickFolder("스킬 폴더 선택") : path.trim();
       if (dir) local(dir);
     } catch (err) {
       void importFrom(() => Promise.reject(err));
@@ -285,11 +285,11 @@ function ImportPanel({ spaceDir, busy, importFrom }: {
         {!sources?.length && <p className="text-fg-muted">{sourceError || (sources ? "감지된 스킬 폴더가 없습니다." : "찾는 중…")}</p>}
       </div>
       <div className="space-y-2 px-4 py-3.5">
-        <p className="text-fg">로컬 폴더</p>
+        <p className="text-fg">{isRemoteHost() ? "원격 호스트 폴더" : "로컬 폴더"}</p>
         <div className="flex flex-wrap items-center gap-2">
-          {isTauri ? <span className="min-w-0 flex-1 text-fg-muted">스킬 폴더 하나 또는 여러 스킬이 든 상위 폴더</span>
-            : <input className={field + " flex-1"} aria-label="스킬 폴더" placeholder="미리보기용 폴더 경로" value={path} onChange={e => setPath(e.target.value)} />}
-          <button type="button" className={button} disabled={!isTauri && !path.trim()} onClick={() => void pickLocal()}><FolderOpen size={14} />폴더 선택</button>
+          {canPickPath() ? <span className="min-w-0 flex-1 text-fg-muted">스킬 폴더 하나 또는 여러 스킬이 든 상위 폴더</span>
+            : <input className={field + " flex-1"} aria-label="스킬 폴더" placeholder={isRemoteHost() ? "원격 호스트의 폴더 경로" : "미리보기용 폴더 경로"} value={path} onChange={e => setPath(e.target.value)} />}
+          <button type="button" className={button} disabled={!canPickPath() && !path.trim()} onClick={() => void pickLocal()}><FolderOpen size={14} />{isRemoteHost() ? "가져오기" : "폴더 선택"}</button>
         </div>
       </div>
       <form className="space-y-2 px-4 py-3.5" onSubmit={e => { e.preventDefault(); if (repoValid) void importFrom(() => api.importSkillsGithub(scope, repo, options)); }}>

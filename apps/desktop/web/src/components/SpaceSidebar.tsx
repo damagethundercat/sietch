@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type PointerEvent as ReactPointerEvent, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type PointerEvent as ReactPointerEvent, type ReactNode, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronRight, Copy, Folder, FolderMinus, FolderOpen, FolderPlus, Pencil, Pin, PinOff, Plus, X } from "lucide-react";
-import { api, errorText, isTauri, pickFolder } from "../api";
+import { Check, ChevronRight, Copy, Ellipsis, Folder, FolderMinus, FolderOpen, FolderPlus, Laptop, Loader2, Monitor, Pencil, Pin, PinOff, Plus, RefreshCw, Server, Unplug, X } from "lucide-react";
+import { api, apiFor, errorText, isTauri, pickFolder } from "../api";
+import { copyText } from "../lib/clipboard";
+import { LOCAL_HOST_ID, osLabel } from "../lib/hosts";
 import {
   leaveGroup,
   moveGroup,
@@ -16,7 +18,7 @@ import {
   type SpaceGroup,
   type SpaceSlot,
 } from "../lib/prefs";
-import type { SpaceSummary } from "../types";
+import type { HostEntry, HostStatus, SpaceSummary } from "../types";
 import { InlineEditor } from "./Drawers";
 
 const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent);
@@ -29,8 +31,10 @@ const FOCUS = "outline-none! focus-visible:ring-1 focus-visible:ring-inset focus
 
 /** The one name being typed in the sidebar. */
 export type SidebarEdit =
-  | { kind: "new-space"; groupId?: string }
-  | { kind: "rename-space"; dir: string }
+  /** Without a `hostId` it is about this device. */
+  | { kind: "new-space"; groupId?: string; hostId?: string }
+  | { kind: "rename-space"; dir: string; hostId?: string }
+  | { kind: "rename-host"; hostId: string }
   /** `dir` is the Space that moves into the new group. */
   | { kind: "new-group"; dir?: string }
   | { kind: "rename-group"; id: string };
@@ -178,36 +182,36 @@ function useSidebarDrag(onDrop: (item: DragItem, target: DropTarget) => void) {
   return { list, placeGhost, start, drag };
 }
 
-async function copyText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.style.cssText = "position:fixed;opacity:0";
-    document.body.append(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    if (!ok) throw new Error("클립보드를 사용할 수 없습니다");
-  }
-}
-
 const DropLine = ({ after }: { after?: boolean }) => (
   <span data-drop-line={after ? "after" : "before"} className={`pointer-events-none absolute inset-x-1 z-10 h-[2px] rounded-full bg-accent ${after ? "-bottom-px" : "-top-px"}`} />
 );
 const DROP_INTO = "ring-1 ring-inset ring-accent/70 bg-tint/[0.07]";
 
-export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreate, onRename, onToast }: {
-  spaces: SpaceSummary[];
+export function SpaceSidebar({ hosts, hostSpaces, activeHostId, activeDir: shownDir, edit, setEdit, onOpen: openOn, onCreate: createOn, onRename: renameOn, onHosts, onPair, onToast }: {
+  /** This device and every paired remote host. */
+  hosts: HostEntry[];
+  /** By host id. Missing until a host has answered. */
+  hostSpaces: Record<string, SpaceSummary[]>;
+  activeHostId: string;
+  /** The open Space of the active host. */
   activeDir?: string;
   edit: SidebarEdit | null;
   setEdit: Dispatch<SetStateAction<SidebarEdit | null>>;
-  onOpen: (dir: string) => void;
-  onCreate: (title: string, groupId?: string) => void;
-  onRename: (dir: string, title: string) => void;
+  onOpen: (hostId: string, dir: string) => void;
+  onCreate: (hostId: string, title: string, groupId?: string) => void;
+  onRename: (hostId: string, dir: string, title: string) => void;
+  onHosts: (hosts: HostEntry[]) => void;
+  onPair: () => void;
   onToast: (msg: string, kind?: "info" | "error") => void;
 }) {
+  // Pins, groups and the manual order belong to the Spaces of this device.
+  const spaces = hostSpaces[LOCAL_HOST_ID] ?? [];
+  const activeDir = activeHostId === LOCAL_HOST_ID ? shownDir : undefined;
+  const onOpen = (dir: string) => openOn(LOCAL_HOST_ID, dir);
+  const onCreate = (title: string, groupId?: string) => createOn(LOCAL_HOST_ID, title, groupId);
+  const onRename = (dir: string, title: string) => renameOn(LOCAL_HOST_ID, dir, title);
+  const local = hosts.find((h) => h.isLocal);
+  const remotes = hosts.filter((h) => !h.isLocal);
   const stored = useSpaceGroups();
   const { groups } = stored;
   const [menu, setMenu] = useState<{ dir: string; x: number; y: number } | null>(null);
@@ -255,7 +259,7 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
 
   const spaceRow = (s: SpaceSummary, section: string) => {
     const dir = s.spaceDir;
-    if (edit?.kind === "rename-space" && edit.dir === dir) {
+    if (edit?.kind === "rename-space" && !edit.hostId && edit.dir === dir) {
       return <div key={dir}>{editor(s.title, undefined, (title) => onRename(dir, title))}</div>;
     }
     const active = dir === activeDir;
@@ -373,9 +377,6 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
           <button className={`icon-btn h-[26px]! w-[26px]! ${FOCUS}`} title="새 그룹" onClick={() => setEdit({ kind: "new-group" })}>
             <FolderPlus size={15} />
           </button>
-          <button className={`icon-btn h-[26px]! w-[26px]! ${FOCUS}`} title="새 Space" onClick={() => setEdit({ kind: "new-space" })}>
-            <Plus size={15} />
-          </button>
           <button
             className={`icon-btn h-[26px]! w-[26px]! ${FOCUS}`}
             title={isTauri ? "폴더 열기" : "데스크톱 앱에서 사용 가능"}
@@ -390,6 +391,16 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
         </div>
       </div>
       <div ref={list} className="scroll-thin flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pt-1.5 pb-2">
+        <div className="flex h-[30px] shrink-0 items-center gap-1.5 pr-1 pl-1.5">
+          {local && <HostIcon platform={local.platform} />}
+          <span className="min-w-0 truncate text-[12.5px] font-medium text-fg-soft" title={local?.hostname || undefined}>이 기기</span>
+          {local && <span className="shrink-0 text-[11px] text-fg-faint">{osLabel(local.platform)}</span>}
+          <StatusDot status={local?.status ?? "online"} />
+          {local?.gpuBusy && <GpuPill />}
+          <button className={`icon-btn ml-auto size-[24px]! ${FOCUS}`} title="새 Space" aria-label="이 기기에 새 Space" onClick={() => setEdit({ kind: "new-space" })}>
+            <Plus size={14} />
+          </button>
+        </div>
         {pinned.length > 0 && (
           <section aria-label="고정된 Space" className="mb-1 shrink-0 space-y-px border-b-[0.5px] border-line-2 pb-1">
             {pinned.map((s) => spaceRow(s, PINNED))}
@@ -400,10 +411,10 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
         <section
           data-ungrouped
           aria-label="그룹 없는 Space"
-          className={`flex-1 shrink-0 space-y-px rounded-md ${into(UNGROUPED) ? DROP_INTO : canUngroup ? "ring-1 ring-inset ring-line" : ""}`}
+          className={`shrink-0 space-y-px rounded-md ${remotes.length ? "" : "flex-1"} ${into(UNGROUPED) ? DROP_INTO : canUngroup ? "ring-1 ring-inset ring-line" : ""}`}
         >
           {unpinnedRows(ungroupedDirs).map((s) => spaceRow(s, UNGROUPED))}
-          {edit?.kind === "new-space" && !edit.groupId ? (
+          {edit?.kind === "new-space" && !edit.groupId && !edit.hostId ? (
             newSpace()
           ) : (
             <button className={`session-row text-fg-muted! ${FOCUS}`} onClick={() => setEdit({ kind: "new-space" })}>
@@ -411,6 +422,16 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
             </button>
           )}
         </section>
+        {remotes.map((host) => (
+          <RemoteHostSection key={host.id} host={host} spaces={hostSpaces[host.id]} activeDir={host.id === activeHostId ? shownDir : undefined}
+            edit={edit} setEdit={setEdit} editor={editor} onHosts={onHosts} onToast={onToast}
+            onOpen={(dir) => openOn(host.id, dir)} onCreate={(title) => createOn(host.id, title)} onRename={(dir, title) => renameOn(host.id, dir, title)} />
+        ))}
+      </div>
+      <div className="shrink-0 border-t-[0.5px] border-line px-2 py-1.5">
+        <button className={`session-row text-fg-muted! ${FOCUS}`} onClick={onPair}>
+          <Plus size={15} className="shrink-0" /> 원격 호스트 연결
+        </button>
       </div>
 
       {/* Glass sidebars are containing blocks for fixed children, so these live on the body. */}
@@ -434,7 +455,7 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
               (err) => onToast(`경로를 복사하지 못했습니다: ${errorText(err)}`, "error"),
             )
           }
-          onOpenFolder={() => void api.openSpaceFolder(menu.dir).catch((err) => onToast(`폴더를 열지 못했습니다: ${errorText(err)}`, "error"))}
+          onOpenFolder={() => void apiFor(LOCAL_HOST_ID).openSpaceFolder(menu.dir).catch((err) => onToast(`폴더를 열지 못했습니다: ${errorText(err)}`, "error"))}
           onRename={() => setEdit({ kind: "rename-space", dir: menu.dir })}
           onAssign={(id) => updateSpaceGroups((v) => (id ? moveSpace(v, menu.dir, { section: id }) : leaveGroup(v, menu.dir)))}
           onNewGroup={() => setEdit({ kind: "new-group", dir: menu.dir })}
@@ -448,22 +469,8 @@ export function SpaceSidebar({ spaces, activeDir, edit, setEdit, onOpen, onCreat
 const MENU_ITEM = `menu-item ${FOCUS}`;
 const MENU_ICON = { size: 14, className: "shrink-0 text-fg-muted" };
 
-/** Right-click menu of a Space row. It never moves or changes folders on disk. */
-function SpaceMenu({ dir, x, y, groups, pinned, onClose, onPin, onCopyPath, onOpenFolder, onRename, onAssign, onNewGroup }: {
-  dir: string;
-  x: number;
-  y: number;
-  groups: SpaceGroup[];
-  pinned: boolean;
-  onClose: () => void;
-  onPin: (on: boolean) => void;
-  onCopyPath: () => void;
-  onOpenFolder: () => void;
-  onRename: () => void;
-  /** Without a group the Space leaves its current one. */
-  onAssign: (groupId?: string) => void;
-  onNewGroup: () => void;
-}) {
+/** A menu at a point of the window. Any click inside closes it unless the item stops it. */
+function PopMenu({ x, y, label, onClose, children }: { x: number; y: number; label: string; onClose: () => void; children: ReactNode }) {
   const menu = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -485,13 +492,11 @@ function SpaceMenu({ dir, x, y, groups, pinned, onClose, onPin, onCopyPath, onOp
       window.removeEventListener("blur", close);
     };
   }, []);
-  const current = groups.find((g) => g.spaceDirs.includes(dir));
-  const PinIcon = pinned ? PinOff : Pin;
   return (
     <div
       ref={menu}
       role="group"
-      aria-label="Space 메뉴"
+      aria-label={label}
       className="menu pop-in scroll-thin fixed z-[60] max-h-[calc(100vh-16px)] w-[200px] overflow-y-auto"
       onClick={onClose}
       onContextMenu={(e) => e.preventDefault()}
@@ -508,6 +513,31 @@ function SpaceMenu({ dir, x, y, groups, pinned, onClose, onPin, onCopyPath, onOp
         items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
       }}
     >
+      {children}
+    </div>
+  );
+}
+
+/** Right-click menu of a Space row. It never moves or changes folders on disk. */
+function SpaceMenu({ dir, x, y, groups, pinned, onClose, onPin, onCopyPath, onOpenFolder, onRename, onAssign, onNewGroup }: {
+  dir: string;
+  x: number;
+  y: number;
+  groups: SpaceGroup[];
+  pinned: boolean;
+  onClose: () => void;
+  onPin: (on: boolean) => void;
+  onCopyPath: () => void;
+  onOpenFolder: () => void;
+  onRename: () => void;
+  /** Without a group the Space leaves its current one. */
+  onAssign: (groupId?: string) => void;
+  onNewGroup: () => void;
+}) {
+  const current = groups.find((g) => g.spaceDirs.includes(dir));
+  const PinIcon = pinned ? PinOff : Pin;
+  return (
+    <PopMenu x={x} y={y} label="Space 메뉴" onClose={onClose}>
       <button className={MENU_ITEM} onClick={() => onPin(!pinned)}><PinIcon {...MENU_ICON} />{pinned ? "고정 해제" : "상단 고정"}</button>
       <button className={MENU_ITEM} onClick={onCopyPath}><Copy {...MENU_ICON} />경로 복사</button>
       <button className={MENU_ITEM} onClick={onOpenFolder}><FolderOpen {...MENU_ICON} />{IS_MAC ? "Finder에서 열기" : "탐색기에서 열기"}</button>
@@ -523,6 +553,188 @@ function SpaceMenu({ dir, x, y, groups, pinned, onClose, onPin, onCopyPath, onOp
       ))}
       <button className={MENU_ITEM} onClick={onNewGroup}><FolderPlus {...MENU_ICON} />새 그룹</button>
       {current && <button className={MENU_ITEM} onClick={() => onAssign()}><FolderMinus {...MENU_ICON} />그룹 해제</button>}
-    </div>
+    </PopMenu>
+  );
+}
+
+// ------------------------------------------------------------------ hosts
+
+const HOST_ICONS: Record<string, typeof Monitor> = { windows: Monitor, macos: Laptop };
+function HostIcon({ platform }: { platform: string }) {
+  const Icon = HOST_ICONS[platform.toLowerCase()] ?? Server;
+  return <Icon size={14} className="shrink-0 text-fg-muted" aria-hidden />;
+}
+
+const STATUS: Record<HostStatus, { label: string; dot: string }> = {
+  online: { label: "온라인", dot: "bg-emerald-400" },
+  connecting: { label: "연결 중", dot: "pulse-dot bg-fg-muted" },
+  offline: { label: "오프라인", dot: "bg-fg-faint" },
+  error: { label: "연결 오류", dot: "bg-danger" },
+};
+const StatusDot = ({ status }: { status: HostStatus }) => (
+  <span role="img" aria-label={STATUS[status].label} title={STATUS[status].label} className={`size-[6px] shrink-0 rounded-full ${STATUS[status].dot}`} />
+);
+const HOST_BADGE = "shrink-0 rounded-[4px] border-[0.5px] border-line-2 px-1 text-[10.5px] leading-[15px] font-normal text-fg-muted";
+const GpuPill = () => (
+  <span className={`${HOST_BADGE} flex items-center gap-1 text-fg-soft!`} title="GPU 사용 중">
+    <span className="pulse-dot size-1 rounded-full bg-fg" />GPU
+  </span>
+);
+
+const COLLAPSED_KEY = "sietch.collapsedHosts";
+function readCollapsed(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
+    return Array.isArray(raw) ? raw.filter((id) => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** One paired host and its Spaces, in the order the host gives them. */
+function RemoteHostSection({ host, spaces, activeDir, edit, setEdit, editor, onOpen, onCreate, onRename, onHosts, onToast }: {
+  host: HostEntry;
+  spaces?: SpaceSummary[];
+  activeDir?: string;
+  edit: SidebarEdit | null;
+  setEdit: Dispatch<SetStateAction<SidebarEdit | null>>;
+  editor: (initial: string, placeholder: string | undefined, onDone: (value: string) => void) => ReactNode;
+  onOpen: (dir: string) => void;
+  onCreate: (title: string) => void;
+  onRename: (dir: string, title: string) => void;
+  onHosts: (hosts: HostEntry[]) => void;
+  onToast: (msg: string, kind?: "info" | "error") => void;
+}) {
+  const [collapsed, setCollapsed] = useState(() => readCollapsed().includes(host.id));
+  const [menu, setMenu] = useState<{ x: number; y: number; space?: SpaceSummary } | null>(null);
+  const [leaving, setLeaving] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const online = host.status === "online";
+  const connecting = host.status === "connecting" || busy;
+  const creating = edit?.kind === "new-space" && edit.hostId === host.id;
+
+  const collapse = (next: boolean) => {
+    setCollapsed(next);
+    const rest = readCollapsed().filter((id) => id !== host.id);
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next ? [...rest, host.id] : rest));
+  };
+  const act = async (failure: string, task: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await task();
+    } catch (err) {
+      onToast(`${failure}: ${errorText(err)}`, "error");
+    } finally {
+      setBusy(false);
+      api.listHosts().then(onHosts, () => {});
+    }
+  };
+  const reconnect = () => void act(`${host.name}에 다시 연결하지 못했습니다`, () => api.reconnectRemoteHost(host.id));
+  const openMenu = (x: number, y: number, space?: SpaceSummary) => {
+    setLeaving(false);
+    setMenu({ x, y, space });
+  };
+  const newSpace = () => {
+    collapse(false);
+    setEdit({ kind: "new-space", hostId: host.id });
+  };
+  const detail = [host.hostname, osLabel(host.platform), host.version && `v${host.version}`, STATUS[host.status].label].filter(Boolean).join(" · ");
+
+  return (
+    <section aria-label={host.name} data-host-id={host.id} className="relative mt-2 shrink-0 border-t-[0.5px] border-line pt-1.5">
+      {edit?.kind === "rename-host" && edit.hostId === host.id ? (
+        editor(host.name, host.hostname || "호스트 이름", (name) => void act("이름을 바꾸지 못했습니다", () => api.renameRemoteHost(host.id, name)))
+      ) : (
+        <div className="group relative rounded-md" onContextMenu={(e) => {
+          e.preventDefault();
+          openMenu(e.clientX, e.clientY);
+        }}>
+          <button
+            className={`session-row h-[30px]! gap-1.5! pl-1! text-[12.5px]! font-medium ${online ? "group-hover:pr-[54px]! group-focus-within:pr-[54px]!" : "group-hover:pr-[30px]! group-focus-within:pr-[30px]!"} ${FOCUS} ${collapsed && activeDir ? "text-fg!" : "text-fg-soft!"}`}
+            aria-expanded={!collapsed}
+            title={detail}
+            onClick={() => collapse(!collapsed)}
+          >
+            <ChevronRight size={14} className={`shrink-0 transition-transform ${collapsed ? "" : "rotate-90"}`} />
+            <HostIcon platform={host.platform} />
+            <span className="min-w-0 truncate">{host.name}</span>
+            <StatusDot status={busy ? "connecting" : host.status} />
+            <span className="ml-auto flex shrink-0 items-center gap-1 group-hover:hidden group-focus-within:hidden">
+              {host.gpuBusy && <GpuPill />}
+              {online && host.transport !== "local" && <span className={HOST_BADGE}>{host.transport === "relay" ? "Relay" : "Direct"}</span>}
+            </span>
+          </button>
+          <div className="absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+            {online && (
+              <button className={`icon-btn size-[22px]! ${FOCUS}`} title="새 Space" aria-label={`${host.name}에 새 Space`} onClick={newSpace}>
+                <Plus size={13} />
+              </button>
+            )}
+            <button className={`icon-btn size-[22px]! ${FOCUS}`} title="호스트 메뉴" aria-label={`${host.name} 메뉴`} onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              openMenu(r.left, r.bottom + 4);
+            }}>
+              <Ellipsis size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+      {!collapsed && (online ? (
+        <div className="space-y-px pb-1 pl-[12px]">
+          {!spaces && <p className="flex h-8 items-center gap-1.5 px-2 text-[12px] text-fg-muted"><Loader2 size={12} className="animate-spin" />Space를 불러오는 중…</p>}
+          {spaces?.map((s) => {
+            const active = s.spaceDir === activeDir;
+            if (edit?.kind === "rename-space" && edit.hostId === host.id && edit.dir === s.spaceDir)
+              return <div key={s.spaceDir}>{editor(s.title, undefined, (title) => onRename(s.spaceDir, title))}</div>;
+            return (
+              <div key={s.spaceDir} className={`session-row ${active ? "is-active" : ""}`} onContextMenu={(e) => {
+                e.preventDefault();
+                openMenu(e.clientX, e.clientY, s);
+              }}>
+                <button className={`h-full min-w-0 flex-1 truncate rounded-[4px] text-left ${FOCUS}`} aria-current={active ? "page" : undefined}
+                  title={s.spaceDir} onClick={() => { if (!active) onOpen(s.spaceDir); }}>{s.title}</button>
+                <span className="min-w-[24px] shrink-0 text-center text-[12px] text-fg-muted tabular-nums">{s.artifactCount}</span>
+              </div>
+            );
+          })}
+          {spaces && !spaces.length && !creating && <p className="px-2 py-1.5 text-[12px] text-fg-muted">아직 Space가 없습니다</p>}
+          {creating && editor("", "새 Space 이름", onCreate)}
+        </div>
+      ) : (
+        <div className="flex items-center gap-2 pt-0.5 pr-1 pb-1.5 pl-[26px] text-[12px] leading-[17px] text-fg-muted">
+          <span role="status" className="line-clamp-3 min-w-0 flex-1 [overflow-wrap:anywhere]" title={host.error}>
+            {connecting ? "연결하는 중…" : host.status === "error" ? "연결하지 못했습니다" : "오프라인 상태입니다"}
+            {!connecting && host.error && <span className="block text-[11px] text-fg-faint">{host.error}</span>}
+          </span>
+          {!connecting && <button className={`pill-btn h-[24px]! shrink-0 ${FOCUS}`} onClick={reconnect}><RefreshCw size={12} />재연결</button>}
+        </div>
+      ))}
+      {menu && createPortal(
+        <PopMenu x={menu.x} y={menu.y} label={menu.space ? "Space 메뉴" : "호스트 메뉴"} onClose={() => setMenu(null)}>
+          {menu.space ? (
+            <>
+              <button className={MENU_ITEM} onClick={() => void copyText(menu.space!.spaceDir).then(
+                () => onToast("경로를 복사했습니다"),
+                (err) => onToast(`경로를 복사하지 못했습니다: ${errorText(err)}`, "error"),
+              )}><Copy {...MENU_ICON} />경로 복사</button>
+              <button className={MENU_ITEM} onClick={() => setEdit({ kind: "rename-space", dir: menu.space!.spaceDir, hostId: host.id })}><Pencil {...MENU_ICON} />이름 변경</button>
+            </>
+          ) : (
+            <>
+              <button className={MENU_ITEM} disabled={connecting} onClick={reconnect}><RefreshCw {...MENU_ICON} />재연결</button>
+              <button className={MENU_ITEM} onClick={() => setEdit({ kind: "rename-host", hostId: host.id })}><Pencil {...MENU_ICON} />이름 변경</button>
+              <div className="menu-sep" />
+              {/* Coming back takes a new pairing code, so this asks once. */}
+              <button className={`${MENU_ITEM} text-danger!`} onClick={(e) => {
+                if (leaving) return void act("연결을 해제하지 못했습니다", () => api.removeRemoteHost(host.id));
+                e.stopPropagation();
+                setLeaving(true);
+              }}><Unplug size={14} className="shrink-0" />{leaving ? "한 번 더 눌러 해제" : "호스트 연결 해제"}</button>
+            </>
+          )}
+        </PopMenu>,
+        document.body,
+      )}
+    </section>
   );
 }
