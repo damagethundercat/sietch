@@ -40,6 +40,8 @@ fn remove_record(path: &std::path::Path) -> io::Result<()> {
     }
 }
 fn main() -> Result<()> {
+    // Before the runtime starts threads: this updates the process PATH.
+    sietch_core::settings::hydrate_login_shell_path();
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(run());
     // Do not let a blocking worker extend the bounded server drain.

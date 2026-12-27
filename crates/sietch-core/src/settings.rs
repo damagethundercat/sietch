@@ -444,43 +444,150 @@ fn resolve_binary(path: &str, name: &str) -> PathBuf {
     if !path.is_empty() {
         return path.into();
     }
-    let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .filter(|p| p.is_absolute())
-        .collect();
-    if name == "claude" {
-        if let Some(home) = env::home_dir() {
-            dirs.push(home.join(".local/bin"));
-        }
-    }
+    let mut dirs = search_dirs();
     #[cfg(windows)]
-    if let Some(p) = env::var_os("APPDATA") {
-        dirs.push(PathBuf::from(p).join("npm"))
-    }
-    #[cfg(unix)]
-    dirs.extend([
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ]);
-    for dir in dirs {
-        let names: &[&str] = if name == "claude" {
-            if cfg!(windows) {
-                &["claude.exe", "claude.cmd"]
-            } else {
-                &["claude"]
+    {
+        if name == "claude" {
+            if let Some(home) = env::home_dir() {
+                dirs.push(home.join(".local/bin"));
             }
-        } else if cfg!(windows) {
-            &["codex.exe", "codex.cmd", "codex.ps1"]
-        } else {
-            &["codex"]
-        };
-        for name in names {
-            let p = dir.join(name);
-            if p.is_file() {
-                return p;
+        }
+        if let Some(p) = env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(p).join("npm"))
+        }
+    }
+    dirs.extend(unix_fallback_dirs());
+    let names: &[&str] = match (name, cfg!(windows)) {
+        ("claude", true) => &["claude.exe", "claude.cmd"],
+        ("claude", false) => &["claude"],
+        (_, true) => &["codex.exe", "codex.cmd", "codex.ps1"],
+        (_, false) => &["codex"],
+    };
+    find_in_dirs(&dirs, names).unwrap_or_else(|| name.into())
+}
+/// Absolute entries of the current `PATH`, in order.
+fn search_dirs() -> Vec<PathBuf> {
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .collect()
+}
+/// Common CLI install locations missing from the `PATH` of GUI apps. Empty on Windows.
+fn unix_fallback_dirs() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        return vec![];
+    }
+    fallback_dirs_for(env::home_dir().as_deref())
+}
+fn fallback_dirs_for(home: Option<&Path>) -> Vec<PathBuf> {
+    home.map(|h| h.join(".local/bin"))
+        .into_iter()
+        .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
+        .collect()
+}
+fn find_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    dirs.iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|p| p.is_file())
+}
+/// Joins absolute directories in priority order, keeping the first of each duplicate.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn merge_path_entries(entries: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut merged: Vec<PathBuf> = vec![];
+    for dir in entries {
+        if dir.is_absolute() && !merged.contains(&dir) {
+            merged.push(dir);
+        }
+    }
+    merged
+}
+/// `PATH` with the executable's directory first, or `None` when it is already listed.
+/// Lets `#!/usr/bin/env node` scripts find the `node` installed beside them.
+#[cfg_attr(windows, allow(dead_code))]
+fn path_with_parent(exe: &Path, path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let parent = exe.parent().filter(|p| p.is_absolute())?;
+    if env::split_paths(path).any(|p| p == parent) {
+        return None;
+    }
+    env::join_paths(std::iter::once(parent.to_path_buf()).chain(env::split_paths(path))).ok()
+}
+
+const PATH_START: &str = "__SIETCH_PATH_START__";
+const PATH_END: &str = "__SIETCH_PATH_END__";
+/// The `PATH` printed between the markers, ignoring any other profile output.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn extract_shell_path(output: &str) -> Option<&str> {
+    let (_, rest) = output.rsplit_once(PATH_START)?;
+    let (path, _) = rest.split_once(PATH_END)?;
+    (!path.is_empty()).then_some(path)
+}
+/// Runs a command and returns its stdout, killing it at the deadline. Stdout goes to a file
+/// because a background process left by a shell profile could hold a pipe open forever.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn bounded_stdout(mut cmd: std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
+    use std::{
+        io::{Read, Seek},
+        process::Stdio,
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    let mut out = tempfile::tempfile().ok()?;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().ok()?)
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
     }
-    name.into()
+    let mut bytes = vec![];
+    out.rewind().ok()?;
+    out.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+/// Replaces the minimal `PATH` LaunchServices gives GUI apps with the login shell's one.
+///
+/// Changes the process environment, so call it first in `main`, before any thread starts.
+#[cfg(not(target_os = "macos"))]
+pub fn hydrate_login_shell_path() {}
+/// Replaces the minimal `PATH` LaunchServices gives GUI apps with the login shell's one.
+///
+/// Changes the process environment, so call it first in `main`, before any thread starts.
+#[cfg(target_os = "macos")]
+pub fn hydrate_login_shell_path() {
+    let shell = env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "/bin/zsh".into());
+    let mut cmd = std::process::Command::new(shell);
+    cmd.arg("-lc")
+        .arg(format!("printf \"{PATH_START}%s{PATH_END}\" \"$PATH\""));
+    let output = bounded_stdout(cmd, Duration::from_millis(2500)).unwrap_or_default();
+    let output = String::from_utf8_lossy(&output);
+    let discovered = extract_shell_path(&output).unwrap_or_default();
+    let merged = merge_path_entries(
+        env::split_paths(discovered)
+            .chain(search_dirs())
+            .chain(unix_fallback_dirs()),
+    );
+    if let Ok(path) = env::join_paths(merged) {
+        env::set_var("PATH", path);
+    }
 }
 pub fn command(path: &str) -> Command {
     cli_command(resolve(path))
@@ -501,8 +608,12 @@ fn cli_command(p: PathBuf) -> Command {
     }
     #[cfg(unix)]
     {
+        let path = path_with_parent(&p, &env::var_os("PATH").unwrap_or_default());
         let mut c = Command::new(p);
         scrub(&mut c);
+        if let Some(path) = path {
+            c.env("PATH", path);
+        }
         c.process_group(0);
         c
     }
@@ -620,22 +731,13 @@ pub(crate) fn resolve_agy(custom: &str) -> PathBuf {
         return custom.trim().into();
     }
     let name = if cfg!(windows) { "agy.exe" } else { "agy" };
-    for dir in
-        env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute())
-    {
-        let path = dir.join(name);
-        if path.is_file() {
-            return path;
-        }
-    }
+    let mut dirs = search_dirs();
     #[cfg(windows)]
     if let Some(dir) = env::var_os("LOCALAPPDATA") {
-        let path = PathBuf::from(dir).join("agy/bin/agy.exe");
-        if path.is_file() {
-            return path;
-        }
+        dirs.push(PathBuf::from(dir).join("agy/bin"));
     }
-    name.into()
+    dirs.extend(unix_fallback_dirs());
+    find_in_dirs(&dirs, &[name]).unwrap_or_else(|| name.into())
 }
 
 async fn agy_output(
@@ -1414,3 +1516,115 @@ impl Config {
     }
 }
 const CLAUDE_USAGE: &str = "claude_usage.json";
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_path_from_noisy_shell_output() {
+        let wrap = |p: &str| format!("{PATH_START}{p}{PATH_END}");
+        assert_eq!(extract_shell_path(&wrap("/a:/b")), Some("/a:/b"));
+        let noisy = format!("Welcome!\nPATH=/bad\n{}\nbye /worse", wrap("/a b:/c"));
+        assert_eq!(extract_shell_path(&noisy), Some("/a b:/c"));
+        for bad in [
+            String::new(),
+            "/usr/bin:/bin".into(),
+            format!("{PATH_START}/a"),
+            format!("/a{PATH_END}"),
+            format!("{PATH_END}/a{PATH_START}"),
+            wrap(""),
+        ] {
+            assert_eq!(extract_shell_path(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn merges_path_entries_in_priority_order() {
+        // Unix literals are not absolute on Windows, so build paths from a real directory.
+        let root = env::temp_dir();
+        let [a, b, c] = ["a", "b", "c"].map(|n| root.join(n));
+        let entries = [
+            b.clone(),
+            PathBuf::new(),
+            a.clone(),
+            "relative/bin".into(),
+            b.clone(),
+            c.clone(),
+            a.clone(),
+        ];
+        assert_eq!(merge_path_entries(entries), [b, a, c]);
+    }
+
+    #[test]
+    fn finds_binaries_in_path_before_fallbacks() {
+        let root = tempfile::tempdir().unwrap();
+        let path_dir = root.path().join("path");
+        let fallbacks = fallback_dirs_for(Some(root.path()));
+        assert_eq!(
+            fallbacks,
+            [
+                root.path().join(".local/bin"),
+                "/opt/homebrew/bin".into(),
+                "/usr/local/bin".into()
+            ]
+        );
+        let mut dirs = vec![path_dir.clone()];
+        dirs.extend(fallbacks);
+        let name = "sietch-test-cli";
+        assert_eq!(find_in_dirs(&dirs, &[name]), None);
+        for dir in [&dirs[1], &path_dir] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), "").unwrap();
+            assert_eq!(
+                find_in_dirs(&dirs, &["missing", name]),
+                Some(dir.join(name))
+            );
+        }
+    }
+
+    #[test]
+    fn resolvers_keep_custom_paths() {
+        assert_eq!(resolve_agy(" /custom/agy "), PathBuf::from("/custom/agy"));
+        assert_eq!(resolve("/custom/codex"), PathBuf::from("/custom/codex"));
+        assert_eq!(resolve_claude(" /c/claude "), PathBuf::from("/c/claude"));
+    }
+
+    #[test]
+    fn child_path_gains_the_executable_directory_once() {
+        let root = env::temp_dir();
+        let [bin, other] = ["node-bin", "other"].map(|n| root.join(n));
+        let path = env::join_paths([&other]).unwrap();
+        let child = path_with_parent(&bin.join("codex"), &path).unwrap();
+        assert!(env::split_paths(&child).eq([bin.clone(), other]));
+        assert_eq!(path_with_parent(&bin.join("codex"), &child), None);
+        assert_eq!(path_with_parent(Path::new("codex"), &path), None);
+    }
+
+    #[test]
+    fn shell_probe_is_bounded() {
+        let shell = |script: &str| {
+            let (exe, flag) = if cfg!(windows) {
+                ("cmd.exe", "/C")
+            } else {
+                ("/bin/sh", "-c")
+            };
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args([flag, script]);
+            cmd
+        };
+        let out = bounded_stdout(shell("echo ok"), Duration::from_secs(20)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "ok");
+        // Spawned directly on Windows, where killing cmd.exe would orphan its child.
+        let slow = if cfg!(windows) {
+            let mut cmd = std::process::Command::new("ping");
+            cmd.args(["-n", "30", "127.0.0.1"]);
+            cmd
+        } else {
+            shell("sleep 30")
+        };
+        let start = std::time::Instant::now();
+        assert!(bounded_stdout(slow, Duration::from_millis(200)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(15));
+    }
+}
