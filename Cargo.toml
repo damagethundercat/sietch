@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sietch-protocol", "crates/sietch-daemon", "crates/sietch-core", "crates/sietch-bridge", "apps/desktop/src-tauri"]
+members = ["crates/sietch-relay", "crates/sietch-protocol", "crates/sietch-daemon", "crates/sietch-core", "crates/sietch-bridge", "apps/desktop/src-tauri"]
 
 [workspace.package]
 rust-version = "1.89"

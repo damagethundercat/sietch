@@ -30,7 +30,7 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
-type Link = (Socket, NoiseSession, ServerHello);
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
     entry: HostEntry,
@@ -226,30 +226,29 @@ impl HostRegistry {
             },
         );
     }
-    async fn dial(&self, s: &Saved, token: Option<String>) -> Result<Link> {
+    async fn dial(&self, s: &Saved, token: Option<String>) -> Result<(Link, HostTransport)> {
         let hello = ClientHello {
             client_name: hostname::get()?.to_string_lossy().into_owned(),
             platform: std::env::consts::OS.into(),
             version: env!("CARGO_PKG_VERSION").into(),
             pairing_token: token,
         };
-        let mut last = anyhow::anyhow!("No direct URL");
-        for u in s.entry.direct_urls.iter().flatten() {
-            match timeout(
-                Duration::from_secs(6),
-                connect(u, &self.keys, &s.key, &hello),
-            )
-            .await
-            {
-                Ok(Ok(link)) => {
-                    ensure!(link.2.server_id == s.entry.id, "server identity mismatch");
-                    return Ok(link);
-                }
-                Ok(Err(e)) => last = e,
-                Err(e) => last = e.into(),
-            }
-        }
-        Err(last)
+        let (link, route) = dial_host(
+            s.entry.direct_urls.as_deref().unwrap_or_default(),
+            s.entry.relay_url.as_deref(),
+            &s.entry.id,
+            &self.keys,
+            &s.key,
+            &hello,
+        )
+        .await?;
+        Ok((
+            link,
+            match route {
+                Route::Direct => HostTransport::Direct,
+                Route::Relay => HostTransport::Relay,
+            },
+        ))
     }
     pub async fn pair(self: &Arc<Self>, uri: String, name: Option<String>) -> Result<HostEntry> {
         let o = PairingOffer::decode(&uri)?;
@@ -273,7 +272,8 @@ impl HostRegistry {
             },
             key: o.daemon_pub_key,
         };
-        let link = self.dial(&saved, Some(o.pairing_token)).await?;
+        let (link, route) = self.dial(&saved, Some(o.pairing_token)).await?;
+        saved.entry.transport = route;
         saved.entry.hostname = link.2.hostname.clone();
         saved.entry.version = link.2.version.clone();
         saved.entry.platform = link.2.platform.clone();
@@ -363,9 +363,9 @@ impl HostRegistry {
                     Ok(v)
                 } else {
                     match r.dial(&s, None).await {
-                        Ok(l) => {
+                        Ok((l, route)) => {
                             let (tx, rx) = mpsc::channel(32);
-                            if !r.update(&id, generation, Some(tx), None) {
+                            if !r.update(&id, generation, Some((tx, route)), None) {
                                 break;
                             }
                             r.event(&id, HostEvent::DaemonResync(()));
@@ -396,7 +396,7 @@ impl HostRegistry {
         &self,
         id: &str,
         generation: u64,
-        tx: Option<mpsc::Sender<Command>>,
+        tx: Option<(mpsc::Sender<Command>, HostTransport)>,
         err: Option<String>,
     ) -> bool {
         let mut map = self.hosts.lock().unwrap();
@@ -413,7 +413,10 @@ impl HostRegistry {
         } else {
             HostStatus::Offline
         };
-        h.tx = tx;
+        h.tx = tx.map(|(tx, route)| {
+            h.saved.entry.transport = route;
+            tx
+        });
         h.saved.entry.error = err;
         h.gpu.clear();
         h.saved.entry.gpu_busy = false;

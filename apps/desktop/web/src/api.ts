@@ -1,5 +1,5 @@
 import { DEFAULT_GUARD } from "./lib/contextGuard";
-import { formatPairingOffer, LOCAL_HOST_ID, parsePairingOffer, spaceKey } from "./lib/hosts";
+import { formatPairingOffer, isRelayUrl, LOCAL_HOST_ID, parsePairingOffer, spaceKey } from "./lib/hosts";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -145,7 +145,8 @@ export interface SietchApi {
   getProxyInfo(): Promise<ProxyInfo>;
   /** How other devices reach the host. */
   getRemoteDaemonStatus(): Promise<RemoteDaemonStatus>;
-  setRemoteAccess(opts: { enabled: boolean; port?: number; relayUrl?: string | null }): Promise<RemoteDaemonStatus>;
+  /** What is left out stays as it is. A null `relayUrl` turns the relay off, a blank or null `relaySecret` deletes the stored one. */
+  setRemoteAccess(opts: RemoteAccessOptions): Promise<RemoteDaemonStatus>;
   createPairingOffer(ttlSecs?: number): Promise<PairingOfferResponse>;
   revokePairedClient(clientId: string): Promise<RemoteDaemonStatus>;
   getSettings(): Promise<AppSettings>;
@@ -289,6 +290,14 @@ export interface SietchApi {
   writeTerminal(id: string, data: string): Promise<void>;
   resizeTerminal(id: string, cols: number, rows: number): Promise<void>;
   closeTerminal(id: string): Promise<void>;
+}
+
+export interface RemoteAccessOptions {
+  enabled: boolean;
+  port?: number;
+  relayUrl?: string | null;
+  /** Write-only. The status only tells whether there is one. */
+  relaySecret?: string | null;
 }
 
 /** The backend's estimate: a token per four UTF-8 bytes. */
@@ -863,16 +872,17 @@ const mockClientApi = {
     const { serverId: id } = offer;
     if (mockHosts.some((h) => h.serverId === id && h.isLocal)) throw new Error("이 기기의 페어링 코드입니다");
     const label = name?.trim() || offer.name || "원격 호스트";
+    // The preview reaches every direct address, so the relay only serves codes without one.
+    const route = { transport: offer.directUrls.length ? "direct" : "relay", directUrls: offer.directUrls, relayUrl: offer.relayUrl ?? null } as const;
     if (!mockHosts.some((h) => h.id === id)) {
       mockHosts.push({
         id, name: label, isLocal: false, serverId: id, platform: offer.platform ?? "windows", hostname: offer.name ?? label,
-        version: "0.2.0", status: "online", transport: "direct", gpuBusy: false,
-        directUrls: ["ws://192.168.0.42:4790/ws/remote"], relayUrl: null, pairedAt: new Date().toISOString(),
+        version: "0.2.0", status: "online", gpuBusy: false, ...route, pairedAt: new Date().toISOString(),
       });
       await mockBackend(id).api.createSpace("원격 렌더 작업");
       await mockBackend(id).api.createSpace("LoRA 테스트");
     }
-    return patchMockHost(id, { name: label, status: "online" });
+    return patchMockHost(id, { name: label, status: "online", ...route });
   },
   removeRemoteHost: async (id) => {
     mockHosts.splice(mockHosts.indexOf(mockHost(id)), 1);
@@ -1087,6 +1097,7 @@ class MockBackend {
 
   private remote: RemoteDaemonStatus = {
     enabled: false, port: 4790, directUrls: [], daemonPubKey: "bW9jay1kYWVtb24tcHVibGljLWtleS1mb3ItcHJldmlldw", relayUrl: null,
+    relayConnected: false, relaySecretConfigured: false,
     pairedClients: [{
       clientId: "mock-client", name: "작업실 MacBook", platform: "macos", publicKeyFingerprint: "7F:3A:91:C4:0E:5D:B2:68",
       pairedAt: "2026-12-20T09:00:00Z", lastSeenAt: "2026-12-27T12:30:00Z",
@@ -1418,10 +1429,13 @@ class MockBackend {
   api: SietchApi = {
     ...mockClientApi,
     getRemoteDaemonStatus: async () => structuredClone(this.remote),
-    setRemoteAccess: async ({ enabled, port = this.remote.port, relayUrl = this.remote.relayUrl }) => {
+    setRemoteAccess: async ({ enabled, port = this.remote.port, relayUrl = this.remote.relayUrl, relaySecret }) => {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("포트는 1–65535 사이여야 합니다");
+      if (relayUrl && !isRelayUrl(relayUrl)) throw new Error("릴레이 주소가 올바르지 않습니다");
       Object.assign(this.remote, {
-        enabled, port, relayUrl, listenAddr: enabled ? `0.0.0.0:${port}` : undefined,
+        relayConnected: enabled && !!relayUrl,
+        relaySecretConfigured: relaySecret === undefined ? this.remote.relaySecretConfigured : !!relaySecret,
+        enabled, port, relayUrl: relayUrl || null, listenAddr: enabled ? `0.0.0.0:${port}` : undefined,
         directUrls: enabled ? [`ws://192.168.0.10:${port}/ws/remote`] : [],
       });
       return structuredClone(this.remote);

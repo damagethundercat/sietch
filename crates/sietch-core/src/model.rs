@@ -1379,6 +1379,12 @@ pub struct PairedClientInfo {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDaemonStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_connected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_secret_configured: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub enabled: bool,
     pub port: u16,

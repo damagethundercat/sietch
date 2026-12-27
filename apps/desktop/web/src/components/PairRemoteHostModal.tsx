@@ -4,7 +4,7 @@ import { api, errorText } from "../api";
 import { osLabel, parsePairingOffer, type PairingOffer } from "../lib/hosts";
 import type { HostEntry } from "../types";
 import { ModalSurface } from "./ModalSurface";
-import { button, field, iconButton } from "./pluginUi";
+import { button, field, iconButton, pill } from "./pluginUi";
 
 /** Connects this device to another one with a code made there. */
 export function PairRemoteHostModal({ onClose, onPaired }: { onClose: () => void; onPaired: (host: HostEntry) => void }) {
@@ -44,7 +44,7 @@ export function PairRemoteHostModal({ onClose, onPaired }: { onClose: () => void
       const host = await api.pairRemoteHost(code.trim(), name.trim() || undefined);
       if (live.current) onPaired(host);
     } catch (err) {
-      if (live.current) setFailure(`연결하지 못했습니다. 호스트가 켜져 있고 같은 네트워크에 있는지, 코드가 아직 유효한지 확인하세요. (${errorText(err)})`);
+      if (live.current) setFailure(`연결하지 못했습니다. ${offer.relayUrl ? "호스트가 켜져 있고 릴레이에 연결되어 있는지" : "호스트가 켜져 있고 같은 네트워크에 있는지"}, 코드가 아직 유효한지 확인하세요. (${errorText(err)})`);
     } finally {
       if (live.current) setBusy(false);
     }
@@ -88,9 +88,14 @@ export function PairRemoteHostModal({ onClose, onPaired }: { onClose: () => void
             <span className="block text-[12.5px] font-medium text-fg">표시 이름 <span className="font-normal text-fg-muted">(선택)</span></span>
             <input className={`${field} w-full`} maxLength={40} placeholder={offer?.name ?? "예: 작업실 PC"} value={name} disabled={busy} onChange={(e) => setName(e.target.value)} />
           </label>
-          <p id="pair-status" role={error ? "alert" : "status"} className={`min-h-[18px] text-[12px] leading-[18px] [overflow-wrap:anywhere] ${error ? "text-danger" : "text-fg-muted"}`}>
-            {error || (offer && [offer.name ?? "이름 없는 호스트", offer.platform && osLabel(offer.platform)].filter(Boolean).join(" · "))}
-          </p>
+          <div id="pair-status" role={error ? "alert" : "status"} className={`flex min-h-[18px] items-center gap-2 text-[12px] leading-[18px] [overflow-wrap:anywhere] ${error ? "text-danger" : "text-fg-muted"}`}>
+            {error || (offer && (
+              <>
+                <span className="min-w-0 truncate">{[offer.name ?? "이름 없는 호스트", offer.platform && osLabel(offer.platform)].filter(Boolean).join(" · ")}</span>
+                <span className={pill}>{!offer.relayUrl ? "직접 연결" : offer.directUrls.length ? "직접 연결 + 릴레이" : "릴레이 연결"}</span>
+              </>
+            ))}
+          </div>
         </div>
         <footer className="flex justify-end gap-2 border-t-[0.5px] border-line px-5 py-3">
           <button type="button" className={`${button} btn-ghost`} onClick={onClose}>취소</button>

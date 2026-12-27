@@ -166,10 +166,57 @@ test("preview: pairing adds a host with its own Spaces", async () => {
 });
 
 test("a pairing code is checked before it is sent", () => {
-  const offer = { v: 1, serverId: "s", name: "작업실", platform: "macos", daemonPubKey: "k", directUrls: [], pairingToken: "t", expiresAt: new Date(1000).toISOString() };
+  const offer = { v: 1, serverId: "s", name: "작업실", platform: "macos", daemonPubKey: "k", directUrls: ["ws://10.0.0.2:4790/ws/remote"], pairingToken: "t", expiresAt: new Date(1000).toISOString() };
   const uri = hosts.formatPairingOffer(offer);
   assert.equal(hosts.parsePairingOffer(`  ${uri}\n`, 0).name, "작업실");
   assert.throws(() => hosts.parsePairingOffer(uri, 1000), /만료/);
   assert.throws(() => hosts.parsePairingOffer(uri.slice(0, -9), 0), /손상/);
   assert.throws(() => hosts.parsePairingOffer(hosts.formatPairingOffer({ ...offer, pairingToken: "" }), 0), /손상/);
+});
+
+test("a pairing code needs a direct address or a relay", async () => {
+  const offer = { v: 1, serverId: "relay-host", name: "작업실", platform: "linux", daemonPubKey: "k", directUrls: [], pairingToken: "t", expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const parse = (patch) => hosts.parsePairingOffer(hosts.formatPairingOffer({ ...offer, ...patch }));
+  for (const relayUrl of ["wss://relay.example.com", "ws://10.0.0.5:8787"]) {
+    const parsed = parse({ relayUrl });
+    assert.equal(parsed.relayUrl, relayUrl);
+    assert.deepEqual(parsed.directUrls, []);
+  }
+  assert.equal(parse({ directUrls: ["ws://10.0.0.2:4790/ws/remote"], relayUrl: null }).relayUrl, undefined);
+
+  for (const relayUrl of [undefined, null, ""]) assert.throws(() => parse({ relayUrl }), /주소가 없습니다/);
+  for (const relayUrl of ["https://relay.example.com", "relay.example.com", "wss://", "wss://relay.example.com?x=1", "wss://user@relay.example.com"])
+    assert.throws(() => parse({ relayUrl }), /올바르지 않습니다/);
+  assert.throws(() => parse({ directUrls: ["http://10.0.0.2"] }), /올바르지 않습니다/);
+
+  const host = await mock.api.pairRemoteHost(hosts.formatPairingOffer({ ...offer, relayUrl: "wss://relay.example.com" }));
+  assert.equal(host.transport, "relay");
+  assert.equal(host.relayUrl, "wss://relay.example.com");
+  assert.deepEqual(host.directUrls, []);
+  await mock.api.removeRemoteHost(host.id);
+});
+
+test("preview: relay settings keep the secret write-only", async () => {
+  const { api } = mock;
+  const relayUrl = "wss://relay.example.com";
+  let status = await api.setRemoteAccess({ enabled: false, relayUrl, relaySecret: "hunter2" });
+  assert.equal(status.relayConnected, false);
+  assert.equal(status.relaySecretConfigured, true);
+  assert.ok(!JSON.stringify(status).includes("hunter2"));
+
+  status = await api.setRemoteAccess({ enabled: true });
+  assert.equal(status.relayUrl, relayUrl, "left out means unchanged");
+  assert.equal(status.relayConnected, true);
+  assert.equal(status.relaySecretConfigured, true);
+  const parsed = hosts.parsePairingOffer((await api.createPairingOffer()).offerUri);
+  assert.equal(parsed.relayUrl, relayUrl);
+  assert.ok(parsed.directUrls.length > 0);
+
+  status = await api.setRemoteAccess({ enabled: true, relaySecret: "" });
+  assert.equal(status.relaySecretConfigured, false);
+  assert.equal(status.relayConnected, true);
+  await assert.rejects(api.setRemoteAccess({ enabled: true, relayUrl: "https://relay.example.com" }));
+  status = await api.setRemoteAccess({ enabled: true, relayUrl: null });
+  assert.equal(status.relayConnected, false);
+  assert.deepEqual(await api.getRemoteDaemonStatus(), status);
 });

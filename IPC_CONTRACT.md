@@ -741,10 +741,10 @@ All host-routed commands accept an optional `_hostId?: string` field in their JS
 - **`rename_remote_host`** `({ hostId: string, name: string })` -> `HostEntry`
 - **`list_host_spaces`** `({ hostId: string })` -> `SpaceSummary[]`
 - **`get_proxy_info`** `()` -> `ProxyInfo` (`{ baseUrl: string, nonce: string }`)
-- **`get_remote_daemon_status`** `({ _hostId?: string })` -> `RemoteDaemonStatus`
-- **`set_remote_access`** `({ _hostId?: string, enabled: boolean, port?: number, relayUrl?: string | null })` -> `RemoteDaemonStatus`
-- **`create_pairing_offer`** `({ _hostId?: string, ttlSecs?: number })` -> `PairingOfferResponse`
-- **`revoke_paired_client`** `({ _hostId?: string, clientId: string })` -> `RemoteDaemonStatus`
+- **`get_remote_daemon_status`** `({ _hostId?: string })` -> `RemoteDaemonStatus` (`{ enabled, port, listenAddr?, directUrls, daemonPubKey, relayUrl?, relayConnected?, relayError?, relaySecretConfigured?, error?, pairedClients }`)
+- **`set_remote_access`** `({ _hostId?: string, enabled: boolean, port?: number, relayUrl?: string | null, relaySecret?: string | null })` -> `RemoteDaemonStatus` (local control plane only; empty `relaySecret: ""` clears stored secret, omitted leaves unchanged)
+- **`create_pairing_offer`** `({ _hostId?: string, ttlSecs?: number })` -> `PairingOfferResponse` (local control plane only)
+- **`revoke_paired_client`** `({ _hostId?: string, clientId: string })` -> `RemoteDaemonStatus` (local control plane only; clears outstanding pairing tokens and disconnects active sessions)
 
 Multi-host events:
 - **`sietch:hosts-changed`**: payload `HostEntry[]`

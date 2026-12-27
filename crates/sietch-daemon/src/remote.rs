@@ -1,7 +1,7 @@
 use super::*;
 use axum::body::{Body, Bytes};
 use chrono::Utc;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sietch_core::{
     host::RemoteControl, PairedClientInfo, PairingOfferResponse, RemoteDaemonStatus,
@@ -12,6 +12,7 @@ use std::{
     sync::{Mutex, OnceLock, Weak},
 };
 use tokio::sync::{mpsc, Semaphore};
+mod connector;
 struct HttpStream {
     input: Option<mpsc::Sender<Bytes>>,
     task: tokio::task::AbortHandle,
@@ -23,6 +24,8 @@ struct Config {
     enabled: bool,
     port: u16,
     relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_secret: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +35,10 @@ struct Client {
     info: PairedClientInfo,
 }
 struct Inner {
+    relay_task: Option<tokio::task::JoinHandle<()>>,
+    relay_connected: bool,
+    relay_error: Option<String>,
+    relay_generation: u64,
     bind_error: Option<String>,
     config: Config,
     clients: Vec<Client>,
@@ -41,7 +48,9 @@ struct Inner {
     generation: u64,
 }
 pub struct RemoteController {
-    slots: Semaphore,
+    direct_handshakes: Arc<Semaphore>,
+    relay_handshakes: Arc<Semaphore>,
+    authenticated_sessions: Arc<Semaphore>,
     dir: PathBuf,
     keys: Keys,
     inner: Mutex<Inner>,
@@ -63,6 +72,7 @@ impl RemoteController {
                 enabled: false,
                 port: 4790,
                 relay_url: None,
+                relay_secret: None,
             },
         )?;
         let clients = read(dir.join("authorized-clients.json"), vec![])?;
@@ -75,11 +85,17 @@ impl RemoteController {
             )?;
         }
         Ok(Arc::new(Self {
-            slots: Semaphore::new(32),
+            direct_handshakes: Arc::new(Semaphore::new(16)),
+            relay_handshakes: Arc::new(Semaphore::new(8)),
+            authenticated_sessions: Arc::new(Semaphore::new(32)),
             dir,
             keys,
             server: OnceLock::new(),
             inner: Mutex::new(Inner {
+                relay_task: None,
+                relay_connected: false,
+                relay_error: None,
+                relay_generation: 0,
                 bind_error: None,
                 config,
                 clients,
@@ -94,35 +110,98 @@ impl RemoteController {
         self.server.set(Arc::downgrade(s)).ok();
         let mut i = self.inner.lock().unwrap();
         let cfg = i.config.clone();
-        if let Err(e) = self.apply(&mut i, cfg) {
-            if i.bind_error.is_none() {
-                return Err(e);
-            }
-            eprintln!("Remote listener unavailable: {e}");
-        }
-        Ok(())
+        self.apply(&mut i, cfg, true)
     }
-    fn apply(self: &Arc<Self>, i: &mut Inner, mut cfg: Config) -> Result<()> {
-        let change = cfg.enabled != i.listener.is_some() || cfg.port != i.config.port;
+    pub fn shutdown(&self) {
+        let mut i = self.inner.lock().unwrap();
+        if let Some(task) = i.relay_task.take() {
+            task.abort()
+        }
+        if let Some(task) = i.listener.take() {
+            task.abort()
+        }
+        i.sessions.clear();
+    }
+    fn apply(self: &Arc<Self>, i: &mut Inner, mut cfg: Config, startup: bool) -> Result<()> {
+        let safe_secret = cfg
+            .relay_url
+            .as_deref()
+            .map(relay_base)
+            .transpose()?
+            .is_none_or(|url| {
+                url.scheme() == "wss"
+                    || match url.host() {
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        Some(url::Host::Domain("localhost")) => true,
+                        _ => false,
+                    }
+            });
+        let insecure = cfg.relay_secret.is_some() && !safe_secret;
+        const TLS_REQUIRED: &str = "Relay secrets require wss:// or a loopback relay";
+        ensure!(startup || !insecure, TLS_REQUIRED);
+        let change = cfg.enabled != i.listener.is_some()
+            || cfg.port != i.config.port
+            || cfg.enabled != i.config.enabled;
+        let restart = cfg.enabled != i.config.enabled
+            || cfg.relay_url != i.config.relay_url
+            || cfg.relay_secret != i.config.relay_secret;
+        let mut bind_error = None;
         let listener = if change && cfg.enabled {
-            let l = std::net::TcpListener::bind(("0.0.0.0", cfg.port)).inspect_err(|e| {
-                if i.listener.is_none() {
-                    i.bind_error = Some(format!("0.0.0.0:{}: {e}", cfg.port))
+            match std::net::TcpListener::bind(("0.0.0.0", cfg.port)) {
+                Ok(l) => {
+                    l.set_nonblocking(true)?;
+                    cfg.port = l.local_addr()?.port();
+                    Some(TcpListener::from_std(l)?)
                 }
-            })?;
-            l.set_nonblocking(true)?;
-            cfg.port = l.local_addr()?.port();
-            Some(TcpListener::from_std(l)?)
+                Err(e) => {
+                    if !startup
+                        && (i.config.enabled || i.listener.is_some() || cfg.relay_url.is_none())
+                    {
+                        return Err(e)
+                            .with_context(|| format!("Cannot bind remote port {}", cfg.port));
+                    }
+                    let msg = format!("0.0.0.0:{}: {e}", cfg.port);
+                    eprintln!("Remote listener unavailable: {msg}");
+                    bind_error = Some(msg);
+                    None
+                }
+            }
         } else {
             None
         };
         save(&self.dir.join("remote.json"), &cfg)?;
         i.config = cfg;
-        i.bind_error = None;
+        i.bind_error = bind_error;
+        if restart || i.relay_task.is_none() {
+            if let Some(task) = i.relay_task.take() {
+                task.abort()
+            }
+            i.relay_generation += 1;
+            i.relay_connected = false;
+            i.relay_error = None;
+            if insecure {
+                i.relay_error = Some(TLS_REQUIRED.into());
+            } else if i.config.enabled {
+                if let Some(base) = i.config.relay_url.clone() {
+                    let secret = i.config.relay_secret.clone();
+                    let generation = i.relay_generation;
+                    let this = self.clone();
+                    i.relay_task = Some(tokio::spawn(async move {
+                        this.supervise(base, secret, generation).await;
+                    }));
+                }
+            }
+        }
+        if restart {
+            i.tokens.clear();
+        }
         if change {
             i.generation += 1;
-            i.tokens.clear();
-            i.sessions.clear();
+            if !i.config.enabled || i.listener.is_some() {
+                i.tokens.clear();
+                i.sessions.clear();
+            }
             if let Some(t) = i.listener.take() {
                 t.abort()
             }
@@ -163,14 +242,24 @@ impl RemoteController {
                 }
                 if let Some(v) = p.get("relayUrl") {
                     c.relay_url = serde_json::from_value(v.clone())?;
-                    if let Some(u) = &c.relay_url {
-                        ensure!(
-                            matches!(url::Url::parse(u)?.scheme(), "ws" | "wss"),
-                            "invalid relay URL"
-                        )
+                    let origin = |s: &Option<String>| {
+                        s.as_deref()
+                            .map(relay_base)
+                            .transpose()
+                            .map(|u| u.map(|u| u.origin()))
+                    };
+                    if p.get("relaySecret").is_none()
+                        && origin(&i.config.relay_url)? != origin(&c.relay_url)?
+                    {
+                        c.relay_secret = None;
                     }
                 }
-                self.apply(&mut i, c)?
+                if let Some(v) = p.get("relaySecret") {
+                    c.relay_secret = serde_json::from_value::<Option<String>>(v.clone())
+                        .map_err(|_| anyhow::anyhow!("invalid relay secret"))?
+                        .filter(|v| !v.is_empty());
+                }
+                self.apply(&mut i, c, false)?
             }
             "revoke_paired_client" => {
                 let id = p["clientId"].as_str().context("missing clientId")?;
@@ -200,7 +289,10 @@ impl RemoteController {
             }
         }
         if m == "create_pairing_offer" {
-            ensure!(i.listener.is_some(), "Remote access unavailable");
+            ensure!(
+                c.enabled && (i.listener.is_some() || c.relay_url.is_some()),
+                "Remote access unavailable"
+            );
             let ttl = p["ttlSecs"].as_u64().unwrap_or(300);
             ensure!((1..=86400).contains(&ttl), "Invalid TTL");
             let until = Utc::now() + chrono::Duration::seconds(ttl as i64);
@@ -226,6 +318,9 @@ impl RemoteController {
         }
         Ok(json!(RemoteDaemonStatus {
             enabled: c.enabled,
+            relay_connected: Some(i.relay_connected),
+            relay_error: i.relay_error.clone(),
+            relay_secret_configured: Some(c.relay_secret.is_some()),
             error: i.bind_error.clone(),
             port: c.port,
             listen_addr: i.listener.is_some().then(|| format!("0.0.0.0:{}", c.port)),
@@ -235,18 +330,61 @@ impl RemoteController {
             paired_clients: i.clients.iter().map(|c| c.info.clone()).collect()
         }))
     }
-    async fn session(&self, mut ws: WebSocket, generation: u64) -> Result<()> {
+    async fn session(&self, ws: WebSocket, generation: u64) -> Result<()> {
+        self.session_stream(
+            ws,
+            generation,
+            false,
+            |b| Message::Binary(b.into()),
+            |msg| match msg {
+                Message::Binary(b) => Ok(Some(b.to_vec())),
+                Message::Ping(_) | Message::Pong(_) => Ok(None),
+                _ => anyhow::bail!("closed"),
+            },
+        )
+        .await
+    }
+    async fn session_stream<W, M, E>(
+        &self,
+        mut ws: W,
+        generation: u64,
+        relayed: bool,
+        binary: fn(Vec<u8>) -> M,
+        unpack: fn(M) -> Result<Option<Vec<u8>>>,
+    ) -> Result<()>
+    where
+        W: futures_util::Stream<Item = Result<M, E>>
+            + futures_util::Sink<M, Error = E>
+            + Send
+            + Unpin
+            + 'static,
+        M: Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
         let s = self.server.get().unwrap().upgrade().context("shutdown")?;
-        let _slot = self.slots.try_acquire()?;
-        let Some(Ok(Message::Binary(b))) =
-            tokio::time::timeout(Duration::from_secs(10), ws.recv()).await?
-        else {
-            return Ok(());
+        let (budget, seconds) = if relayed {
+            (&self.relay_handshakes, 5)
+        } else {
+            (&self.direct_handshakes, 10)
         };
+        let handshake_permit = budget.try_acquire()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        let first = tokio::time::timeout_at(deadline, ws.next())
+            .await?
+            .context("closed")??;
+        let b = unpack(first)?.context("expected Noise handshake")?;
         let mut revoked = None;
         let (noise, reply) = self.keys.respond(&b, |key, h| {
             let mut i = self.inner.lock().unwrap();
-            ensure!(i.generation == generation, "listener stopped");
+            ensure!(
+                i.config.enabled
+                    && (if relayed {
+                        i.relay_generation
+                    } else {
+                        i.generation
+                    }) == generation,
+                "listener stopped"
+            );
             let mut clients = i.clients.clone();
             let now = Utc::now();
             let id = if let Some(c) = clients.iter_mut().find(|c| c.public_key == key) {
@@ -298,21 +436,12 @@ impl RemoteController {
         let mut revoked = revoked.context("missing authorization")?;
         let mut events = s.host.subscribe();
         let mut stop = s.stop.subscribe();
-        tokio::time::timeout(WRITE_TIMEOUT, ws.send(Message::Binary(reply.into()))).await??;
+        drop(handshake_permit);
+        let _session = self.authenticated_sessions.try_acquire()?;
+        tokio::time::timeout_at(deadline, ws.send(binary(reply))).await??;
         let (tx, rx) = mpsc::channel(32);
         let (input, mut frames) = mpsc::channel(32);
-        let wire = transport(
-            ws,
-            noise,
-            rx,
-            input,
-            |b| Message::Binary(b.into()),
-            |msg| match msg {
-                Message::Binary(b) => Ok(Some(b.to_vec())),
-                Message::Ping(_) | Message::Pong(_) => Ok(None),
-                _ => anyhow::bail!("closed"),
-            },
-        );
+        let wire = transport(ws, noise, rx, input, binary, unpack);
         let pump = async {
             let mut jobs = tokio::task::JoinSet::new();
             let mut streams = HashMap::<u32, HttpStream>::new();

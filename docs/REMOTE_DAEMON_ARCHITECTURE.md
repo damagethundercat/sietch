@@ -244,12 +244,50 @@ Pure Rust wire protocol shared by `sietch-daemon` and `apps/desktop/src-tauri` (
 
 ---
 
-## 6. Subsequent Phases Summary
+## 6. Phase 3 Specification: Untrusted Blind Relay (`crates/sietch-relay`), Outbound Connector & Direct <-> Relay Fallback
 
-### Phase 3: `crates/sietch-relay` (Untrusted Blind Relay) + External Access
-- Stateless Rust/Axum WS relay with Ed25519/X25519 challenge-response `serverId` registration, Dockerfile + deployment templates.
-- Outbound relay connector in `sietch-daemon`, automatic Direct <-> Relay fallback, relay URL configuration in Settings UI.
+### 6.1 New Crate: `crates/sietch-relay` (Stateless Untrusted Rust/Axum Relay)
+- Binary: `sietch-relay` (`[--listen 0.0.0.0:8787] [--auth-secret <secret>] [--max-daemons 1024] [--max-sessions-per-daemon 32]`, env fallbacks `SIETCH_RELAY_LISTEN`, `SIETCH_RELAY_SECRET`).
+- **Untrusted Blind Model**: The relay NEVER sees client↔daemon Noise_IK plaintext. It only bridges opaque binary WebSocket frames (<= 65535 bytes).
+- **Daemon Registration (`GET /ws/daemon`) — Anti-Squatting Ownership Proof**:
+  - Uses `Noise_IX_25519_ChaChaPoly_SHA256` (`snow`, already in `sietch-protocol`) between daemon and relay:
+    1. Daemon sends Noise_IX msg 1 (`-> e, s`) with JSON payload `{ serverId, daemonPubKey, relaySecret? }`.
+    2. Relay reads msg 1, cryptographically verifies `remote_static_pubkey == daemonPubKey` (proving possession of the daemon's X25519 private key) and checks `relaySecret` if configured.
+    3. Relay binds `serverId -> daemonPubKey`. If `serverId` is already active with the SAME `daemonPubKey`, replaces the old control socket cleanly; if active with a DIFFERENT `daemonPubKey`, rejects with `409 Conflict` / close.
+    4. Relay replies with Noise_IX msg 2 (`<- e, ee, s, es`) containing `{ ok: true }`.
+  - Control WS stays open with 25s ping/pong keepalive.
+- **Blind Rendezvous (`GET /ws/client` + `GET /ws/daemon-session`)**:
+  - Client connects to `GET /ws/client?serverId=<serverId>&sessionId=<uuid>` (plus optional `X-Sietch-Relay-Secret` if required? No — clients don't need the daemon's relay secret; only daemons register slots, OR optional query/header if configured, wait: keeping relay registration protected by optional `relaySecret` while rendezvous only routes to registered `serverId`s means pairing offers don't need to embed a shared relay admin secret!).
+  - Relay verifies `serverId` has a live Daemon Control WS (else closes immediately with `404` / `"host_offline"`).
+  - Relay creates a 15s pending rendezvous `(serverId, sessionId, oneTimeSessionToken, client_ws)` and sends JSON `{ "type": "accept", "sessionId": "<sid>", "sessionToken": "<token>" }` down the Daemon Control WS.
+  - Daemon opens `GET /ws/daemon-session?serverId=<serverId>&sessionId=<sid>&token=<token>`, relay matches and immediately bridges binary WebSocket frames 1:1 in both directions (independent reader→writer tasks, 65535 max message size, 90s idle timeout).
+  - Over the bridged WebSocket, client and daemon execute the **exact same Phase 2 `Noise_IK` handshake + full-duplex multiplexed `Frame` protocol**!
+- **Endpoints & Deploy**:
+  - `GET /health` -> `{ ok: true, daemons: <count> }`
+  - Includes `crates/sietch-relay/Dockerfile` and `crates/sietch-relay/README.md`.
 
-### Phase 4: OS Background Services & Remote Media Polish
+### 6.2 Outbound Relay Connector (`crates/sietch-daemon`)
+- `<home>/remote.json` stores `{ enabled, port, relayUrl, relaySecret? }` (`0600` on Unix because `relaySecret` may be stored; `RemoteDaemonStatus` exposes `relaySecretConfigured: bool`, `relayConnected: bool`, `relayError?: string`, NEVER the secret itself!).
+- When `enabled == true` and `relayUrl` is set:
+  - Runs a supervised Outbound Relay Control Task connecting via `ws://` or `wss://` (`rustls-tls-webpki-roots` — zero OpenSSL dependency on Windows/macOS!) with exponential backoff (1s..30s).
+  - On each `{ "type": "accept", "sessionId", "sessionToken" }`, spawns an outbound `/ws/daemon-session` connection and feeds it straight into `RemoteController::session(...)` (reusing 100% of Noise_IK auth, revocation, credit flow control, RPC, events, `/api/file`, and `/bridge/`!).
+  - Independent of local Direct listener bind failures: even if port 4790 is blocked or behind NAT, outbound Relay still connects!
+- Pairing offers (`create_pairing_offer` & `sietchd pair`): include both `directUrls` and `relayUrl` (and `PairingOffer::decode` accepts relay-only offers where `directUrls` is empty when `relayUrl` is present).
+- CLI: `sietchd remote enable [--port 4790] [--relay wss://...] [--relay-secret ...]`.
+
+### 6.3 Smart Direct <-> Relay Auto-Fallback (`apps/desktop/src-tauri/src/registry.rs`)
+- `HostRegistry::dial(saved, token)` returns `(Link, HostTransport)`:
+  1. Tries `directUrls` first with a short connect timeout (2.5s per URL) -> `HostTransport::Direct`.
+  2. If all Direct URLs fail/timeout and `relayUrl` is configured, connects to `{relayUrl}/ws/client?serverId={serverId}&sessionId={uuid}` -> `HostTransport::Relay`.
+  3. Works identically for both initial pairing (`pair_remote_host` from outside home LAN!) and ongoing reconnects.
+  4. Updates `HostEntry.transport` (`"direct"` vs `"relay"`) and broadcasts `sietch:hosts-changed` so the sidebar badge updates live!
+
+### 6.4 Frontend Relay UI (`apps/desktop/web`)
+- `RemoteSettings.tsx`: Relay URL input (`wss://...`), optional Relay Secret field (password input, masked when configured), live Relay status badge (`연결됨` / `연결 중` / error banner), and pairing-offer note when Relay is active.
+- `PairRemoteHostModal.tsx`: Decoded offer preview shows transport mode (`직접 연결`, `릴레이`, or `직접 연결 + 릴레이`).
+
+---
+
+## 7. Phase 4 Summary: OS Background Services & Remote Media Polish
 - Windows auto-start/tray & macOS LaunchAgent (`sietchd service install/uninstall/status`).
-- Remote thumbnail LRU disk cache eviction, resumable large uploads, sleep/wake auto-reconnect, cross-host artifact copy.
+- Resumable large uploads, sleep/wake auto-reconnect polish, cross-host artifact copy.

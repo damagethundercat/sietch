@@ -18,7 +18,22 @@ export interface PairingOffer {
   platform?: string;
   serverId: string;
   expiresAt?: string;
+  /** At least one way in: an address of the host, a relay, or both. */
+  directUrls: string[];
+  relayUrl?: string;
 }
+
+function socketUrl(text: string): URL | null {
+  try {
+    const url = new URL(text);
+    return /^wss?:$/.test(url.protocol) && url.hostname ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The base address of a relay. The daemon takes no credentials or query in it. */
+export const isRelayUrl = (text: string): boolean => /^wss?:\/\/[^?#@]+$/.test(text) && !!socketUrl(text);
 
 /** Reads a pairing URI. Throws a message for the user when it cannot be used. The daemon has the last word. */
 export function parsePairingOffer(uri: string, now = Date.now()): PairingOffer {
@@ -36,7 +51,12 @@ export function parsePairingOffer(uri: string, now = Date.now()): PairingOffer {
   if (!serverId || !string("daemonPubKey") || !string("pairingToken")) throw new Error("페어링 코드가 손상되었습니다. 전체를 다시 복사하세요");
   const expiresAt = string("expiresAt");
   if (expiresAt && Date.parse(expiresAt) <= now) throw new Error("만료된 페어링 코드입니다. 호스트에서 새 코드를 만드세요");
-  return { serverId, name: string("name"), platform: string("platform"), expiresAt };
+  const directUrls = Array.isArray(raw.directUrls) ? raw.directUrls : [];
+  const relayUrl = string("relayUrl");
+  if (!directUrls.every((url) => typeof url === "string" && socketUrl(url)) || (relayUrl && !isRelayUrl(relayUrl)))
+    throw new Error("페어링 코드의 연결 주소가 올바르지 않습니다. 호스트에서 새 코드를 만드세요");
+  if (!directUrls.length && !relayUrl) throw new Error("페어링 코드에 연결할 주소가 없습니다. 호스트에서 새 코드를 만드세요");
+  return { directUrls, relayUrl, serverId, name: string("name"), platform: string("platform"), expiresAt };
 }
 
 /** The inverse, for the browser preview. */

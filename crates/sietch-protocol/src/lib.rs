@@ -12,6 +12,9 @@ use tokio::{
 pub const HTTP_WINDOW: usize = 1024 * 1024;
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+mod relay;
+pub use relay::*;
+pub use tokio_tungstenite::tungstenite::Message as WireMessage;
 pub type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub type Headers = Vec<(String, String)>;
 pub const CHUNK: usize = 48 * 1024;
@@ -164,7 +167,7 @@ impl PairingOffer {
                 && !o.name.trim().is_empty()
                 && !o.platform.is_empty()
                 && !o.pairing_token.is_empty()
-                && !o.direct_urls.is_empty()
+                && (!o.direct_urls.is_empty() || o.relay_url.is_some())
                 && chrono::DateTime::parse_from_rfc3339(&o.expires_at)? > chrono::Utc::now(),
             "invalid or expired offer"
         );
@@ -183,10 +186,7 @@ impl PairingOffer {
             )
         }
         if let Some(s) = &o.relay_url {
-            ensure!(
-                matches!(url::Url::parse(s)?.scheme(), "ws" | "wss"),
-                "invalid relay URL"
-            )
+            relay_base(s)?;
         }
         Ok(o)
     }
@@ -482,15 +482,7 @@ pub async fn connect(
     server: &str,
     hello: &ClientHello,
 ) -> Result<(Socket, NoiseSession, ServerHello)> {
-    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(
-        url,
-        Some(
-            tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-                .max_message_size(Some(65535)),
-        ),
-        true,
-    )
-    .await?;
+    let mut ws = open_socket(url).await?;
     let (h, b) = k.initiate(server, hello)?;
     timeout(WRITE_TIMEOUT, ws.send(Message::Binary(b.into()))).await??;
     let Message::Binary(b) = ws.next().await.context("authentication rejected")?? else {

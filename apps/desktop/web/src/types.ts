@@ -1004,6 +1004,9 @@ export interface RemoteDaemonStatus {
   directUrls: string[];
   daemonPubKey: string;
   relayUrl?: string | null;
+  relayConnected?: boolean;
+  relayError?: string;
+  relaySecretConfigured?: boolean;
   error?: string;
   pairedClients: PairedClientInfo[];
 }

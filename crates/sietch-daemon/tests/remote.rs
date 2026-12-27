@@ -429,3 +429,426 @@ async fn paused_stream_does_not_starve_rpc() -> Result<()> {
     t.tx.send(StreamCancel { stream_id: 9 }).await?;
     Ok(())
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn relay_only_pairing_and_fallback() -> Result<()> {
+    timeout(Duration::from_secs(30), relay_scenario()).await?
+}
+async fn relay_scenario() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let base = format!("ws://{addr}/");
+    let secret = "integration-registration-key";
+    let app = sietch_relay::router(sietch_relay::Config {
+        secret: Some(secret.into()),
+        ..Default::default()
+    })?;
+    let relay = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tmp = tempfile::tempdir()?;
+    let held = std::net::TcpListener::bind(("0.0.0.0", 0))?;
+    let port = held.local_addr()?.port();
+    let (mut child, local) = launch(tmp.path()).await?;
+    let call = |method: &'static str, p| local.call(method, p);
+    let enabled = call(
+        "set_remote_access",
+        json!({"enabled":true,"port":port,"relayUrl":base,"relaySecret":secret}),
+    )
+    .await
+    .unwrap();
+    assert!(enabled["error"].is_string() && enabled["directUrls"] == json!([]));
+    assert_eq!(enabled["relaySecretConfigured"], true);
+    assert!(!enabled.to_string().contains(secret));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(tmp.path().join("remote.json"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    loop {
+        let status = call("get_remote_daemon_status", json!({})).await.unwrap();
+        assert!(!status.to_string().contains(secret));
+        if status["relayConnected"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let health = reqwest::get(format!("http://{addr}/health"))
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(health, json!({"ok":true,"daemons":1}));
+    let offer = call("create_pairing_offer", json!({})).await.unwrap();
+    let offer = PairingOffer::decode(offer["offerUri"].as_str().unwrap())?;
+    assert!(offer.direct_urls.is_empty());
+    assert_eq!(offer.relay_url.as_deref(), Some(base.as_str()));
+    let keys = Keys::new()?;
+    let mut hello = ClientHello {
+        client_name: "relay-test".into(),
+        platform: "test".into(),
+        version: "1".into(),
+        pairing_token: Some(offer.pairing_token),
+    };
+    let ((ws, noise, server), route) = dial_host(
+        &offer.direct_urls,
+        offer.relay_url.as_deref(),
+        &offer.server_id,
+        &keys,
+        &offer.daemon_pub_key,
+        &hello,
+    )
+    .await?;
+    assert_eq!(route, Route::Relay);
+    let mut p = Peer(ws, noise, false);
+    let board = p
+        .rpc(
+            "create_space",
+            json!({"title":"over relay","customDir":tmp.path().join("relay-space")}),
+        )
+        .await?;
+    let space = board["spaceDir"].as_str().context("missing space")?;
+    p.2 = false;
+    p.rpc(
+        "upsert_note",
+        json!({"spaceDir":space,"text":"relayed","x":1,"y":2}),
+    )
+    .await?;
+    if !p.2 {
+        assert!(matches!(p.recv().await?,Event{event} if event["event"]=="sietch:board-changed"))
+    }
+    let scratch = std::path::Path::new(space).join("scratch");
+    std::fs::create_dir_all(&scratch)?;
+    std::fs::write(scratch.join("payload"), b"abcdef")?;
+    let path = format!(
+        "/api/file?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("space", space)
+            .append_pair("path", "scratch/payload")
+            .finish()
+    );
+    let (code, _, data) = p
+        .get(&path, vec![("range".into(), "bytes=1-3".into())])
+        .await?;
+    assert_eq!(code, 206);
+    assert_eq!(data, b"bcd");
+    let (code, _, sdk) = p
+        .get("/bridge/plugin-sdk/v2/sietch-panel.js", vec![])
+        .await?;
+    assert_eq!(code, 200);
+    assert!(!sdk.is_empty());
+    hello.pairing_token = None;
+    let unreachable = vec![format!(
+        "ws://127.0.0.1:{addr_port}/ws/remote",
+        addr_port = addr.port()
+    )];
+    let ((ws, noise, _), route) = dial_host(
+        &unreachable,
+        Some(&base),
+        &offer.server_id,
+        &keys,
+        &offer.daemon_pub_key,
+        &hello,
+    )
+    .await?;
+    assert_eq!(route, Route::Relay);
+    let mut fallback = Peer(ws, noise, false);
+    assert!(fallback.rpc("list_spaces", json!({})).await?.is_array());
+    call("revoke_paired_client", json!({"clientId":server.client_id}))
+        .await
+        .unwrap();
+    for peer in [&mut p, &mut fallback] {
+        assert!(timeout(Duration::from_secs(3), peer.recv()).await?.is_err());
+    }
+    drop(held);
+    let recovery = call("set_remote_access", json!({"enabled":true,"port":0}))
+        .await
+        .unwrap();
+    assert_eq!(recovery["relaySecretConfigured"], true);
+    let direct = vec![format!("ws://127.0.0.1:{}/ws/remote", recovery["port"])];
+    let new_offer = call("create_pairing_offer", json!({})).await.unwrap();
+    hello.pairing_token =
+        Some(PairingOffer::decode(new_offer["offerUri"].as_str().unwrap())?.pairing_token);
+    let (_, route) = dial_host(
+        &direct,
+        Some(&base),
+        &offer.server_id,
+        &keys,
+        &offer.daemon_pub_key,
+        &hello,
+    )
+    .await?;
+    assert_eq!(route, Route::Direct);
+    let disabled = call(
+        "set_remote_access",
+        json!({"enabled":false,"relaySecret":null}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(disabled["relayConnected"], false);
+    assert_eq!(disabled["relaySecretConfigured"], false);
+    assert!(!std::fs::read_to_string(tmp.path().join("remote.json"))?.contains(secret));
+    local.shutdown().await?;
+    child.wait().await?;
+    relay.abort();
+    Ok(())
+}
+async fn await_relay(local: &DaemonClient) -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        loop {
+            let status = local
+                .call("get_remote_daemon_status", json!({}))
+                .await
+                .unwrap();
+            if status["relayConnected"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+struct Paired {
+    _child: tokio::process::Child,
+    _relay: tokio::task::JoinSet<Result<()>>,
+    home: tempfile::TempDir,
+    local: DaemonClient,
+    base: String,
+    direct: String,
+    offer: PairingOffer,
+    keys: Keys,
+    hello: ClientHello,
+    peer: Peer,
+}
+impl Paired {
+    async fn start() -> Result<Self> {
+        let home = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("ws://{}", listener.local_addr()?);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(sietch_relay::serve(listener, Default::default()));
+        let (child, local) = launch(home.path()).await?;
+        let status = local
+            .call(
+                "set_remote_access",
+                json!({"enabled":true,"port":0,"relayUrl":base}),
+            )
+            .await
+            .unwrap();
+        let direct = format!("ws://127.0.0.1:{}/ws/remote", status["port"]);
+        await_relay(&local).await?;
+        let offer = local.call("create_pairing_offer", json!({})).await.unwrap();
+        let offer = PairingOffer::decode(offer["offerUri"].as_str().unwrap())?;
+        let keys = Keys::new()?;
+        let mut hello = ClientHello {
+            client_name: "already paired".into(),
+            platform: "test".into(),
+            version: "1".into(),
+            pairing_token: Some(offer.pairing_token.clone()),
+        };
+        let (ws, n, _) = connect(&direct, &keys, &offer.daemon_pub_key, &hello).await?;
+        hello.pairing_token = None;
+        Ok(Self {
+            _child: child,
+            _relay: tasks,
+            home,
+            local,
+            base,
+            direct,
+            offer,
+            keys,
+            hello,
+            peer: Peer(ws, n, false),
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_relay_callers_leave_direct_and_authenticated_sessions_available() -> Result<()> {
+    let mut test = Paired::start().await?;
+    let target = relay_target(&test.offer.daemon_pub_key)?;
+    let mut silent = Vec::new();
+    timeout(Duration::from_secs(4), async {
+        for n in 0..32 {
+            let url = client_url(&test.base, &target, &format!("waiting{n}"))?;
+            loop {
+                match open_socket(&url).await {
+                    Ok(ws) => {
+                        silent.push(ws);
+                        break;
+                    }
+                    Err(e) if e.to_string().contains("429") => {
+                        tokio::time::sleep(Duration::from_millis(5)).await
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(silent.len(), 32);
+    timeout(Duration::from_secs(2), async {
+        let (ws, noise, _) = connect(
+            &test.direct,
+            &test.keys,
+            &test.offer.daemon_pub_key,
+            &test.hello,
+        )
+        .await?;
+        let mut fresh = Peer(ws, noise, false);
+        for p in [&mut test.peer, &mut fresh] {
+            assert!(p.rpc("list_spaces", json!({})).await?.is_array());
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_port_change_is_transactional() -> Result<()> {
+    let mut t = Paired::start().await?;
+    let held = std::net::TcpListener::bind(("0.0.0.0", 0))?;
+    let config = t.home.path().join("remote.json");
+    let before = std::fs::read(&config)?;
+    let status = t
+        .local
+        .call("get_remote_daemon_status", json!({}))
+        .await
+        .unwrap();
+    assert!(t
+        .local
+        .call(
+            "set_remote_access",
+            json!({"enabled":true,"port":held.local_addr()?.port(),"relayUrl":null})
+        )
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(config)?, before);
+    let after = t
+        .local
+        .call("get_remote_daemon_status", json!({}))
+        .await
+        .unwrap();
+    for field in ["port", "relayConnected", "relayUrl", "listenAddr", "error"] {
+        assert_eq!(status[field], after[field]);
+    }
+    assert!(t.peer.rpc("list_spaces", json!({})).await?.is_array());
+    connect(&t.direct, &t.keys, &t.offer.daemon_pub_key, &t.hello).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_direct_urls_share_one_budget() -> Result<()> {
+    let t = Paired::start().await?;
+    let mut blackholes = vec![];
+    let mut urls = vec![];
+    for _ in 0..5 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        urls.push(format!("ws://{}/ws/remote", l.local_addr()?));
+        blackholes.push(l);
+    }
+    let start = tokio::time::Instant::now();
+    let (_, route) = timeout(
+        Duration::from_secs(4),
+        dial_host(
+            &urls,
+            Some(&t.base),
+            &t.offer.server_id,
+            &t.keys,
+            &t.offer.daemon_pub_key,
+            &t.hello,
+        ),
+    )
+    .await??;
+    assert_eq!(route, Route::Relay);
+    assert!(start.elapsed() >= Duration::from_millis(2400));
+    urls.push(t.direct.clone());
+    let (_, route) = timeout(
+        Duration::from_secs(2),
+        dial_host(
+            &urls,
+            Some(&t.base),
+            &t.offer.server_id,
+            &t.keys,
+            &t.offer.daemon_pub_key,
+            &t.hello,
+        ),
+    )
+    .await??;
+    assert_eq!(route, Route::Direct);
+    Ok(())
+}
+#[tokio::test]
+async fn relay_secret_is_scoped_to_a_secure_origin() -> Result<()> {
+    use axum::{
+        extract::ws::{Message, WebSocketUpgrade},
+        routing::get,
+        Router,
+    };
+    let t = Paired::start().await?;
+    let update = |v| t.local.call("set_remote_access", v);
+    let secret = "test-origin-bound-secret";
+    assert!(
+        update(json!({"enabled":true,"relayUrl":"ws://relay.invalid","relaySecret":secret}))
+            .await
+            .is_err()
+    );
+    let status = update(json!({"enabled":true,"relaySecret":secret}))
+        .await
+        .unwrap();
+    assert_eq!(status["relaySecretConfigured"], true);
+    await_relay(&t.local).await?;
+    let same = update(json!({"enabled":true,"relayUrl":format!("{}/",t.base)}))
+        .await
+        .unwrap();
+    assert_eq!(same["relaySecretConfigured"], true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("ws://{}", listener.local_addr()?);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    // Read the actual encrypted registration at the second origin.
+    let app = Router::new().route(
+        "/ws/daemon",
+        get(move |upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(move |mut ws| async move {
+                let Some(Ok(Message::Binary(first))) = ws.recv().await else {
+                    return;
+                };
+                let (proof, challenge) =
+                    RegistrationProof::challenge(&Keys::new().unwrap(), &first).unwrap();
+                ws.send(Message::Binary(challenge.into())).await.unwrap();
+                let Some(Ok(Message::Binary(response))) = ws.recv().await else {
+                    return;
+                };
+                let (_, registration) = proof.verify(&response).unwrap();
+                tx.send(registration.relay_secret.is_none()).await.unwrap();
+            })
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let status = update(json!({"enabled":true,"relayUrl":base}))
+        .await
+        .unwrap();
+    assert_eq!(status["relaySecretConfigured"], false);
+    assert_eq!(
+        timeout(Duration::from_secs(4), rx.recv()).await?,
+        Some(true)
+    );
+    assert!(!std::fs::read_to_string(t.home.path().join("remote.json"))?.contains(secret));
+    task.abort();
+    for origin in [
+        "ws://localhost:8787",
+        "ws://[::1]:8787",
+        "wss://relay.invalid",
+    ] {
+        let s = update(json!({"enabled":false,"relayUrl":origin,"relaySecret":secret}))
+            .await
+            .unwrap();
+        assert_eq!(s["relaySecretConfigured"], true);
+    }
+    Ok(())
+}

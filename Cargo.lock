@@ -3162,6 +3162,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -3587,6 +3588,7 @@ dependencies = [
  "serde_json",
  "sietch-core",
  "sietch-protocol",
+ "sietch-relay",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -3628,6 +3630,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "futures-util",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3636,6 +3639,23 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "sietch-relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sietch-protocol",
+ "subtle",
+ "tokio",
  "uuid",
 ]
 
@@ -4372,8 +4392,12 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -4552,6 +4576,8 @@ dependencies = [
  "httparse",
  "log",
  "rand",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
 ]
@@ -4887,6 +4913,24 @@ dependencies = [
  "pkg-config",
  "soup3-sys",
  "system-deps 9.0.1",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

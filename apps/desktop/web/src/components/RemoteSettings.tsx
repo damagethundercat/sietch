@@ -1,15 +1,15 @@
 import { KeyRound, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { errorText, isRemoteHost } from "../api";
+import { errorText, isRemoteHost, type RemoteAccessOptions } from "../api";
 import { copyText } from "../lib/clipboard";
-import { osLabel } from "../lib/hosts";
+import { isRelayUrl, osLabel } from "../lib/hosts";
 import { useHostApi } from "../lib/useHostApi";
 import type { PairedClientInfo, RemoteDaemonStatus } from "../types";
 import { alert, button, CopyButton, field, heading, InfoRow, quiet, rows, type Toast } from "./pluginUi";
 
 const DEFAULT_PORT = 4790;
 const OFFER_TTL_SECS = 300;
-/** While a code is out, how often to look for the device that used it. */
+/** How often to look for the device that used a code, and at the state of the relay. */
 const POLL_MS = 3000;
 
 const validPort = (text: string) => /^\d{1,5}$/.test(text) && Number(text) >= 1 && Number(text) <= 65535;
@@ -28,6 +28,9 @@ export function RemoteSettings({ onToast }: { onToast: Toast }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [port, setPort] = useState<string>();
+  const [relayUrl, setRelayUrl] = useState<string>();
+  /** Undefined leaves the stored secret alone, a blank one deletes it. */
+  const [secret, setSecret] = useState<string>();
   const [offer, setOffer] = useState<{ uri: string; until: number } | null>(null);
   const live = useRef(true);
   /** Goes up with every change, so a slower read cannot bring the old state back. */
@@ -59,17 +62,20 @@ export function RemoteSettings({ onToast }: { onToast: Toast }) {
     } catch (err) {
       onToast(`${failure}: ${errorText(err)}`, "error");
     } finally {
+      // A read from before the change may still be on its way.
+      version.current++;
       if (live.current) setBusy(false);
     }
   }
 
   const clients = status?.pairedClients.map((c) => c.clientId).join() ?? "";
   const clientsBefore = useRef("");
+  const polling = !!offer || !!(status?.enabled && status.relayUrl);
   useEffect(() => {
-    if (!offer) return;
+    if (!polling) return;
     const timer = window.setInterval(() => void load(), POLL_MS);
     return () => window.clearInterval(timer);
-  }, [offer, load]);
+  }, [polling, load]);
   useEffect(() => {
     const known = new Set(clientsBefore.current.split(","));
     const added = offer && status?.pairedClients.find((c) => !known.has(c.clientId));
@@ -93,14 +99,25 @@ export function RemoteSettings({ onToast }: { onToast: Toast }) {
   const portText = port ?? String(status.port || DEFAULT_PORT);
   const portOk = validPort(portText);
   const portDirty = portOk && Number(portText) !== status.port;
-  const apply = (enabled: boolean, message: string) => run("원격 접속 설정을 저장하지 못했습니다", async () => {
-    const next = await api.setRemoteAccess({ enabled, port: portOk ? Number(portText) : undefined });
+  const save = (opts: RemoteAccessOptions, message: string, done: () => void) => run("원격 접속 설정을 저장하지 못했습니다", async () => {
+    const next = await api.setRemoteAccess(opts);
     onToast(message);
     if (!live.current) return;
     setStatus(next);
-    setPort(undefined);
+    done();
     // The code carries the addresses of before.
     setOffer(null);
+  });
+  const apply = (enabled: boolean, message: string) =>
+    save({ enabled, port: portOk ? Number(portText) : undefined }, message, () => setPort(undefined));
+
+  const relayText = relayUrl ?? status.relayUrl ?? "";
+  const relayNext = relayText.trim();
+  const relayOk = !relayNext || isRelayUrl(relayNext);
+  const relayDirty = relayOk && (relayNext !== (status.relayUrl ?? "") || secret !== undefined);
+  const applyRelay = () => save({ enabled: status.enabled, relayUrl: relayNext || null, relaySecret: secret }, "릴레이 설정을 저장했습니다", () => {
+    setRelayUrl(undefined);
+    setSecret(undefined);
   });
   const createOffer = () => run("페어링 코드를 만들지 못했습니다", async () => {
     const { offerUri } = await api.createPairingOffer(OFFER_TTL_SECS);
@@ -124,7 +141,7 @@ export function RemoteSettings({ onToast }: { onToast: Toast }) {
               <p className="leading-5 text-fg-muted">페어링한 기기만 종단간 암호화로 이 호스트에 연결할 수 있습니다.</p>
               {remoteReadOnly && <p className="leading-5 text-fg-muted">보안을 위해 원격 접속 설정과 기기 페어링·해제는 해당 호스트 기기에서 직접 변경할 수 있습니다.</p>}
             </div>
-            <button type="button" role="switch" aria-label="원격 접속 허용" aria-checked={status.enabled} disabled={locked || !portOk} className={`shrink-0 rounded-full disabled:opacity-40 ${quiet}`}
+            <button type="button" role="switch" aria-label="원격 접속 허용" aria-checked={status.enabled} disabled={locked || !portOk} className={`flex shrink-0 rounded-full disabled:opacity-40 ${quiet}`}
               onClick={() => void apply(!status.enabled, status.enabled ? "원격 접속을 껐습니다" : "원격 접속을 허용했습니다")}><span className="switch" /></button>
           </div>
           <form className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5" onSubmit={(e) => {
@@ -164,11 +181,57 @@ export function RemoteSettings({ onToast }: { onToast: Toast }) {
       </section>
 
       <section>
+        <h3 className={`${heading} mb-2 px-1`}>외부 접속 릴레이 (Relay)</h3>
+        <form className={rows} onSubmit={(e) => {
+          e.preventDefault();
+          if (relayDirty && !locked) void applyRelay();
+        }}>
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <div className="min-w-0 flex-[1_1_200px]">
+              <div className="text-[13.5px] font-medium text-fg">릴레이 서버 URL</div>
+              <p id="relay-url-help" className={`leading-5 ${relayOk ? "text-fg-muted" : "text-danger"}`}>{relayOk ? "비워 두면 릴레이를 쓰지 않습니다." : "ws:// 또는 wss://로 시작하는 주소를 입력하세요."}</p>
+            </div>
+            <input className={`${field} flex-[1_1_220px]`} aria-label="릴레이 서버 URL" aria-describedby="relay-url-help" aria-invalid={!relayOk} placeholder="wss://relay.example.com"
+              spellCheck={false} autoComplete="off" value={relayText} disabled={locked} onChange={(e) => setRelayUrl(e.target.value)} />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <div className="min-w-0 flex-[1_1_200px]">
+              <div className="text-[13.5px] font-medium text-fg">릴레이 시크릿 (선택)</div>
+              <p className="leading-5 text-fg-muted">릴레이 서버가 요구할 때만 입력하세요.</p>
+            </div>
+            <div className="flex min-w-0 flex-[1_1_220px] gap-2">
+              <input type="password" className={`${field} flex-1`} aria-label="릴레이 시크릿" autoComplete="new-password" value={secret ?? ""} disabled={locked}
+                placeholder={secret === "" ? "적용하면 삭제됩니다" : status.relaySecretConfigured ? "설정됨 (변경 시 입력)" : "선택 사항"}
+                onChange={(e) => setSecret(e.target.value || undefined)} />
+              {status.relaySecretConfigured && (
+                <button type="button" className={`${button} btn-ghost`} disabled={locked} onClick={() => setSecret(secret === "" ? undefined : "")}>{secret === "" ? "취소" : "초기화"}</button>
+              )}
+            </div>
+          </div>
+          {status.enabled && status.relayUrl && status.relayError && (
+            <p role="alert" className="px-4 py-3 leading-[18px] text-danger select-text [overflow-wrap:anywhere]">릴레이 연결 오류: {status.relayError}</p>
+          )}
+          <div className="flex items-center justify-between gap-3 px-4 py-3">
+            <span role="status" className="flex min-w-0 items-center gap-2 text-fg-muted">
+              {status.enabled && status.relayUrl ? (status.relayConnected || !status.relayError) && (
+                <>
+                  <span aria-hidden className={`size-[6px] shrink-0 rounded-full ${status.relayConnected ? "bg-emerald-400" : "pulse-dot bg-fg-muted"}`} />
+                  {status.relayConnected ? "릴레이 연결됨" : "릴레이 연결 중…"}
+                </>
+              ) : status.relayUrl && "원격 접속을 허용하면 릴레이에 연결합니다."}
+            </span>
+            <button className={`${button} ${relayDirty && !locked ? "btn-primary" : ""}`} aria-label="릴레이 설정 적용" disabled={!relayDirty || locked}>적용</button>
+          </div>
+        </form>
+      </section>
+
+      <section>
         <h3 className={`${heading} mb-2 px-1`}>기기 페어링</h3>
         <div className={rows}>
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
             <p className="min-w-0 flex-[1_1_220px] leading-5 text-fg-muted">
               {status.enabled ? "다른 기기의 Sietch에서 원격 호스트 연결을 누르고 이 코드를 붙여넣으세요. 5분 동안 한 번만 쓸 수 있습니다." : "원격 접속을 허용하면 페어링 코드를 만들 수 있습니다."}
+              {status.enabled && status.relayUrl && <span className="mt-1 block">코드에 릴레이 주소가 포함되어, 카페나 모바일 핫스팟 같은 외부 네트워크의 기기도 포트 포워딩 없이 자동으로 연결됩니다.</span>}
             </p>
             <button className={button} disabled={!status.enabled || locked} onClick={() => void createOffer()}>
               <KeyRound size={13} />{offer ? "새 코드 생성" : "페어링 코드 생성"}

@@ -58,6 +58,8 @@ async fn run() -> Result<()> {
     } else {
         String::new()
     };
+    let mut relay = None;
+    let mut relay_secret = None;
     let mut ttl = 300u64;
     let mut home = None;
     let mut addr: IpAddr = "127.0.0.1".parse()?;
@@ -71,6 +73,12 @@ async fn run() -> Result<()> {
                 ))
             }
             "--host" if command == "run" => addr = args.next().context("Expected IP")?.parse()?,
+            "--relay" if action == "enable" => {
+                relay = Some(args.next().context("Expected relay URL")?)
+            }
+            "--relay-secret" if action == "enable" => {
+                relay_secret = Some(args.next().context("Expected relay secret")?)
+            }
             "--ttl" if command == "pair" => ttl = args.next().context("Expected TTL")?.parse()?,
             "--port" if command == "run" || command == "remote" => {
                 port = Some(args.next().context("Expected port")?.parse::<u16>()?)
@@ -103,7 +111,7 @@ async fn run() -> Result<()> {
         "pair" | "remote" => {
             let client = DaemonClient::read(&dir).context("Start sietchd first")?;
             client.verify().await?;
-            let (method, params) = match (command.as_str(), action.as_str()) {
+            let (method, mut params) = match (command.as_str(), action.as_str()) {
                 ("pair", _) => ("create_pairing_offer", json!({"ttlSecs":ttl})),
                 (_, "status") => ("get_remote_daemon_status", json!({})),
                 (_, "enable" | "disable") => (
@@ -112,6 +120,16 @@ async fn run() -> Result<()> {
                 ),
                 _ => anyhow::bail!("Expected status, enable or disable"),
             };
+            if let Some(url) = relay {
+                params["relayUrl"] = if url.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(url)
+                };
+            }
+            if let Some(secret) = relay_secret {
+                params["relaySecret"] = Value::String(secret);
+            }
             let v = client
                 .call(method, params)
                 .await
@@ -223,6 +241,7 @@ async fn run() -> Result<()> {
         _=interrupt()=>None,
     };
     state.stop.send_replace(true);
+    state.remote.shutdown();
     let cleanup = remove_record(&record);
     let drain = async {
         match completed {
