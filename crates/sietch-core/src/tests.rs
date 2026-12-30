@@ -8997,3 +8997,178 @@ fn claude_usage_requires_a_cached_cli_snapshot() {
     assert!(cached.windows[0].resets_at.is_none());
     assert_eq!(cached.windows[1].used_pct, 20.);
 }
+
+#[tokio::test]
+async fn ptc_http_canvas_policy_limits_and_output() {
+    let (tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let a = store
+        .commit(
+            d,
+            "private.png".into(),
+            std::fs::read(Path::new(&b.scratch_dir).join("sample.png")).unwrap(),
+            Import {
+                label: Some("private".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    for (id, blind, mode) in [
+        ("plan", false, AgentAccessMode::Plan),
+        ("blind", true, AgentAccessMode::Default),
+        ("write", false, AgentAccessMode::Default),
+    ] {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: id.into(),
+                space_dir: d.clone(),
+                blind_mode: blind,
+                access_mode: Some(mode),
+                status: "running".into(),
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+    }
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |run: &str, code: &str| {
+        client
+            .post(format!("{}/ptc/exec", app.url))
+            .bearer_auth(&app.token)
+            .json(&json!({"runId":run,"code":code,"maxGenerations":1}))
+    };
+    let exec = |run: &str, code: &str| {
+        let req = post(run, code);
+        async move {
+            let res = req
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert!(res.len() <= 9600);
+            serde_json::from_slice::<Value>(&res).unwrap()
+        }
+    };
+    for code in [" ", &"a".repeat(65537)] {
+        assert_eq!(post("write", code).send().await.unwrap().status(), 400);
+    }
+    assert_eq!(
+        post("missing", "return 1").send().await.unwrap().status(),
+        403
+    );
+    let v=exec("write",r#"
+        const items=sietch.canvas.graph({scope:"all"}).items.filter(i=>i.kind==="image" && i.aspect==="2:1");
+        sietch.canvas.arrange(items.map(i=>({id:i.id,x:123,y:456})));
+        print("moved",items.length);console.log("done"); return {count:items.length};
+    "#).await;
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["value"]["count"], 1, "{v}");
+    assert_eq!(v["stdout"], "moved 1\ndone\n");
+    assert_eq!(v["stats"]["calls"], 2);
+    assert_eq!(
+        v["stats"]["byTool"],
+        json!({"canvas.graph":1,"canvas.arrange":1})
+    );
+    let before = app.store.board(d).unwrap();
+    assert_eq!(before.artifacts[0].x, 123.);
+    let v=exec("plan","sietch.canvas.graph(); sietch.tools.list(); return typeof fetch + typeof process + typeof require;").await;
+    assert_eq!(v["value"], "undefinedundefinedundefined", "{v}");
+    for code in [
+        "sietch.canvas.note('x')",
+        "sietch.canvas.arrange([])",
+        "sietch.generate({prompt:'x'})",
+        "sietch.canvas.delete(['x'])",
+        "sietch.swarm.spawn({prompt:'x'})",
+    ] {
+        let v = exec("plan", code).await;
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("Plan"), "{v}");
+    }
+    assert_eq!(app.store.board(d).unwrap().seq, before.seq);
+    let v=exec("blind","const item=sietch.canvas.graph({scope:'all'}).items[0];return [item,sietch.canvas.inspect([item.id]).items[0]]").await;
+    for i in 0..2 {
+        assert_eq!(v["value"][i], json!({"id":a.id,"redacted":true}), "{v}");
+    }
+    let v = exec(
+        "write",
+        "try{sietch.generate({prompt:'test',model:'ptc-missing-model'})}catch(e){} sietch.generate({prompt:'never dispatch'})",
+    )
+    .await;
+    assert_eq!(v["stats"]["generations"], 1, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("maxGenerations"),
+        "{v}"
+    );
+    let _slot = app.bind_slot("ptc-slot".into(), "plan".into(), d.clone());
+    let denied = post("write", "sietch.canvas.note('denied',{runId:'write'})")
+        .header("X-Sietch-Slot", "ptc-slot")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        denied["error"].as_str().unwrap().contains("Plan"),
+        "{denied}"
+    );
+    assert_eq!(app.store.board(d).unwrap().seq, before.seq);
+    let v=exec("write",r#"
+        const s=sietch.canvas.section("PTC");
+        const n=sietch.canvas.note("body",{title:"title",sectionId:s.id});
+        const a=sietch.canvas.commit("scratch/sample.png",{label:"copy",sectionId:s.id,stage:"draft"});
+        const result=sietch.canvas.delete([n.id,s.id,a.id]);
+        return [n.text,result.deletedArtifacts,result.deletedNotes,result.deletedSections];
+    "#).await;
+    assert_eq!(v["value"], json!(["title\nbody", 1, 1, 1]), "{v}");
+    let v = exec(
+        "write",
+        "function recurse(){return recurse()} return recurse()",
+    )
+    .await;
+    assert_eq!(v["ok"], false, "{v}");
+    let v = client
+        .post(format!("{}/ptc/exec?runId=write", app.url))
+        .bearer_auth(&app.token)
+        .json(
+            &json!({"timeoutMs":1,"code":"for(let i=0;i<90000;i++){ JSON.stringify(Array(100).fill(i)); }"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(v["error"].as_str().unwrap().contains("deadline"), "{v}");
+    let v = exec("write", "while(true){}").await;
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["stats"]["durationMs"].as_u64().unwrap() < 1000, "{v}");
+    assert_eq!(exec("write", "return (").await["ok"], false);
+    let code = "print('abcdefgh'.repeat(3000)); return 'x'.repeat(12000)";
+    let v = exec("write", code).await;
+    assert_eq!(v["truncated"], true, "{v}");
+    let path = v["outputPath"].as_str().unwrap();
+    assert!(path.starts_with("scratch/ptc-outputs/ptc-"));
+    let full: Value =
+        serde_json::from_slice(&std::fs::read(Path::new(d).join(path)).unwrap()).unwrap();
+    assert_eq!(full["stdout"].as_str().unwrap().len(), 24001);
+    assert_eq!(full["value"], "x".repeat(12000));
+    let v = exec("blind", code).await;
+    assert_eq!(v["truncated"], true);
+    assert!(v.get("outputPath").is_none());
+    assert_eq!(
+        std::fs::read_dir(Path::new(d).join("scratch/ptc-outputs"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
