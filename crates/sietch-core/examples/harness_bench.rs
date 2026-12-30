@@ -25,7 +25,7 @@ Usage: harness_bench
   --thinking <effort-id>
   --mode <plan|default|accept-edits|auto|full-access>
   --space <absolute-space-dir>
-  --isolate <true|false>
+  --isolate <true|false> (legacy option, isolation is always enabled)
   --delegation <off|available|orchestrator>
   --prompts-file <path-to-utf8-json-string-array>
 
@@ -242,7 +242,7 @@ async fn benchmark(
     };
     Ok(json!({
         "provider": args.provider, "model": args.model, "thinking": args.thinking,
-        "mode": args.mode, "isolate": args.isolate, "delegation": args.delegation,
+        "mode": args.mode, "isolate": preview.isolation.iter().any(|item| item.provider == args.provider && item.isolated), "delegation": args.delegation,
         "threadId": thread, "turns": turns,
         "harnessPreview": {
             "freshEstTokens": preview.fresh_est_tokens, "freshChars": preview.fresh_chars,
@@ -329,7 +329,7 @@ mod tests {
         let settings = isolated_settings(source.path(), copy.path(), &args)?;
         let cfg = settings.config()?;
         assert!(
-            !cfg.harness.isolate_cli && !cfg.harness.auto_ai_title && !cfg.harness.include_skills
+            cfg.harness.isolate_cli && !cfg.harness.auto_ai_title && cfg.harness.include_skills
         );
         assert!(cfg.harness.include_swarm);
         assert_eq!(cfg.harness.delegation, DelegationMode::Available);

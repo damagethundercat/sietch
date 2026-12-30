@@ -619,6 +619,8 @@ export interface SpaceSummary {
   updatedAt: string;
 }
 
+// On load and update, all six ContextGuardConfig numeric fields reset to the
+// defaults below. Only enabled is configurable. Omitted patch fields are preserved.
 export interface ContextGuardConfig {
   enabled: boolean; // true
   idleMinutes: number; // 30
@@ -630,6 +632,8 @@ export interface ContextGuardConfig {
 }
 
 export type DelegationMode = "off" | "available" | "orchestrator";
+// isolateCli, includeBridgeGuide, includePlugins and includeSkills always resolve
+// to true, including when legacy settings or updates explicitly supply false.
 export interface HarnessConfig {
   isolateCli: boolean;
   includeBridgeGuide: boolean;
@@ -711,8 +715,8 @@ export interface SettingsUpdate {
   acpModel?: string;
   acpAccessMode?: AgentAccessMode;
   acpReasoningEffort?: string;
-  harness?: HarnessConfig | { includeSwarm: boolean };
-  contextGuard?: ContextGuardConfig;
+  harness?: Partial<HarnessConfig>; // Omitted fields stay unchanged. Use corePromptOverride: "" to clear.
+  contextGuard?: Partial<ContextGuardConfig>;
   spacesRoot?: string;
   agyPath?: string;
   agyModel?: string;
@@ -925,7 +929,7 @@ export type AgentEvent =
 26. **`get_run_log`** `({ spaceDir: string, runId: string })` -> `RunLogEntry`
 27. **`get_sessions`** `({ spaceDir: string })` -> `unknown | null` (persisted `<spaceDir>/sessions.json` chat sessions)
 28. **`save_sessions`** `({ spaceDir: string, data: unknown })` -> `void` (atomic write to `<spaceDir>/sessions.json`)
-29. **`get_provider_usage`** `()` -> `UsageSnapshot` (reads Codex rollout rate limits, official `agy usage --json`, and persisted Claude `rate_limit_event` snapshot)
+29. **`get_provider_usage`** `()` -> `UsageSnapshot` (reads Codex rollout rate limits, official `agy usage --json`, and the cached Claude CLI `rate_limit_event` snapshot. Claude usage is unavailable until a snapshot exists.)
 30. **`repair_thumbnail`** `({ spaceDir: string, artifactId: string })` -> `string | null` (removes corrupt cached thumb and regenerates from `assets/` original)
 31. **`list_plugins`** `()` -> `PluginInfo[]`
 32. **`install_plugin`** `({ path: string })` -> `PluginInfo` (validates `sietch-plugin.json` or `plugin.json`, registers path in `~/.sietch/plugins.json`, starts & describes plugin)
