@@ -2265,7 +2265,17 @@ fn plugin_stdio_child() {
                 assert_eq!(refs[1]["mediaKind"], "image");
                 assert_eq!(refs[2]["mediaKind"], "mask");
                 assert_eq!(refs[2]["maskForId"], refs[1]["id"]);
-                std::fs::copy(refs[1]["path"].as_str().unwrap(), dir.join("result.png")).unwrap();
+                let input = if p["jobId"] == "job" {
+                    assert_eq!(refs.len(), 5);
+                    assert_eq!(refs[3]["mimeType"], "image/png");
+                    assert_eq!(refs[4]["mediaKind"], "image");
+                    assert!(refs[3]["path"].as_str().unwrap().ends_with("sample.png"));
+                    assert!(refs[4]["path"].as_str().unwrap().ends_with("temporary.png"));
+                    &refs[4]
+                } else {
+                    &refs[1]
+                };
+                std::fs::copy(input["path"].as_str().unwrap(), dir.join("result.png")).unwrap();
                 if p["params"]["bare"] == true {
                     send(
                         json!({"jsonrpc":"2.0","id":q["id"],"result":{"path":"result.png","method":" "}}),
@@ -2563,7 +2573,10 @@ async fn plugin_bridge_generation_and_prompt() {
         .prompt_summary_for_space(d)
         .unwrap()
         .starts_with("Tools: mock_1-a.echo (+1 more)"));
-    let result=post("generate",json!({"modelId":"mock_1-a:draw","runId":"run","stage":"draft","prompt":"hello","aspectRatio":"3:2","imageSize":"2K","jobId":"job","params":{"foo":1},"parentIds":[video.id,image.id,mask.id]})).await.unwrap();
+    let temporary = Path::new(&b.scratch_dir).join("temporary.png");
+    image::RgbImage::new(7, 5).save(&temporary).unwrap();
+    let before = app.store.board(d).unwrap().artifacts.len();
+    let result=post("generate",json!({"modelId":"mock_1-a:draw","refFiles":["scratch/sample.png","scratch/temporary.png"],"runId":"run","stage":"draft","prompt":"hello","aspectRatio":"3:2","imageSize":"2K","jobId":"job","params":{"foo":1},"parentIds":[video.id,image.id,mask.id]})).await.unwrap();
     let text = result.text().await.unwrap();
     let a: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{text}"));
     assert!(app
@@ -2571,6 +2584,12 @@ async fn plugin_bridge_generation_and_prompt() {
         .prompt_summary_for_space(d)
         .unwrap()
         .starts_with("Tools: mock_1-a:draw, mock_1-a.echo"));
+    assert_eq!(app.store.board(d).unwrap().artifacts.len(), before + 1);
+    assert_eq!(a["parentIds"], json!([video.id, image.id, mask.id]));
+    assert_eq!(
+        std::fs::read(a["filePath"].as_str().unwrap()).unwrap(),
+        std::fs::read(&temporary).unwrap()
+    );
     let recipe = &a["recipe"];
     let saved: Value =
         serde_json::from_slice(&std::fs::read(Path::new(d).join("board.json")).unwrap()).unwrap();
@@ -3283,6 +3302,19 @@ async fn plugin_reference_limits_before_dispatch() {
         };
         assert_eq!(spec["acceptedReferenceKinds"], json!(["image"]));
         assert_eq!(spec["maxReferences"], 1);
+    }
+    for (generator, parents, message) in [
+        ("none", json!([]), "does not accept reference inputs"),
+        ("single", json!([image.id]), "Too many references"),
+    ] {
+        let req = serde_json::from_value(json!({"modelId":format!("{MOCK}:{generator}"),"prompt":"test","parentIds":parents,"refFiles":["scratch/sample.png"]})).unwrap();
+        assert!(app
+            .generate(d, req, false)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(message));
     }
     for (generator, parents, message) in [
         (
@@ -7664,4 +7696,233 @@ fn audio_artifact_commit_and_aliases() {
     for key in ["@audio1", "@video1", "@audio2", "durationSecs"] {
         assert!(prompt.contains(key), "{key}");
     }
+}
+
+#[tokio::test]
+async fn cloud_discovery_respects_keys_space_and_slot() {
+    let (tmp, store, b, _) = fixture();
+    let keys = tmp.path().join("secrets.json");
+    let local = store
+        .open(&tmp.path().join("local"), Some("Local".into()))
+        .unwrap();
+    store.set_local_only(&local.space_dir, true).unwrap();
+    store.open(Path::new(&b.space_dir), None).unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |suffix: &str| {
+        client
+            .get(format!("{}/tools{suffix}", app.url))
+            .bearer_auth(&app.token)
+    };
+    let list = || async {
+        get("")
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<Value>>()
+            .await
+            .unwrap()
+    };
+    // Environment variables may independently configure either provider.
+    for id in generate::CLOUD_MODELS {
+        let available = app.settings.key(id == generate::GEMINI).unwrap().is_some();
+        assert_eq!(list().await.iter().any(|t| t["id"] == id), available);
+        assert_eq!(
+            get(&format!("/{id}"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success(),
+            available
+        );
+    }
+    std::fs::write(
+        &keys,
+        json!({"geminiApiKey":"test-google","openaiApiKey":"test-openai"}).to_string(),
+    )
+    .unwrap();
+    let tools = list().await;
+    let summary = app.tool_context(&b.space_dir, None).1.unwrap();
+    let _guard = app.bind_slot("local".into(), "run".into(), local.space_dir.clone());
+    for id in generate::CLOUD_MODELS {
+        let tool = tools.iter().find(|t| t["id"] == id).unwrap();
+        assert_eq!(tool["builtin"], true);
+        assert_eq!(
+            tool["provider"],
+            if id == generate::GEMINI {
+                "google"
+            } else {
+                "openai"
+            }
+        );
+        assert_eq!(tool["acceptedReferenceKinds"], json!(["image"]));
+        assert!(summary.contains(id));
+        let detail: Value = get(&format!("/{id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(detail["usage"].as_str().unwrap().contains("--ref-file"));
+        assert_eq!(
+            get(&format!("/{id}"))
+                .header("X-Sietch-Slot", "local")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    let hidden = get("")
+        .query(&[("spaceDir", &local.space_dir)])
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert!(!hidden.iter().any(|t| t["builtin"] == true));
+    app.store.set_local_only(&b.space_dir, true).unwrap();
+    assert!(!list().await.iter().any(|t| t["builtin"] == true));
+    assert!(!app
+        .tool_context(&b.space_dir, None)
+        .1
+        .unwrap_or_default()
+        .contains("Cloud generators"));
+    assert_eq!(
+        get("/gemini-nano-banana-3").send().await.unwrap().status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn scratch_references_are_checked_before_cloud_dispatch() {
+    let (tmp, store, b, _) = fixture();
+    std::fs::write(
+        tmp.path().join("secrets.json"),
+        json!({"geminiApiKey":"test"}).to_string(),
+    )
+    .unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let scratch = Path::new(&b.scratch_dir);
+    std::fs::copy(scratch.join("sample.png"), tmp.path().join("outside.png")).unwrap();
+    std::fs::write(scratch.join("bad.png"), b"invalid").unwrap();
+    std::fs::File::create(scratch.join("large.png"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    for (path, msg) in [
+        ("../outside.png", "inside the allowed directory"),
+        ("scratch/bad.png", "format"),
+        ("scratch/large.png", "16 MiB"),
+    ] {
+        let req = serde_json::from_value(json!({"prompt":"test","refFiles":[path]})).unwrap();
+        let error = app
+            .generate(&b.space_dir, req, false)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(msg), "{error}");
+    }
+    assert!(app.store.board(&b.space_dir).unwrap().artifacts.is_empty());
+}
+
+#[test]
+fn bulk_cards_fill_bounded_rows() {
+    for mode in ["independent", "chain", "siblings"] {
+        let (_tmp, store, b, _) = fixture();
+        let image = Path::new(&b.scratch_dir).join("sample.png");
+        let mut cards: Vec<CanvasArtifact> = Vec::new();
+        for _ in 0..25 {
+            let parent = match mode {
+                "chain" => cards.last(),
+                "siblings" => cards.first(),
+                _ => None,
+            };
+            let next = store
+                .file(
+                    &b.space_dir,
+                    &image,
+                    Import {
+                        parent_ids: parent.map(|a| vec![a.id.clone()]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(next.x >= 80. && next.x + next.w <= 2680., "{mode}");
+            assert!(next.y < 80. + 8. * (next.h + 64.), "{mode}");
+            for a in &cards {
+                assert!(
+                    next.x >= a.x + a.w
+                        || next.x + next.w <= a.x
+                        || next.y >= a.y + a.h
+                        || next.y + next.h <= a.y
+                );
+            }
+            cards.push(next);
+        }
+        assert!(cards.iter().any(|a| a.y > 80. && a.x > 80.));
+    }
+}
+
+#[test]
+fn arranged_coordinates_avoid_sections_notes_and_unselected_cards() {
+    let (_tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let image = Path::new(&b.scratch_dir).join("sample.png");
+    let card = store.file(d, &image, Import::default()).unwrap();
+    let obstacle = |x| Move {
+        id: String::new(),
+        x,
+        y: 1460.,
+        w: Some(600.),
+        h: Some(500.),
+    };
+    let old = store
+        .section(d, obstacle(1660.), "same".into(), None)
+        .unwrap();
+    store.note(d, obstacle(2324.), "note".into()).unwrap();
+    let other = store
+        .file(
+            d,
+            &image,
+            Import {
+                x: Some(2988.),
+                y: Some(1460.),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let arrange = |id| {
+        store
+            .arrange_section(
+                d,
+                id,
+                "same".into(),
+                std::slice::from_ref(&card.id),
+                None,
+                None,
+                24.,
+                Some(1660.),
+                Some(1460.),
+                None,
+            )
+            .unwrap()
+            .0
+    };
+    let new = arrange(None);
+    assert_ne!(new.id, old.id);
+    assert_eq!(new.y, 1460.);
+    assert!(new.x >= other.x + other.w);
+    let updated = arrange(Some(new.id));
+    assert_eq!((updated.x, updated.y), (new.x, new.y));
+    assert_eq!(store.board(d).unwrap().sections.len(), 2);
 }

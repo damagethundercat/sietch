@@ -277,16 +277,24 @@ fn item(root: &Path, path: &Path) -> Result<V> {
         .unwrap_or(&stem);
     let base = resolve_base_model(&[field(&m, "base_model"), field(&cv, "baseModel")], &folder)
         .unwrap_or_default();
-    let preview = SIDECARS[4..]
-        .iter()
-        .any(|ext| check(&path.with_extension(ext), false).unwrap_or(false));
+    let preview = SIDECARS[4..].iter().find_map(|ext| {
+        let p = path.with_extension(ext);
+        check(&p, false).ok().filter(|&ok| ok).map(|_| p)
+    });
+    let preview_modified = preview
+        .as_ref()
+        .and_then(|p| p.metadata().ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     let hash = field(&m, "sha256")
         .or_else(|| primary(&cv).ok().and_then(hash))
         .unwrap_or_default();
     Ok(
         json!({"name":name,"fileName":stem,"folder":folder,"folderBaseModel":normalize_base_model(None,&folder),"title":title,"baseModel":base,"sizeBytes":file.len(),
  "modified":file.modified().map(timestamp).unwrap_or(0),"sha256":hash,"trainedWords":words(&cv["trainedWords"]).unwrap_or_default(),
- "notes":text(&m,"notes"),"hasPreview":preview,"civitai":{"modelId":mid,"versionId":vid,"versionName":text(&cv,"name"),"url":url}}),
+ "notes":text(&m,"notes"),"hasPreview":preview.is_some(),"previewModified":preview_modified,"civitai":{"modelId":mid,"versionId":vid,"versionName":text(&cv,"name"),"url":url}}),
     )
 }
 fn bases(items: &[V]) -> BTreeSet<&str> {
@@ -359,6 +367,71 @@ fn update(root: &Path, p: &V) -> Result<V> {
         m["civitai"]["trainedWords"] = json!(words(v)?);
     }
     save(&path, &m)?;
+    progress("", "loras_changed", None, name, None);
+    Ok(json!({"ok":true,"item":item(root,&file)?}))
+}
+fn decode_preview(raw: &str) -> Result<(&'static str, Vec<u8>)> {
+    let (ext, data) = match raw.split_once(',') {
+        Some((head, s)) => match head.trim().to_ascii_lowercase().as_str() {
+            "data:image/png;base64" => ("png", s),
+            "data:image/webp;base64" => ("webp", s),
+            "data:image/jpeg;base64" | "data:image/jpg;base64" => ("jpg", s),
+            _ => bail!("Unsupported preview format"),
+        },
+        None => ("jpg", raw),
+    };
+    ensure!(!data.is_empty(), "Unsupported preview format");
+    ensure!(data.len() <= 5_592_408, "Preview too large");
+    let bytes = STANDARD.decode(data)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= 4 * MIB,
+        "Preview too large"
+    );
+    Ok((ext, bytes))
+}
+fn set_preview(root: &Path, p: &V) -> Result<V> {
+    let name = text(p, "name");
+    let file = local(root, name)?;
+    let mut existing_previews = Vec::new();
+    for ext in &SIDECARS[4..] {
+        let path = file.with_extension(ext);
+        if check(&path, false)? {
+            existing_previews.push((*ext, path));
+        }
+    }
+    let meta_path = file.with_extension("metadata.json");
+    let metadata = if check(&meta_path, false)? {
+        Some(object(&meta_path)?)
+    } else {
+        None
+    };
+    if let Some(raw) = field(p, "previewBase64") {
+        let (ext, bytes) = decode_preview(raw)?;
+        let target = file.with_extension(ext);
+        check(&target, false)?;
+        recipes::write_atomic(&target, &bytes)?;
+        for (other_ext, other_path) in existing_previews {
+            if other_ext != ext {
+                fs::remove_file(other_path)?;
+            }
+        }
+        if let Some(mut m) = metadata {
+            m["preview_url"] = json!(slash(&target));
+            save(&meta_path, &m)?;
+        }
+    } else if p["clearPreview"] == true && p["previewBase64"].is_null() {
+        for (_, other_path) in existing_previews {
+            fs::remove_file(other_path)?;
+        }
+        if let Some(mut m) = metadata {
+            if m.get("preview_url").is_some() {
+                m["preview_url"] = V::Null;
+                save(&meta_path, &m)?;
+            }
+        }
+    } else {
+        bail!("Missing previewBase64 or clearPreview");
+    }
     progress("", "loras_changed", None, name, None);
     Ok(json!({"ok":true,"item":item(root,&file)?}))
 }
@@ -678,16 +751,7 @@ fn save_recipe(root: &Path, dir: &Path, p: &V) -> Result<V> {
         r["file_path"] = json!("");
     }
     if let Some(raw) = field(p, "previewBase64") {
-        let (ext, data) = match raw.split_once(',') {
-            Some(("data:image/png;base64", s)) => ("png", s),
-            Some(("data:image/webp;base64", s)) => ("webp", s),
-            Some(("data:image/jpeg;base64" | "data:image/jpg;base64", s)) => ("jpg", s),
-            None => ("jpg", raw),
-            _ => bail!("Unsupported preview format"),
-        };
-        ensure!(data.len() <= 5_592_408, "Preview too large");
-        let bytes = STANDARD.decode(data)?;
-        ensure!(bytes.len() as u64 <= 4 * MIB, "Preview too large");
+        let (ext, bytes) = decode_preview(raw)?;
         let image = dir.join(format!("{id}.{ext}"));
         check(&image, false)?;
         recipes::write_atomic(&image, &bytes)?;
@@ -1330,12 +1394,12 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         "list_lora_library" => library(&root, p),
         "civitai_lookup" => Civitai::new(c, &dir, p).lookup(&root, p),
         "civitai_download" => Civitai::new(c, &dir, p).download(&root, p),
-        "update_lora_metadata" | "manage_lora" => {
+        "update_lora_metadata" | "set_lora_preview" | "manage_lora" => {
             let _lock = EDIT.lock().unwrap();
-            if action == "manage_lora" {
-                manage(&root, p)
-            } else {
-                update(&root, p)
+            match action {
+                "manage_lora" => manage(&root, p),
+                "set_lora_preview" => set_preview(&root, p),
+                _ => update(&root, p),
             }
         }
         _ => {

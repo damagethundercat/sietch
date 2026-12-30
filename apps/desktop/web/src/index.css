@@ -702,10 +702,14 @@
 
 .answer { overflow-wrap: anywhere; }
 .answer > * + * { margin-top: 10px; }
-.answer :is(h1,h2,h3,strong) { font-weight: 600; }
+.answer :is(h1,h2,h3,h4,h5,h6,strong) { font-weight: 600; }
 .answer h1 { font-size: 18px; }
 .answer h2 { font-size: 16px; }
 .answer h3 { font-size: 15px; }
+.answer h4 { font-size: 14px; }
+.answer h5 { font-size: 13.5px; }
+.answer h6 { font-size: 13px; color: var(--color-fg-soft); }
+.answer del { text-decoration: line-through; opacity: .75; }
 .answer :is(p,blockquote) { white-space: pre-wrap; }
 .answer ul { list-style: disc; }
 .answer ol { list-style: decimal; }
@@ -725,6 +729,9 @@
 .answer.is-compact h1 { font-size: 1.2em; }
 .answer.is-compact h2 { font-size: 1.1em; }
 .answer.is-compact h3 { font-size: 1em; }
+.answer.is-compact h4 { font-size: .98em; }
+.answer.is-compact h5 { font-size: .96em; }
+.answer.is-compact h6 { font-size: .94em; }
 .answer.is-compact :is(ul,ol) { padding-left: 1.2em; }
 .answer.is-compact .katex-display { padding: 1px 0; }
 /* How long a run took. Both texts share one cell, so swapping them never moves anything. */
@@ -741,6 +748,14 @@
   border-radius: 5px;
   padding: 2px 5px;
   font-size: 12px;
+}
+.answer code {
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  overflow-wrap: anywhere;
+  padding: 1px 4px;
+  border-radius: 4px;
+  line-height: 1.65;
 }
 .asset-chip { display: inline-flex; max-width: 100%; align-items: center; gap: 5px; vertical-align: middle; line-height: 18px; }
 button.asset-chip:hover { border-color: var(--mx-chip-border-hover); }

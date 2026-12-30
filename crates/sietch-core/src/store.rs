@@ -692,42 +692,25 @@ impl Store {
             let h = (grid_h + top_pad + pad).max(120.);
             let old = b.sections.iter().find(|s| Some(&s.id) == id.as_ref());
             let (mut sx, mut sy) = old.map_or((80., 80.), |s| (s.x, s.y));
-            if x.is_some() || y.is_some() {
-                sx = x.unwrap_or(sx);
-                sy = y.unwrap_or(sy);
-            } else {
-                let obstacles: Vec<_> = b
-                    .sections
+            sx = x.unwrap_or(sx);
+            sy = y.unwrap_or(sy);
+            let obstacles: Vec<_> = b
+                .sections
+                .iter()
+                .filter(|s| Some(&s.id) != id.as_ref())
+                .map(|s| (s.x, s.y, s.w, s.h))
+                .chain(b.notes.iter().map(|n| (n.x, n.y, n.w, n.h)))
+                .chain(available.values().map(|&i| {
+                    let a = &b.artifacts[i];
+                    (a.x, a.y, a.w, a.h)
+                }))
+                .collect();
+            if (old.is_none() && x.is_none() && y.is_none())
+                || obstacles
                     .iter()
-                    .filter(|s| Some(&s.id) != id.as_ref())
-                    .map(|s| (s.x, s.y, s.w, s.h))
-                    .chain(b.notes.iter().map(|n| (n.x, n.y, n.w, n.h)))
-                    .chain(available.values().map(|&i| {
-                        let a = &b.artifacts[i];
-                        (a.x, a.y, a.w, a.h)
-                    }))
-                    .collect();
-                if old.is_none()
-                    || obstacles
-                        .iter()
-                        .any(|&r| rect_overlap((sx, sy, w, h), r, 0.))
-                {
-                    sx = 80.;
-                    sy = 80.;
-                    // Move right until the row fills, then start below its blockers.
-                    let mut bottom = sy;
-                    while let Some(&(ox, oy, ow, oh)) = obstacles
-                        .iter()
-                        .find(|&&r| rect_overlap((sx, sy, w, h), r, 64.))
-                    {
-                        sx = ox + ow + 64.;
-                        bottom = bottom.max(oy + oh + 64.);
-                        if sx + w > 3200. {
-                            sx = 80.;
-                            sy = bottom;
-                        }
-                    }
-                }
+                    .any(|&r| rect_overlap((sx, sy, w, h), r, 0.))
+            {
+                (sx, sy) = free_in_rows(&obstacles, (sx, sy, w, h), sx, sx + 3120.)?;
             }
             for (i, dx, dy) in positions {
                 b.artifacts[i].x = sx + pad + dx;
@@ -1906,6 +1889,31 @@ fn overlaps_section(b: &SpaceBoard, ignore_idx: usize, rect: Rect) -> bool {
         .any(|(i, s)| i != ignore_idx && rect_overlap(rect, (s.x, s.y, s.w, s.h), SEC_GAP))
 }
 
+// Sweep right across each row, then resume below the tallest blocker encountered.
+fn free_in_rows(
+    obstacles: &[Rect],
+    (mut x, mut y, w, h): Rect,
+    left: f64,
+    right: f64,
+) -> Result<(f64, f64)> {
+    let mut bottom = y;
+    for _ in 0..=obstacles.len() {
+        let Some(&(ox, oy, ow, oh)) = obstacles
+            .iter()
+            .find(|&&r| rect_overlap((x, y, w, h), r, 64.))
+        else {
+            return Ok((x, y));
+        };
+        x = ox + ow + 64.;
+        bottom = bottom.max(oy + oh + 64.);
+        if x + w > right {
+            x = left;
+            y = bottom;
+        }
+    }
+    bail!("Cannot find free canvas space")
+}
+
 fn place(
     b: &mut SpaceBoard,
     ids: &[String],
@@ -1922,6 +1930,7 @@ fn place(
         .map(|a| (a.x, a.y, a.w, a.h))
         .chain(b.notes.iter().map(|a| (a.x, a.y, a.w, a.h)))
         .collect();
+    let mut blocked_section = false;
     if x.is_none() && y.is_none() {
         const PAD: f64 = 32.;
         let contains = |s: &CanvasSection, x: f64, y: f64| {
@@ -1998,6 +2007,7 @@ fn place(
                 b.sections[i].h = nh;
                 return Ok((x, y));
             }
+            blocked_section = true;
         }
         cards.extend(
             b.sections
@@ -2027,14 +2037,34 @@ fn place(
         .map(|a| a.x)
         .reduce(f64::min)
         .unwrap_or(80.);
-    if !parents.is_empty() && x.is_none() && px > min_x + 2200. {
-        px = min_x;
-        py = cards
-            .iter()
-            .map(|(_, y, _, h)| y + h)
-            .reduce(f64::max)
-            .unwrap_or(24.)
-            + 56.;
+    if !blocked_section && x.is_none() && y.is_none() {
+        const WIDTH: f64 = 2600.;
+        if parents.is_empty() {
+            // A distant manually placed cluster starts its own grid.
+            let mut by_x: Vec<_> = b.artifacts.iter().collect();
+            by_x.sort_by(|a, b| a.x.total_cmp(&b.x));
+            let (mut left, mut top) = (min_x, by_x.first().map_or(80., |a| a.y));
+            let mut right = left;
+            for a in by_x {
+                if a.x > right + 2200. {
+                    left = a.x;
+                    top = a.y;
+                }
+                top = top.min(a.y);
+                right = right.max(a.x + a.w);
+            }
+            return free_in_rows(&cards, (left, top, w, h), left, left + WIDTH);
+        }
+        if px > min_x + 2200. || px + w > min_x + WIDTH {
+            px = min_x;
+            py = parents.iter().map(|a| a.y + a.h).reduce(f64::max).unwrap() + 64.;
+        } else if let Some(&(_, cy, _, ch)) =
+            cards.iter().find(|&&r| rect_overlap((px, py, w, h), r, 0.))
+        {
+            // Keep the first sibling below the existing child, then fill that row.
+            py = cy + ch + 64.;
+        }
+        return free_in_rows(&cards, (px, py, w, h), min_x, min_x + WIDTH);
     }
     for _ in 0..=cards.len() {
         if let Some((_, cy, _, ch)) = cards

@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { api, isTauri, mediaSrc } from "../api";
 import type { CanvasArtifact } from "../types";
+import { previewKind, recordFailure, resolveSource, type PreviewKind, type SourceFailures } from "./artifactSource";
 
 /** Display caption shared by every artifact surface. */
 export function artifactCaption(a: CanvasArtifact): string {
@@ -23,8 +24,10 @@ export function audioFormat(filename: string, mimeType = ""): string {
   return ext.toUpperCase();
 }
 
-// Thumbnail URLs that failed to load this session (corrupt or deleted cache file).
+// Thumbnail URLs (corrupt or deleted cache file) and original file URLs that failed to load this session.
 const failedThumbs = new Set<string>();
+const failedSources = new Set<string>();
+const failures: SourceFailures = { thumbs: failedThumbs, files: failedSources };
 // Repair attempts per thumb path. A completed repair (fresh path or "cannot repair") is final, so
 // a still-broken result cannot loop; a transient IPC failure may retry after a cooldown, a few times.
 const REPAIR_COOLDOWN_MS = 60_000;
@@ -76,6 +79,7 @@ function requestRepair(spaceDir: string, a: CanvasArtifact, thumbPath: string, f
 /**
  * Media source for preview surfaces: the cached thumbnail when available,
  * falling back to the original `filePath` if the thumbnail fails to load.
+ * `thumb` tells which one `src` is, and `failed` that neither loads.
  * With `spaceDir`, a failed thumbnail is regenerated in the background once.
  * Videos, audio (and `preferFullRes`) always use the original.
  */
@@ -84,21 +88,18 @@ export function useArtifactSrc(a: CanvasArtifact, preferFullRes = false, spaceDi
   const thumbPath = a.mediaKind !== "video" && a.mediaKind !== "audio" && !preferFullRes ? a.thumbPath : undefined;
   const fix = thumbPath ? repaired.get(a.id) : undefined;
   const thumbUrl = thumbPath ? (fix && fix.from === thumbPath ? fix.url : mediaSrc(thumbPath)) : undefined;
-  const thumb = thumbUrl && !failedThumbs.has(thumbUrl) ? thumbUrl : undefined;
+  const { src, thumb, failed } = resolveSource(thumbUrl, mediaSrc(a.filePath), failures);
   const onError = useCallback(() => {
-    if (!thumb || !thumbPath) return;
-    failedThumbs.add(thumb);
-    if (spaceDir) requestRepair(spaceDir, a, thumbPath, thumb);
-    bump();
-  }, [thumb, thumbPath, spaceDir, a]);
-  return { src: thumb ?? mediaSrc(a.filePath), onError: thumb ? onError : undefined };
+    const fresh = recordFailure({ src, thumb, failed }, failures);
+    if (thumb && thumbPath && spaceDir) requestRepair(spaceDir, a, thumbPath, src);
+    if (fresh) bump();
+  }, [src, thumb, failed, thumbPath, spaceDir, a]);
+  return { src, thumb, failed, onError };
 }
 
 /** What to draw for an artifact outside the canvas. A video counts as an image while its poster is usable. */
-export function useArtifactPreview(a: CanvasArtifact, spaceDir?: string): { kind: "image" | "video" | "audio"; src: string; onError?: () => void } {
-  const video = a.mediaKind === "video";
+export function useArtifactPreview(a: CanvasArtifact, spaceDir?: string): { kind: PreviewKind; src: string; onError: () => void } {
   // Posters share the image thumbnails' failure tracking and repair, which the hook skips for videos.
-  // `onError` is only set while the thumbnail is usable; `src` is the video file otherwise.
-  const { src, onError } = useArtifactSrc(video ? { ...a, mediaKind: "image" } : a, false, spaceDir);
-  return { kind: a.mediaKind === "audio" ? "audio" : video && !onError ? "video" : "image", src, onError };
+  const { onError, ...source } = useArtifactSrc(a.mediaKind === "video" ? { ...a, mediaKind: "image" } : a, false, spaceDir);
+  return { kind: previewKind(a.mediaKind, source), src: source.src, onError };
 }

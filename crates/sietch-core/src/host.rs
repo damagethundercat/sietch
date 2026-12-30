@@ -1257,6 +1257,7 @@ impl HostRuntime {
                     aspect_ratio,
                     image_size,
                     parent_ids,
+                    ref_files: None,
                     target_x,
                     target_y,
                     params,

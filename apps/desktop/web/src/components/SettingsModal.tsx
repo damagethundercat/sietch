@@ -866,7 +866,7 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
       event.preventDefault();
       if (ready) commit({
         ...draft, name: draft.name.trim(), role: draft.role?.trim() || undefined, reasoningEffort: reasoningEffort || "medium", fastMode,
-        systemPrompt: draft.systemPrompt?.trim() || undefined, contextWindow: contextWindow ?? undefined,
+        systemPrompt: draft.systemPrompt?.trim() || undefined, notes: draft.notes?.trim() || undefined, contextWindow: contextWindow ?? undefined,
       });
     }}>
       <div className="flex gap-2">
@@ -905,6 +905,8 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
       </div>
       <textarea rows={3} aria-label="지침" placeholder="지침 (선택) · 이 프로필로 실행할 때마다 함께 전달됩니다" maxLength={4000} value={draft.systemPrompt ?? ""}
         className={field + " scroll-thin block h-auto! w-full resize-y py-2 leading-[19px]"} onChange={(e) => set({ systemPrompt: e.target.value })} />
+      <textarea rows={2} aria-label="위임 기준 / 메모" placeholder="위임 기준 / 메모 (선택) · 어떤 작업을 이 프로필에 맡길지 적어 두세요" maxLength={1000} value={draft.notes ?? ""}
+        className={field + " scroll-thin block h-auto! w-full resize-y py-2 leading-[19px]"} onChange={(e) => set({ notes: e.target.value })} />
       <div className="flex justify-end gap-2">
         <button type="button" className={`${button} btn-ghost`} onClick={cancel}>취소</button>
         <button className={primary(ready)} disabled={!ready}>저장</button>

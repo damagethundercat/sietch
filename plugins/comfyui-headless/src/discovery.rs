@@ -190,6 +190,7 @@ const IMAGES: &[&str] = &[
     "preview.png",
     "preview.jpg",
     "preview.webp",
+    "preview.jpeg",
 ];
 fn lora_path(root: &Path, name: &str) -> Result<PathBuf> {
     let rel = Path::new(name);
