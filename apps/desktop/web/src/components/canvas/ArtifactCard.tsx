@@ -80,9 +80,9 @@ export const ArtifactCard = memo(function ArtifactCard({
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const unplayable = isVideo && !staticVideo && failedSrc === src;
   // Posters share the image thumbnails' failure tracking and repair, which the hook skips for
-  // videos. `onError` is only set while the thumbnail is usable; `src` is the video file otherwise.
+  // videos. `thumb` is only true while the poster is usable; `src` is the video file otherwise.
   const posterSrc = useArtifactSrc(isVideo ? { ...a, mediaKind: "image" } : a, false, spaceDir);
-  const poster = isVideo && posterSrc.onError ? posterSrc.src : undefined;
+  const poster = isVideo && posterSrc.thumb ? posterSrc.src : undefined;
 
   const canPlay = hovered && !!poster && !staticVideo && !unplayable;
   const [playVideo, setPlayVideo] = useState(false);

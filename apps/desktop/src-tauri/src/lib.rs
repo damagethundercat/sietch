@@ -1475,6 +1475,7 @@ async fn generate_image(
         app.generate(
             &space_dir,
             Generate {
+                ref_files: None,
                 section_id: None,
                 guide_rev: None,
                 model_id: Some(model_id),

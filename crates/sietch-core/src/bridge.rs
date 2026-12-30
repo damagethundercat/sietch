@@ -941,14 +941,51 @@ async fn plugin_detail(
         &cache.details.get(&id).ok_or(StatusCode::NOT_FOUND)?[q.full as usize],
     ))
 }
-async fn tool_list(State(app): State<App>) -> Response {
-    cached_json(&app.plugins.discovery().tools)
+fn cloud_tool(id: &str) -> Value {
+    json!({
+        "id":id, "kind":"generator", "builtin":true,
+        "provider":if id == generate::GEMINI { "google" } else { "openai" },
+        "label":generate::method(Some(id)), "mediaKind":"image", "output":"image",
+        "supportsReferences":true, "acceptedReferenceKinds":["image"],
+        "aspectRatios":["auto","1:1","2:3","3:2","3:4","4:3","4:5","5:4","9:16","16:9","21:9"],
+        "imageSizes":["1K","2K","4K"]
+    })
+}
+
+async fn tool_list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(mut target): Query<Target>,
+) -> Result<Response, StatusCode> {
+    target.bind(&app, &headers);
+    let models = app.cloud_models(&target.dir(&app));
+    let discovery = app.plugins.discovery();
+    if models.is_empty() {
+        return Ok(cached_json(&discovery.tools));
+    }
+    let mut tools: Vec<Value> =
+        serde_json::from_slice(&discovery.tools).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tools.extend(models.into_iter().map(cloud_tool));
+    Ok(Json(tools).into_response())
 }
 async fn tool_detail(
     State(app): State<App>,
+    headers: HeaderMap,
+    Query(mut target): Query<Target>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
     let discovery = app.plugins.discovery();
+    if generate::CLOUD_MODELS.contains(&id.as_str()) {
+        target.bind(&app, &headers);
+        if !app.cloud_models(&target.dir(&app)).contains(&id.as_str()) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let mut detail = cloud_tool(&id);
+        detail["endpoint"] = json!("/generate");
+        detail["params"] = json!({});
+        detail["usage"] = json!(format!("sietch-bridge generate --model {id} --prompt ... [--parent ID]... [--ref-file PATH]... [--aspect ...] [--size ...]"));
+        return Ok(Json(detail).into_response());
+    }
     let bytes = discovery.contracts.get(&id).ok_or(StatusCode::NOT_FOUND)?;
     if id.starts_with("panel:") || !id.contains([':', '.']) {
         let mut detail: Value =

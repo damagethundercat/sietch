@@ -11,7 +11,7 @@ Usage: sietch-bridge <command>
   guide <id> [--key K]
   options <id> <field> [--q Q] [--limit N]
   generate --prompt P [--model M] [--aspect A] [--size S] [--stage draft|final] [--summary S]
-           [--guide-rev R] [--parent ID]... [--section ID] [--params-json JSON]
+           [--guide-rev R] [--parent ID]... [--ref-file PATH]... [--section ID] [--params-json JSON]
   action <plugin> <action> [--params-json JSON]
   open-panel <pluginId> [panelId]
   pending --label L [--method M] [--parent ID]... [--stage draft|final]
@@ -110,6 +110,7 @@ fn lookup(command: &str) -> Option<Spec> {
                 ("summary", "summary", Text),
                 ("guide-rev", "guideRev", Text),
                 ("parent", "parentIds", List),
+                ("ref-file", "refFiles", List),
                 ("section", "sectionId", Text),
                 ("params-json", "params", Json),
             ],
@@ -649,6 +650,10 @@ mod tests {
                     "s",
                     "--guide-rev",
                     "r",
+                    "--ref-file",
+                    "scratch/a b.png",
+                    "--ref-file",
+                    "c.jpg",
                     "--parent",
                     "a",
                     "--parent",
@@ -660,7 +665,7 @@ mod tests {
                 ][..],
                 "/generate",
                 json!({"prompt":"p","modelId":"m","aspectRatio":"1:1","imageSize":"1K","stage":"draft",
-                    "summary":"s","guideRev":"r","parentIds":["a","b"],"sectionId":"x","params":{"seed":1}}),
+                    "summary":"s","guideRev":"r","parentIds":["a","b"],"refFiles":["scratch/a b.png","c.jpg"],"sectionId":"x","params":{"seed":1}}),
                 600,
             ),
             (

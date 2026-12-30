@@ -226,7 +226,7 @@ try {
             $route = '/tools/' + [uri]::EscapeDataString($args[$i++]) + '/options/' + [uri]::EscapeDataString($args[$i++])
             $allowed = 'q','limit'
         }
-        'generate' { $allowed = 'prompt','model','aspect','size','stage','summary','guide-rev','parent','section','params-json' }
+        'generate' { $allowed = 'prompt','model','aspect','size','stage','summary','guide-rev','parent','ref-file','section','params-json' }
         'action' {
             $route = '/plugins/' + [uri]::EscapeDataString($args[$i++]) + '/' + [uri]::EscapeDataString($args[$i++])
             $allowed = @('params-json')
@@ -303,6 +303,7 @@ try {
                 if ($cmd -eq 'delete') { $data.sectionIds = @($data.sectionIds + @($value)) }
                 else { $data.sectionId = $value }
             }
+            'ref-file' { $data.refFiles = @($data.refFiles + @($value)) }
             'parent' { $data.parentIds = @($data.parentIds + @($value)) }
             'percent' { $data.percent = [double]$value }
             'pending' { $data.pendingId = $value }
@@ -415,6 +416,7 @@ def main(token):
     generate.add_argument('--summary')
     generate.add_argument('--guide-rev', dest='guideRev')
     generate.add_argument('--section', dest='sectionId')
+    generate.add_argument('--ref-file', dest='refFiles', action='append')
     generate.add_argument('--parent', dest='parentIds', action='append')
     commands.add_parser('tools').add_argument('id', nargs='?')
     panel = commands.add_parser('open-panel')
