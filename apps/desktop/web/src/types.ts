@@ -503,13 +503,19 @@ export interface SpaceSummary {
   updatedAt: string;
 }
 
+/** Whether an agent hears about cross-provider workers: not at all, as an option, or as its way of working. */
+export type DelegationMode = "off" | "available" | "orchestrator";
+
 /** What Sietch adds to an agent's prompt, and what it keeps the provider CLIs from adding. */
 export interface HarnessConfig {
   isolateCli: boolean;
   includeBridgeGuide: boolean;
   includePlugins: boolean;
   includeSkills: boolean;
+  /** Legacy form of `delegation`, always `delegation !== "off"`. */
   includeSwarm: boolean;
+  /** Missing in settings saved before it existed; read it with `delegationMode`. */
+  delegation?: DelegationMode;
   /** Replaces the built-in core prompt. Empty uses the default. */
   corePromptOverride: string;
   autoAiTitle: boolean;
@@ -560,7 +566,7 @@ export interface ContextGuardConfig {
 
 export interface AppSettings {
   contextGuard: ContextGuardConfig;
-  spacesRoot: string;        // Default: D:\Projects\Spaces (win) or ~/Projects/Spaces (mac/linux)
+  spacesRoot: string;        // Default: a Sietch folder under the user's home, chosen by the backend
   codexPath: string;         // Default "" (auto-detect `codex` on PATH)
   codexModel: string;        // Default "" (use Codex config default or first discovered model)
   codexReasoningEffort: string; // Default "medium" (or "" for Codex default)

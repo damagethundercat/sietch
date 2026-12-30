@@ -148,7 +148,7 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
     let exe = paths
         .h3
         .clone()
-        .context("H3 Studio 실행 파일을 찾을 수 없습니다. Set h3StudioPath or H3_STUDIO_PATH.")?;
+        .context("H3 Studio executable not found. Set h3StudioPath or H3_STUDIO_PATH.")?;
     let p = &r.params;
     let preset = field(p, "preset").unwrap_or("pika");
     let (steps, cfg) = match preset {
@@ -255,7 +255,7 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
         preview: Some(preview),
         dry,
         recipe: json!({
- "mediaKind":"video","mimeType":"video/mp4","label":"H3 Ref2VA (로컬 영상)",
+ "mediaKind":"video","mimeType":"video/mp4","label":"H3 Ref2VA (local video)",
  "summary":summary,"method":"Local · H3 Ref2VA",
  "checkpoint":checkpoint,"seed":seed,"steps":steps,"cfg":cfg}),
     })

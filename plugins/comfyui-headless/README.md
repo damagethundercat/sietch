@@ -1,4 +1,4 @@
-# ComfyUI 헤드리스
+# ComfyUI Headless
 
 Build with `cargo build --release` in this directory and install the directory through Sietch. Keep the manifest, ui/ directory and release executable together. The host requires the Protocol v1 backend spelling `stdio-jsonrpc`. Remove the registration to detach the plugin. Saved recipes remain in `~/.sietch/plugins-data/comfyui-headless/recipes.json`.
 
@@ -55,12 +55,12 @@ Run `cargo test` for isolated store and loopback HTTP/WS tests. They require no 
 `rewrite_prompt` rewrites or translates a draft with a local [Ollama](https://ollama.com) model. The style and guide come from `promptStyle` and `promptGuide` in the request, then from the saved `recipe`, then default to `natural`. Up to four base64 `images` can be attached for vision models. It returns `prompt`, `originalPrompt`, `model`, `mode` and `usedVision`.
 
 - `ollamaUrl` accepts plain HTTP servers. The build has no TLS.
-- `promptLlmModel` must already be installed (`ollama pull <model>`).
+- `promptLlmModel` must already be installed (`ollama pull <model>`). It is empty by default, which uses the first installed model that is not an embedding model. Requests fail with an install hint when there is none.
 - `promptLlmMode` `gpu-unload` asks ComfyUI to release its models first and unloads the Ollama model right after the answer. `cpu-only` leaves ComfyUI loaded and runs Ollama without GPU layers. Requests can override both with `mode` and `model`.
 
-`prompt_llm_status` reports whether Ollama is reachable, the model is installed and it supports vision. It never loads a model and never fails when Ollama is offline.
+`prompt_llm_status` reports whether Ollama is reachable, which `model` applies, whether it is installed and whether it supports vision. It never loads a model and never fails when Ollama is offline.
 
-In the Studio, `변환` rewrites the prompt and `원본` restores the draft. `자동` rewrites a changed prompt before each generation. `이미지 참고` also sends up to two selected canvas images and is off by default.
+In the Studio, Rewrite (`변환`) rewrites the prompt and Original (`원본`) restores the draft. Auto (`자동`) rewrites a changed prompt before each generation. Use images (`이미지 참고`) also sends up to two selected canvas images and is off by default.
 
 ## Studio and LoRAs
 

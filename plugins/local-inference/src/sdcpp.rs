@@ -111,11 +111,10 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
         .as_ref()
         .or(paths.sd.as_ref())
         .cloned()
-        .context("SD.cpp 실행 파일이 없습니다. Set sdServerPath or sdCliPath.")?;
+        .context("SD.cpp executable not found. Set sdServerPath or sdCliPath.")?;
     let root = paths.root.as_deref();
     let p = &r.params;
-    let checkpoint =
-        field(p, "checkpoint").context("체크포인트를 선택하세요. Select a checkpoint.")?;
+    let checkpoint = field(p, "checkpoint").context("Select a checkpoint")?;
     let mut args = model_args(root, p)?;
     for (key, flag, omit) in [
         ("sampler", "--sampling-method", ""),
@@ -231,7 +230,7 @@ pub fn build(r: &Request, paths: &catalog::Paths, loras: &[Lora]) -> Result<Plan
         preview: Some(preview),
         dry: false,
         recipe: json!({
-            "mediaKind":"image","mimeType":"image/png","label":"SD.cpp (로컬 이미지)",
+            "mediaKind":"image","mimeType":"image/png","label":"SD.cpp (local image)",
             "summary":format!("SD.cpp · {w}×{h} · {steps} steps"),"method":"Local · SD.cpp",
             "metadata":{
                 "panelId":"studio","pluginId":"local-inference","profile":p["profile"],

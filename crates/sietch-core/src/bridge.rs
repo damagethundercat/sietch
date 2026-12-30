@@ -131,7 +131,7 @@ impl Backend {
         let router = Router::new()
             .merge(creator::routes(app.clone()))
             .merge(panels::agent_routes())
-            .merge(swarm::routes())
+            .merge(swarm::routes(app.clone()))
             .route("/tools/{id}/guide", get(tool_guide))
             .route("/tools", get(tool_list))
             .route("/tools/{id}", get(tool_detail))

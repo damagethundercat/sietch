@@ -27,22 +27,30 @@ fn serialize_profiles<S: serde::Serializer>(
     profiles.serialize(serializer)
 }
 fn root() -> String {
-    #[cfg(windows)]
-    if Path::new(r"D:\Projects").is_dir() {
-        return r"D:\Projects\Spaces".into();
+    let home = env::home_dir().unwrap_or_default();
+    let documents = home.join("Documents");
+    if cfg!(any(windows, target_os = "macos")) && documents.is_dir() {
+        documents.join("Sietch")
+    } else {
+        home.join("Sietch").join("Spaces")
     }
-    env::home_dir()
-        .unwrap_or_default()
-        .join("Projects")
-        .join("Spaces")
-        .to_string_lossy()
-        .into()
+    .to_string_lossy()
+    .into()
 }
 fn default_true() -> bool {
     true
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DelegationMode {
+    #[default]
+    Off,
+    Available,
+    Orchestrator,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct HarnessConfig {
     #[serde(default = "default_true")]
     pub isolate_cli: bool,
@@ -52,12 +60,35 @@ pub struct HarnessConfig {
     pub include_plugins: bool,
     #[serde(default = "default_true")]
     pub include_skills: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub include_swarm: bool,
+    #[serde(default)]
+    pub delegation: DelegationMode,
     #[serde(default)]
     pub core_prompt_override: String,
     #[serde(default)]
     pub auto_ai_title: bool,
+}
+// Standalone harness inputs are settings patches. Config handles the different
+// legacy on-disk default before forwarding to this deserializer.
+impl<'de> Deserialize<'de> for HarnessConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        let legacy = value.get("delegation").is_none();
+        let mut h = Self::deserialize(value).map_err(serde::de::Error::custom)?;
+        if legacy && h.include_swarm {
+            h.delegation = DelegationMode::Available;
+        }
+        h.include_swarm = h.delegation != DelegationMode::Off;
+        Ok(h)
+    }
+}
+impl Serialize for HarnessConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut h = self.clone();
+        h.include_swarm = h.delegation != DelegationMode::Off;
+        Self::serialize(&h, serializer)
+    }
 }
 impl Default for HarnessConfig {
     fn default() -> Self {
@@ -66,7 +97,8 @@ impl Default for HarnessConfig {
             include_bridge_guide: true,
             include_plugins: true,
             include_skills: true,
-            include_swarm: true,
+            include_swarm: false,
+            delegation: DelegationMode::Off,
             core_prompt_override: String::new(),
             auto_ai_title: false,
         }
@@ -123,7 +155,7 @@ fn context_guard_defaults_and_bounds() {
     assert_eq!((c.max_idle_minutes, c.hard_cap_tokens), (46, 150000));
 }
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(remote = "Self", rename_all = "camelCase", default)]
 pub struct Config {
     pub context_guard: ContextGuardConfig,
     pub harness: HarnessConfig,
@@ -155,6 +187,28 @@ pub struct Config {
     pub agy_reasoning_effort: String,
     pub agy_access_mode: AgentAccessMode,
     pub recent: Vec<PathBuf>,
+}
+impl Serialize for Config {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        let legacy = value["harness"].get("delegation").is_none();
+        let enabled = value["harness"]["includeSwarm"] != false;
+        let mut cfg = Self::deserialize(value).map_err(serde::de::Error::custom)?;
+        if legacy {
+            cfg.harness.include_swarm = enabled && !cfg.agent_profiles.is_empty();
+            cfg.harness.delegation = if cfg.harness.include_swarm {
+                DelegationMode::Available
+            } else {
+                DelegationMode::Off
+            };
+        }
+        Ok(cfg)
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -271,6 +325,7 @@ impl Settings {
         }
         if let Some(mut h) = u.harness {
             h.core_prompt_override = h.core_prompt_override.trim().chars().take(8000).collect();
+            h.include_swarm = h.delegation != DelegationMode::Off;
             c.harness = h;
         }
         if let Some(prompt) = u.custom_harness_prompt {
@@ -1414,3 +1469,60 @@ impl Config {
     }
 }
 const CLAUDE_USAGE: &str = "claude_usage.json";
+
+#[test]
+fn delegation_migration_and_legacy_patches() {
+    use DelegationMode::*;
+    let profiles = serde_json::json!([{"id":"x","name":"X","provider":"codex","model":"m","accessMode":"plan","reasoningEffort":"high"}]);
+    for (value, expected) in [
+        (serde_json::json!({}), Off),
+        (serde_json::json!({"harness":{"includeSwarm":true}}), Off),
+        (serde_json::json!({"agentProfiles":profiles}), Available),
+        (
+            serde_json::json!({"agentProfiles":profiles,"harness":{"includeSwarm":false}}),
+            Off,
+        ),
+        (
+            serde_json::json!({"agentProfiles":profiles,"harness":{"includeSwarm":true}}),
+            Available,
+        ),
+        (
+            serde_json::json!({"harness":{"delegation":"orchestrator","includeSwarm":false}}),
+            Orchestrator,
+        ),
+        (
+            serde_json::json!({"agentProfiles":profiles,"harness":{"delegation":"off","includeSwarm":true}}),
+            Off,
+        ),
+    ] {
+        let mut cfg: Config = serde_json::from_value(value).unwrap();
+        assert_eq!(cfg.harness.delegation, expected);
+        assert_eq!(cfg.harness.include_swarm, expected != Off);
+        cfg.harness.include_swarm = expected == Off;
+        assert_eq!(
+            serde_json::to_value(cfg).unwrap()["harness"]["includeSwarm"],
+            expected != Off
+        );
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("settings.json"),
+        r#"{"spacesRoot":"saved"}"#,
+    )
+    .unwrap();
+    let settings = Settings::new(tmp.path().into());
+    for enabled in [true, false] {
+        settings
+            .update(
+                serde_json::from_value(serde_json::json!({"harness":{"includeSwarm":enabled}}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let cfg = settings.config().unwrap();
+        assert_eq!(cfg.spaces_root, "saved");
+        assert_eq!(
+            cfg.harness.delegation,
+            if enabled { Available } else { Off }
+        );
+    }
+}

@@ -19,6 +19,8 @@ const MODEL_SUBDIRS: &[&str] = &[
     "clip",
 ];
 
+const ROOTS_VAR: &str = "SIETCH_LOCAL_INFERENCE_ROOTS";
+
 fn has_weight_extension(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
         ["gguf", "safetensors", "ckpt"]
@@ -80,22 +82,23 @@ fn push_unique(list: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathB
     }
 }
 
-fn base_search_roots() -> Vec<PathBuf> {
+/// Folders the user lists in SIETCH_LOCAL_INFERENCE_ROOTS, separated like PATH.
+pub(crate) fn configured_roots(value: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for path in env::split_paths(&value.unwrap_or_default()).filter(|p| p.is_absolute()) {
+        push_unique(&mut roots, &mut seen, path);
+    }
+    roots
+}
+
+/// Conventional per-user and system locations. Other drives and project folders need configuration.
+fn standard_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
     if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
         let home = PathBuf::from(home);
-        for rel in [
-            "",
-            "Projects",
-            "Projects/AI",
-            "AI",
-            "Documents",
-            "Downloads",
-            "tools",
-            "bin",
-            ".local/bin",
-        ] {
+        for rel in ["", "Documents", "Downloads", "tools", "bin", ".local/bin"] {
             let p = if rel.is_empty() {
                 home.clone()
             } else {
@@ -109,22 +112,9 @@ fn base_search_roots() -> Vec<PathBuf> {
         push_unique(&mut roots, &mut seen, base.join("Programs"));
         push_unique(&mut roots, &mut seen, base);
     }
-    #[cfg(windows)]
-    {
-        for letter in b'C'..=b'Z' {
-            let drive = format!("{}:\\", letter as char);
-            let root = PathBuf::from(&drive);
-            if !root.is_dir() {
-                continue;
-            }
-            for rel in ["Projects\\AI", "Projects", "AI", "Models", "tools", "bin"] {
-                push_unique(&mut roots, &mut seen, root.join(rel));
-            }
-        }
-    }
     #[cfg(not(windows))]
     {
-        for abs in ["/opt", "/usr/local/bin", "/srv/ai"] {
+        for abs in ["/opt", "/usr/local/bin"] {
             push_unique(&mut roots, &mut seen, PathBuf::from(abs));
         }
     }
@@ -320,7 +310,9 @@ fn discover_h3_dll(bases: &[PathBuf]) -> Option<PathBuf> {
 
 impl Paths {
     pub fn new(config: &V) -> Self {
-        let bases = base_search_roots();
+        let configured = configured_roots(env::var_os(ROOTS_VAR));
+        let standard = standard_roots();
+        let bases = [configured.as_slice(), &standard].concat();
         let root = field(config, "modelsRoot")
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
@@ -331,7 +323,8 @@ impl Paths {
                     .map(PathBuf::from)
                     .find(|p| p.is_dir())
             })
-            .or_else(|| pick_best_models_dir(&bases));
+            .or_else(|| pick_best_models_dir(&configured))
+            .or_else(|| pick_best_models_dir(&standard));
         let sd = binary(
             config,
             "sdCliPath",
@@ -590,7 +583,9 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
     let h3_dll = field(&doctor["dll"], "path")
         .map(PathBuf::from)
         .or_else(|| field(config, "h3DllPath").map(PathBuf::from))
-        .or_else(|| discover_h3_dll(&base_search_roots()));
+        .or_else(|| {
+            discover_h3_dll(&[configured_roots(env::var_os(ROOTS_VAR)), standard_roots()].concat())
+        });
     let h3_detail = {
         let mut parts = vec![paths
             .h3
@@ -623,7 +618,7 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
                 .server
                 .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "미설치 · sd-cli 사용".into())
+                .unwrap_or_else(|| "Not installed, using sd-cli".into())
         ),
         check("H3 Studio", h3_ok, h3_detail),
         check(
@@ -633,14 +628,14 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
                 .server
                 .as_ref()
                 .or(paths.sd.as_ref())
-                .map(|p| format!("{} · 체크포인트 {}개", p.display(), checkpoints.len()))
-                .unwrap_or_else(|| "sd-cli 미설치 (경로 지정 또는 설치 필요)".into())
+                .map(|p| format!("{} · {} checkpoints", p.display(), checkpoints.len()))
+                .unwrap_or_else(|| "sd-cli not found. Install it or set sdCliPath".into())
         ),
         check(
             "Models",
             root.is_some(),
             root.map(|p| p.display().to_string())
-                .unwrap_or_else(|| "로컬 모델 폴더를 지정해 주세요".into())
+                .unwrap_or_else(|| "Not found. Set modelsRoot".into())
         )
     ]);
     if action == "doctor" {
@@ -747,14 +742,14 @@ pub fn query(config: &V, action: &str, params: &V) -> Result<V> {
     ]);
     Ok(
         json!({"healthy":healthy,"doctor":checks,"settingsSchema":settings_schema,"actions":[
-        {"id":"doctor","label":"환경 진단","description":"GPU, H3 Studio, Tela, FFmpeg 및 SD.cpp 진단"},
-        {"id":"list_models","label":"모델 목록","description":"체크포인트, VAE 및 텍스트 인코더 조회 (optional { query?, kind?, limit? }, kind: h3|sdCpp|all, limit: 30)"},
-        {"id":"list_loras","label":"LoRA 목록","description":"하위 폴더별 LoRA 조회 (optional { query?, kind?, limit? }, kind: h3|sdCpp|all, limit: 30)"},
-        {"id":"warm_server","label":"SD 서버 준비","description":"선택한 프로파일 또는 기본 모델로 서버 준비"},
-        {"id":"list_samplers","label":"샘플러 목록","description":"SD.cpp 샘플러와 스케줄러 조회"},
-        {"id":"list_profiles","label":"프로파일 목록","description":"저장된 로컬 생성 프로파일 및 기본값 조회"},
-        {"id":"save_profile","label":"프로파일 저장","description":"이름, generatorId(h3-ref2va|sd-cpp), params, promptStyle, promptGuide, setDefault로 재사용 프로파일 저장"},
-        {"id":"delete_profile","label":"프로파일 삭제","description":"이름으로 저장된 프로파일 삭제"}
+        {"id":"doctor","label":"환경 진단","description":"Check the GPU, H3 Studio, Tela, FFmpeg and SD.cpp"},
+        {"id":"list_models","label":"모델 목록","description":"List checkpoints, VAEs and text encoders. Optional query, kind (h3|sdCpp|all) and limit (30)"},
+        {"id":"list_loras","label":"LoRA 목록","description":"List LoRAs with their subfolders. Optional query, kind (h3|sdCpp|all) and limit (30)"},
+        {"id":"warm_server","label":"SD 서버 준비","description":"Load the SD server with the given profile or the default model"},
+        {"id":"list_samplers","label":"샘플러 목록","description":"List SD.cpp samplers and schedulers"},
+        {"id":"list_profiles","label":"프로파일 목록","description":"List saved generation profiles and the default per generator"},
+        {"id":"save_profile","label":"프로파일 저장","description":"Save a reusable profile from name, generatorId (h3-ref2va|sd-cpp), params, promptStyle, promptGuide and setDefault"},
+        {"id":"delete_profile","label":"프로파일 삭제","description":"Delete a saved profile by name"}
         ],"generators":[
         {"modelId":"local-inference:h3-ref2va","generatorId":"h3-ref2va","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"H3 Ref2VA (로컬 영상)","mediaKind":"video","supportsReferences":true,"supportsMask":false,"available":h3_ok,"acceptedReferenceKinds":["image","video"],"paramsSchema":h3,"promptGuide":{"id":"h3-ref2va","revision":"h3-v1","summary":"Plan a continuous shot with timed action, camera movement and synchronized sound.","content":include_str!("h3-guide.txt")}},
         {"modelId":"local-inference:sd-cpp","generatorId":"sd-cpp","pluginId":"local-inference","resourceGroup":manifest["resourceGroup"],"label":"SD.cpp (로컬 이미지)","mediaKind":"image","supportsReferences":true,"supportsMask":true,"available":sd_ok,"acceptedReferenceKinds":["image","mask"],"maxReferences":8,"paramsSchema":sd}

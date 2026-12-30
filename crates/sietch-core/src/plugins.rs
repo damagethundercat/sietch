@@ -568,6 +568,13 @@ fn parameter(f: &PluginFieldSchema) -> Value {
     v
 }
 
+#[derive(Clone)]
+pub(crate) struct PromptSummary {
+    ids: Vec<String>,
+    panel_ids: Vec<String>,
+    text: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct Discovery {
     pub plugins: [Bytes; 2],
@@ -1933,7 +1940,28 @@ impl PluginManager {
         self.prompt_summary_for_space("")
     }
     pub fn prompt_summary_for_space(&self, space_dir: &str) -> Option<String> {
+        self.thread_summary(space_dir, &mut None)
+    }
+    pub(crate) fn thread_summary(
+        &self,
+        space_dir: &str,
+        cached: &mut Option<PromptSummary>,
+    ) -> Option<String> {
         let discovery = self.discovery();
+        if let Some(last) = cached {
+            if last.ids == discovery.ids && last.panel_ids == discovery.panel_ids {
+                return last.text.clone();
+            }
+        }
+        let text = self.format_summary(space_dir, &discovery);
+        *cached = Some(PromptSummary {
+            ids: discovery.ids.clone(),
+            panel_ids: discovery.panel_ids.clone(),
+            text: text.clone(),
+        });
+        text
+    }
+    fn format_summary(&self, space_dir: &str, discovery: &Discovery) -> Option<String> {
         let ids = &discovery.ids;
         let panels = &discovery.panel_ids;
         let panel_summary = (!panels.is_empty()).then(|| {

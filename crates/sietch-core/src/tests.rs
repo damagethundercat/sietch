@@ -2820,7 +2820,8 @@ async fn plugin_space_pruning_and_promotion() {
         .unwrap()
         .starts_with("Tools: a:draw, b:draw, c:draw, d:draw, a.echo, b.echo (+2 more)"));
     host.record_usage("one", "a:draw");
-    let summary = host.prompt_summary_for_space("one").unwrap();
+    let mut frozen = None;
+    let summary = host.thread_summary("one", &mut frozen).unwrap();
     assert!(summary.contains("Tools: a:draw (+7 more)"));
     assert!(!summary.contains("b:draw"));
     assert!(host
@@ -2836,6 +2837,7 @@ async fn plugin_space_pruning_and_promotion() {
             .unwrap()
             .contains(&format!("{id}.echo")));
     }
+    assert_eq!(host.thread_summary("one", &mut frozen).unwrap(), summary);
     assert!(host
         .prompt_summary_for_space("one")
         .unwrap()
@@ -3441,7 +3443,7 @@ async fn local_only_persists_and_blocks_external_requests() {
             .err()
             .unwrap()
             .to_string(),
-        "로컬 전용 Space에서는 클라우드 모델을 사용할 수 없습니다"
+        "Cloud models are unavailable in local-only Spaces."
     );
     assert_eq!(
         app.run(
@@ -3453,7 +3455,7 @@ async fn local_only_persists_and_blocks_external_requests() {
         )
         .unwrap_err()
         .to_string(),
-        "로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다"
+        "External agents are unavailable in local-only Spaces."
     );
     assert!(!app.store.set_local_only(d, false).unwrap().local_only);
 }
@@ -4873,8 +4875,8 @@ async fn sharp_drop_clears_thread_state() {
             }),
         });
         assert_eq!(
-            app.announced.lock().unwrap().contains_key("sid"),
-            run == "before"
+            app.announced.lock().unwrap()["sid"].after_compaction,
+            run == "after"
         );
         assert_eq!(
             app.attached.lock().unwrap().contains_key("sid"),
@@ -5421,6 +5423,8 @@ fn profiles_and_role_context() {
 #[test]
 fn typed_agent_errors() {
     use AgentErrorKind::*;
+    let typed = anyhow::Error::new(runs::ProviderFailure(Quota, "localized message".into()));
+    assert_eq!(runs::provider_error_kind(&typed.context("wrapped")), Quota);
     for (msg, kind) in [
         ("Your workspace is out of credits", Quota),
         ("429", Quota),
@@ -5624,12 +5628,40 @@ fn agy_account_acp_flags_follow_subcommand() {
     );
 }
 
+fn enable_swarm(settings: &Settings) {
+    settings
+        .update(serde_json::from_value(json!({"harness":{"delegation":"available"}})).unwrap())
+        .unwrap();
+}
+#[tokio::test]
+async fn swarm_disabled_by_default() {
+    let (tmp, store, _, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    for route in ["profiles", "spawn", "status", "wait", "stop"] {
+        let url = format!("{}/swarm/{route}", app.url);
+        let req = if matches!(route, "profiles" | "status") {
+            client.get(url)
+        } else {
+            client.post(url).json(&json!({}))
+        };
+        let response = req.bearer_auth(&app.token).send().await.unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"],
+            "Swarm delegation is disabled in Harness settings"
+        );
+    }
+}
 #[tokio::test]
 async fn swarm_limits_and_cascading_cancel() {
     let (tmp, store, b, _) = fixture();
     let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
         .await
         .unwrap();
+    enable_swarm(&app.settings);
     let begin = |id: &str, parent: Option<&str>| {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.begin_run(
@@ -5704,6 +5736,7 @@ async fn swarm_limits_and_cascading_cancel() {
 async fn swarm_fake_cli_lead_waits_for_both_workers() {
     let (tmp, store, b, _) = fixture();
     let settings = Settings::new(tmp.path().into());
+    enable_swarm(&settings);
     settings.upsert_profile(serde_json::from_value(json!({"id":"power","name":"Power","provider":"codex","model":"","accessMode":"full-access","reasoningEffort":"high"})).unwrap()).unwrap();
     #[cfg(windows)]
     let (name, script) = (
@@ -5821,7 +5854,14 @@ echo '{"type":"turn.completed"}'
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(status["workers"], result["workers"]);
+    assert_eq!(status["workers"].as_array().unwrap().len(), workers.len());
+    for (poll, result) in status["workers"].as_array().unwrap().iter().zip(workers) {
+        assert!(poll.get("responseText").is_none());
+        assert_eq!(poll["id"], result["runId"]);
+        assert_eq!(poll["logPath"], result["logPath"]);
+        assert!(Path::new(result["logPath"].as_str().unwrap()).is_file());
+        assert!(poll["elapsedMs"].is_number());
+    }
 }
 
 #[test]
@@ -6302,6 +6342,7 @@ async fn session_slot_rebinds_runs() {
     assert!(untouched.artifacts.is_empty() && untouched.notes.is_empty());
     assert!(untouched.sections.is_empty());
 
+    enable_swarm(&app.settings);
     let (_, status) = call("GET", "/swarm/status?runId=turn1", Some("s"), Value::Null).await;
     assert_eq!(status["workers"][0]["runId"], "worker2");
     // Resident processes may send no runId at all.
@@ -6332,7 +6373,8 @@ fn skills_progressive_prompt() {
         "---\ndescription: Short\n---\nPrivate body",
     )
     .unwrap();
-    let ctx = |prompt: &str, resume| {
+    let mut snapshot = codex::Announcement::default();
+    let ctx = |prompt: &str, resume, snapshot: &mut codex::Announcement| {
         codex::context(
             &b,
             &Default::default(),
@@ -6348,26 +6390,30 @@ fn skills_progressive_prompt() {
             None,
             None,
             AgentProvider::Codex,
-            &mut Default::default(),
+            snapshot,
         )
         .0
     };
-    let fresh = ctx("go", false);
+    let fresh = ctx("go", false, &mut snapshot);
     assert!(fresh.contains("- paint: Short") && fresh.contains("sietch-bridge skill list"));
     assert!(!fresh.contains("Private body"));
     for prompt in [
         "go",
         "foo/paint https://test/paint /paint/file /painted /missing",
     ] {
-        let warm = ctx(prompt, true);
+        let warm = ctx(prompt, true, &mut snapshot);
         assert!(
             !warm.contains("Available skills")
                 && !warm.contains("Invoked skills")
                 && !warm.contains("Private body")
         );
     }
+    snapshot.compact();
+    let restored = ctx("go", true, &mut snapshot);
+    assert!(restored.contains("- paint: Short") && restored.contains("sietch-bridge --help"));
+    assert_eq!(ctx("go", true, &mut snapshot), "go");
     for resume in [true, false] {
-        let msg = ctx("/paint\u{B85C} /paint, /PAINT!", resume);
+        let msg = ctx("/paint\u{B85C} /paint, /PAINT!", resume, &mut snapshot);
         assert!(msg.contains(&d.entry.path) && msg.contains("Invoked skills:"));
         assert_eq!(msg.matches("Private body").count(), 1);
     }
@@ -6990,6 +7036,7 @@ fn creator_guide_is_strictly_opt_in() {
     assert!(!prompt(false, false).contains("creator runtime"));
     assert_eq!(prompt(true, false), "hello");
     let guide = prompt(true, true);
+    assert_eq!(prompt(true, true), "hello");
     for phrase in [
         "creator runtime",
         "creator install",

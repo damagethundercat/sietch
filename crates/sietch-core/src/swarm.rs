@@ -65,13 +65,27 @@ fn allow_write(app: &App, id: &str) -> Result<(), Failure> {
     }
     Ok(())
 }
-pub(crate) fn routes() -> Router<App> {
+async fn require_enabled(
+    State(app): State<App>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, Failure> {
+    if app.settings.config().map_err(bad)?.harness.delegation == settings::DelegationMode::Off {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "Swarm delegation is disabled in Harness settings",
+        ));
+    }
+    Ok(next.run(request).await)
+}
+pub(crate) fn routes(app: App) -> Router<App> {
     Router::new()
         .route("/swarm/profiles", get(profiles))
         .route("/swarm/spawn", post(spawn))
         .route("/swarm/status", get(status))
         .route("/swarm/wait", post(wait))
         .route("/swarm/stop", post(stop))
+        .route_layer(axum::middleware::from_fn_with_state(app, require_enabled))
 }
 pub(crate) struct Worker {
     pub id: String,
@@ -220,22 +234,54 @@ async fn spawn(
         note_ids: body.note_ids,
     };
     let id = app
-        .run(dir, prompt.into(), None, selection, opts.clone())
+        .run(dir.clone(), prompt.into(), None, selection, opts.clone())
         .map_err(bad)?;
     Ok(Json(compact(json!({
-        "runId": id, "parentRunId": parent, "title": opts.title, "role": opts.role,
+        "runId": id, "parentRunId": parent, "logPath": runs::path(&dir, &id), "title": opts.title, "role": opts.role,
         "profileId": opts.profile_id, "provider": opts.provider, "model": opts.model, "status": "running"
     }))))
 }
-pub(crate) fn summary(l: &RunLogEntry, token: &str) -> Value {
+fn metadata(l: &RunLogEntry, token: &str) -> Value {
     let redact = |s: &str| s.replace(token, "[redacted]");
+    let end = l
+        .finished_at
+        .as_deref()
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+        .unwrap_or_else(|| chrono::Utc::now().fixed_offset());
+    let elapsed = chrono::DateTime::parse_from_rfc3339(&l.started_at)
+        .map(|start| (end - start).num_milliseconds().max(0))
+        .unwrap_or_default();
     compact(json!({
-        "runId": l.run_id, "parentRunId": l.parent_run_id, "title": l.title.as_deref().map(redact),
-        "role": l.role.as_deref().map(redact), "provider": l.provider, "model": l.model,
-        "status": l.status, "responseText": redact(&l.response_text).chars().take(4000).collect::<String>(),
-        "error": l.error.as_deref().map(redact), "committedArtifactIds": l.committed_artifact_ids,
-        "commandCount": l.commands.len(), "startedAt": l.started_at, "finishedAt": l.finished_at
+        "id": l.run_id, "runId": l.run_id, "parentRunId": l.parent_run_id,
+        "title": l.title.as_deref().map(redact), "profileId": l.profile_id,
+        "provider": l.provider, "model": l.model, "status": l.status,
+        "error": l.error.as_deref().map(redact), "elapsedMs": elapsed,
+        "logPath": runs::path(&l.space_dir, &l.run_id)
     }))
+}
+pub(crate) fn summary(l: &RunLogEntry, token: &str, final_message: Option<&str>) -> Value {
+    let mut result = metadata(l, token);
+    let text = final_message
+        .unwrap_or(&l.response_text)
+        .replace(token, "[redacted]");
+    let output = match text.char_indices().rev().nth(3999) {
+        Some((i, _)) if i > 0 => format!(
+            "[truncated earlier output; full run log: {}]\n{}",
+            result["logPath"].as_str().unwrap(),
+            &text[i..]
+        ),
+        _ => text,
+    };
+    let details = compact(json!({
+        "role": l.role.as_deref().map(|s| s.replace(token, "[redacted]")),
+        "responseText": output, "committedArtifactIds": l.committed_artifact_ids,
+        "commandCount": l.commands.len(), "startedAt": l.started_at, "finishedAt": l.finished_at
+    }));
+    result
+        .as_object_mut()
+        .unwrap()
+        .extend(details.as_object().unwrap().clone());
+    result
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -264,7 +310,7 @@ fn targets(app: &App, parent: &str, ids: &[String], strict: bool) -> Result<Vec<
         .map(|w| w.id.clone())
         .collect())
 }
-fn snapshot(app: &App, parent: &str, ids: &[String]) -> (bool, Vec<Value>) {
+fn snapshot(app: &App, parent: &str, ids: &[String], output: bool) -> (bool, Vec<Value>) {
     let runs = app.runs.lock().unwrap();
     let map = app.workers.lock().unwrap();
     let mut done = true;
@@ -277,10 +323,34 @@ fn snapshot(app: &App, parent: &str, ids: &[String]) -> (bool, Vec<Value>) {
             if w.snapshot["status"] == "running" {
                 done = false;
                 if let Some(active) = runs.get(&w.id) {
-                    return summary(&active.log, &app.token);
+                    return if output {
+                        summary(&active.log, &app.token, None)
+                    } else {
+                        metadata(&active.log, &app.token)
+                    };
                 }
             }
-            w.snapshot.clone()
+            if output {
+                w.snapshot.clone()
+            } else {
+                [
+                    "id",
+                    "runId",
+                    "parentRunId",
+                    "title",
+                    "profileId",
+                    "provider",
+                    "model",
+                    "status",
+                    "elapsedMs",
+                    "error",
+                    "logPath",
+                ]
+                .into_iter()
+                .filter_map(|k| w.snapshot.get(k).map(|v| (k.to_owned(), v.clone())))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+            }
         })
         .collect();
     (done || !runs.contains_key(parent), workers)
@@ -299,7 +369,9 @@ async fn status(
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let ids = targets(&app, &q.run_id, &ids, false)?;
-    Ok(Json(json!({"workers":snapshot(&app,&q.run_id,&ids).1})))
+    Ok(Json(
+        json!({"workers":snapshot(&app,&q.run_id,&ids,false).1}),
+    ))
 }
 async fn wait(
     State(app): State<App>,
@@ -312,7 +384,7 @@ async fn wait(
         Instant::now() + Duration::from_secs(q.timeout_secs.unwrap_or(300).clamp(1, 600) as u64);
     loop {
         let notified = app.swarm_notify.notified();
-        let (done, workers) = snapshot(&app, &q.run_id, &ids);
+        let (done, workers) = snapshot(&app, &q.run_id, &ids, true);
         if done || Instant::now() >= deadline {
             return Ok(Json(json!({"timedOut":!done,"workers":workers})));
         }
@@ -369,4 +441,25 @@ fn child_mode_never_exceeds_either_ceiling() {
     };
     assert_eq!(clamp(&parent, Antigravity, FullAccess), AcceptEdits);
     assert_eq!(clamp(&parent, Codex, FullAccess), Auto);
+}
+
+#[test]
+fn worker_output_prefers_final_message_or_unicode_tail() {
+    let log = RunLogEntry {
+        run_id: "worker".into(),
+        space_dir: "space".into(),
+        response_text: format!("{}verified", "한".repeat(4100)),
+        ..Default::default()
+    };
+    let result = summary(&log, "secret", Some("final secret"));
+    assert_eq!(result["responseText"], "final [redacted]");
+    let result = summary(&log, "secret", None);
+    let (marker, tail) = result["responseText"]
+        .as_str()
+        .unwrap()
+        .split_once('\n')
+        .unwrap();
+    assert!(marker.contains(result["logPath"].as_str().unwrap()));
+    assert_eq!(tail.chars().count(), 4000);
+    assert!(tail.ends_with("verified"));
 }

@@ -2,7 +2,7 @@ use super::*;
 use std::time::{Duration, Instant};
 
 const DEFAULT_URL: &str = "http://127.0.0.1:11434";
-const DEFAULT_MODEL: &str = "huihui_ai/qwen3.5-abliterated:9b";
+const NO_MODEL: &str = "No Ollama model available. Install one with `ollama pull <model>` or set promptLlmModel in plugin settings";
 const CHAT_TIMEOUT_MS: u64 = 180_000;
 const PROBE_TIMEOUT_MS: u64 = 1500;
 const MAX_IMAGES: usize = 4;
@@ -11,18 +11,30 @@ const TAGS: &str = "You rewrite drafts into image-generation prompts. Rewrite or
 const NATURAL: &str = "You rewrite drafts into image-generation prompts. Rewrite or translate the user's draft (Korean or any other language) into ONE clear, rich, natural English image-generation prompt. Preserve the exact user intent, subjects, actions, spatial relationships, lighting, atmosphere and camera or medium details, and keep any quoted visible text verbatim. Output ONLY the final prompt text with no preamble, explanation, surrounding quotes or markdown fences.";
 const VISION: &str = "Reference image(s) are attached for visual context (subject appearance, composition, lighting, style). Use them to inform the rewritten prompt naturally without adding meta-phrases like \"in the attached image\" unless the user asks for an edit.";
 
-/// The first value that is set: the request, then the plugin settings, then the default.
-fn setting<'a>(p: &'a V, key: &str, c: &'a V, config_key: &str, default: &'a str) -> &'a str {
-    field(p, key)
-        .or_else(|| field(c, config_key))
-        .unwrap_or(default)
-        .trim()
+/// The first value that is set: the request, then the plugin settings.
+fn setting<'a>(p: &'a V, key: &str, c: &'a V, config_key: &str) -> Option<&'a str> {
+    [field(p, key), field(c, config_key)]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
 }
-fn model<'a>(c: &'a V, p: &'a V) -> &'a str {
-    setting(p, "model", c, "promptLlmModel", DEFAULT_MODEL)
+fn chosen_model<'a>(c: &'a V, p: &'a V) -> Option<&'a str> {
+    setting(p, "model", c, "promptLlmModel")
+}
+/// Stands in when no model is chosen. Embedding models cannot chat.
+fn discovered_model(models: &[V]) -> Option<&str> {
+    models
+        .iter()
+        .filter(|m| match m["capabilities"].as_array() {
+            Some(list) => list.iter().any(|v| v == "completion"),
+            None => true,
+        })
+        .filter_map(|m| field(m, "name"))
+        .find(|name| !name.to_lowercase().contains("embed"))
 }
 fn mode<'a>(c: &'a V, p: &'a V) -> &'a str {
-    setting(p, "mode", c, "promptLlmMode", "gpu-unload")
+    setting(p, "mode", c, "promptLlmMode").unwrap_or("gpu-unload")
 }
 fn base(c: &V) -> &str {
     field(c, "ollamaUrl")
@@ -33,7 +45,7 @@ fn base(c: &V) -> &str {
 fn check_url(url: &str) -> Result<()> {
     ensure!(
         url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")),
-        "Ollama 서버 URL이 올바르지 않습니다 ({url})"
+        "Invalid Ollama server URL ({url})"
     );
     Ok(())
 }
@@ -132,11 +144,11 @@ fn clean(raw: &str) -> String {
 
 fn transport_error(url: &str, error: &ureq::Transport, timed_out: bool) -> anyhow::Error {
     if error.kind() == ureq::ErrorKind::UnknownScheme {
-        anyhow::anyhow!("HTTPS Ollama 서버는 지원하지 않습니다 ({url})")
+        anyhow::anyhow!("HTTPS Ollama servers are not supported ({url})")
     } else if timed_out {
-        anyhow::anyhow!("Ollama 응답 시간이 초과되었습니다 ({url})")
+        anyhow::anyhow!("Ollama timed out ({url})")
     } else {
-        anyhow::anyhow!("Ollama 서버에 연결할 수 없습니다 ({url})")
+        anyhow::anyhow!("Cannot connect to Ollama ({url})")
     }
 }
 fn chat_error(
@@ -152,7 +164,7 @@ fn chat_error(
     };
     if code == 404 {
         return anyhow::anyhow!(
-            "Ollama에 ‘{model}’ 모델이 없습니다. 모델을 설치하거나 플러그인 설정에서 변경하세요"
+            "Ollama model '{model}' is not installed. Run `ollama pull {model}` or change promptLlmModel in plugin settings"
         );
     }
     let detail = response
@@ -162,15 +174,15 @@ fn chat_error(
         .unwrap_or_else(|| format!("HTTP {code}"));
     // Wording and status differ between Ollama versions, so keep its own reason.
     if vision {
-        anyhow::anyhow!("‘{model}’ 모델이 참조 이미지를 처리하지 못했습니다. 비전 지원 모델인지 확인하세요 ({detail})")
+        anyhow::anyhow!("Model '{model}' could not process the reference images. Use a vision model or omit images ({detail})")
     } else {
-        anyhow::anyhow!("Ollama 요청에 실패했습니다 ({detail})")
+        anyhow::anyhow!("Ollama request failed ({detail})")
     }
 }
 
 pub fn rewrite(c: &V, p: &V) -> Result<V> {
-    let original = field(p, "prompt").context("변환할 프롬프트를 입력하세요")?;
-    let (url, model, mode) = (base(c), model(c, p), mode(c, p));
+    let original = field(p, "prompt").context("Missing prompt to rewrite")?;
+    let (url, mode) = (base(c), mode(c, p));
     check_url(url)?;
     ensure!(
         matches!(mode, "gpu-unload" | "cpu-only"),
@@ -179,6 +191,14 @@ pub fn rewrite(c: &V, p: &V) -> Result<V> {
     let images = images(p)?;
     let vision = !images.is_empty();
     let system = system_prompt(c, p, vision)?;
+    // Settled before anything is unloaded.
+    let model = match chosen_model(c, p) {
+        Some(model) => model.to_owned(),
+        None => discovered_model(&installed_models(url)?)
+            .context(NO_MODEL)?
+            .to_owned(),
+    };
+    let model = model.as_str();
     let mut user = json!({"role":"user","content":original});
     if vision {
         user["images"] = json!(images);
@@ -206,11 +226,11 @@ pub fn rewrite(c: &V, p: &V) -> Result<V> {
             chat_error(url, model, vision, late, e)
         })?
         .into_json()
-        .map_err(|_| anyhow::anyhow!("Ollama 응답을 읽지 못했습니다 ({url})"))?;
+        .map_err(|_| anyhow::anyhow!("Cannot read the Ollama response ({url})"))?;
     let prompt = clean(reply["message"]["content"].as_str().unwrap_or(""));
     ensure!(
         !prompt.is_empty(),
-        "Ollama가 빈 프롬프트를 반환했습니다 ({model})"
+        "Ollama returned an empty prompt ({model})"
     );
     Ok(
         json!({"prompt":prompt,"originalPrompt":original,"model":model,"mode":mode,"usedVision":vision}),
@@ -235,17 +255,17 @@ fn installed_models(url: &str) -> Result<Vec<V>> {
                 transport_error(url, &e, late)
             }
             ureq::Error::Status(code, _) => {
-                anyhow::anyhow!("Ollama 요청에 실패했습니다 (HTTP {code})")
+                anyhow::anyhow!("Ollama request failed (HTTP {code})")
             }
         })?
         .into_json()
-        .map_err(|_| anyhow::anyhow!("Ollama 응답을 읽지 못했습니다 ({url})"))?;
+        .map_err(|_| anyhow::anyhow!("Cannot read the Ollama response ({url})"))?;
     Ok(tags["models"].as_array().cloned().unwrap_or_default())
 }
 /// Never fails, so the Studio can show why rewriting is unavailable.
 pub fn status(c: &V, p: &V) -> V {
-    let (url, model) = (base(c), model(c, p));
-    let mut out = json!({"available":false,"ollamaUrl":url,"model":model,"modelInstalled":false,"supportsVision":false,"mode":mode(c, p),"installedModels":[]});
+    let (url, chosen) = (base(c), chosen_model(c, p));
+    let mut out = json!({"available":false,"ollamaUrl":url,"model":chosen.unwrap_or(""),"modelInstalled":false,"supportsVision":false,"mode":mode(c, p),"installedModels":[]});
     let models = match installed_models(url) {
         Ok(models) => models,
         Err(e) => {
@@ -255,6 +275,11 @@ pub fn status(c: &V, p: &V) -> V {
     };
     out["available"] = json!(true);
     out["installedModels"] = models.iter().filter_map(|m| field(m, "name")).collect();
+    let Some(model) = chosen.or_else(|| discovered_model(&models)) else {
+        out["error"] = json!(NO_MODEL);
+        return out;
+    };
+    out["model"] = json!(model);
     let latest = format!("{model}:latest");
     let Some(entry) = models
         .iter()
@@ -279,7 +304,7 @@ pub fn status(c: &V, p: &V) -> V {
         None => lists_vision(entry),
     };
     if details.is_none() && !vision {
-        out["error"] = json!("모델 정보를 확인하지 못했습니다");
+        out["error"] = json!("Cannot read model details from Ollama");
     }
     out["supportsVision"] = json!(vision);
     out

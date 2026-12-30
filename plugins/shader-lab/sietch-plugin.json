@@ -3,7 +3,7 @@
   "id": "shader-lab",
   "name": "Shader Lab",
   "version": "0.1.0",
-  "description": "이미지·영상·오디오에 반응하는 실시간 GLSL 비주얼 패널",
+  "description": "Real-time GLSL visuals that react to images, video and audio",
   "platforms": ["windows", "macos", "linux"],
   "capabilities": ["panel"],
   "backend": { "type": "ui-only" },
