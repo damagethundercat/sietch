@@ -836,7 +836,7 @@ function TurnView({ turn, answered, canAnswer, onAnswer, onStopWorker, onOpenSub
 
 type Timed = Pick<SubagentRun, "status" | "finishedAt"> & { startedAt?: string };
 /** Whether a run can tell how long it took, or has been working. */
-const hasTime = (run: Timed) =>
+export const hasTime = (run: Timed) =>
   Number.isFinite(Date.parse(run.startedAt ?? "")) && (run.status === "running" || Number.isFinite(Date.parse(run.finishedAt ?? "")));
 
 function durationText(ms: number): string {
@@ -868,7 +868,7 @@ function LiveElapsed({ since }: { since: string }) {
 }
 
 /** How long a run took, or has been working. Hovering swaps in when it ended, or started. Needs `hasTime`. */
-function RunTime({ run, className = "" }: { run: Timed; className?: string }) {
+export function RunTime({ run, className = "" }: { run: Timed; className?: string }) {
   const start = run.startedAt!;
   const running = run.status === "running";
   const ms = running ? 0 : Date.parse(run.finishedAt!) - Date.parse(start);
@@ -898,7 +898,7 @@ function TurnFooter({ turn, idle, onFork }: { turn: Timed; idle: boolean; onFork
 }
 
 /** What a run did and said, in order. `children` sit below its opening steps. A `footer` carries the spinner of the whole run. */
-function RunItems({ items: all, status, children, footer, renderQuestions, ...view }: ItemProps & {
+export function RunItems({ items: all, status, children, footer, renderQuestions, ...view }: ItemProps & {
   items: AssistantItem[];
   status: SubagentRun["status"];
   children?: ReactNode;
@@ -1381,7 +1381,7 @@ export function QuestionCard({ item, closed, canAnswer = false, onAnswer }: {
   );
 }
 
-function AssistantItemView({ item, board, onFocusArtifact, onPreviewFile }: ItemProps & { item: Exclude<PlainItem, QuestionsItem> }) {
+export function AssistantItemView({ item, board, onFocusArtifact, onPreviewFile }: ItemProps & { item: Exclude<PlainItem, QuestionsItem> }) {
   switch (item.type) {
     case "text":
       return (
