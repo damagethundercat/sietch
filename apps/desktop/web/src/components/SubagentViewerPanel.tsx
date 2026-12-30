@@ -3,7 +3,7 @@ import type { AgentSession, SubagentRun } from "../agentSession";
 import { errorText } from "../api";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
 import type { SpaceBoard } from "../types";
-import { SubagentStatus, type PreviewMediaFile } from "./AgentPanel";
+import { QuestionCard, SubagentStatus, type PreviewMediaFile } from "./AgentPanel";
 import { MarkdownView } from "./MarkdownView";
 import { MediaThumb } from "./MediaThumb";
 import { ProviderLogo } from "./ProviderLogo";
@@ -100,6 +100,8 @@ export function SubagentViewerPanel({ runId, session, board, onFocusArtifact, on
                 </div>
               );
             }
+            case "questions":
+              return <QuestionCard key={index} item={item} />;
             case "error":
               return <div key={index} className="text-danger">{item.message}</div>;
           }

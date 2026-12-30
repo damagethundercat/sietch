@@ -1,9 +1,10 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { decideCompaction, TURN_SETTLE_MS } from "./lib/contextGuard";
+import { addQuestions, canSteer, markAnswered, sanitizeQuestionsItem } from "./lib/agentQuestions";
 import { compactTokens } from "./lib/usage";
 import type { ContextGuardConfig } from "./types";
 import { api, errorText } from "./api";
-import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, PlanStep, PlanStepStatus, CanvasArtifact, MediaKind, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
+import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, AgentQuestion, PlanStep, PlanStepStatus, CanvasArtifact, MediaKind, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
 
 export interface TurnRef {
   index: number; // 1-based position among the references of this prompt
@@ -24,6 +25,8 @@ export type AssistantItem =
   | { type: "artifact"; artifact: CanvasArtifact }
   /** A message the user sent into the run while it was working. */
   | { type: "steered"; text: string; refs: TurnRef[] }
+  /** Questions the agent asked. `answered` holds one answer per question once the user sent them. */
+  | { type: "questions"; id: string; questions: AgentQuestion[]; answered?: string[] }
   /** The user stopped the run. Nothing went wrong. */
   | { type: "cancelled" }
   | { type: "error"; message: string };
@@ -110,6 +113,7 @@ type Action =
   /** The first message in line unless `queueId` names one. */
   | { kind: "sendQueued"; id: string; queueId?: string }
   | { kind: "interrupt"; id: string; queueId: string }
+  | { kind: "answer"; id: string; questionId: string; answers: string[]; prompt: string; options: AgentOptions }
   | { kind: "fork"; id: string; newId: string; turnId: string }
   | { kind: "send" | "enqueue"; id: string; prompt: string; selection: SelectionSnapshot; refs: TurnRef[]; options: AgentOptions };
 
@@ -164,6 +168,9 @@ function applyItems(current: AssistantItem[], e: AgentEvent): AssistantItem[] {
       closeText();
       items.push({ type: "steered", text: e.text, refs: [] });
       break;
+    case "questions_asked":
+      closeText();
+      return addQuestions(items, e.id, e.questions);
     case "finished":
     case "error":
       closeText();
@@ -251,6 +258,7 @@ function applyWorkerEvent(worker: SubagentRun, e: AgentEvent): SubagentRun {
     case "command_end":
     case "message_delta":
     case "message_done":
+    case "questions_asked":
       return { ...worker, items: applyItems(worker.items, e) };
     case "artifact_committed":
       return { ...worker, items: applyItems(worker.items, e), committedArtifactIds: [...worker.committedArtifactIds, e.artifact.id] };
@@ -328,6 +336,8 @@ function buildHandoff(turns: Turn[]): string | undefined {
       if (error) lines.push('Error: ' + snippet(error.message, 320));
       const reply = turn.items.filter((it) => it.type === "text" && it.text.trim()).at(-1);
       if (reply?.type === "text") lines.push(`Assistant: ${snippet(reply.text, 480)}`);
+      for (const it of turn.items) if (it.type === "questions")
+        lines.push(`Asked the user: ${snippet(it.questions.map((q, i) => `${i + 1}. ${q.question}`).join(" "), 320)}`);
       for (const it of turn.items.filter((it) => it.type === "artifact").slice(-4)) {
         const { id, label, filename } = it.artifact;
         lines.push(`Artifact: id=${id}${label ? ` label="${snippet(label, 60)}"` : ""} file=${snippet(filename, 80)}`);
@@ -382,6 +392,8 @@ function sanitizeItem(raw: unknown): AssistantItem | null {
       return isCancelled({ message: it.message }) ? { type: "cancelled" } : { type: "error", message: it.message };
     case "cancelled":
       return { type: "cancelled" };
+    case "questions":
+      return sanitizeQuestionsItem(it);
     case "steered":
       return typeof it.text === "string" ? { type: "steered", text: it.text, refs: Array.isArray(it.refs) ? (it.refs as TurnRef[]) : [] } : null;
     default:
@@ -1060,6 +1072,20 @@ function createSpaceSessions(dir: string, detached: boolean) {
         if (current.queued?.length) update({ ...current, queued: undefined });
         if (runId) await stopRun(id, runId);
         return;
+      case "answer": {
+        const { questionId, answers, prompt, options } = action;
+        // `send` would refuse this. The card must stay open then.
+        if (options.provider && options.provider !== current.provider) return;
+        // The newest card wins, as a provider may use the same id again in a later run.
+        for (const turn of [...current.turns].reverse()) {
+          const items = turn.role === "assistant" && markAnswered(turn.items, questionId, answers);
+          if (!items) continue;
+          dirty = true;
+          update({ ...current, turns: current.turns.map((t) => (t === turn ? { ...turn, items } : t)) }, "immediate");
+          return dispatch({ kind: "send", id, prompt, selection: { artifactIds: [], noteIds: [] }, refs: [], options });
+        }
+        return;
+      }
       case "send":
       case "enqueue": {
         if (action.options.provider && action.options.provider !== current.provider) return;
@@ -1070,7 +1096,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
           const message = { prompt, selection, refs, options };
           // A run keeps the modes it started with, so a message that turns one on waits for the next run.
           const turnsMode = (options.blindMode && !current.blindMode) || (options.creatorMode && !current.creatorMode);
-          if ((current.provider === "claude" || current.provider === "codex") && runId && !urgent.has(id) && !turnsMode) return steer(id, runId, message);
+          if (canSteer(current.provider) && runId && !urgent.has(id) && !turnsMode) return steer(id, runId, message);
           return update({ ...current, queued: [...(current.queued ?? []), { id: nid(), ...message }] });
         }
         const { prompt, selection, refs, options } = action;
@@ -1238,9 +1264,12 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     /** `null` lets go of the current profile. */
     applyProfile: (id: string, profile: AgentProfile | null) =>
       store.dispatch({ kind: "profile", id, profile: profile && { id: profile.id, provider: profile.provider, accountId: profile.accountId } }),
-    /** Reaches a working Claude run right away. Otherwise it sends once the current run is done, or now when nothing is running. */
+    /** Reaches a working Claude, Codex or Antigravity run right away. Otherwise it sends once the current run is done, or now when nothing is running. */
     enqueueFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "enqueue", id, prompt, selection, refs, options }),
+    /** Closes a question card with one answer per question, and sends `prompt` like any other message. */
+    answerQuestions: (id: string, questionId: string, answers: string[], prompt: string, options: AgentOptions) =>
+      store.dispatch({ kind: "answer", id, questionId, answers, prompt, options }),
     removeQueued: (id: string, queueId: string) => store.dispatch({ kind: "unqueue", id, queueId }),
     /** Resumes a queue that an error left waiting. */
     sendQueued: (id: string) => store.dispatch({ kind: "sendQueued", id }),

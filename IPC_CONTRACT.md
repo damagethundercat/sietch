@@ -320,6 +320,7 @@ export interface ProviderAccountUsage extends ProviderUsage {
 }
 
 export interface AgentProfile {
+  notes?: string;            // Worker selection guidance exposed by GET /swarm/profiles and the lead harness
   id: string;
   name: string;
   role?: string;
@@ -696,6 +697,7 @@ export type AgentEvent =
     }
   | { kind: "thread"; runId: string; threadId: string; accountId?: string }
   | { kind: "thinking"; runId: string; text: string; delta?: boolean }
+  | { kind: "questions_asked"; runId: string; id: string; questions: { question: string; options: string[]; multiSelect: boolean }[] } // Once per Antigravity ask_question tool call, keyed by toolCallId
   | { kind: "command_start"; runId: string; id: string; command: string }
   | { kind: "command_end"; runId: string; id: string; command: string; exitCode?: number; output?: string }
   | { kind: "message_delta"; runId: string; text: string }
@@ -821,7 +823,7 @@ export type AgentEvent =
 83. **`upsert_agent_profile`** `({ profile: AgentProfile })` -> `AppSettings` (creates or updates a named Paseo-style agent profile)
 84. **`delete_agent_profile`** `({ id: string })` -> `AppSettings`
 85. **`open_space_folder`** `({ spaceDir: string })` -> `void` (validates that `spaceDir` is a Sietch Space directory and opens it in the OS file manager)
-86. **`steer_agent`** `({ runId: string, prompt: string, extraImages?: string[] })` -> `SteerResult` (injects a mid-turn follow-up message into an active streaming agent run without interrupting it when supported by the provider, Claude `stream-json` stdin or Codex app-server `turn/steer` once a turn starts, excluding the legacy `exec` fallback; emits `user_steered` on delivery, or returns `{ delivered: false, reason: "unsupported" | "not_running" | "closed" }`)
+86. **`steer_agent`** `({ runId: string, prompt: string, extraImages?: string[] })` -> `SteerResult` (injects a mid-turn follow-up message into an active streaming agent run without interrupting it when supported by the provider, Antigravity ACP follow-up `session/prompt`, Claude `stream-json` stdin or Codex app-server `turn/steer` once a turn starts, excluding the legacy `exec` fallback; emits `user_steered` on delivery, or returns `{ delivered: false, reason: "unsupported" | "not_running" | "closed" }`)
 87. **`save_pasted_image`** `({ spaceDir: string, filename?: string, mimeType: string, bytesBase64: string })` -> `WorkspaceFileEntry` (validates image MIME type and max 16 MiB size, atomically writes to `<spaceDir>/scratch/pasted-<ts>-<id>.<ext>`, and returns its workspace file entry for chat attachment without cluttering the canvas)
 88. **`cleanup_space_caches`** `({ spaceDir: string, options: CacheCleanupOptions })` -> `SpaceStorageSummary` (rechecks SHA-256 duplicates against assets, orphan thumbnails by live artifact ID and whole plugin job trees idle for at least 10 minutes. Skips symlinks and junctions.)
 89. **`compress_space_assets`** `({ spaceDir: string, request: CompressAssetsRequest })` -> `CompressAssetsResult` (WebP quality 92 by default or lossless, MP4 H.265 with H.264 fallback, CRF defaults to 24 and clamps to 18–32. Only smaller outputs replace originals after atomic board persistence. Emits `sietch:board-changed` on each replacement.)

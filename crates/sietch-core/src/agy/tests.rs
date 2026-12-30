@@ -26,7 +26,8 @@ require('readline').createInterface({input:process.stdin}).on('line',line=>{
     const {id,method,params} = msg;
     record(msg);
     switch(method){
-    case 'initialize': return send({id,result:{protocolVersion:1}});
+    case 'initialize': return send({id,result:{protocolVersion:1,
+        _meta:{antigravity:{systemPrompt:{append:mode==='append'}}}}});
     case 'session/new': return send({id,result:{sessionId:'s'+(++sessions)}});
     case 'session/resume':
         if(params.sessionId==='gone')return send({id,error:{code:-32602,message:'unknown session'}});
@@ -39,6 +40,11 @@ require('readline').createInterface({input:process.stdin}).on('line',line=>{
         if(mode==='crash'){
             fs.writeSync(2,'boom '+env.SIETCH_API_TOKEN);
             process.exit(3);
+        }
+        if(prompt !== undefined){
+            clearInterval(timer);
+            if(mode==='superseded-error')send({id:prompt,error:{code:-32800,message:'superseded'}});
+            else finish({stopReason:'end_turn'});
         }
         prompt = id;
         ask('ask','edit');
@@ -379,5 +385,233 @@ async fn native_compaction() {
         .wire()
         .iter()
         .any(|m| m["params"]["prompt"] == json!([{"type":"text","text":"/compact"}])));
+    m.app.shutdown().await;
+}
+
+#[test]
+fn ask_question_updates_emit_once_per_id() {
+    let mut titles = HashMap::new();
+    let mut parse = |u: Value| update("r", &u, &mut titles).map(|e| json!(e));
+    let mut call = json!({"sessionUpdate":"tool_call","toolCallId":"a","title":"Run ASK_QUESTION",
+        "rawInput":{"questions":[{"question":"Which?","options":["A",{"label":"B"},{"text":"C"}]}]}});
+    assert_eq!(
+        parse(call.clone()).unwrap(),
+        json!({"kind":"questions_asked","runId":"r","id":"a",
+        "questions":[{"question":"Which?","options":["A","B","C"],"multiSelect":false}]})
+    );
+    call["sessionUpdate"] = json!("tool_call_update");
+    call["status"] = json!("completed");
+    assert_eq!(parse(call.clone()), None);
+    assert_eq!(parse(call), None);
+    assert_eq!(
+        parse(
+            json!({"sessionUpdate":"tool_call","toolCallId":"b","title":"Run tool","name":"ask_question"})
+        ),
+        None
+    );
+    for key in [
+        "is_multi_select",
+        "isMultiSelect",
+        "multiSelect",
+        "multi_select",
+    ] {
+        let id = if key == "is_multi_select" { "b" } else { key };
+        let call = json!({"sessionUpdate":"tool_call_update","toolCallId":id,
+            "input":{"questions":[{"question":"Choose","options":["x","y"],(key):true},{"question":"Next","options":[]}] }});
+        let event = parse(call.clone()).unwrap();
+        assert_eq!(event["questions"][0]["multiSelect"], true);
+        assert_eq!(event["questions"][1]["multiSelect"], false);
+        assert_eq!(parse(call), None);
+        assert_eq!(
+            parse(json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"failed"})),
+            None
+        );
+    }
+}
+
+#[test]
+fn append_capability_requires_explicit_boolean() {
+    let meta = json!({"_meta":{"antigravity":{"systemPrompt":{"append":true}}}});
+    for result in [
+        meta.clone(),
+        json!({"agentCapabilities":meta}),
+        json!({"agentInfo":meta}),
+    ] {
+        assert!(supports_system_prompt_append(&result));
+    }
+    assert!(!supports_system_prompt_append(&json!({})));
+    assert!(!supports_system_prompt_append(
+        &json!({"_meta":{"antigravity":{"systemPrompt":{"append":"true"}}}})
+    ));
+}
+
+#[tokio::test]
+async fn harness_sent_once_on_new_and_resume() {
+    for mode in ["append", "warm"] {
+        let mut m = Mock::new(mode).await;
+        m.turn(None, "a").await;
+        m.turn(Some("s1"), "a").await;
+        m.turn(Some("other"), "a").await;
+        let wire = m.wire();
+        let mut count = 0;
+        for msg in wire
+            .iter()
+            .filter(|v| matches!(v["method"].as_str(), Some("session/new" | "session/resume")))
+        {
+            count += 1;
+            let params = &msg["params"];
+            if mode == "append" {
+                assert!(params["_meta"]["antigravity"]["systemPrompt"]["append"]
+                    .as_str()
+                    .unwrap()
+                    .contains(codex::DEFAULT_CORE_PROMPT));
+            } else {
+                assert!(params.get("_meta").is_none());
+            }
+        }
+        assert_eq!(count, 2);
+        for (index, msg) in wire
+            .iter()
+            .filter(|v| v["method"] == "session/prompt")
+            .enumerate()
+        {
+            let text = msg["params"]["prompt"][0]["text"].as_str().unwrap();
+            assert!(text.contains("test"));
+            assert_eq!(
+                text.contains(codex::DEFAULT_CORE_PROMPT),
+                mode == "warm" && index != 1
+            );
+        }
+        m.app.shutdown().await;
+    }
+}
+
+async fn steer(m: &mut Mock, run: &str, text: &str) {
+    assert!(
+        m.app
+            .steer_agent(run, text.into(), vec![])
+            .unwrap()
+            .delivered
+    );
+    assert!(matches!(m.next().await,AgentEvent::UserSteered {text:t,..} if t==text));
+    assert!(matches!(m.next().await,AgentEvent::MessageDelta {text,..} if text=="hello"));
+    let wire = m.wire();
+    let last = wire
+        .iter()
+        .rev()
+        .find(|v| v["method"] == "session/prompt")
+        .unwrap();
+    assert_eq!(
+        last["params"],
+        json!({"sessionId":"s1","prompt":[{"type":"text","text":text}]})
+    );
+}
+
+#[tokio::test]
+async fn only_latest_prompt_finishes_steered_turn() {
+    for mode in ["warm", "superseded-error"] {
+        let mut m = Mock::new(mode).await;
+        let (run, _) = m.streaming(None, "a").await;
+        steer(&mut m, &run, "second").await;
+        steer(&mut m, &run, "third").await;
+        std::fs::write(m.tmp.path().join("gate"), "").unwrap();
+        assert!(
+            matches!(m.next().await,AgentEvent::Finished{usage:Some(u),..} if u.total_tokens==12)
+        );
+        assert!(
+            !m.app
+                .steer_agent(&run, "late".into(), vec![])
+                .unwrap()
+                .delivered
+        );
+        m.app.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn cancellation_after_steering_settles_latest_prompt() {
+    let mut m = Mock::new("warm").await;
+    let (run, _) = m.streaming(None, "a").await;
+    steer(&mut m, &run, "second").await;
+    m.app.cancel(&run);
+    assert!(matches!(m.next().await, AgentEvent::Error { .. }));
+    timeout(Duration::from_secs(12), m.app.runners.closed())
+        .await
+        .unwrap();
+    assert_eq!(m.count("session/cancel"), 1);
+    assert_eq!(m.turn(Some("s1"), "a").await.0, "s1");
+    assert_eq!(m.spawns().len(), 1);
+    m.app.shutdown().await;
+}
+
+#[tokio::test]
+async fn swarm_profiles_and_changed_guidance_include_notes() {
+    let mut m = Mock::new("append").await;
+    let mut worker: AgentProfile = serde_json::from_value(json!({
+        "id":"writer","name":"Writer","role":"Editor","provider":"codex","model":"model-x",
+        "reasoningEffort":"high","accessMode":"plan","systemPrompt":"private worker instructions"
+    }))
+    .unwrap();
+    m.app.settings.upsert_profile(worker.clone()).unwrap();
+    let profiles = || async {
+        reqwest::Client::new()
+            .get(format!("{}/swarm/profiles", m.app.url))
+            .bearer_auth(&m.app.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert!(profiles().await["profiles"][0].get("notes").is_none());
+    worker.notes = Some("Review dialogue".into());
+    m.app.settings.upsert_profile(worker.clone()).unwrap();
+    let data = profiles().await;
+    assert_eq!(data["profiles"][0]["notes"], "Review dialogue");
+    assert!(data["profiles"][0].get("systemPrompt").is_none());
+    let preview = m
+        .app
+        .preview_agent_harness(None, None, None, None, None)
+        .unwrap();
+    let swarm = preview.layers.iter().find(|l| l.id == "swarm").unwrap();
+    assert_eq!(swarm.delivery, "changed");
+    for key in [
+        "writer",
+        "Writer",
+        "Editor",
+        "codex",
+        "model-x",
+        "Review dialogue",
+        "invoke_subagent",
+        "image-generator",
+        "sietch-bridge swarm profiles | spawn | status | wait | stop",
+    ] {
+        assert!(swarm.content.contains(key), "{key}");
+    }
+    assert!(!swarm.content.contains("private worker instructions"));
+    m.turn(None, "a").await;
+    m.turn(Some("s1"), "a").await;
+    worker.notes = Some("Check pacing".into());
+    m.app.settings.upsert_profile(worker).unwrap();
+    m.turn(Some("s1"), "a").await;
+    let wire = m.wire();
+    let new = wire.iter().find(|v| v["method"] == "session/new").unwrap();
+    assert!(
+        new["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+            .as_str()
+            .unwrap()
+            .contains("Review dialogue")
+    );
+    let texts: Vec<_> = wire
+        .iter()
+        .filter(|v| v["method"] == "session/prompt")
+        .map(|v| v["params"]["prompt"][0]["text"].as_str().unwrap())
+        .collect();
+    assert!(!texts[0].contains("Review dialogue"));
+    assert!(!texts[1].contains("Review dialogue"));
+    assert!(texts[2].contains("Check pacing"));
     m.app.shutdown().await;
 }

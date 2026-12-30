@@ -355,6 +355,15 @@ impl PlanStep {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentQuestion {
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -362,6 +371,11 @@ impl PlanStep {
     rename_all_fields = "camelCase"
 )]
 pub enum AgentEvent {
+    QuestionsAsked {
+        run_id: String,
+        id: String,
+        questions: Vec<AgentQuestion>,
+    },
     PlanUpdated {
         run_id: String,
         steps: Vec<PlanStep>,
@@ -1157,6 +1171,8 @@ pub struct ProviderAccount {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     pub id: String,

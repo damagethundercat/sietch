@@ -1744,6 +1744,12 @@ class MockBackend {
           log.thinking[0] += " 배경과 인물의 톤을 비교합니다.\n\n시안을 먼저 만들고 최종본을 다듬습니다.";
           for (const text of log.thinking[0].match(/.{1,4}/gs) ?? []) emit({ kind: "thinking", runId, text, delta: true });
         } else emit({ kind: "thinking", runId, text: log.thinking[0] });
+        if (prompt.includes("질문 카드")) {
+          emit({ kind: "questions_asked", runId, id: uid("ask"), questions: [
+            { question: "어떤 톤으로 만들까요?", options: ["따뜻한 필름 톤", "차가운 스튜디오 톤"] },
+            { question: "필요한 비율을 모두 골라 주세요.", options: ["1:1", "16:9", "9:16"], multiSelect: true },
+          ] });
+        }
         const cmd = `curl -s "$SIETCH_API_URL/context"`;
         this.emit(AGENT_EVENT, { kind: "command_start", runId, id: "c1", command: cmd } satisfies AgentEvent);
         await sleep(700);
@@ -1825,7 +1831,6 @@ class MockBackend {
       const log = this.logs.get(runId);
       await new Promise((r) => setTimeout(r, 80));
       if (!log || log.status !== "running") return { delivered: false, reason: "not_running" };
-      if (log.provider !== "claude") return { delivered: false, reason: "unsupported" };
       this.steered.set(runId, [...(this.steered.get(runId) ?? []), prompt]);
       this.emit(AGENT_EVENT, { kind: "user_steered", runId, text: prompt } satisfies AgentEvent);
       return { delivered: true };

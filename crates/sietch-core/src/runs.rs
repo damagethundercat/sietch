@@ -488,6 +488,7 @@ impl Backend {
         use AgentEvent::*;
         let id = match &event {
             UserSteered { run_id, .. }
+            | QuestionsAsked { run_id, .. }
             | PlanUpdated { run_id, .. }
             | Started { run_id, .. }
             | Thread { run_id, .. }
