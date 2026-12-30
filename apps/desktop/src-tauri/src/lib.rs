@@ -1,3 +1,5 @@
+mod traffic_lights;
+
 use sietch_core::{
     bridge::Backend,
     settings::Settings,
@@ -1160,6 +1162,10 @@ fn apply_platform_chrome<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
             .decorations(true)
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(
+                traffic_lights::LEFT,
+                traffic_lights::TAO_EXTRA_HEIGHT,
+            ))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1181,6 +1187,7 @@ struct PanelDockEvent {
 fn dock_anchor(
     pop: tauri::PhysicalPosition<i32>,
     width: u32,
+    titlebar_center: f64,
     main: tauri::PhysicalPosition<i32>,
     size: tauri::PhysicalSize<u32>,
 ) -> (bool, f64, f64) {
@@ -1188,7 +1195,7 @@ fn dock_anchor(
         return (false, 0., 0.);
     }
     let x = (pop.x as f64 + width as f64 / 2. - main.x as f64) / size.width as f64;
-    let y = (pop.y as f64 + 24. - main.y as f64) / size.height as f64;
+    let y = (pop.y as f64 + titlebar_center - main.y as f64) / size.height as f64;
     (
         (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y),
         x.clamp(0., 1.),
@@ -1203,16 +1210,28 @@ fn dock_anchor_uses_physical_titlebar_center() {
         dock_anchor(
             Pos::new(x, y),
             100,
+            24.,
             Pos::new(-500, 100),
             Size::new(400, 200),
         )
     };
     assert_eq!(at(-350, 126), (true, 0.5, 0.25));
+    // A 42-point titlebar on a 2x display has its center 42 physical pixels down.
+    assert_eq!(
+        dock_anchor(
+            Pos::new(0, -42),
+            100,
+            42.,
+            Pos::new(0, 0),
+            Size::new(100, 200)
+        ),
+        (true, 0.5, 0.)
+    );
     assert_eq!(at(-550, 76), (true, 0., 0.));
     assert_eq!(at(-551, 300), (false, 0., 1.));
     assert_eq!(at(-150, 76), (false, 1., 0.));
     assert_eq!(
-        dock_anchor(Pos::new(0, 0), 100, Pos::new(0, 0), Size::new(0, 200)),
+        dock_anchor(Pos::new(0, 0), 100, 24., Pos::new(0, 0), Size::new(0, 200)),
         (false, 0., 0.)
     );
 }
@@ -1227,9 +1246,14 @@ fn dock_target(
     if main.is_minimized().ok()? || !main.is_visible().ok()? {
         return None;
     }
+    #[cfg(target_os = "macos")]
+    let titlebar_center = traffic_lights::HEIGHT / 2. * win.scale_factor().ok()?;
+    #[cfg(not(target_os = "macos"))]
+    let titlebar_center = 24.;
     let (over, rel_x, rel_y) = dock_anchor(
         pos.or_else(|| win.outer_position().ok())?,
         win.outer_size().ok()?.width,
+        titlebar_center,
         main.outer_position().ok()?,
         main.outer_size().ok()?,
     );
@@ -1375,6 +1399,7 @@ async fn open_panel_window(
             builder = builder.icon(icon.clone()).map_err(|e| e.to_string())?;
         }
         let win = builder.build().map_err(|e| e.to_string())?;
+        traffic_lights::install(&win);
         let closed = PanelWindowEvent {
             open: false,
             ..event.clone()
@@ -1740,6 +1765,16 @@ async fn cancel_plugin_job(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::ScaleFactorChanged { .. }
+                    | tauri::WindowEvent::ThemeChanged(_)
+            ) {
+                traffic_lights::apply(window);
+            }
+        })
         .setup(|app| {
             let board = app.handle().clone();
             let agent = board.clone();
@@ -1802,6 +1837,7 @@ pub fn run() {
                 None
             };
             if let Some(main) = main {
+                traffic_lights::install(&main);
                 let handle = app.handle().clone();
                 main.on_window_event(move |e| {
                     if matches!(e, tauri::WindowEvent::CloseRequested { .. }) {

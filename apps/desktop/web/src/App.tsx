@@ -42,6 +42,10 @@ const LS_SIDEBAR_OPEN = "sietch.sidebarOpen";
 const RAIL_W = 48;
 const SIDEBAR_W = 228;
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
+/** The macOS window has no caption bar of its own: the traffic lights float over the topbar. */
+const MAC_TITLEBAR = IS_MAC && isTauri;
+// Before the first render, so the bar never paints at the default height.
+if (MAC_TITLEBAR) document.documentElement.dataset.macTitlebar = "true";
 const DEFAULT_SPACE_TITLE = "첫 번째 Sietch";
 const EMPTY_SEL: SelectionSnapshot = { artifactIds: [], noteIds: [] };
 const THEME_ICONS = { dark: Moon, light: Sun, "glass-anime": Sparkles, "liquid-glass": Droplets } as const;
@@ -60,6 +64,8 @@ export default function App() {
   const scale = useUiScale();
   useEffect(() => {
     if (isTauri) {
+      // The zoom leaves the native traffic lights alone, so the macOS titlebar has to cancel it out.
+      if (MAC_TITLEBAR) document.documentElement.style.setProperty("--ui-zoom", String(scale));
       void getCurrentWebview().setZoom(scale).catch((err) => console.error("WebView zoom failed", err));
     } else {
       // Keep preview pointer coordinates in CSS pixels, including fixed portals.
@@ -829,17 +835,17 @@ export default function App() {
         {popout ? (
           <div
             className="truncate px-3 text-fg-soft"
-            style={{ paddingLeft: IS_MAC && isTauri ? 78 : undefined }}
+            style={{ paddingLeft: MAC_TITLEBAR ? "var(--titlebar-inset)" : undefined }}
           >
             {board?.title ?? "Space"} · {tileTitle({ id: popoutInstance ?? popout, panelId: popout })}
           </div>
         ) : (
           <div
             className="flex h-full min-w-0 items-center"
-            style={{ paddingLeft: IS_MAC && isTauri ? 78 : undefined }}
+            style={{ paddingLeft: MAC_TITLEBAR ? "var(--titlebar-inset)" : undefined }}
           >
             {/* As wide as the rail, so the toggle sits above its icons and the title above the drawer heading. */}
-            <span className="flex shrink-0 justify-center" style={{ width: IS_MAC && isTauri ? undefined : RAIL_W }}>
+            <span className="flex shrink-0 justify-center" style={{ width: MAC_TITLEBAR ? undefined : RAIL_W }}>
               <button className="icon-btn" title={sidebarOpen ? "사이드바 숨기기" : "사이드바 보이기"} onClick={() => setSidebarOpen((o) => !o)}>
                 <PanelLeft size={16} />
               </button>
