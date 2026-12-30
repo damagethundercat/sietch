@@ -66,6 +66,14 @@ async fn close_terminal(
     Ok(())
 }
 #[tauri::command]
+fn get_plugin_card_renderer_session(
+    app: State<'_, Arc<Backend>>,
+    plugin_id: String,
+    renderer_id: String,
+) -> Result<PluginCardRendererSessionInfo, String> {
+    app.card_renderer_session(&plugin_id, &renderer_id)
+}
+#[tauri::command]
 fn get_plugin_panel_session(
     app: State<'_, Arc<Backend>>,
     plugin_id: String,
@@ -454,6 +462,7 @@ async fn import_bytes(
             mime_type,
             bytes_base64,
             Import {
+                annotation: None,
                 section_id: None,
                 x,
                 y,
@@ -658,8 +667,7 @@ async fn sync_selection(
     space_dir: String,
     selection: SelectionSnapshot,
 ) -> Result<(), String> {
-    app.store
-        .select(&space_dir, selection.clone())
+    app.set_selection(&space_dir, selection.clone())
         .map_err(|e| e.to_string())?;
     handle
         .emit(
@@ -1863,6 +1871,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_plugin_card_renderer_session,
             get_plugin_panel_session,
             get_panel_storage,
             set_panel_storage,

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, onGpuBusy, onPanelSnapshotRequest, onPluginDocChanged, onPluginProgress } from "../api";
-import type { CanvasArtifact, PluginDocSnapshot, PluginInfo, PluginPanelSessionInfo, PluginPanelSpec, SelectionSnapshot, SpaceBoard } from "../types";
+import type { ArtifactRecipe, CanvasArtifact, PluginDocSnapshot, PluginInfo, PluginPanelSessionInfo, PluginPanelSpec, SelectionSnapshot, SpaceBoard } from "../types";
 import type { QuickGenerateRequest } from "./canvas/QuickPopover";
 import { markJobCancelling } from "../lib/activity";
 import { registerDropTarget, useArtifactDrag } from "../lib/artifactDrag";
@@ -82,20 +82,24 @@ function storageScope(value: unknown) {
   throw new Error("저장소 범위를 확인하세요.");
 }
 
+/** How a card was made, as far as plugin pages may know. */
+export function publicRecipe(r?: ArtifactRecipe) {
+  return r && {
+    pluginId: r.pluginId, model: r.model, prompt: r.prompt, seed: r.seed, steps: r.steps, cfg: r.cfg,
+    checkpoint: r.checkpoint, loras: r.loras, method: r.method, metadata: r.metadata, params: r.params,
+  };
+}
+
 /** Canvas items as panels see them, in the given order. Ids no longer on the board are skipped. */
 function panelArtifacts(ids: string[], board: SpaceBoard, session: PluginPanelSessionInfo | null) {
   return ids.flatMap(id => {
     const a = board.artifacts.find(item => item.id === id);
     if (!a) return [];
-    const r = a.recipe;
     return [{
       id, label: a.label, mediaKind: a.mediaKind, width: a.width, height: a.height, maskForId: a.maskForId,
       mimeType: a.mimeType,
       mediaUrl: session ? `${session.mediaBaseUrl}/${encodeURIComponent(id)}?space=${encodeURIComponent(board.spaceDir)}` : undefined,
-      recipe: r ? {
-        pluginId: r.pluginId, model: r.model, prompt: r.prompt, seed: r.seed, steps: r.steps, cfg: r.cfg,
-        checkpoint: r.checkpoint, loras: r.loras, method: r.method, metadata: r.metadata, params: r.params,
-      } : undefined,
+      recipe: publicRecipe(a.recipe),
     }];
   });
 }

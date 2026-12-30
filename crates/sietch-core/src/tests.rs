@@ -322,6 +322,7 @@ async fn bridge_roundtrip() {
         .select(
             &b.space_dir,
             SelectionSnapshot {
+                section_ids: vec![],
                 artifact_ids: vec![a.id.clone()],
                 note_ids: vec![n.id.clone()],
             },
@@ -641,6 +642,7 @@ fn selection_roundtrip() {
         .artifact_ids
         .is_empty());
     let selection = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec!["b".into(), "a".into()],
         note_ids: vec!["n".into()],
     };
@@ -1804,6 +1806,7 @@ fn resume_context_and_image_calls() {
         .unwrap();
     let b = store.board(&b.space_dir).unwrap();
     let s = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec![a.id],
         ..Default::default()
     };
@@ -2049,6 +2052,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
         .unwrap();
     let b = store.board(&b.space_dir).unwrap();
     let s = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec![a.id],
         ..Default::default()
     };
@@ -2203,6 +2207,23 @@ fn plugin_stdio_child() {
             "plugin.unload" => {
                 std::fs::write("unloaded", "yes").unwrap();
                 json!({"unloaded":true})
+            }
+            "plugin.action" if p["params"]["hook"].is_string() => {
+                let payload = &p["params"];
+                assert_eq!(p["spaceDir"], payload["spaceDir"]);
+                let mut log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("events.jsonl")
+                    .unwrap();
+                writeln!(log, "{}", payload).unwrap();
+                match payload["label"].as_str() {
+                    Some("cancel") => json!({"cancel":true,"reason":"Rejected"}),
+                    Some("slow") => continue,
+                    _ => {
+                        json!({"label":"  updated  ","annotation":"hook note","metadata":{"extra":1},"stage":"draft","runId":"bad","sourcePath":"bad"})
+                    }
+                }
             }
             "plugin.action" => match p["params"]["op"].as_str() {
                 Some("refresh") => {
@@ -6463,6 +6484,7 @@ async fn blind_mode_hides_canvas_media_and_prompts_but_preserves_settings() {
     let mut b = store.board(&board.space_dir).unwrap();
     b.artifacts[0].thumb_path = Some("secret-thumb.png".into());
     let selection = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec![a.id.clone()],
         ..Default::default()
     };
@@ -6631,6 +6653,7 @@ async fn harness_preview_and_turn_deltas() {
     assert_eq!(warm, "go");
     assert!(!warm.contains("SIETCH_RUN_ID"));
     let selected = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec!["image".into()],
         note_ids: vec!["note".into()],
     };
@@ -7815,6 +7838,7 @@ fn audio_artifact_commit_and_aliases() {
             .any(|f| f.name == a.filename && f.is_media && f.mime_type == a.mime_type));
     }
     let selection = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec![artifacts[0].id.clone(), video.id, artifacts[1].id.clone()],
         ..Default::default()
     };
@@ -8606,4 +8630,221 @@ async fn plugin_card_actions_and_theme_manifest_validation() {
         write(&m);
         assert!(host.install(dir).await.is_err(), "{bad:?}");
     }
+}
+
+#[tokio::test]
+async fn stage_three_manifest_and_renderer() {
+    let (tmp, store, _, _) = fixture();
+    let dir = tmp.path();
+    let app = Backend::start(store, Settings::new(dir.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let m = json!({"protocolVersion":2,"id":"demo","name":"Demo","version":"1","backend":{"type":"ui-only"},
+ "cardRenderers":[{"id":"draw","entry":"index.html","title":"Draw","match":{"mimeTypes":["image/"]},"priority":101}],
+ "slashCommands":[{"id":"ask","name":"ask","label":"Ask","mode":"prompt","promptTemplate":"Explain"}],
+ "composerControls":[{"id":"pick","kind":"select","label":"Pick","options":[{"value":"a","label":"A"}]},{"id":"more","kind":"toggle","label":"More","promptPrefix":"Detail"},{"id":"go","kind":"action","label":"Go","backendAction":"go"}]});
+    std::fs::write(dir.join("index.html"), "renderer").unwrap();
+    let write = |m: &Value| std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+    for (path, v) in [
+        ("/cardRenderers/0/match", json!({})),
+        ("/cardRenderers/0/match", json!({"extensions":[".SVG"]})),
+        ("/cardRenderers/0/entry", json!("../index.html")),
+        ("/cardRenderers/0/entry", json!("missing.html")),
+        (
+            "/cardRenderers",
+            json!(vec![m["cardRenderers"][0].clone(); 5]),
+        ),
+        ("/slashCommands/0/name", json!("compact")),
+        ("/slashCommands/0/name", json!("Bad")),
+        ("/slashCommands/0/name", json!("_bad")),
+        ("/slashCommands/0/mode", json!("panel")),
+        ("/slashCommands/0/mode", json!("action")),
+        ("/slashCommands/0/promptTemplate", json!(" ")),
+        ("/composerControls/0/options", json!([])),
+        (
+            "/composerControls/0/options",
+            json!(vec![m["composerControls"][0]["options"][0].clone(); 2]),
+        ),
+        ("/composerControls/1/promptPrefix", json!(" ")),
+        ("/composerControls/2/backendAction", Value::Null),
+    ] {
+        let mut bad = m.clone();
+        *bad.pointer_mut(path).unwrap() = v;
+        write(&bad);
+        assert!(app.plugins.install(dir).await.is_err(), "{path}");
+    }
+    let mut bad = m.clone();
+    bad["hooks"] = json!([{"id":"save","action":"save","event":"beforeCommit"}]);
+    write(&bad);
+    assert!(app
+        .plugins
+        .install(dir)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("ui-only"));
+    write(&m);
+    let info = app.plugins.install(dir).await.unwrap();
+    assert_eq!(info.card_renderers[0].priority, 100);
+    assert_eq!(info.card_renderers[0].id, "card-renderer:demo:draw");
+    assert!(info.slash_commands[0].auto_send);
+    assert_eq!(info.composer_controls[0].id, "composer-control:demo:pick");
+    let session = app.card_renderer_session("demo", "draw").unwrap();
+    assert_eq!(
+        session.media_base_url,
+        format!("{}/plugin-media/{}", app.url, app.ui_nonce)
+    );
+    let url = session.renderer_url;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(
+        client.get(&url).send().await.unwrap().text().await.unwrap(),
+        "renderer"
+    );
+    assert_eq!(
+        client
+            .get(url.replace(&app.ui_nonce, "wrong"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    app.plugins.set_enabled("demo", false).await.unwrap();
+    assert!(app.card_renderer_session("demo", "draw").is_err());
+    assert_eq!(client.get(url).send().await.unwrap().status(), 404);
+    for (plugin, name) in [("shader-lab", "shader-lab"), ("shader-probe", "shader-fx")] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins")
+            .join(plugin);
+        let info = app.plugins.install(&root).await.unwrap();
+        assert_eq!(info.slash_commands[0].name, name);
+    }
+    app.plugins.stop_all().await;
+}
+
+#[tokio::test]
+async fn stage_three_live_hooks() {
+    let (tmp, store, b, _) = fixture();
+    let root = tmp.path();
+    let mut m = mock_manifest(root);
+    m["hooks"] = json!([
+ {"id":"save","action":"echo","event":"beforeCommit","timeoutMs":1},
+ {"id":"generated","action":"echo","event":"afterGenerate","timeoutMs":8000},
+ {"id":"select","action":"echo","event":"onSelectionChange"},
+ {"id":"video","action":"echo","event":"beforeCommit","mediaKinds":["video"]}]);
+    std::fs::write(root.join("sietch-plugin.json"), m.to_string()).unwrap();
+    let app = Backend::start(store, Settings::new(root.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let info = app.plugins.install(root).await.unwrap();
+    assert_eq!(
+        info.hooks
+            .iter()
+            .map(|h| h.timeout_ms.unwrap())
+            .collect::<Vec<_>>(),
+        [5000, 100, 3000, 1500]
+    );
+    let d = &b.space_dir;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let post = |route: &str, body: Value| {
+        client
+            .post(format!("{}/{route}", app.url))
+            .bearer_auth(&app.token)
+            .json(&body)
+            .send()
+    };
+    let save = |label: &str| {
+        post(
+            "commit",
+            json!({"spaceDir":d,"path":"scratch/sample.png","label":label,"metadata":{"keep":2}}),
+        )
+    };
+    let a = save("original")
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(a["label"], "updated");
+    assert_eq!(a["annotation"], "hook note");
+    assert_eq!(a["recipe"]["metadata"], json!({"keep":2,"extra":1}));
+    assert_eq!(a["recipe"]["stage"], "draft");
+    assert!(a["recipe"]["runId"].is_null());
+    let cancel = save("cancel").await.unwrap();
+    assert_eq!(cancel.status(), 422);
+    assert_eq!(cancel.text().await.unwrap(), "Rejected");
+    assert_eq!(app.store.board(d).unwrap().artifacts.len(), 1);
+    assert_eq!(
+        save("slow").await.unwrap().json::<Value>().await.unwrap()["label"],
+        "slow"
+    );
+    let generate = |run: Option<&str>| {
+        post(
+            "generate",
+            json!({"spaceDir":d,"runId":run,"modelId":"mock_1-a:draw","prompt":"test","params":{"batchCount":3}}),
+        )
+    };
+    let result = generate(None).await.unwrap();
+    assert!(
+        result.status().is_success(),
+        "{}",
+        result.text().await.unwrap()
+    );
+    let events = || {
+        std::fs::read_to_string(root.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect::<Vec<_>>()
+    };
+    wait_for_probe(|| events().len() >= 6).await;
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "blind".into(),
+            blind_mode: true,
+            space_dir: d.clone(),
+            status: "running".into(),
+            ..Default::default()
+        },
+        tx,
+    )
+    .unwrap();
+    assert!(post(
+        "commit",
+        json!({"path":"scratch/sample.png","label":"cancel","runId":"blind"})
+    )
+    .await
+    .unwrap()
+    .status()
+    .is_success());
+    assert!(generate(Some("blind")).await.unwrap().status().is_success());
+    for i in 0..20 {
+        app.set_selection(
+            d,
+            SelectionSnapshot {
+                artifact_ids: vec![i.to_string()],
+                section_ids: vec!["s".into()],
+                note_ids: vec!["n".into()],
+            },
+        )
+        .unwrap();
+    }
+    wait_for_probe(|| events().iter().any(|v| v["hook"] == "onSelectionChange")).await;
+    app.plugins.stop_all().await;
+    let log = events();
+    assert_eq!(log.len(), 7, "{log:?}");
+    assert_eq!(log[0]["mediaKind"], "image");
+    assert_eq!(log[3]["hook"], "afterGenerate");
+    assert_eq!(log[3]["prompt"], "test");
+    assert_eq!(log[3]["modelId"], "mock_1-a:draw");
+    assert!(Path::new(log[3]["artifact"]["filePath"].as_str().unwrap()).is_file());
+    assert_eq!(
+        log[6],
+        json!({"hook":"onSelectionChange","spaceDir":d,"artifactIds":["19"],"sectionIds":["s"],"noteIds":["n"]})
+    );
 }

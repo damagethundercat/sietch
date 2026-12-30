@@ -3,6 +3,7 @@ import { decideCompaction, TURN_SETTLE_MS } from "./lib/contextGuard";
 import { addQuestions, canSteer, markAnswered, sanitizeQuestionsItem } from "./lib/agentQuestions";
 import { compactTokens } from "./lib/usage";
 import { isAgentProvider } from "./lib/acp";
+import { applyComposerPrefixes } from "./lib/pluginComposer";
 import type { ContextGuardConfig } from "./types";
 import { api, errorText } from "./api";
 import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, AgentQuestion, PlanStep, PlanStepStatus, CanvasArtifact, MediaKind, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
@@ -833,7 +834,8 @@ function createSpaceSessions(dir: string, detached: boolean) {
     const { prompt, refs, options } = message;
     // A steered message carries text and images only, so canvas references are spelled out.
     const canvas = refs.filter((r) => !r.filePath);
-    const sent = canvas.length ? `${prompt}\n\n[refs: ${describeRefs(canvas)}]` : prompt;
+    const body = canvas.length ? `${prompt}\n\n[refs: ${describeRefs(canvas)}]` : prompt;
+    const sent = applyComposerPrefixes(body, options.promptPrefixes);
     const entry = { runId, sent, text: prompt, refs, shown: false };
     steering.push(entry);
     let delivered = false;
@@ -1017,7 +1019,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const { prompt, selection, refs } = next;
         // After an error the conversation may have moved to another provider, where the old model means nothing.
         const options = next.options.provider === current.provider && next.options.acpProviderId === current.acpProviderId ? next.options
-          : { references: next.options.references, extraImages: next.options.extraImages, blindMode: next.options.blindMode, creatorMode: next.options.creatorMode };
+          : { references: next.options.references, extraImages: next.options.extraImages, blindMode: next.options.blindMode, creatorMode: next.options.creatorMode, promptPrefixes: next.options.promptPrefixes };
         return dispatch({ kind: "send", id, prompt, selection, refs, options });
       }
       case "interrupt":
@@ -1131,7 +1133,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         try {
           // Without a thread (another provider, or an error before one started) the CLI knows nothing of this chat.
           const handoffContext = current.blindMode ? undefined : options.handoffContext ?? buildHandoff(current.turns);
-          const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, {
+          const { runId } = await api.runAgent(dir, applyComposerPrefixes(prompt, options.promptPrefixes), current.threadId, selection, {
             ...options, provider: current.provider, acpProviderId, accountId: current.accountId, blindMode: current.blindMode, creatorMode: !!current.creatorMode, handoffContext,
           });
           if (find(id)?.turns.at(-1)?.id !== reply.id) {

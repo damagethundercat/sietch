@@ -77,6 +77,14 @@ pub struct Backend {
 }
 type App = Arc<Backend>;
 impl Backend {
+    pub fn set_selection(&self, d: &str, s: SelectionSnapshot) -> anyhow::Result<()> {
+        self.store.select_absolute(
+            store::absolute(std::path::Path::new(d))?,
+            s,
+            |dir, snapshot| self.plugins.selection_changed(dir, snapshot),
+        );
+        Ok(())
+    }
     pub async fn start(
         store: Store,
         settings: Settings,
@@ -203,6 +211,34 @@ impl Backend {
             .filter(|i| i.enabled && i.supported)?;
         let spec = info.panels.iter().find(|p| p.panel_id == panel)?;
         Some((info.path.into(), PathBuf::from(&spec.entry)))
+    }
+    fn renderer(&self, plugin: &str, renderer: &str) -> Option<(PathBuf, PathBuf, u64)> {
+        let info = self
+            .plugins
+            .info(plugin)
+            .filter(|i| i.enabled && i.supported)?;
+        let spec = info
+            .card_renderers
+            .iter()
+            .find(|r| r.renderer_id == renderer)?;
+        Some((info.path.into(), spec.entry.clone().into(), info.reload_seq))
+    }
+    pub fn card_renderer_session(
+        &self,
+        plugin: &str,
+        renderer: &str,
+    ) -> Result<PluginCardRendererSessionInfo, String> {
+        let (_, entry, seq) = self
+            .renderer(plugin, renderer)
+            .ok_or("Unavailable card renderer")?;
+        let mut url = self.ui_url(plugin, &format!("card-renderer:{renderer}"), &entry)?;
+        url.query_pairs_mut()
+            .append_pair("token", &self.ui_nonce)
+            .append_pair("rev", &seq.to_string());
+        Ok(PluginCardRendererSessionInfo {
+            renderer_url: url.into(),
+            media_base_url: format!("{}/plugin-media/{}", self.url, self.ui_nonce),
+        })
     }
     fn widget(&self, plugin: &str, widget: &str, popover: bool) -> Option<(PathBuf, PathBuf, u64)> {
         let info = self
@@ -559,6 +595,7 @@ async fn context(
             log.references.clone(),
             log.blind_mode,
             SelectionSnapshot {
+                section_ids: vec![],
                 artifact_ids: log.selected_artifact_ids.clone(),
                 note_ids: log.selected_note_ids.clone(),
             },
@@ -790,7 +827,7 @@ async fn commit(
             .into()
         })
     });
-    let explicit_label = c.options.label.clone();
+    let mut explicit_label = c.options.label.clone();
     if c.options
         .label
         .as_deref()
@@ -822,17 +859,31 @@ async fn commit(
         ..Default::default()
     });
     let root = PathBuf::from(&d);
-    let mut a = store::contained_file(&root, &root.join(c.path))
-        .and_then(|source| {
-            app.store
-                .agent_file(&d, std::path::Path::new(&source), c.options, explicit_label)
-        })
-        .map_err(|e| {
-            if let (Some(run), Some(pid)) = (&c.target.run_id, &c.pending_id) {
-                app.finish_pending(run, pid, None)
-            }
-            bad(e)
-        })?;
+    let cleanup = |e| {
+        if let (Some(run), Some(pid)) = (&c.target.run_id, &c.pending_id) {
+            app.finish_pending(run, pid, None)
+        }
+        e
+    };
+    let source = store::contained_file(&root, &root.join(c.path))
+        .map_err(bad)
+        .map_err(cleanup)?;
+    let source = std::path::Path::new(&source);
+    if !blind {
+        app.plugins
+            .before_commit(&d, source, &mut c.options, &mut explicit_label)
+            .await
+            .map_err(|reason| cleanup((StatusCode::UNPROCESSABLE_ENTITY, reason)))?;
+        // A plugin may have replaced the source with a symlink while we awaited its reply.
+        store::contained_file(&root, source)
+            .map_err(bad)
+            .map_err(cleanup)?;
+    }
+    let mut a = app
+        .store
+        .agent_file(&d, source, c.options, explicit_label)
+        .map_err(bad)
+        .map_err(cleanup)?;
     app.notify(c.target.run_id, c.pending_id, &a);
     if blind {
         redact_artifact(&mut a);
@@ -1286,7 +1337,7 @@ async fn generate(
         .section_id
         .clone()
         .filter(|_| g.options.target_x.is_none() && g.options.target_y.is_none());
-    let request = app.generate_with_run(&dir, g.options, true, run.clone(), pid.clone());
+    let request = app.generate_with_run(&dir, g.options, true, run.clone(), pid.clone(), blind);
     let result = match section {
         Some(id) => crate::store::GENERATION_SECTION.scope(id, request).await,
         None => request.await,
@@ -1336,10 +1387,13 @@ async fn panel_asset(
     }
     // A colon cannot occur in a manifest panel ID. Relative assets retain the UI nonce.
     let (dir, entry) = match panel.split_once(':') {
-        Some((kind @ ("widget" | "popover"), widget)) => {
-            let (dir, entry, _) = app
-                .widget(&plugin, widget, kind == "popover")
-                .ok_or(missing)?;
+        Some((kind @ ("widget" | "popover" | "card-renderer"), widget)) => {
+            let (dir, entry, _) = if kind == "card-renderer" {
+                app.renderer(&plugin, widget)
+            } else {
+                app.widget(&plugin, widget, kind == "popover")
+            }
+            .ok_or(missing)?;
             if entry.file_name().and_then(|n| n.to_str()) == Some(asset.as_str()) {
                 let query =
                     Query::<HashMap<String, String>>::try_from_uri(&uri).map_err(|_| missing)?;

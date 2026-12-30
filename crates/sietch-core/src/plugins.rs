@@ -1,6 +1,7 @@
 use crate::*;
 use sha2::{Digest, Sha256};
 mod contributions;
+mod hooks;
 use anyhow::{anyhow, ensure, Context, Result};
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,15 @@ struct Registration {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    card_renderers: Vec<PluginCardRendererSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slash_commands: Vec<PluginSlashCommandSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    composer_controls: Vec<PluginComposerControlSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hooks: Vec<PluginHookSpec>,
+
     #[serde(skip)]
     manifest_hash: [u8; 32],
     #[serde(default)]
@@ -210,7 +220,7 @@ impl Manifest {
         let bytes = fs::read(path)?;
         let mut m: Self = serde_json::from_slice(&bytes)?;
         m.manifest_hash = Sha256::digest(&bytes).into();
-        m.prepare_contributions()?;
+        m.prepare_contributions(dir)?;
         widget_specs(&m.id, &m.widgets)?;
         panel_specs(&m.id, &m.panels)?;
         ensure!(
@@ -1104,6 +1114,8 @@ impl Drop for GroupGuard {
 }
 #[derive(Clone)]
 pub struct PluginManager {
+    selections: hooks::Selections,
+    selection_hooks: Arc<std::sync::atomic::AtomicBool>,
     pub commit: CommitHandler,
     pub gpu: Arc<Mutex<Option<GpuCallback>>>,
     cache: Arc<DiscoveryCache>,
@@ -1126,6 +1138,8 @@ impl PluginManager {
         let cache = Arc::new(DiscoveryCache::default());
         let updates = cache.clone();
         Self {
+            selections: Default::default(),
+            selection_hooks: Default::default(),
             commit: Default::default(),
             gpu: Default::default(),
             cache,
@@ -1206,6 +1220,20 @@ impl PluginManager {
         }
     }
     fn changed(&self) {
+        {
+            let entries = self.entries.lock().unwrap();
+            self.selection_hooks.store(
+                entries.values().any(|e| {
+                    e.info.enabled
+                        && e.info.supported
+                        && e.info
+                            .hooks
+                            .iter()
+                            .any(|h| h.event == PluginHookEvent::OnSelectionChange)
+                }),
+                Ordering::Release,
+            );
+        }
         (self.change)(self.list())
     }
     fn spawn(
@@ -1565,6 +1593,10 @@ impl PluginManager {
             let m = Manifest::read(dir)?;
             ensure!(m.id == r.id, "Manifest id changed");
             ui_only = m.backend.kind == "ui-only";
+            info.card_renderers = m.card_renderers.clone();
+            info.slash_commands = m.slash_commands.clone();
+            info.composer_controls = m.composer_controls.clone();
+            info.hooks = m.hooks.clone();
             info.activation = m.activation;
             info.card_actions = m.card_actions.clone();
             info.themes = m.themes.clone();

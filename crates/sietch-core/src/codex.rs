@@ -1441,7 +1441,7 @@ impl Backend {
             "External agents are unavailable in local-only Spaces."
         );
         if options.parent_run_id.is_none() {
-            self.store.select(&dir, s.clone())?;
+            self.set_selection(&dir, s.clone())?;
         }
         let cfg = self.settings.config()?;
         let mut options = options;

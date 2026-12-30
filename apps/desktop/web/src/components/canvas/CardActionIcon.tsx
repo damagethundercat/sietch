@@ -6,7 +6,7 @@ const ICONS: Record<CardIcon, LucideIcon> = {
   palette: Palette, scissors: Scissors, play: Play, wrench: Wrench, puzzle: Puzzle,
 };
 
-export function CardActionIcon({ token }: { token?: string }) {
+export function CardActionIcon({ token, size = 15 }: { token?: string; size?: number }) {
   const Icon = ICONS[cardIcon(token)];
-  return <Icon size={15} />;
+  return <Icon size={size} />;
 }

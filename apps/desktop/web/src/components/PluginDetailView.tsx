@@ -2,11 +2,20 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronRight, Ellipsis, RefreshCw } from "lucide-react";
 import { api, errorText } from "../api";
 import { setWidgetHidden, useHiddenWidgets } from "../lib/prefs";
-import type { PluginInfo, PluginWidgetSpec } from "../types";
+import type { MediaKind, PluginCardRendererMatch, PluginComposerControlKind, PluginHookEvent, PluginInfo, PluginSlashCommandMode, PluginWidgetSpec } from "../types";
 import { Menu } from "./AgentControls";
 import { SchemaFields, schemaDefaults, schemaDiffers, schemaValid, schemaValues, type Values } from "./pluginSchema";
 import { alert, button, CopyButton, EnabledSwitch, heading, iconButton, InfoRow, linkButton, pill, PluginAvatar, rows, statuses, Switch, type Run, type Toast } from "./pluginUi";
 
+const MEDIA: Record<MediaKind, string> = { image: "이미지", video: "영상", audio: "오디오", mask: "마스크" };
+const SLASH_MODES: Record<PluginSlashCommandMode, string> = { prompt: "프롬프트", action: "작업 실행", panel: "패널 열기" };
+const CONTROLS: Record<PluginComposerControlKind, string> = { toggle: "켜기/끄기", select: "선택", action: "실행" };
+const HOOKS: Record<PluginHookEvent, string> = { beforeCommit: "캔버스 등록 전", afterGenerate: "생성 완료 후", onSelectionChange: "선택 변경 시" };
+
+/** Which cards a renderer draws. */
+const matchText = (m: PluginCardRendererMatch) => [
+  m.mediaKinds?.map(kind => MEDIA[kind]), m.mimeTypes, m.extensions?.map(ext => "." + ext), m.recipePluginIds, m.recipeMethods,
+].filter(list => list?.length).map(list => list!.join(", ")).join(" · ");
 
 export function PluginDetailView({ plugin: p, managed, busy, error, run, onToast, onBack, update, updateVersion, updating, updateError, draft, setDraft }: {
   plugin: PluginInfo;
@@ -85,6 +94,15 @@ export function PluginDetailView({ plugin: p, managed, busy, error, run, onToast
         <Chips label="생성기" items={p.generators.map(g => ({ id: g.modelId, label: g.label, title: g.description }))} />
         <Chips label="에이전트 도구" items={p.actions.map(a => ({ id: a.id, label: a.label, title: a.description }))} />
         <Chips label="패널" items={p.panels.map(panel => ({ id: panel.id, label: panel.title }))} />
+        <Chips label="카드 화면" items={(p.cardRenderers ?? []).map(r => ({
+          id: r.id, label: `${r.title} · ${matchText(r.match)}`, title: `우선순위 ${r.priority ?? 0}${r.interactive ? " · 카드 조작 가능" : ""}` }))} />
+        <Chips label="슬래시 명령" items={(p.slashCommands ?? []).map(c => ({
+          id: c.id, label: `/${c.name} · ${c.label}`, title: [SLASH_MODES[c.mode], c.description].filter(Boolean).join(" · ") }))} />
+        <Chips label="입력창 도구" items={(p.composerControls ?? []).map(c => ({
+          id: c.id, label: `${c.label} · ${CONTROLS[c.kind]}`, title: c.tooltip }))} />
+        <Chips label="자동 훅" items={(p.hooks ?? []).map(h => ({
+          id: h.id, label: `${HOOKS[h.event]} · ${h.action}`,
+          title: [h.mediaKinds?.map(kind => MEDIA[kind]).join(", "), h.timeoutMs && `제한 시간 ${h.timeoutMs}ms`].filter(Boolean).join(" · ") }))} />
         <InfoRow label="경로">
           <span className="min-w-0 flex-1 font-mono text-[11.5px] leading-[18px] text-fg-muted select-text [overflow-wrap:anywhere]">{p.path}</span>
           <CopyButton label="경로 복사" value={p.path} onToast={onToast} />

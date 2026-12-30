@@ -21,8 +21,13 @@ import {
   type AliasPins, type CanvasReference,
 } from "../lib/references";
 import { matchSkills, skillQuery, useSkillsVersion } from "../lib/skills";
+import {
+  buildComposerPrefixes, collectComposerControls, collectSlashCommands, expandSlashPrompt, filterSlashCommands, parseSlashInput, pluginPanelId,
+} from "../lib/pluginComposer";
+import { setComposerControl, useComposerControls } from "../lib/prefs";
+import { ComposerControlMenu, ComposerControlRow } from "./ComposerControls";
 import { refLabel, type AgentSession, type AssistantItem, type SubagentRun, type Turn, type TurnRef } from "../agentSession";
-import type { AgentOptions, AgentProvider, AppSettings, CanvasArtifact, SelectionSnapshot, SkillEntry, SpaceBoard } from "../types";
+import type { AgentOptions, AgentProvider, AppSettings, CanvasArtifact, PluginComposerControlSpec, PluginInfo, PluginSlashCommandSpec, SelectionSnapshot, SkillEntry, SpaceBoard } from "../types";
 
 export interface AgentPanelHandle {
   focus(insert?: string): void;
@@ -47,6 +52,10 @@ interface Props {
   settings: AppSettings | null;
   board: SpaceBoard | null;
   selection: SelectionSnapshot;
+  plugins: PluginInfo[];
+  toast: (message: string, kind?: "info" | "error") => void;
+  /** Takes the full dock id. The label names who asked when the panel is missing. */
+  onOpenPluginPanel: (panelId: string, label: string) => void;
   onOpenSettings: () => void;
   onFocusArtifact: (id: string) => void;
   /** Opens a local scratch/CoT media file in the lightbox. */
@@ -91,12 +100,11 @@ const savedDrafts = new Map<string, Draft>();
 const MAX_SUGGESTIONS = 40;
 /** `/blind`, `/blind on`, `/blind off` or `/blind <message>`. The same for `/creator`. */
 const MODE_COMMAND = /^\/(blind|creator)(?:\s+([\s\S]+))?$/i;
-const COMMANDS = {
-  blind: "블라인드 모드 켜기/끄기",
-  creator: "플러그인 제작·수정 (Creator Mode)",
-  compact: "현재 대화의 컨텍스트 압축",
+/** What a plugin action says about itself, if anything. */
+const resultMessage = (result: unknown) => {
+  const message = result && typeof result === "object" && "message" in result ? result.message : undefined;
+  return typeof message === "string" && message.trim() ? message : undefined;
 };
-type Command = keyof typeof COMMANDS;
 
 const SKILLS_STALE_MS = 15_000;
 const NO_SKILLS: SkillEntry[] = [];
@@ -133,7 +141,7 @@ function useSkills(spaceDir: string | undefined, querying: boolean): SkillEntry[
   return loaded && loaded.spaceDir === spaceDir ? loaded.skills : NO_SKILLS;
 }
 
-export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessionId, settings, board, selection, onOpenSettings, onFocusArtifact, onPreviewFile, onOpenSubagent, onForked, onAttach, update }: Props) {
+export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessionId, settings, board, selection, plugins, toast, onOpenPluginPanel, onOpenSettings, onFocusArtifact, onPreviewFile, onOpenSubagent, onForked, onAttach, update }: Props) {
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
@@ -251,14 +259,20 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   const skillToken = caret === null || suggestingRefs ? null : skillQuery(input, caret);
   const skillText = skillToken?.text;
   const skills = useSkills(board?.spaceDir, !!skillToken);
-  const skillMatches = useMemo(() => (skillText === undefined ? [] : matchSkills(skills, skillText).slice(0, MAX_SUGGESTIONS)), [skills, skillText]);
-  // Commands only work at the start of a message.
-  const commands = skillToken && !input.slice(0, skillToken.start).trim()
-    ? (Object.keys(COMMANDS) as Command[]).filter((name) => name.startsWith(skillToken.text.toLowerCase())) : [];
+  const foundSkills = useMemo(() => (skillText === undefined ? [] : matchSkills(skills, skillText).slice(0, MAX_SUGGESTIONS)), [skills, skillText]);
+  const slashCommands = useMemo(() => collectSlashCommands(plugins), [plugins]);
+  // Commands only work at the start of a message. There they win over a skill of the same name.
+  const commandText = skillToken ? parseSlashInput(input.slice(0, caret!))?.query : null;
+  const atStart = typeof commandText === "string";
+  const skillMatches = atStart ? foundSkills.filter((s) => !slashCommands.some((c) => c.name === s.slug.toLowerCase())) : foundSkills;
+  const foundCommands = atStart ? filterSlashCommands(slashCommands, commandText) : [];
+  const exactCommand = foundCommands.some((c) => c.name === commandText);
+  // A finished skill name is not pushed down by commands that merely contain it.
+  const commands = !exactCommand && skillMatches.some((s) => s.slug.toLowerCase() === commandText) ? [] : foundCommands;
   const commandCount = commands.length;
-  const commandOn = (name: Command) => (name === "blind" && blindMode) || (name === "creator" && creatorMode);
+  const commandOn = (name: string) => (name === "blind" && blindMode) || (name === "creator" && creatorMode);
   // A finished `/slug` needs no more suggestions, so Enter sends it.
-  const skillDone = commandCount ? commands.some((name) => name === skillText?.toLowerCase())
+  const skillDone = commandCount ? exactCommand
     : skillMatches.length === 1 && skillMatches[0].slug.toLowerCase() === skillText?.toLowerCase();
   const suggestingSkills = !!skillToken && skillToken.start !== dismissed && commandCount + skillMatches.length > 0 && !skillDone;
   const suggesting = suggestingRefs || suggestingSkills;
@@ -268,7 +282,14 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   useEffect(() => setDismissed(null), [tokenStart]);
   const optionCount = suggestingRefs ? suggestions.length : commandCount + skillMatches.length;
   const choice = Math.min(cursor, optionCount - 1);
-  const pick = (i: number) => openToken && insertWord(suggestingRefs ? suggestions[i].alias : i < commandCount ? "/" + commands[i] : `/${skillMatches[i - commandCount].slug}`, openToken.start, caret!);
+  /** `complete`: only writes the name, as Tab does. */
+  const pick = (i: number, complete = false) => {
+    if (!openToken) return;
+    const command = suggestingRefs ? undefined : commands[i];
+    // Nothing left to type, so a plugin command without arguments runs right away.
+    if (command?.spec && !command.argumentHint && !complete && !input.slice(caret!).trim()) return runSlashCommand(command.spec, "");
+    insertWord(suggestingRefs ? suggestions[i].alias : command ? "/" + command.name : `/${skillMatches[i - commandCount].slug}`, openToken.start, caret!);
+  };
   const listId = useId();
   const optionProps = (i: number) => ({
     id: `${listId}-${i}`,
@@ -283,18 +304,22 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
     },
   });
 
+  function writeDraft(text: string, nextAttached = attached) {
+    setDraft(text, nextAttached);
+    setCaret(null);
+    restoreCaret.current = text.length;
+  }
+  function prefill(text: string, itemIds: string[] = []) {
+    const usable = refs.filter((r) => itemIds.includes(r.id) && !(blindMode && r.artifact)).map((r) => r.id);
+    writeDraft(input.trim() ? `${input.trimEnd()}\n\n${text}` : text, [...new Set([...attached, ...usable])]);
+  }
+
   useImperativeHandle(ref, () => ({
     focus(insert?: string) {
       if (insert) insertWord(insert);
       else requestAnimationFrame(() => taRef.current?.focus());
     },
-    prefill(text: string, itemIds: string[] = []) {
-      const usable = refs.filter((r) => itemIds.includes(r.id) && !(blindMode && r.artifact)).map((r) => r.id);
-      const next = input.trim() ? `${input.trimEnd()}\n\n${text}` : text;
-      setDraft(next, [...new Set([...attached, ...usable])]);
-      setCaret(null);
-      restoreCaret.current = next.length;
-    },
+    prefill,
   }));
 
   // Auto-grow composer.
@@ -395,11 +420,62 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
       setCaret(null);
       return;
     }
-    const text = argument ?? input.trim();
-    const blind = blindMode || (!!command && !creatorCommand);
+    // Any other `/name` goes out as written, which is how skills are called.
+    const slash = parseSlashInput(input);
+    const spec = slash && slashCommands.find((c) => c.name === slash.name)?.spec;
+    if (spec && !command) return runSlashCommand(spec, slash.args);
+    sendMessage(argument ?? input.trim(), blindMode || (!!command && !creatorCommand), creatorCommand);
+  };
+
+  /** Runs an action of a plugin and says how it went. `quiet`: only when it failed. */
+  const runAction = async ({ pluginId, backendAction, label, params }: PluginSlashCommandSpec | PluginComposerControlSpec, extra: Record<string, unknown>, quiet = false) => {
+    if (!board || !backendAction) return;
+    const { spaceDir } = board;
+    try {
+      const result = await api.runPluginAction(pluginId, backendAction, { ...params, ...extra, spaceDir, selection }, spaceDir);
+      if (!quiet) toast(resultMessage(result) ?? `${label} 완료`);
+    } catch (err) {
+      toast(`${label} 실패: ${errorText(err)}`, "error");
+    }
+  };
+  function runSlashCommand(spec: PluginSlashCommandSpec, args: string) {
+    if (!board) return;
+    if (spec.mode === "prompt") {
+      const text = expandSlashPrompt(spec.promptTemplate ?? "", args, suggested.map((r) => r.alias));
+      if (spec.autoSend === false) {
+        setNotice(null);
+        return writeDraft(text);
+      }
+      if (!canSendNow) return;
+      return text.trim() ? sendMessage(text.trim()) : setNotice(`/${spec.name} 명령에 보낼 내용이 없습니다.`);
+    }
+    setNotice(null);
+    setDraft("");
+    setCaret(null);
+    if (spec.mode === "action") void runAction(spec, { args });
+    else if (spec.panelId) onOpenPluginPanel(pluginPanelId(spec.pluginId, spec.panelId), spec.label);
+  }
+
+  const controls = useMemo(() => collectComposerControls(plugins), [plugins]);
+  const controlState = useComposerControls(board?.spaceDir);
+  const controlProps = {
+    controls,
+    state: controlState,
+    onChange: (control: PluginComposerControlSpec, value: string | boolean) => {
+      setComposerControl(board?.spaceDir, control.id, value);
+      void runAction(control, { value }, true);
+    },
+    onAction: (control: PluginComposerControlSpec) => {
+      if (control.backendAction) void runAction(control, {});
+      else if (control.panelId) onOpenPluginPanel(pluginPanelId(control.pluginId, control.panelId), control.label);
+      else if (control.promptPrefix) prefill(control.promptPrefix);
+    },
+  };
+
+  function sendMessage(text: string, blind = blindMode, creatorCommand = false) {
     const images = blind ? [] : pasted;
     // Only references in use are sent. The rest of the canvas selection stays a suggestion.
-    const references = active.map(toRunReference);
+    const references = activeReferences(refs, text, attached).map(toRunReference);
     const sent: SelectionSnapshot = {
       artifactIds: references.flatMap((r) => r.artifactId ?? []),
       noteIds: references.flatMap((r) => r.noteId ?? []),
@@ -413,15 +489,17 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
     setCaret(null);
     stickRef.current = true;
     dropMissingAccount();
+    const promptPrefixes = buildComposerPrefixes(controls, controlState);
     void (running ? session.enqueueFor : session.sendFor)(id, text, sent, turnRefs, {
       ...runOptions(),
+      promptPrefixes: promptPrefixes.length ? promptPrefixes : undefined,
       references,
       blindMode: blind || undefined,
       // Only the command itself turns the mode on. Other messages follow the conversation.
       creatorMode: creatorCommand || undefined,
       extraImages: images.length ? images.map((p) => p.filePath) : undefined,
     });
-  };
+  }
   /** Changing the model by hand leaves the profile, but keeps the rest of what it had set. */
   const change: Props["update"] = (patch) => {
     const own = profile && Object.keys(patch).some((k) => k.startsWith(providerKey(provider)));
@@ -458,7 +536,8 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   }, []);
   /** Questions before this turn were answered, on their card or in the composer. */
   const lastUserTurn = turns.map((t) => t.role).lastIndexOf("user");
-  const canSend = !!input.trim() && !!board && !board.localOnly && !loading && !isSaving;
+  const canSendNow = !!board && !board.localOnly && !loading && !isSaving;
+  const canSend = !!input.trim() && canSendNow;
 
   return (
     <div className="agent-panel flex h-full min-w-0 flex-col bg-sheet">
@@ -503,10 +582,11 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
                   <span className="min-w-0 flex-1 truncate text-fg-muted">{r.label}</span>
                   {r.selected && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">선택됨</span>}
                 </div>
-              )) : <>{commands.map((name, i) => (
-                <div key={name} {...optionProps(i)}>
-                  <span className="shrink-0 pl-1.5 font-mono text-[12px] text-fg">/{name}</span>
-                  <span className="min-w-0 flex-1 truncate text-fg-muted">{COMMANDS[name]}</span>
+              )) : <>{commands.map(({ name, label, description, argumentHint, plugin }, i) => (
+                <div key={name} {...optionProps(i)} title={description}>
+                  <span className="max-w-[50%] shrink-0 truncate pl-1.5 font-mono text-[12px] text-fg">/{name}{argumentHint && <span className="text-fg-faint"> {argumentHint}</span>}</span>
+                  <span className="min-w-0 flex-1 truncate text-fg-muted">{description ? <><span className="text-fg-soft">{label}</span> · {description}</> : label}</span>
+                  {plugin && <span className="max-w-[30%] shrink-0 truncate rounded-[4px] border-[0.5px] border-line px-1.5 text-[11px] leading-[16px] text-fg-muted">{plugin.name}</span>}
                   {commandOn(name) && <span className="shrink-0 pr-1 text-[11px] text-fg-faint">켜짐</span>}
                 </div>
               ))}{skillMatches.map((s, i) => (
@@ -622,7 +702,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
                   e.preventDefault();
                   e.stopPropagation();
                   if (step) setCursor((choice + step + optionCount) % optionCount);
-                  else if (insert) pick(choice);
+                  else if (insert) pick(choice, e.key === "Tab");
                   else setDismissed(openToken!.start);
                   return;
                 }
@@ -636,6 +716,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
             placeholder={loading ? "대화 기록을 불러오는 중…" : steers ? "실행 중 바로 전달 (Enter)" : running ? "다음 지시를 미리 남겨 두세요" : suggested.length ? `선택 ${suggested.length}개 · ${suggested[0].alias} 등으로 참조` : "무엇을 할까요?"}
             className="scroll-thin block max-h-[220px] min-h-[44px] w-full resize-none bg-transparent px-[8px] pt-[4px] pb-[6px] text-[14px] leading-[22px] text-fg outline-none placeholder:text-fg-faint"
           />
+          {controls.length > 0 && !compact && <ComposerControlRow {...controlProps} />}
           <div className="composer-footer flex min-w-0 items-center gap-[2px] pt-[6px]">
             {!blindMode && <AttachMenu board={board} active={active} onAttach={onAttach} onToggle={(artifactId) => {
               const used = active.find((r) => r.id === artifactId);
@@ -647,6 +728,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
               profileId={profile?.id} onProfile={(p) => void session.applyProfile(id, p)}
               accountId={accountId} onAccount={(a) => void session.setAccount(id, a)}
               onFastMode={setFastMode} />}
+            {controls.length > 0 && compact && <ComposerControlMenu {...controlProps} />}
             <div className="ml-auto flex shrink-0 items-center gap-2 pl-1">
               <ContextRing context={context} />
               {running && (

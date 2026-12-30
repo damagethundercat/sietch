@@ -203,12 +203,96 @@ export interface PluginThemeSpec {
   tokens: Record<string, string>;
   preview?: PluginThemePreview;
 }
+export interface PluginCardRendererMatch {
+  mediaKinds?: MediaKind[];
+  /** Exact lowercase types, or prefixes ending with "/". */
+  mimeTypes?: string[];
+  /** Lowercase, without the leading dot. */
+  extensions?: string[];
+  recipePluginIds?: string[];
+  recipeMethods?: string[];
+}
+export interface PluginCardRendererSpec {
+  /** `card-renderer:<pluginId>:<rendererId>` */
+  id: string;
+  pluginId: string;
+  rendererId: string;
+  title: string;
+  entry: string;
+  match: PluginCardRendererMatch;
+  /** Default 0. */
+  priority?: number;
+  /** Default false. */
+  interactive?: boolean;
+}
+export interface PluginCardRendererSessionInfo {
+  rendererUrl: string;
+  mediaBaseUrl: string;
+}
+export type PluginSlashCommandMode = "prompt" | "action" | "panel";
+export interface PluginSlashCommandSpec {
+  /** `slash:<pluginId>:<commandId>` */
+  id: string;
+  pluginId: string;
+  commandId: string;
+  /** Trigger without the leading "/". */
+  name: string;
+  label: string;
+  description?: string;
+  argumentHint?: string;
+  icon?: string;
+  mode: PluginSlashCommandMode;
+  promptTemplate?: string;
+  /** Default true for `prompt`. */
+  autoSend?: boolean;
+  backendAction?: string;
+  panelId?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginComposerControlKind = "toggle" | "select" | "action";
+export interface PluginComposerControlOption {
+  value: string;
+  label: string;
+  promptPrefix?: string;
+}
+export interface PluginComposerControlSpec {
+  /** `composer-control:<pluginId>:<controlId>` */
+  id: string;
+  pluginId: string;
+  controlId: string;
+  label: string;
+  tooltip?: string;
+  icon?: string;
+  kind: PluginComposerControlKind;
+  defaultValue?: string;
+  defaultEnabled?: boolean;
+  promptPrefix?: string;
+  options?: PluginComposerControlOption[];
+  backendAction?: string;
+  panelId?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginHookEvent = "beforeCommit" | "afterGenerate" | "onSelectionChange";
+export interface PluginHookSpec {
+  /** `hook:<pluginId>:<hookId>` */
+  id: string;
+  pluginId: string;
+  hookId: string;
+  event: PluginHookEvent;
+  action: string;
+  mediaKinds?: MediaKind[];
+  timeoutMs?: number;
+}
 export interface PluginInfo {
   activation?: PluginActivation;
   panels: PluginPanelSpec[];
   widgets?: PluginWidgetSpec[];
   cardActions?: PluginCardActionSpec[];
   themes?: PluginThemeSpec[];
+  cardRenderers?: PluginCardRendererSpec[];
+  slashCommands?: PluginSlashCommandSpec[];
+  composerControls?: PluginComposerControlSpec[];
+  hooks?: PluginHookSpec[];
   /** Grows with every reload, so open panels and widgets know to load again. */
   reloadSeq?: number;
   resourceGroup?: string;
@@ -903,6 +987,8 @@ export type AgentEvent =
   | { kind: "error"; runId: string; message: string; errorKind?: AgentErrorKind };
 
 export interface AgentOptions {
+  /** Put before the prompt on its way to the agent. The chat keeps showing what the user wrote. Never sent as an option. */
+  promptPrefixes?: string[];
   blindMode?: boolean;
   /** Lets the agent create, edit and reload plugins. */
   creatorMode?: boolean;

@@ -413,7 +413,7 @@ export function AgentControls({ compact, ...props }: ControlProps & { compact: b
   );
 }
 
-function Segments({ title, icon, value, options, change, disabled, lead }: {
+export function Segments({ title, icon, value, options, change, disabled, lead }: {
   title: string; icon: ReactNode; value?: string; options: { value: string; label: string; desc?: string }[]; change: (value: string) => void;
   disabled?: boolean;
   /** Sits above the list, so its divider goes below. */

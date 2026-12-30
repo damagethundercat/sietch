@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { ComposerControlState } from "./pluginComposer";
 
 export type QuotaPosition = "rail" | "topbar";
 
@@ -92,6 +93,40 @@ export function setWidgetHidden(id: string, hidden: boolean) {
 export function useHiddenWidgets(): ReadonlySet<string> {
   return useSyncExternalStore(subscribe, readHiddenWidgets);
 }
+
+const COMPOSER_CONTROLS_KEY = "sietch.composerControls";
+const composerControlsKey = (spaceDir?: string) => (spaceDir ? `${COMPOSER_CONTROLS_KEY}.${spaceDir}` : COMPOSER_CONTROLS_KEY);
+const NO_CONTROLS: ComposerControlState = {};
+/** The last value read of each key, so an unchanged one stays the same object. */
+const composerControlsCache = new Map<string, { raw: string; value: ComposerControlState }>();
+
+/** Plugin presets of a Space. A Space without its own starts from the ones saved outside any Space. */
+export function readComposerControls(spaceDir?: string): ComposerControlState {
+  let key = composerControlsKey(spaceDir);
+  let raw = localStorage.getItem(key);
+  if (raw === null) raw = localStorage.getItem((key = COMPOSER_CONTROLS_KEY));
+  if (raw === null) return NO_CONTROLS;
+  const cached = composerControlsCache.get(key);
+  if (cached?.raw === raw) return cached.value;
+  let value = NO_CONTROLS;
+  try {
+    const saved: unknown = JSON.parse(raw);
+    if (saved && typeof saved === "object" && !Array.isArray(saved))
+      value = Object.fromEntries(Object.entries(saved).filter(([, v]) => typeof v === "string" || typeof v === "boolean"));
+  } catch {
+    /* Damaged value: every control keeps its default. */
+  }
+  composerControlsCache.set(key, { raw, value });
+  return value;
+}
+
+export function setComposerControl(spaceDir: string | undefined, id: string, value: string | boolean) {
+  localStorage.setItem(composerControlsKey(spaceDir), JSON.stringify({ ...readComposerControls(spaceDir), [id]: value }));
+  listeners.forEach((fn) => fn());
+}
+
+export const useComposerControls = (spaceDir?: string): ComposerControlState =>
+  useSyncExternalStore(subscribe, () => readComposerControls(spaceDir));
 
 /** Sidebar grouping only. Space folders on disk never move. */
 export interface SpaceGroup {

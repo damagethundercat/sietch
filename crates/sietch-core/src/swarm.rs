@@ -232,6 +232,7 @@ async fn spawn(
         return Err(failure(StatusCode::NOT_FOUND, "Unknown artifact or note"));
     }
     let selection = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: body.artifact_ids,
         note_ids: body.note_ids,
     };
