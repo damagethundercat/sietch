@@ -521,6 +521,59 @@ dialog a:hover {
   width: clamp(88px, 24vw, 104px);
   aspect-ratio: 1;
 }
+#loraDialog .thumbPicker {
+  position: relative;
+  flex: none;
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: transparent;
+  cursor: pointer;
+}
+#loraDialog .thumbPicker:hover:enabled {
+  background: transparent;
+}
+#loraDialog .thumbPicker:disabled {
+  cursor: default;
+}
+#loraDialog .thumbOverlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 6px;
+  font-size: 12px;
+  font-weight: 550;
+  color: #fff;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 55%);
+  background: rgb(0 0 0 / 52%);
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  pointer-events: none;
+}
+#loraDialog .thumbPicker:hover:enabled .thumbOverlay,
+#loraDialog .thumbPicker:focus-visible .thumbOverlay,
+#loraDialog .thumbPicker.dragging .thumbOverlay {
+  opacity: 1;
+}
+#loraDialog .thumbPicker.dragging {
+  outline: 1.5px dashed var(--color-accent);
+  outline-offset: -1.5px;
+}
+#loraDialog .thumbActions {
+  margin-top: 2px;
+  gap: 4px;
+}
+#loraDialog .thumbActions button {
+  padding: 2px 7px;
+  font-size: 11.5px;
+}
+#loraDialog .thumbActions .quiet {
+  margin-left: 0;
+  padding: 2px 5px;
+}
 #loraDialog .summary > :last-child {
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
@@ -535,6 +588,9 @@ dialog a:hover {
 #loraDialog .summary .wrap {
   max-width: 100%;
   gap: 3px;
+}
+#loraDialog .summary .wrap:not(:has(> :not([hidden]))) {
+  display: none;
 }
 .quickControls {
   display: grid;
@@ -636,7 +692,8 @@ dialog a:hover {
   box-shadow: var(--shadow);
 }
 @media (prefers-reduced-motion: reduce) {
-  .bar i {
+  .bar i,
+  #loraDialog .thumbOverlay {
     transition: none;
   }
 }

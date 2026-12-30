@@ -87,6 +87,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
         "lora_manager_info"
         | "list_lora_library"
         | "update_lora_metadata"
+        | "set_lora_preview"
         | "manage_lora"
         | "civitai_lookup"
         | "civitai_download"
@@ -222,6 +223,7 @@ pub fn query(c: &V, action: &str, p: &V) -> Result<V> {
     {"id":"lora_manager_info","label":"로라 매니저 정보","description":"List folders and Civitai credential status"},
     {"id":"list_lora_library","label":"로라 라이브러리","description":"Search local metadata by query, folder and baseModel with limit and offset","paramsSchema":[{"key":"query","kind":"text","label":"query"},{"key":"folder","kind":"text","label":"folder"},{"key":"baseModel","kind":"text","label":"baseModel"},{"key":"limit","kind":"number","label":"limit"},{"key":"offset","kind":"number","label":"offset"}]},
     {"id":"update_lora_metadata","label":"로라 정보 수정","description":"Edit title, notes, trainedWords or baseModel by relative name","paramsSchema":[{"key":"name","kind":"text","label":"name","required":true},{"key":"title","kind":"text","label":"title"},{"key":"notes","kind":"text","label":"notes"},{"key":"trainedWords","kind":"text","label":"trainedWords"},{"key":"baseModel","kind":"text","label":"baseModel"}]},
+    {"id":"set_lora_preview","label":"로라 썸네일 설정","description":"Set or clear a LoRA thumbnail sidecar using previewBase64 or clearPreview","paramsSchema":[{"key":"name","kind":"text","label":"name","required":true},{"key":"previewBase64","kind":"text","label":"previewBase64"},{"key":"clearPreview","kind":"boolean","label":"clearPreview"}]},
     {"id":"manage_lora","label":"로라 파일 관리","description":"Move to targetFolder, rename to newName or delete with sidecars","paramsSchema":[{"key":"op","kind":"text","label":"op","required":true},{"key":"name","kind":"text","label":"name","required":true},{"key":"targetFolder","kind":"text","label":"targetFolder"},{"key":"newName","kind":"text","label":"newName"}]},
     {"id":"civitai_lookup","label":"Civitai 조회","description":"Find versions and local installations","paramsSchema":[{"key":"urlOrId","kind":"text","label":"URL / ID","required":true}]},
     {"id":"civitai_download","label":"Civitai 다운로드","description":"Download version to folder with optional fileName and jobId","paramsSchema":[{"key":"versionId","kind":"number","label":"versionId","required":true},{"key":"folder","kind":"text","label":"folder"},{"key":"fileName","kind":"text","label":"fileName"},{"key":"overwrite","kind":"boolean","label":"overwrite"},{"key":"jobId","kind":"text","label":"jobId"}]},
