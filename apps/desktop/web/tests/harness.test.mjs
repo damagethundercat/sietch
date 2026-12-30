@@ -2,6 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_HARNESS, delegationMode } from "../src/lib/harness.ts";
 
+test("AI chat titles default to off to match backend HarnessConfig", () => {
+  assert.equal(DEFAULT_HARNESS.autoAiTitle, false);
+});
+
 test("delegation is off by default and follows legacy settings only when it is missing", () => {
   const profiles = [{ id: "a" }];
   const { delegation, ...legacy } = DEFAULT_HARNESS;

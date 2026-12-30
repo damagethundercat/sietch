@@ -3467,8 +3467,8 @@ async fn local_only_persists_and_blocks_external_requests() {
     );
     app.settings
         .update(SettingsUpdate {
-            harness: Some(settings::HarnessConfig {
-                auto_ai_title: true,
+            harness: Some(settings::HarnessUpdate {
+                auto_ai_title: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
@@ -6020,6 +6020,12 @@ fn harness_settings_roundtrip_and_compaction() {
     let cfg = s.config().unwrap();
     assert_eq!(cfg.context_window_overrides["m"], 10000);
     assert_eq!(cfg.agent_profiles[0].context_window, Some(10000000));
+    let mut cleared = cfg.agent_profiles[0].clone();
+    cleared.context_window = None;
+    s.upsert_profile(cleared).unwrap();
+    let saved = s.config().unwrap();
+    assert_eq!(saved.agent_profiles[0].context_window, None);
+    assert_eq!(saved.context_window_overrides["m"], 10000);
     assert_eq!(cfg.custom_harness_prompt, "w".repeat(8000));
     for (resume, summary, expected) in [
         (false, None, true),
@@ -6680,15 +6686,9 @@ async fn harness_preview_and_turn_deltas() {
     assert_eq!(updated.matches('한').count(), 8000);
     assert!(!updated.contains("Editor"));
     app.settings
-        .update(SettingsUpdate {
-            harness: Some(settings::HarnessConfig {
-                core_prompt_override: "  revised  ".into(),
-                include_bridge_guide: false,
-                isolate_cli: false,
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
+        .update(serde_json::from_value(json!({"harness": {
+            "corePromptOverride": "  revised  ", "includeBridgeGuide": false, "isolateCli": false
+        }})).unwrap())
         .unwrap();
     assert_eq!(
         turn(true, &empty, Some("Editor"), false),
@@ -6698,8 +6698,15 @@ async fn harness_preview_and_turn_deltas() {
     let blind = turn(true, &selected, None, true);
     assert!(blind.contains("BLIND MODE ACTIVE") && !blind.contains("\"label\""));
     assert!(turn(true, &selected, None, true).contains("BLIND MODE ACTIVE"));
-    assert!(preview(false).isolation.iter().all(|i| !i.isolated));
-    assert!(!preview(false).rendered_fresh.contains("--help"));
+    assert_eq!(
+        preview(false)
+            .isolation
+            .iter()
+            .map(|i| i.isolated)
+            .collect::<Vec<_>>(),
+        [true, true, false, false]
+    );
+    assert!(preview(false).rendered_fresh.contains("--help"));
 }
 
 #[test]
@@ -8964,4 +8971,29 @@ async fn canvas_queries_bind_runs_and_protect_media() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn claude_usage_requires_a_cached_cli_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = Settings::new(tmp.path().into());
+    let cfg = settings.config().unwrap();
+    let account = cfg.default_account(AgentProvider::Claude);
+    let usage = || settings.account_usage(&cfg, account);
+    assert_eq!(usage().status, "unavailable");
+    let snapshot = serde_json::from_value(json!({
+        "provider":"claude","status":"available","windows":[
+            {"id":"five_hour","label":"5h","usedPct":90,"remainingPct":10,
+             "resetsAt":"2000-01-01T00:00:00Z"},
+            {"id":"seven_day","label":"7d","usedPct":20,"remainingPct":80}
+        ]
+    }))
+    .unwrap();
+    settings.record_usage(account, &snapshot).unwrap();
+    let cached = usage();
+    assert_eq!(cached.status, "available");
+    assert_eq!(cached.windows[0].used_pct, 0.);
+    assert_eq!(cached.windows[0].remaining_pct, 100.);
+    assert!(cached.windows[0].resets_at.is_none());
+    assert_eq!(cached.windows[1].used_pct, 20.);
 }

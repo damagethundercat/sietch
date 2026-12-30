@@ -215,9 +215,9 @@ pub struct SettingsUpdate {
     pub acp_access_mode: Option<AgentAccessMode>,
     #[serde(default)]
     pub acp_reasoning_effort: Option<String>,
-    pub context_guard: Option<crate::settings::ContextGuardConfig>,
+    pub context_guard: Option<crate::settings::ContextGuardUpdate>,
     #[serde(default)]
-    pub harness: Option<crate::settings::HarnessConfig>,
+    pub harness: Option<crate::settings::HarnessUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_overrides: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

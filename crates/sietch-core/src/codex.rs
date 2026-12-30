@@ -788,8 +788,8 @@ pub(crate) fn harness_layers(
         "bridge",
         "브리지 안내",
         "캔버스 명령과 생성 절차",
-        h.include_bridge_guide,
         true,
+        false,
         "fresh",
         GUIDE.into(),
     );
@@ -797,12 +797,12 @@ pub(crate) fn harness_layers(
         "plugins",
         "플러그인",
         "사용 가능한 도구 요약",
-        h.include_plugins,
         true,
+        false,
         "changed",
         summary.unwrap_or_default().into(),
     );
-    let skills = if let Some(prompt) = prompt.filter(|_| h.include_skills) {
+    let skills = if let Some(prompt) = prompt {
         crate::skills::disclosure(&root.join("skills"), space, prompt, resuming)
     } else {
         String::new()
@@ -811,8 +811,8 @@ pub(crate) fn harness_layers(
         "skills",
         "스킬",
         "첫 요청에 목록을 전달하고 호출한 스킬만 펼칩니다.",
-        h.include_skills,
         true,
+        false,
         "on-demand",
         skills,
     );
