@@ -35,11 +35,38 @@ const COMMANDS: &str = "\
   swarm status [--id ID]...
   swarm wait [--id ID]... [--timeout N]
   swarm stop <workerId>
+  exec (--code JS | --code-file PATH) [--timeout-ms N] [--max-generations N]
+       (runs a JavaScript batch; exec --help lists the sietch.* API)
 ";
+
+/// In-VM API, shown only by `exec --help`.
+const EXEC_API: &str = "
+Limits:
+  code up to 65536 bytes; --timeout-ms 1000..=300000; --max-generations 1..=32
+JavaScript API:
+  sietch.canvas
+    graph(opts?)  inspect(ids)  arrange(moves)  section(title, opts?)
+    note(text, opts?)  commit(path, opts?)  delete(ids)
+  sietch.tools
+    list()  describe(id)
+  sietch.plugin
+    action(pluginId, action, params?)
+  sietch.generate(opts)  (budget capped by --max-generations)
+  sietch.swarm
+    profiles()  spawn(opts)  status(runId?)  wait(runIds, timeoutMs?)
+  print(...) or console.log(...) writes output; top-level `return value;` returns the result.
+  Plan, Blind, Budget and Cancel are enforced per call. Output over 9.6 KB is offloaded to a file.
+";
+
+const MAX_CODE_BYTES: usize = 64 * 1024;
+const MAX_EXEC_MS: u64 = 300_000;
+/// Lets the bridge report its own timeout before the client gives up.
+const EXEC_GRACE_MS: u64 = 15_000;
 
 const NOTES: &str = "
 Input files:
-  --params-file, --prompt-file, --text-file and --moves-file read UTF-8 (a BOM is stripped).
+  --params-file, --prompt-file, --text-file, --moves-file and --code-file read UTF-8
+  (a BOM is stripped).
   Use - as PATH to read stdin; only one option per call can. Prefer files over long inline text.
 Output:
   Responses over 12 KiB are saved to scratch/bridge-outputs/ and a JSON stub with the path is
@@ -67,7 +94,8 @@ fn usage(words: &[&str]) -> String {
             }
         }
         if !text.is_empty() {
-            return format!("Usage: sietch-bridge <command> [--raw]\n{text}{NOTES}");
+            let api = if words[0] == "exec" { EXEC_API } else { "" };
+            return format!("Usage: sietch-bridge <command> [--raw]\n{text}{api}{NOTES}");
         }
     }
     format!("Usage: sietch-bridge <command> [--raw]\n{COMMANDS}{NOTES}")
@@ -338,6 +366,17 @@ fn lookup(command: &str) -> Option<Spec> {
             &[],
         ),
         "swarm stop" => spec(&["workerId"], 0, &[], &["workerId"]),
+        "exec" => spec(
+            &[],
+            0,
+            &[
+                ("code", "code", Text),
+                ("code-file", "code", TextFile),
+                ("timeout-ms", "timeoutMs", Int),
+                ("max-generations", "maxGenerations", Int),
+            ],
+            &["code"],
+        ),
         _ => return None,
     })
 }
@@ -635,6 +674,30 @@ fn build(
             "/sections".into()
         }
         "layout" => "/canvas/move".into(),
+        "exec" => {
+            let code = data.get("code").and_then(Value::as_str).unwrap_or("");
+            if code.trim().is_empty() {
+                return Err("Expected non-empty code".into());
+            }
+            if code.len() > MAX_CODE_BYTES {
+                return Err(format!(
+                    "Code is {} bytes; the limit is {MAX_CODE_BYTES}",
+                    code.len()
+                ));
+            }
+            for (key, flag, min, max) in [
+                ("timeoutMs", "--timeout-ms", 1000, MAX_EXEC_MS),
+                ("maxGenerations", "--max-generations", 1, 32),
+            ] {
+                if data
+                    .get(key)
+                    .is_some_and(|v| v.as_u64().is_none_or(|n| !(min..=max).contains(&n)))
+                {
+                    return Err(format!("Expected {flag} between {min} and {max}"));
+                }
+            }
+            "/ptc/exec".into()
+        }
         other => format!("/{}", other.replace(' ', "/")),
     };
     if command == "layout" {
@@ -647,6 +710,11 @@ fn build(
         }
         data = moves;
     }
+    // Without --timeout-ms the bridge picks the limit, so allow for the longest one.
+    let exec_ms = data
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_EXEC_MS);
     let run_id = run_id.filter(|s| !s.is_empty());
     let run_id = if command.starts_with("creator ") {
         if let Some(run) = run_id {
@@ -731,11 +799,12 @@ fn build(
         }
         Some(Value::Object(data))
     };
-    let timeout = Duration::from_secs(match command {
-        "swarm wait" => 660,
-        "generate" | "action" => 600,
-        _ => 60,
-    });
+    let timeout = match command {
+        "exec" => Duration::from_millis(exec_ms + EXEC_GRACE_MS),
+        "swarm wait" => Duration::from_secs(660),
+        "generate" | "action" => Duration::from_secs(600),
+        _ => Duration::from_secs(60),
+    };
     Ok(Call {
         route,
         body,
@@ -770,6 +839,7 @@ mod tests {
         (&["swarm", "spawn"], "--prompt-file", "--prompt", "prompt"),
         (&["commit", "p"], "--prompt-file", "--prompt", "prompt"),
         (&["note"], "--text-file", "--text", "text"),
+        (&["exec"], "--code-file", "--code", "code"),
         (
             &["generate", "--prompt", "p"],
             "--params-file",
@@ -954,6 +1024,7 @@ mod tests {
             "swarm spawn",
             "swarm status",
             "swarm wait",
+            "exec",
         ] {
             let text = usage(&command.split(' ').collect::<Vec<_>>());
             let text = text.strip_suffix(NOTES).unwrap();
@@ -1335,6 +1406,97 @@ mod tests {
             assert_eq!(call.body, Some(body));
             assert_eq!(call.timeout.as_secs(), timeout, "{route}");
         }
+    }
+
+    #[test]
+    fn exec_requests() {
+        let code = "const g = await sietch.canvas.graph();\nreturn '한글' + g;";
+        let default = call(&["exec", "--code", code]).unwrap();
+        assert_eq!(default.route, "/ptc/exec");
+        assert_eq!(default.body, Some(json!({"code":code,"runId":"run"})));
+        assert_eq!(default.timeout.as_millis(), 315_000);
+        assert!(!default.raw);
+
+        let path = temp("exec.js", format!("\u{feff}{code}"));
+        for (source, stdin) in [(&*path, ""), ("-", code)] {
+            let args = [
+                "exec",
+                "--code-file",
+                source,
+                "--timeout-ms",
+                "120000",
+                "--max-generations=8",
+                "--raw",
+            ];
+            let call = piped(&args, stdin).unwrap();
+            assert_eq!(
+                call.body,
+                Some(json!({"code":code,"timeoutMs":120_000,"maxGenerations":8,"runId":"run"}))
+            );
+            assert_eq!(call.timeout.as_millis(), 135_000);
+            assert!(call.raw);
+        }
+        std::fs::remove_file(path).unwrap();
+
+        for (flag, key, values) in [
+            ("--timeout-ms", "timeoutMs", [1000, 300_000]),
+            ("--max-generations", "maxGenerations", [1, 32]),
+        ] {
+            for value in values {
+                let call = call(&["exec", "--code", "1", flag, &value.to_string()]).unwrap();
+                assert_eq!(call.body.unwrap()[key], value);
+            }
+        }
+        // The limit counts bytes, not characters.
+        let max = "가".repeat(MAX_CODE_BYTES / 3) + "a";
+        assert_eq!(max.len(), MAX_CODE_BYTES);
+        assert!(call(&["exec", "--code", &max]).is_ok());
+        let error = call(&["exec", "--code", &(max + "a")]).unwrap_err();
+        assert!(error.contains("65537 bytes"), "{error}");
+    }
+
+    #[test]
+    fn exec_help() {
+        for args in [
+            &["help", "exec"][..],
+            &["exec", "--help"],
+            &["exec", "--code-file", "-", "-h"],
+        ] {
+            let text = help(&strings(args)).unwrap();
+            for part in [
+                "--code JS | --code-file PATH",
+                "--timeout-ms",
+                "--max-generations",
+                "sietch.canvas",
+                "graph(opts?)",
+                "inspect(ids)",
+                "arrange(moves)",
+                "section(title, opts?)",
+                "note(text, opts?)",
+                "commit(path, opts?)",
+                "delete(ids)",
+                "sietch.tools",
+                "list()",
+                "describe(id)",
+                "sietch.plugin",
+                "action(pluginId, action, params?)",
+                "sietch.generate(opts)",
+                "sietch.swarm",
+                "profiles()",
+                "spawn(opts)",
+                "status(runId?)",
+                "wait(runIds, timeoutMs?)",
+                "print(...)",
+                "console.log(...)",
+                "return value;",
+                "Plan, Blind, Budget and Cancel",
+                "9.6 KB",
+            ] {
+                assert!(text.contains(part), "{args:?} {part}");
+            }
+        }
+        let top = help(&strings(&["--help"])).unwrap();
+        assert!(top.contains("\n  exec (--code") && !top.contains("sietch.canvas"));
     }
 
     #[test]

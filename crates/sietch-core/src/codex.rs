@@ -696,6 +696,7 @@ pub const DEFAULT_CORE_PROMPT: &str = concat!(
     "Use sietch-bridge for canvas operations. Never expose bridge credentials."
 );
 const GUIDE: &str = concat!(
+    "For canvas/batch/worker loops prefer sietch-bridge exec --code-file <js> (help exec).\n",
     "Run sietch-bridge --help, graph (canvas overview), inspect <id> (details), tools [id], or sietch-bridge skill list.\n",
     "Follow generator guides. Retry with --guide-rev if required.\n",
     "Use generate --ref-file PATH for scratch images after --parent. Prefer section --arrange without --x/--y.\n",
@@ -1466,7 +1467,9 @@ impl Backend {
                 options.model = Some(p.model.clone());
             }
             options.reasoning_effort = Some(p.reasoning_effort.clone());
-            options.access_mode = Some(p.access_mode);
+            if options.parent_run_id.is_none() || options.access_mode.is_none() {
+                options.access_mode = Some(p.access_mode);
+            }
         }
         if options.fast_mode.is_none() {
             options.fast_mode = profile.and_then(|p| p.fast_mode);

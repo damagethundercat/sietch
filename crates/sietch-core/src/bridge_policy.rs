@@ -13,6 +13,7 @@ const VERBS: &[(&str, Access)] = &[
     ("help", ReadOnly),
     ("context", ReadOnly),
     ("graph", ReadOnly),
+    ("exec", ReadOnly),
     ("inspect", ReadOnly),
     ("tools", ReadOnly),
     ("guide", ReadOnly),
@@ -67,6 +68,7 @@ pub(crate) fn allows(command: &str, plan: bool) -> bool {
 }
 #[test]
 fn command_boundaries() {
+    assert!(allows("sietch-bridge exec --code-file batch.js", true));
     assert!(allows("sietch-bridge graph --scope all", true));
     assert!(allows("sietch-bridge inspect a b", true));
     for &(verb, access) in VERBS {

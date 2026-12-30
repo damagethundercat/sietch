@@ -404,6 +404,52 @@ mod tests {
     }
 
     #[test]
+    fn exec_round_trip() {
+        let (req, exit, out, err) = exchange(
+            &["exec", "--code", "return 1;", "--timeout-ms", "1000"],
+            Some("slot-1"),
+            &response("200 OK", r#"{"result":1}"#),
+        );
+        assert_eq!((exit, &*out, &*err), (0, "{\"result\":1}\n", ""));
+        assert!(req.starts_with("POST /ptc/exec HTTP/1.1\r\n"), "{req}");
+        assert!(req.contains("\r\nX-Sietch-Slot: slot-1\r\n"), "{req}");
+        let body: Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            json!({"code":"return 1;","timeoutMs":1000,"runId":"run"})
+        );
+    }
+
+    #[test]
+    fn exec_rejects_before_sending() {
+        // Exit 2 rather than 6 shows that nothing tried to reach the unusable port.
+        let large = "a".repeat(65_537);
+        for args in [
+            &["exec"][..],
+            &["exec", "--code"],
+            &["exec", "return 1;"],
+            &["exec", "--code", ""],
+            &["exec", "--code", " \n\t"],
+            &["exec", "--code-file", "-"], // stdin is empty
+            &["exec", "--code", "1", "--code-file", "-"],
+            &["exec", "--code", &large],
+            &["exec", "--code", "1", "--timeout-ms", "999"],
+            &["exec", "--code", "1", "--timeout-ms", "300001"],
+            &["exec", "--code", "1", "--timeout-ms", "-1000"],
+            &["exec", "--code", "1", "--timeout-ms", "1.5e3"],
+            &["exec", "--code", "1", "--max-generations", "0"],
+            &["exec", "--code", "1", "--max-generations", "33"],
+            &["exec", "--code", "1", "--max-generations", "-1"],
+            &["exec", "--code", "1", "--max-generations", "many"],
+        ] {
+            let (exit, out, err) = cli(args, "http://127.0.0.1:1", None, None);
+            assert_eq!((exit, &*out), (2, ""), "{err}");
+            assert_eq!(error(&err)["error"]["code"], "invalid_args");
+            assert!(err.len() < 300, "{err}");
+        }
+    }
+
+    #[test]
     fn environment_and_help() {
         let run = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();

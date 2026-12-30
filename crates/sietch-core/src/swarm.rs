@@ -126,7 +126,7 @@ fn compact(mut v: Value) -> Value {
     v.as_object_mut().unwrap().retain(|_, x| !x.is_null());
     v
 }
-async fn profiles(State(app): State<App>) -> Reply {
+pub(crate) async fn profiles(State(app): State<App>) -> Reply {
     let cfg = app.settings.config().map_err(bad)?;
     let profiles: Vec<_> = cfg
         .agent_profiles
@@ -142,7 +142,9 @@ async fn profiles(State(app): State<App>) -> Reply {
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Spawn {
+pub(crate) struct Spawn {
+    role: Option<String>,
+    access_mode: Option<AgentAccessMode>,
     run_id: String,
     prompt: String,
     profile_id: Option<String>,
@@ -151,7 +153,7 @@ struct Spawn {
     artifact_ids: Vec<String>,
     note_ids: Vec<String>,
 }
-async fn spawn(
+pub(crate) async fn spawn(
     State(app): State<App>,
     axum::Extension(bound): axum::Extension<bridge::Target>,
     Json(mut body): Json<Spawn>,
@@ -214,6 +216,8 @@ async fn spawn(
         opts.access_mode = Some(p.access_mode);
         title = title.or(Some(&p.name));
     }
+    opts.role = body.role.or(opts.role);
+    opts.access_mode = body.access_mode.or(opts.access_mode);
     opts.title = Some(
         title
             .map(str::to_owned)
@@ -288,7 +292,7 @@ pub(crate) fn summary(l: &RunLogEntry, token: &str, final_message: Option<&str>)
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Targets {
+pub(crate) struct Targets {
     run_id: String,
     ids: String,
     worker_ids: Vec<String>,
@@ -358,7 +362,7 @@ fn snapshot(app: &App, parent: &str, ids: &[String], output: bool) -> (bool, Vec
         .collect();
     (done || !runs.contains_key(parent), workers)
 }
-async fn status(
+pub(crate) async fn status(
     State(app): State<App>,
     axum::Extension(bound): axum::Extension<bridge::Target>,
     Query(mut q): Query<Targets>,
@@ -376,7 +380,7 @@ async fn status(
         json!({"workers":snapshot(&app,&q.run_id,&ids,false).1}),
     ))
 }
-async fn wait(
+pub(crate) async fn wait(
     State(app): State<App>,
     axum::Extension(bound): axum::Extension<bridge::Target>,
     Json(mut q): Json<Targets>,
