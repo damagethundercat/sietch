@@ -5,6 +5,7 @@ mod bridge_policy;
 mod claude;
 pub mod codex;
 pub mod generate;
+mod graph;
 pub mod helper;
 pub mod marketplace;
 pub mod model;

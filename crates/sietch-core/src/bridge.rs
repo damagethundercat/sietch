@@ -150,6 +150,8 @@ impl Backend {
             .route("/plugins/{plugin_id}", get(plugin_detail))
             .route(ACTION_ROUTE, post(plugin_action))
             .route("/context", get(context))
+            .route("/graph", get(canvas_graph))
+            .route("/inspect", get(canvas_inspect))
             .route("/skills", get(skill_list))
             .route("/skills/{slug}", get(skill_read))
             .route("/panels/open", post(open_panel))
@@ -581,13 +583,20 @@ fn redact_artifact(artifact: &mut CanvasArtifact) {
     }
 }
 
-async fn context(
-    State(app): State<App>,
-    axum::Extension(bound): axum::Extension<Target>,
-    Query(mut q): Query<ContextQuery>,
-) -> Reply<Value> {
-    q.target.bind(bound);
-    let snapshot = q.target.run_id.as_ref().and_then(|id| {
+struct CanvasRead {
+    board: SpaceBoard,
+    selection: SelectionSnapshot,
+    references: Vec<RunReference>,
+    blind: bool,
+}
+
+fn canvas_read(
+    app: &Backend,
+    mut target: Target,
+    bound: Target,
+) -> Result<CanvasRead, (StatusCode, String)> {
+    target.bind(bound);
+    let snapshot = target.run_id.as_ref().and_then(|id| {
         let runs = app.runs.lock().unwrap();
         let log = &runs.get(id)?.log;
         Some((
@@ -595,7 +604,7 @@ async fn context(
             log.references.clone(),
             log.blind_mode,
             SelectionSnapshot {
-                section_ids: vec![],
+                section_ids: log.selected_section_ids.clone(),
                 artifact_ids: log.selected_artifact_ids.clone(),
                 note_ids: log.selected_note_ids.clone(),
             },
@@ -603,14 +612,62 @@ async fn context(
     });
     let (dir, references, blind_mode, s) = match snapshot {
         Some(pair) => pair,
-        None if q.target.run_id.is_some() => return Err(forbidden()),
+        None if target.run_id.is_some() => return Err(forbidden()),
         None => {
-            let dir = q.target.dir(&app);
+            let dir = target.dir(app);
             let selection = app.store.selection(&dir).map_err(bad)?;
             (dir, vec![], false, selection)
         }
     };
-    let mut b = app.store.board(&dir).map_err(bad)?;
+    let board = app.store.board(&dir).map_err(bad)?;
+    Ok(CanvasRead {
+        board,
+        selection: s,
+        references,
+        blind: blind_mode,
+    })
+}
+
+async fn canvas_graph(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(target): Query<Target>,
+    Query(query): Query<graph::GraphQuery>,
+) -> Reply<Value> {
+    let read = canvas_read(&app, target, bound)?;
+    graph::graph(&read.board, &read.selection, read.blind, query)
+        .map(Json)
+        .map_err(bad)
+}
+
+#[derive(Deserialize)]
+struct InspectQuery {
+    ids: String,
+}
+
+async fn canvas_inspect(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(target): Query<Target>,
+    Query(query): Query<InspectQuery>,
+) -> Reply<Value> {
+    let read = canvas_read(&app, target, bound)?;
+    graph::inspect(&read.board, read.blind, &query.ids)
+        .map(Json)
+        .map_err(bad)
+}
+
+async fn context(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(q): Query<ContextQuery>,
+) -> Reply<Value> {
+    let CanvasRead {
+        board: mut b,
+        selection: s,
+        references,
+        blind: blind_mode,
+    } = canvas_read(&app, q.target, bound)?;
     // Redact the local snapshot once for both selected and full-board views.
     if blind_mode {
         for artifact in &mut b.artifacts {
