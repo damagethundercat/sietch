@@ -78,17 +78,17 @@ fn args(
     .into_iter()
     .map(String::from)
     .collect();
-    let verbs: &[&str] = match mode {
-        AgentAccessMode::Plan => &["context*", "tools*", "guide*", "options*"],
-        AgentAccessMode::Default | AgentAccessMode::AcceptEdits => &["*"],
-        _ => &[],
-    };
-    if !verbs.is_empty() {
+    if matches!(
+        mode,
+        AgentAccessMode::Plan | AgentAccessMode::Default | AgentAccessMode::AcceptEdits
+    ) {
         args.push("--allowedTools".into());
-        for verb in verbs {
-            args.push(format!("Bash(sietch-bridge {verb})"));
-            #[cfg(windows)]
-            args.push(format!("PowerShell(sietch-bridge {verb})"));
+        for verb in bridge_policy::verbs(mode == AgentAccessMode::Plan) {
+            for suffix in ["", " *"] {
+                args.push(format!("Bash(sietch-bridge {verb}{suffix})"));
+                #[cfg(windows)]
+                args.push(format!("PowerShell(sietch-bridge {verb}{suffix})"));
+            }
         }
     }
     if mode == AgentAccessMode::FullAccess {
@@ -1138,13 +1138,20 @@ for turn, line in enumerate(sys.stdin, 1):
                 matches!(mode, Plan | Default | AcceptEdits)
             );
             assert_eq!(
-                a.iter().any(|s| s == "Bash(sietch-bridge *)"),
+                a.iter().any(|s| s == "Bash(sietch-bridge swarm spawn *)"),
                 matches!(mode, Default | AcceptEdits)
             );
             assert_eq!(
-                a.iter().any(|s| s == "Bash(sietch-bridge guide*)"),
-                mode == Plan
+                a.iter().any(|s| s == "Bash(sietch-bridge guide *)"),
+                matches!(mode, Plan | Default | AcceptEdits)
             );
+            for verb in bridge_policy::verbs(false) {
+                assert_eq!(
+                    a.contains(&format!("Bash(sietch-bridge {verb} *)")),
+                    matches!(mode, Plan | Default | AcceptEdits)
+                        && bridge_policy::allows(&format!("sietch-bridge {verb}"), mode == Plan)
+                );
+            }
             for pair in [
                 ["--permission-mode", wire],
                 ["--model", "opus"],

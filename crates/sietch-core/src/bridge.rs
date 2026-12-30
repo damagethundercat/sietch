@@ -290,7 +290,11 @@ pub(crate) fn label_from_summary(summary: Option<&str>) -> Option<String> {
     }
     Some(label)
 }
-async fn auth(State(app): State<App>, req: Request, next: Next) -> Result<Response, StatusCode> {
+async fn auth(
+    State(app): State<App>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
     if req
         .headers()
         .get("authorization")
@@ -299,25 +303,93 @@ async fn auth(State(app): State<App>, req: Request, next: Next) -> Result<Respon
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    // Creator has its own header precedence and structured authorization errors.
+    if !req.uri().path().starts_with("/creator/") {
+        let run = if req.headers().contains_key(SLOT_HEADER) {
+            Some(
+                app.resolve_slot(req.headers())
+                    .ok_or(StatusCode::FORBIDDEN)?
+                    .run_id,
+            )
+        } else {
+            Query::<Target>::try_from_uri(req.uri())
+                .map_err(|_| StatusCode::BAD_REQUEST)?
+                .0
+                .run_id
+        };
+        // Pin the binding before body extraction. A resident slot can be
+        // rebound to a different turn while a large request is arriving.
+        let mut bound = Target {
+            run_id: run,
+            space_dir: None,
+        };
+        if let Some(id) = &bound.run_id {
+            let runs = app.runs.lock().unwrap();
+            match runs.get(id) {
+                Some(r)
+                    if r.log.access_mode == Some(AgentAccessMode::Plan)
+                        && req.method() != axum::http::Method::GET
+                        && req.uri().path() != "/swarm/wait" =>
+                {
+                    return Err(StatusCode::FORBIDDEN)
+                }
+                Some(r) => bound.space_dir = Some(r.log.space_dir.clone()),
+                None if req.uri().path() == "/swarm/status"
+                    && !req.headers().contains_key(SLOT_HEADER)
+                    && app.workers.lock().unwrap().contains_key(id) => {}
+                None => return Err(StatusCode::FORBIDDEN),
+            }
+        }
+        req.extensions_mut().insert(bound);
+    }
     Ok(next.run(req).await)
 }
 type Reply<T> = Result<Json<T>, (StatusCode, String)>;
+fn forbidden() -> (StatusCode, String) {
+    (
+        StatusCode::FORBIDDEN,
+        "Inactive or unauthorized bridge run".into(),
+    )
+}
 fn bad(e: anyhow::Error) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, e.to_string())
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Target {
     space_dir: Option<String>,
     run_id: Option<String>,
 }
 impl Target {
-    /// Replaces the caller's possibly stale run and space with the active slot binding.
-    pub(crate) fn bind(&mut self, app: &Backend, headers: &HeaderMap) {
-        if let Some(slot) = app.resolve_slot(headers) {
-            self.run_id = Some(slot.run_id);
-            self.space_dir = Some(slot.space_dir);
+    pub(crate) fn bind(&mut self, bound: Target) {
+        if bound.run_id.is_some() {
+            *self = bound;
         }
+    }
+    pub(crate) fn bind_run(self, run_id: &mut String) {
+        if let Some(id) = self.run_id {
+            *run_id = id;
+        }
+    }
+    pub(crate) fn authorize_write(
+        &mut self,
+        app: &Backend,
+        bound: Target,
+    ) -> Result<bool, (StatusCode, String)> {
+        self.bind(bound);
+        self.check_write(app)
+    }
+    fn check_write(&mut self, app: &Backend) -> Result<bool, (StatusCode, String)> {
+        let Some(id) = &self.run_id else {
+            return Ok(false);
+        };
+        let runs = app.runs.lock().unwrap();
+        let log = &runs.get(id).ok_or_else(forbidden)?.log;
+        if log.access_mode == Some(AgentAccessMode::Plan) {
+            return Err(forbidden());
+        }
+        self.space_dir = Some(log.space_dir.clone());
+        Ok(log.blind_mode)
     }
     pub(crate) fn dir(&self, app: &Backend) -> String {
         self.space_dir
@@ -343,10 +415,12 @@ struct OpenPanel {
 }
 async fn open_panel(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut p): Json<OpenPanel>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    p.target.bind(&app, &headers);
+    p.target
+        .authorize_write(&app, bound)
+        .map_err(|(code, msg)| (code, Json(json!({"error":msg}))))?;
     let unavailable = || {
         (
             StatusCode::NOT_FOUND,
@@ -389,21 +463,21 @@ struct ContextQuery {
 }
 async fn skill_list(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Query(mut q): Query<Target>,
 ) -> Reply<Vec<SkillEntry>> {
-    q.bind(&app, &headers);
+    q.bind(bound);
     skills::list(&app.settings.dir().join("skills"), Some(&q.dir(&app)))
         .map(Json)
         .map_err(bad)
 }
 async fn skill_read(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Query(mut q): Query<Target>,
     axum::extract::Path(slug): axum::extract::Path<String>,
 ) -> Reply<SkillDetail> {
-    q.bind(&app, &headers);
+    q.bind(bound);
     skills::read(
         &app.settings.dir().join("skills"),
         Some(&q.dir(&app)),
@@ -445,12 +519,30 @@ fn strip_prompts(value: &mut Value) {
     }
 }
 
+fn redact_artifact(artifact: &mut CanvasArtifact) {
+    artifact.filename.clear();
+    artifact.file_path.clear();
+    artifact.thumb_path = None;
+    artifact.label = Some(String::new());
+    if let Some(recipe) = &mut artifact.recipe {
+        recipe.prompt = None;
+        recipe.summary = None;
+        recipe.command = None;
+        for value in [&mut recipe.params, &mut recipe.metadata]
+            .into_iter()
+            .flatten()
+        {
+            strip_prompts(value);
+        }
+    }
+}
+
 async fn context(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Query(mut q): Query<ContextQuery>,
 ) -> Reply<Value> {
-    q.target.bind(&app, &headers);
+    q.target.bind(bound);
     let snapshot = q.target.run_id.as_ref().and_then(|id| {
         let runs = app.runs.lock().unwrap();
         let log = &runs.get(id)?.log;
@@ -466,6 +558,7 @@ async fn context(
     });
     let (dir, references, blind_mode, s) = match snapshot {
         Some(pair) => pair,
+        None if q.target.run_id.is_some() => return Err(forbidden()),
         None => {
             let dir = q.target.dir(&app);
             let selection = app.store.selection(&dir).map_err(bad)?;
@@ -476,21 +569,7 @@ async fn context(
     // Redact the local snapshot once for both selected and full-board views.
     if blind_mode {
         for artifact in &mut b.artifacts {
-            artifact.filename.clear();
-            artifact.file_path.clear();
-            artifact.thumb_path = None;
-            artifact.label = Some(String::new());
-            if let Some(recipe) = &mut artifact.recipe {
-                recipe.prompt = None;
-                recipe.summary = None;
-                recipe.command = None;
-                for value in [&mut recipe.params, &mut recipe.metadata]
-                    .into_iter()
-                    .flatten()
-                {
-                    strip_prompts(value);
-                }
-            }
+            redact_artifact(artifact);
         }
     }
     let arts: Vec<_> = s
@@ -574,10 +653,10 @@ struct Pending {
 }
 async fn pending(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut p): Json<Pending>,
 ) -> Reply<Value> {
-    p.target.bind(&app, &headers);
+    p.target.authorize_write(&app, bound)?;
     let dir = p.target.dir(&app);
     let run = p
         .target
@@ -589,6 +668,8 @@ async fn pending(
             matching.next().is_none().then_some(id)
         })
         .ok_or_else(|| bad(anyhow::anyhow!("Specify an active runId")))?;
+    p.target.run_id = Some(run.clone());
+    p.target.check_write(&app)?;
     let pid = id();
     if !app.emit_pending(
         &run,
@@ -617,10 +698,10 @@ struct PendingProgress {
 async fn pending_progress(
     State(app): State<App>,
     axum::extract::Path(pid): axum::extract::Path<String>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut p): Json<PendingProgress>,
 ) -> Reply<Value> {
-    p.target.bind(&app, &headers);
+    p.target.authorize_write(&app, bound)?;
     let dir = p.target.dir(&app);
     let inactive = || bad(anyhow::anyhow!("Unknown or inactive pendingId"));
     let run = p
@@ -628,6 +709,8 @@ async fn pending_progress(
         .run_id
         .or_else(|| app.pending_run(&dir, &pid))
         .ok_or_else(inactive)?;
+    p.target.run_id = Some(run.clone());
+    p.target.check_write(&app)?;
     if p.percent.is_some_and(|n| !n.is_finite()) {
         return Err(bad(anyhow::anyhow!("Expected finite percent")));
     }
@@ -677,16 +760,17 @@ struct Commit {
 }
 async fn commit(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut c): Json<Commit>,
 ) -> Reply<CanvasArtifact> {
-    c.target.bind(&app, &headers);
+    c.target.authorize_write(&app, bound)?;
     let d = c.target.dir(&app);
     if c.target.run_id.is_none() {
         if let Some(pid) = &c.pending_id {
             c.target.run_id = app.pending_run(&d, pid);
         }
     }
+    let blind = c.target.check_write(&app)?;
     let provider = c.target.run_id.as_ref().and_then(|id| {
         app.runs.lock().unwrap().get(id).map(|r| {
             match r.log.provider {
@@ -728,14 +812,12 @@ async fn commit(
         command: c.command,
         ..Default::default()
     });
-    let a = app
-        .store
-        .agent_file(
-            &d,
-            &PathBuf::from(&d).join(c.path),
-            c.options,
-            explicit_label,
-        )
+    let root = PathBuf::from(&d);
+    let mut a = store::contained_file(&root, &root.join(c.path))
+        .and_then(|source| {
+            app.store
+                .agent_file(&d, std::path::Path::new(&source), c.options, explicit_label)
+        })
         .map_err(|e| {
             if let (Some(run), Some(pid)) = (&c.target.run_id, &c.pending_id) {
                 app.finish_pending(run, pid, None)
@@ -743,6 +825,9 @@ async fn commit(
             bad(e)
         })?;
     app.notify(c.target.run_id, c.pending_id, &a);
+    if blind {
+        redact_artifact(&mut a);
+    }
     Ok(Json(a))
 }
 #[derive(Deserialize)]
@@ -759,10 +844,10 @@ struct DeleteRequest {
 }
 async fn delete_canvas(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut req): Json<DeleteRequest>,
 ) -> Reply<Value> {
-    req.target.bind(&app, &headers);
+    req.target.authorize_write(&app, bound)?;
     if req.artifact_ids.is_empty() && req.note_ids.is_empty() && req.section_ids.is_empty() {
         return Err(bad(anyhow::anyhow!(
             "Missing artifactIds, noteIds, or sectionIds"
@@ -804,10 +889,10 @@ struct SectionRequest {
 }
 async fn section(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut s): Json<SectionRequest>,
 ) -> Reply<CanvasSection> {
-    s.target.bind(&app, &headers);
+    s.target.authorize_write(&app, bound)?;
     let d = s.target.dir(&app);
     if s.arrange {
         if s.artifact_ids.is_empty() {
@@ -828,8 +913,9 @@ async fn section(
             )
             .map(|(section, _, _)| section)
     } else if s.artifact_ids.is_empty() {
-        app.store.section(
+        app.store.section_placed(
             &d,
+            s.x.is_none() && s.y.is_none(),
             Move {
                 id: s.id.unwrap_or_default(),
                 x: s.x.unwrap_or(80.),
@@ -866,10 +952,10 @@ struct LayoutRequest {
 }
 async fn batch_move(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut m): Json<LayoutRequest>,
 ) -> Reply<Value> {
-    m.target.bind(&app, &headers);
+    m.target.authorize_write(&app, bound)?;
     let board = app
         .store
         .batch_move(&m.target.dir(&app), m.artifacts, m.notes, m.sections)
@@ -886,13 +972,14 @@ struct Note {
 }
 async fn note(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut n): Json<Note>,
 ) -> Reply<CanvasNote> {
-    n.target.bind(&app, &headers);
+    n.target.authorize_write(&app, bound)?;
     app.store
-        .note(
+        .note_placed(
             &n.target.dir(&app),
+            n.x.is_none() && n.y.is_none(),
             Move {
                 x: n.x.unwrap_or(80.),
                 y: n.y.unwrap_or(80.),
@@ -954,10 +1041,10 @@ fn cloud_tool(id: &str) -> Value {
 
 async fn tool_list(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Query(mut target): Query<Target>,
 ) -> Result<Response, StatusCode> {
-    target.bind(&app, &headers);
+    target.bind(bound);
     let models = app.cloud_models(&target.dir(&app));
     let discovery = app.plugins.discovery();
     if models.is_empty() {
@@ -970,13 +1057,13 @@ async fn tool_list(
 }
 async fn tool_detail(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Query(mut target): Query<Target>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
     let discovery = app.plugins.discovery();
     if generate::CLOUD_MODELS.contains(&id.as_str()) {
-        target.bind(&app, &headers);
+        target.bind(bound);
         if !app.cloud_models(&target.dir(&app)).contains(&id.as_str()) {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -1020,13 +1107,47 @@ async fn tool_options(
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
 }
+fn summarize_binary(key: &str, value: &mut Value) {
+    const LIMIT: usize = 16 * 1024;
+    match value {
+        Value::Object(fields) => {
+            fields.remove("doctor");
+            for (name, child) in fields {
+                summarize_binary(name, child);
+            }
+        }
+        Value::Array(items)
+            if items.len() > LIMIT
+                && items.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255)) =>
+        {
+            *value = json!({"omitted":"Binary payload omitted","bytes":items.len()});
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|child| summarize_binary(key, child)),
+        Value::String(data) if data.len() > LIMIT => {
+            let key = key.to_ascii_lowercase();
+            if key.contains("base64")
+                || key.ends_with("b64")
+                || matches!(key.as_str(), "binary" | "bytes" | "data")
+                || data.starts_with("data:")
+                || data
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=-_".contains(&b))
+            {
+                *value = json!({"omitted":"Binary payload omitted","encodedLength":data.len()});
+            }
+        }
+        _ => {}
+    }
+}
 async fn plugin_action(
     State(app): State<App>,
     axum::extract::Path((id, action)): axum::extract::Path<(String, String)>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut body): Json<ActionRequest>,
 ) -> Reply<Value> {
-    body.target.bind(&app, &headers);
+    body.target.authorize_write(&app, bound)?;
     let dir = body.target.dir(&app);
     app.plugins
         .run_action(
@@ -1043,6 +1164,7 @@ async fn plugin_action(
                     object.remove(key);
                 }
             }
+            summarize_binary("", &mut result);
             Json(result)
         })
         .map_err(bad)
@@ -1063,10 +1185,13 @@ async fn tool_guide(
 }
 async fn generate(
     State(app): State<App>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut g): Json<RequestImage>,
 ) -> Result<Json<CanvasArtifact>, Response> {
-    g.target.bind(&app, &headers);
+    let blind = g
+        .target
+        .authorize_write(&app, bound)
+        .map_err(IntoResponse::into_response)?;
     if let Some(guide) = g.options.model_id.as_deref().and_then(|m| {
         app.plugins
             .resolve_prompt_guide(m, g.options.params.as_ref())
@@ -1102,8 +1227,11 @@ async fn generate(
         None => request.await,
     };
     match result {
-        Ok(a) => {
+        Ok(mut a) => {
             app.notify(run, pid, &a);
+            if blind {
+                redact_artifact(&mut a);
+            }
             Ok(Json(a))
         }
         Err(e) => {

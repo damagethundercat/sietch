@@ -52,7 +52,7 @@ fn approval(method: &str, p: &Value, mode: AgentAccessMode) -> Option<Value> {
         "item/commandExecution/requestApproval" => {
             auto || p["command"]
                 .as_str()
-                .is_some_and(|s| agy::bridge_command(s, mode == Plan))
+                .is_some_and(|s| bridge_policy::allows(s, mode == Plan))
         }
         "item/fileChange/requestApproval" => auto || mode == AcceptEdits,
         "item/permissions/requestApproval" => {
@@ -714,7 +714,16 @@ fn approval_modes() {
             decision("commandExecution", "sietch-bridge context && echo hi"),
             auto
         );
-        assert!(decision("commandExecution", "sietch-bridge context"));
+        for verb in bridge_policy::verbs(false) {
+            let command = format!("sietch-bridge {verb}");
+            let expected = bridge_policy::allows(&command, mode == Plan);
+            assert_eq!(decision("commandExecution", &command), expected);
+            let call = json!({"toolCall":{"kind":"execute","rawInput":{"command":command}},"options":[{"optionId":"allow"}]});
+            assert_eq!(
+                agy::permission(mode, &call)["outcome"]["optionId"] == "allow",
+                expected
+            );
+        }
         assert_eq!(
             decision("commandExecution", "sietch-bridge commit x"),
             mode != Plan

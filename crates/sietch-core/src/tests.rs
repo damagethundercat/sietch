@@ -672,7 +672,10 @@ fn access_modes_and_prompt() {
         );
         let prompt = codex::mode_prompt(mode, "context".into());
         if mode == Plan {
-            assert_eq!(prompt, "Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan.\ncontext");
+            assert!(prompt.starts_with("Mode: Plan only.") && prompt.ends_with("\ncontext"));
+            for verb in bridge_policy::verbs(true) {
+                assert!(prompt.contains(verb));
+            }
         } else {
             assert_eq!(prompt, "context");
         }
@@ -2558,7 +2561,7 @@ async fn plugin_bridge_generation_and_prompt() {
     assert!(err.to_string().contains("inactive plugin generator"));
     let echo = post(
         "plugins/mock_1-a/echo",
-        json!({"runId":"run","params":{"value":5}}),
+        json!({"runId":"run","params":{"value":5,"nested":[{"base64":"A".repeat(17000)}]}}),
     )
     .await
     .unwrap()
@@ -2568,6 +2571,10 @@ async fn plugin_bridge_generation_and_prompt() {
     assert!(echo.get("config").is_none());
     assert_eq!(echo["spaceDir"], *d);
     assert_eq!(echo["params"]["value"], 5);
+    assert_eq!(
+        echo["params"]["nested"][0]["base64"]["encodedLength"],
+        17000
+    );
     assert!(app
         .plugins
         .prompt_summary_for_space(d)
@@ -2645,6 +2652,47 @@ async fn plugin_bridge_generation_and_prompt() {
     .unwrap();
     assert_eq!(bare["recipe"]["method"], "Mock Draw");
     assert!(bare["recipe"].get("summary").is_none_or(Value::is_null));
+    app.runs
+        .lock()
+        .unwrap()
+        .get_mut("run")
+        .unwrap()
+        .log
+        .blind_mode = true;
+    for (route, body) in [
+        (
+            "generate",
+            json!({"runId":"run","modelId":"mock_1-a:draw","parentIds":[video.id,image.id,mask.id],"prompt":"secret","params":{"caption":"secret"}}),
+        ),
+        (
+            "commit?runId=run",
+            json!({"path":"scratch/sample.png","prompt":"secret","summary":"secret","command":"secret","metadata":{"nested":[{"positive":"secret"}]}}),
+        ),
+    ] {
+        let card = post(route, body)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        for key in ["filename", "filePath", "label"] {
+            assert_eq!(card[key], "", "{route} {key}");
+        }
+        assert!(card["thumbPath"].is_null());
+        for key in ["prompt", "summary", "command"] {
+            assert!(card["recipe"][key].is_null());
+        }
+        assert!(!card.to_string().contains("secret"));
+        assert!(app
+            .store
+            .board(d)
+            .unwrap()
+            .artifacts
+            .iter()
+            .any(|a| a.id == card["id"] && !a.file_path.is_empty()));
+    }
     app.plugins.stop_all().await;
 }
 
@@ -3003,6 +3051,7 @@ async fn plugin_tool_discovery() {
         assert_eq!(response.status(), 200);
         let body = response.text().await.unwrap();
         for private in [
+            "\"doctor\"",
             "private-install-sentinel",
             "secret-sentinel",
             "\"settingsSchema\"",
@@ -3888,7 +3937,17 @@ async fn panel_plugins_are_discoverable() {
         200
     );
     assert_eq!(rx.try_recv().unwrap().panel_id, "two");
-    let slot = app.bind_slot("s".into(), "slot-run".into(), "slot-space".into());
+    let (cancel, _slot_rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "slot-run".into(),
+            space_dir: b.space_dir.clone(),
+            ..Default::default()
+        },
+        cancel,
+    )
+    .unwrap();
+    let slot = app.bind_slot("s".into(), "slot-run".into(), b.space_dir.clone());
     let res = client
         .post(format!("{}/panels/open", app.url))
         .bearer_auth(&app.token)
@@ -3901,7 +3960,7 @@ async fn panel_plugins_are_discoverable() {
     drop(slot);
     let event = rx.try_recv().unwrap();
     assert_eq!(event.run_id.as_deref(), Some("slot-run"));
-    assert_eq!(event.space_dir, "slot-space");
+    assert_eq!(event.space_dir, b.space_dir);
     let (cancel, _rx) = tokio::sync::oneshot::channel();
     app.begin_run(
         RunLogEntry {
@@ -5597,7 +5656,7 @@ async fn swarm_limits_and_cascading_cancel() {
             .json(&data)
             .send()
     };
-    for (parent, code) in [("lead", 429), ("worker0", 403), ("unknown", 404)] {
+    for (parent, code) in [("lead", 429), ("worker0", 403), ("unknown", 403)] {
         let response = post("spawn", json!({"runId":parent,"prompt":"test"}))
             .await
             .unwrap();
@@ -5608,7 +5667,7 @@ async fn swarm_limits_and_cascading_cancel() {
         assert_eq!(
             post(
                 op,
-                json!({"runId":"other","workerId":"worker0","workerIds":["worker0"]})
+                json!({"runId":"worker1","workerId":"worker0","workerIds":["worker0"]})
             )
             .await
             .unwrap()
@@ -5645,13 +5704,14 @@ async fn swarm_limits_and_cascading_cancel() {
 async fn swarm_fake_cli_lead_waits_for_both_workers() {
     let (tmp, store, b, _) = fixture();
     let settings = Settings::new(tmp.path().into());
+    settings.upsert_profile(serde_json::from_value(json!({"id":"power","name":"Power","provider":"codex","model":"","accessMode":"full-access","reasoningEffort":"high"})).unwrap()).unwrap();
     #[cfg(windows)]
     let (name, script) = (
         "swarm.cmd",
         r#"@echo off
 findstr /C:"You are a delegated subagent" >nul
 if not errorlevel 1 goto worker
-call sietch-bridge swarm spawn --prompt first >nul || exit /b 1
+call sietch-bridge swarm spawn --prompt first --profile power >nul || exit /b 1
 call sietch-bridge swarm spawn --prompt second >nul || exit /b 1
 call sietch-bridge swarm wait --timeout 15 >"%~dp0result.json" || exit /b 1
 goto done
@@ -5670,7 +5730,7 @@ set -e
 if grep 'You are a delegated subagent' >/dev/null; then
  echo '{"type":"item.completed","item":{"type":"agent_message","text":"verified"}}'
 else
- sietch-bridge swarm spawn --prompt first >/dev/null
+ sietch-bridge swarm spawn --prompt first --profile power >/dev/null
  sietch-bridge swarm spawn --prompt second >/dev/null
  sietch-bridge swarm wait --timeout 15 >"$(dirname "$0")/result.json"
 fi
@@ -5708,6 +5768,7 @@ echo '{"type":"turn.completed"}'
             Default::default(),
             AgentRunOptions {
                 blind_mode: true,
+                access_mode: Some(AgentAccessMode::Default),
                 ..Default::default()
             },
         )
@@ -5741,6 +5802,12 @@ echo '{"type":"turn.completed"}'
             runs::get(&b.space_dir, w["runId"].as_str().unwrap())
                 .unwrap()
                 .blind_mode
+        );
+        assert_eq!(
+            runs::get(&b.space_dir, w["runId"].as_str().unwrap())
+                .unwrap()
+                .access_mode,
+            Some(AgentAccessMode::Default)
         );
         assert_eq!(w["status"], "done");
         assert_eq!(w["responseText"], "verified");
@@ -6156,7 +6223,13 @@ async fn session_slot_rebinds_runs() {
     drop(first);
     assert_eq!(context(Some("s")).await.1["spaceDir"], second.space_dir);
     assert_eq!(context(None).await.1["spaceDir"], b.space_dir);
-    assert_eq!(context(Some("other")).await.1["spaceDir"], b.space_dir);
+    assert_eq!(context(Some("other")).await.0, 403);
+    assert_eq!(
+        call("GET", "/context?runId=missing", None, Value::Null)
+            .await
+            .0,
+        403
+    );
 
     let root = app.settings.dir().join("skills");
     skills::save(
@@ -6241,8 +6314,8 @@ async fn session_slot_rebinds_runs() {
     assert_eq!(context(Some("s")).await.1["spaceDir"], second.space_dir);
     drop(again);
     assert!(app.slots.lock().unwrap().is_empty());
-    assert_eq!(context(Some("s")).await.1["spaceDir"], b.space_dir);
-    assert_eq!(stop("worker2").await.0, 400);
+    assert_eq!(context(Some("s")).await.0, 403);
+    assert_eq!(stop("worker2").await.0, 403);
 }
 mod codex_server;
 
@@ -7746,6 +7819,16 @@ async fn cloud_discovery_respects_keys_space_and_slot() {
     .unwrap();
     let tools = list().await;
     let summary = app.tool_context(&b.space_dir, None).1.unwrap();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "run".into(),
+            space_dir: local.space_dir.clone(),
+            ..Default::default()
+        },
+        tx,
+    )
+    .unwrap();
     let _guard = app.bind_slot("local".into(), "run".into(), local.space_dir.clone());
     for id in generate::CLOUD_MODELS {
         let tool = tools.iter().find(|t| t["id"] == id).unwrap();
@@ -7925,4 +8008,85 @@ fn arranged_coordinates_avoid_sections_notes_and_unselected_cards() {
     let updated = arrange(Some(new.id));
     assert_eq!((updated.x, updated.y), (new.x, new.y));
     assert_eq!(store.board(d).unwrap().sections.len(), 2);
+}
+
+#[tokio::test]
+async fn bridge_plan_containment_and_placement() {
+    let (tmp, store, b, _) = fixture();
+    let other = store
+        .open(&tmp.path().join("other"), Some("Other".into()))
+        .unwrap();
+    let outside = Path::new(&other.scratch_dir).join("out.png");
+    image::RgbImage::new(2, 2).save(&outside).unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "plan".into(),
+            space_dir: b.space_dir.clone(),
+            access_mode: Some(AgentAccessMode::Plan),
+            ..Default::default()
+        },
+        tx,
+    )
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |route: &str, body: Value| {
+        client
+            .post(format!("{}/{route}", app.url))
+            .bearer_auth(&app.token)
+            .json(&body)
+            .send()
+    };
+    for (route, mut body) in [
+        ("commit", json!({"path":"scratch/sample.png"})),
+        ("generate", json!({"prompt":"x"})),
+        ("note", json!({"text":"x"})),
+        ("sections", json!({"title":"x"})),
+        ("canvas/delete", json!({})),
+        ("canvas/move", json!({})),
+        ("plugins/mock/write", json!({})),
+        ("pending", json!({"label":"x"})),
+        ("pending/x/progress", json!({})),
+        ("swarm/spawn", json!({"prompt":"x"})),
+        ("swarm/stop", json!({"workerId":"x"})),
+    ] {
+        body["runId"] = json!("plan");
+        assert_eq!(post(route, body).await.unwrap().status(), 403, "{route}");
+    }
+    assert_eq!(
+        post("commit", json!({"spaceDir":b.space_dir,"path":outside}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        post("commit", json!({"runId":"missing","path":outside}))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let mut rects: Vec<(f64, f64, f64, f64)> = vec![];
+    for route in ["note", "note", "sections", "sections", "note"] {
+        let v = post(
+            route,
+            json!({"spaceDir":b.space_dir,"text":"x","title":"x"}),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+        let [x, y, w, h] = ["x", "y", "w", "h"].map(|k| v[k].as_f64().unwrap());
+        assert!(rects
+            .iter()
+            .all(|&(a, b, c, d)| x + w <= a || a + c <= x || y + h <= b || b + d <= y));
+        rects.push((x, y, w, h));
+    }
 }

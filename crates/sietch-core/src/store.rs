@@ -688,7 +688,34 @@ impl Store {
         title: String,
         color: Option<String>,
     ) -> Result<CanvasSection> {
-        self.update(d, |b| Ok(Self::put_section(b, m, title, color)))
+        self.section_placed(d, false, m, title, color)
+    }
+    pub(crate) fn section_placed(
+        &self,
+        d: &str,
+        auto: bool,
+        mut m: Move,
+        title: String,
+        color: Option<String>,
+    ) -> Result<CanvasSection> {
+        self.update(d, |b| {
+            if auto {
+                (m.x, m.y) = if let Some(old) = b.sections.iter().find(|s| s.id == m.id) {
+                    (old.x, old.y)
+                } else {
+                    place(
+                        b,
+                        &[],
+                        m.w.unwrap_or(640.).max(160.),
+                        m.h.unwrap_or(420.).max(120.),
+                        None,
+                        None,
+                        None,
+                    )?
+                };
+            }
+            Ok(Self::put_section(b, m, title, color))
+        })
     }
     fn put_section(
         b: &mut SpaceBoard,
@@ -732,7 +759,27 @@ impl Store {
         })
     }
     pub fn note(&self, d: &str, m: Move, text: String) -> Result<CanvasNote> {
+        self.note_placed(d, false, m, text)
+    }
+    pub(crate) fn note_placed(
+        &self,
+        d: &str,
+        auto: bool,
+        mut m: Move,
+        text: String,
+    ) -> Result<CanvasNote> {
         self.update(d, |b| {
+            if auto {
+                (m.x, m.y) = place(
+                    b,
+                    &[],
+                    m.w.unwrap_or(240.),
+                    m.h.unwrap_or(160.),
+                    None,
+                    None,
+                    None,
+                )?;
+            }
             let mut n = CanvasNote {
                 id: if m.id.is_empty() { id() } else { m.id },
                 text,

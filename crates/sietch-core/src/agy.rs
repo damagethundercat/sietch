@@ -30,26 +30,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 const STDERR_LIMIT: usize = 4096;
 
-pub(crate) fn bridge_command(command: &str, plan: bool) -> bool {
-    if command
-        .chars()
-        .any(|c| c.is_control() || ";|&$<>%()^!`".contains(c))
-    {
-        return false;
-    }
-    let mut words = command.split_ascii_whitespace();
-    if words.next() != Some("sietch-bridge") {
-        return false;
-    }
-    match words.next() {
-        Some("context" | "tools" | "guide" | "options") => true,
-        Some(
-            "generate" | "pending" | "progress" | "commit" | "action" | "open-panel" | "note"
-            | "section" | "layout",
-        ) => !plan,
-        _ => false,
-    }
-}
 pub(crate) fn permission(mode: AgentAccessMode, p: &Value) -> Value {
     use AgentAccessMode::{AcceptEdits, Auto, FullAccess, Plan};
     let kind = p["toolCall"]["kind"].as_str().unwrap_or_default();
@@ -67,7 +47,7 @@ pub(crate) fn permission(mode: AgentAccessMode, p: &Value) -> Value {
                 .or_else(|| raw.get("CommandLine"))
                 .or_else(|| call.get("command"))
                 .and_then(Value::as_str);
-            cmd.is_some_and(|c| bridge_command(c, mode == Plan))
+            cmd.is_some_and(|c| bridge_policy::allows(c, mode == Plan))
         }
         AcceptEdits => matches!(kind, "edit" | "read" | "search"),
         AgentAccessMode::Default | Plan => matches!(kind, "read" | "search"),

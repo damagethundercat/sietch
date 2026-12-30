@@ -23,7 +23,16 @@ async fn authorize(State(app): State<App>, req: Request, next: Next) -> Response
             .ok()
             .and_then(|q| q.0.run_id)
     };
-    if !run.is_some_and(|id| app.creator_active(&id)) {
+    if !run.is_some_and(|id| {
+        app.creator_active(&id)
+            && (req.method() == axum::http::Method::GET
+                || app
+                    .runs
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .is_some_and(|r| r.log.access_mode != Some(AgentAccessMode::Plan)))
+    }) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error":"Creator mode is not active for this run"})),
@@ -100,6 +109,7 @@ fn public_info(result: anyhow::Result<PluginInfo>) -> Reply<Value> {
     let mut info = json!(result.map_err(bad)?);
     if let Some(obj) = info.as_object_mut() {
         obj.remove("config");
+        obj.remove("doctor");
     }
     Ok(Json(info))
 }
