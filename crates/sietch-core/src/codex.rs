@@ -1317,7 +1317,7 @@ pub(crate) async fn stop(child: &mut Child) {
 
 pub(crate) fn mode_prompt(mode: AgentAccessMode, input: String) -> String {
     if mode == AgentAccessMode::Plan {
-        format!("Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan.\n{input}")
+        format!("Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan. Read-only sietch-bridge commands: {}.\n{input}", bridge_policy::verbs(true).collect::<Vec<_>>().join(", "))
     } else {
         input
     }
@@ -1457,6 +1457,22 @@ impl Backend {
             options.references = selection_references(&b, &s);
         }
         let provider = options.provider.unwrap_or_default();
+        let mut mode = options.access_mode.unwrap_or(match provider {
+            AgentProvider::Codex => cfg.codex_access_mode,
+            AgentProvider::Claude => cfg.claude_access_mode,
+            AgentProvider::Antigravity => cfg.agy_access_mode,
+        });
+        // Resolve after profile overrides so a worker cannot restore a stronger mode.
+        if let Some(parent) = &options.parent_run_id {
+            let runs = self.runs.lock().unwrap();
+            let log = &runs.get(parent).context("Inactive parent")?.log;
+            anyhow::ensure!(
+                log.access_mode != Some(AgentAccessMode::Plan),
+                "Plan mode is read-only"
+            );
+            mode = swarm::clamp(log, provider, mode);
+        }
+        options.access_mode = Some(mode);
         let requested = options
             .account_id
             .as_deref()

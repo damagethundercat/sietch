@@ -1,7 +1,7 @@
 use crate::{bridge::Backend, *};
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
@@ -14,6 +14,57 @@ type App = Arc<Backend>;
 type Failure = (StatusCode, Json<Value>);
 type Reply = Result<Json<Value>, Failure>;
 
+// Default permits bridge writes but no automatic filesystem edits. Codex Auto
+// approves commands in the workspace. Claude Auto has no workspace sandbox.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Capability {
+    Plan,
+    Bridge,
+    Edit,
+    WorkspaceAuto,
+    ClaudeAuto,
+    Full,
+}
+fn capability(provider: AgentProvider, mode: AgentAccessMode) -> Capability {
+    use AgentAccessMode::*;
+    match mode {
+        Plan => Capability::Plan,
+        Default => Capability::Bridge,
+        AcceptEdits => Capability::Edit,
+        Auto => match provider {
+            AgentProvider::Codex => Capability::WorkspaceAuto,
+            AgentProvider::Claude => Capability::ClaudeAuto,
+            AgentProvider::Antigravity => Capability::Full,
+        },
+        FullAccess => Capability::Full,
+    }
+}
+pub(crate) fn clamp(
+    parent: &RunLogEntry,
+    provider: AgentProvider,
+    requested: AgentAccessMode,
+) -> AgentAccessMode {
+    use AgentAccessMode::*;
+    let ceiling = capability(parent.provider, parent.access_mode.unwrap_or(Plan));
+    [FullAccess, Auto, AcceptEdits, Default, Plan]
+        .into_iter()
+        .find(|&m| {
+            capability(provider, m) <= ceiling
+                && capability(provider, m) <= capability(provider, requested)
+                && !(m == FullAccess && requested == Auto)
+        })
+        .unwrap_or(Plan)
+}
+fn allow_write(app: &App, id: &str) -> Result<(), Failure> {
+    let runs = app.runs.lock().unwrap();
+    let run = runs
+        .get(id)
+        .ok_or_else(|| failure(StatusCode::FORBIDDEN, "Inactive parent"))?;
+    if run.log.access_mode == Some(AgentAccessMode::Plan) {
+        return Err(failure(StatusCode::FORBIDDEN, "Plan mode is read-only"));
+    }
+    Ok(())
+}
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/swarm/profiles", get(profiles))
@@ -57,12 +108,6 @@ fn bad(e: anyhow::Error) -> Failure {
         &msg,
     )
 }
-/// Active slot binding first, then the caller's `runId`.
-fn bind(app: &App, headers: &HeaderMap, run_id: &mut String) {
-    if let Some(slot) = app.resolve_slot(headers) {
-        *run_id = slot.run_id;
-    }
-}
 fn compact(mut v: Value) -> Value {
     v.as_object_mut().unwrap().retain(|_, x| !x.is_null());
     v
@@ -92,8 +137,13 @@ struct Spawn {
     artifact_ids: Vec<String>,
     note_ids: Vec<String>,
 }
-async fn spawn(State(app): State<App>, headers: HeaderMap, Json(mut body): Json<Spawn>) -> Reply {
-    bind(&app, &headers, &mut body.run_id);
+async fn spawn(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<bridge::Target>,
+    Json(mut body): Json<Spawn>,
+) -> Reply {
+    bound.bind_run(&mut body.run_id);
+    allow_write(&app, &body.run_id)?;
     let prompt = body.prompt.trim();
     if prompt.is_empty() {
         return Err(failure(StatusCode::BAD_REQUEST, "Missing prompt"));
@@ -199,7 +249,11 @@ fn targets(app: &App, parent: &str, ids: &[String], strict: bool) -> Result<Vec<
     if parent.trim().is_empty() {
         return Err(failure(StatusCode::BAD_REQUEST, "Missing runId"));
     }
+    let active = app.runs.lock().unwrap().contains_key(parent);
     let map = app.workers.lock().unwrap();
+    if !active && !map.contains_key(parent) {
+        return Err(failure(StatusCode::FORBIDDEN, "Inactive parent"));
+    }
     let workers = map.get(parent).map(Vec::as_slice).unwrap_or_default();
     if strict && ids.iter().any(|id| !workers.iter().any(|w| w.id == *id)) {
         return Err(failure(StatusCode::NOT_FOUND, "Unknown worker"));
@@ -231,8 +285,12 @@ fn snapshot(app: &App, parent: &str, ids: &[String]) -> (bool, Vec<Value>) {
         .collect();
     (done || !runs.contains_key(parent), workers)
 }
-async fn status(State(app): State<App>, headers: HeaderMap, Query(mut q): Query<Targets>) -> Reply {
-    bind(&app, &headers, &mut q.run_id);
+async fn status(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<bridge::Target>,
+    Query(mut q): Query<Targets>,
+) -> Reply {
+    bound.bind_run(&mut q.run_id);
     let ids = q
         .ids
         .split(',')
@@ -243,8 +301,12 @@ async fn status(State(app): State<App>, headers: HeaderMap, Query(mut q): Query<
     let ids = targets(&app, &q.run_id, &ids, false)?;
     Ok(Json(json!({"workers":snapshot(&app,&q.run_id,&ids).1})))
 }
-async fn wait(State(app): State<App>, headers: HeaderMap, Json(mut q): Json<Targets>) -> Reply {
-    bind(&app, &headers, &mut q.run_id);
+async fn wait(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<bridge::Target>,
+    Json(mut q): Json<Targets>,
+) -> Reply {
+    bound.bind_run(&mut q.run_id);
     let ids = targets(&app, &q.run_id, &q.worker_ids, true)?;
     let deadline =
         Instant::now() + Duration::from_secs(q.timeout_secs.unwrap_or(300).clamp(1, 600) as u64);
@@ -264,9 +326,47 @@ struct Stop {
     run_id: String,
     worker_id: String,
 }
-async fn stop(State(app): State<App>, headers: HeaderMap, Json(mut q): Json<Stop>) -> Reply {
-    bind(&app, &headers, &mut q.run_id);
+async fn stop(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<bridge::Target>,
+    Json(mut q): Json<Stop>,
+) -> Reply {
+    bound.bind_run(&mut q.run_id);
+    allow_write(&app, &q.run_id)?;
     targets(&app, &q.run_id, std::slice::from_ref(&q.worker_id), true)?;
     app.cancel(&q.worker_id);
     Ok(Json(json!({"ok":true,"workerId":q.worker_id})))
+}
+
+#[test]
+fn child_mode_never_exceeds_either_ceiling() {
+    use AgentAccessMode::*;
+    use AgentProvider::*;
+    let modes = [Plan, Default, AcceptEdits, Auto, FullAccess];
+    for provider in [Codex, Claude, Antigravity] {
+        for mode in modes {
+            let parent = RunLogEntry {
+                provider,
+                access_mode: Some(mode),
+                ..RunLogEntry::default()
+            };
+            for worker in [Codex, Claude, Antigravity] {
+                for requested in modes {
+                    let effective = clamp(&parent, worker, requested);
+                    assert!(capability(worker, effective) <= capability(provider, mode));
+                    assert!(capability(worker, effective) <= capability(worker, requested));
+                    if provider == worker && requested == mode {
+                        assert_eq!(effective, mode);
+                    }
+                }
+            }
+        }
+    }
+    let parent = RunLogEntry {
+        provider: Codex,
+        access_mode: Some(Auto),
+        ..RunLogEntry::default()
+    };
+    assert_eq!(clamp(&parent, Antigravity, FullAccess), AcceptEdits);
+    assert_eq!(clamp(&parent, Codex, FullAccess), Auto);
 }

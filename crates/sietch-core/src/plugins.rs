@@ -487,7 +487,7 @@ fn bridge_plugin_json(info: &PluginInfo, full: bool) -> Value {
         return json!({"id":info.id,"name":info.name,"version":info.version,"description":info.description,
         "enabled":info.enabled,"supported":info.supported,"status":info.status,"healthy":info.healthy,
         "platforms":info.platforms,"capabilities":info.capabilities,"resourceGroup":info.resource_group,
-        "idleTimeoutSecs":info.idle_timeout_secs,"actions":info.actions,"generators":info.generators,"doctor":info.doctor});
+        "idleTimeoutSecs":info.idle_timeout_secs,"actions":info.actions,"generators":info.generators});
     }
     let actions: Vec<_> = info
         .actions
