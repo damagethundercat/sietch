@@ -1023,15 +1023,26 @@ fn cached_json(bytes: &axum::body::Bytes) -> Response {
     )
         .into_response()
 }
-async fn plugin_list(State(app): State<App>, Query(q): Query<PluginQuery>) -> Response {
-    cached_json(&app.plugins.discovery().plugins[q.full as usize])
+async fn plugin_list(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(mut target): Query<Target>,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    cached_json(&app.plugins.discovery_for_policy(local).plugins[q.full as usize])
 }
 async fn plugin_detail(
     State(app): State<App>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<PluginQuery>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(mut target): Query<Target>,
 ) -> Result<Response, StatusCode> {
-    let cache = app.plugins.discovery();
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    let cache = app.plugins.discovery_for_policy(local);
     Ok(cached_json(
         &cache.details.get(&id).ok_or(StatusCode::NOT_FOUND)?[q.full as usize],
     ))
@@ -1053,8 +1064,10 @@ async fn tool_list(
     Query(mut target): Query<Target>,
 ) -> Result<Response, StatusCode> {
     target.bind(bound);
-    let models = app.cloud_models(&target.dir(&app));
-    let discovery = app.plugins.discovery();
+    let space = target.dir(&app);
+    let local = store::local_only(&space);
+    let models = app.cloud_models_for_policy(local);
+    let discovery = app.plugins.discovery_for_policy(local.unwrap_or(false));
     if models.is_empty() {
         return Ok(cached_json(&discovery.tools));
     }
@@ -1069,9 +1082,11 @@ async fn tool_detail(
     Query(mut target): Query<Target>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
-    let discovery = app.plugins.discovery();
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    let discovery = app.plugins.discovery_for_policy(local);
+    let id = app.cloud_alias(Some(&id)).unwrap_or(id);
     if generate::CLOUD_MODELS.contains(&id.as_str()) {
-        target.bind(bound);
         if !app.cloud_models(&target.dir(&app)).contains(&id.as_str()) {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -1103,13 +1118,26 @@ async fn tool_options(
     State(app): State<App>,
     axum::extract::Path((id, key)): axum::extract::Path<(String, String)>,
     Query(q): Query<OptionsQuery>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(mut target): Query<Target>,
 ) -> Result<Json<Value>, StatusCode> {
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    let id = app.cloud_alias(Some(&id)).unwrap_or(id);
+    if !app
+        .plugins
+        .discovery_for_policy(local)
+        .contracts
+        .contains_key(&id)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
     app.plugins
         .wake_for_options(&id)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     app.plugins
-        .discovery()
+        .discovery_for_policy(local)
         .search(
             &id,
             &key,
@@ -1198,10 +1226,19 @@ async fn plugin_action(
 }
 async fn tool_guide(
     State(app): State<App>,
+    Query(mut target): Query<Target>,
+    axum::Extension(bound): axum::Extension<Target>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, StatusCode> {
-    if let Some(guide) = app.plugins.discovery().panel_guides.get(&id) {
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    let discovery = app.plugins.discovery_for_policy(local);
+    let id = app.cloud_alias(Some(&id)).unwrap_or(id);
+    if !discovery.contracts.contains_key(&id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(guide) = discovery.panel_guides.get(&id) {
         return Ok(Json(json!({"operationId":id,"guide":guide})));
     }
     let guide = app

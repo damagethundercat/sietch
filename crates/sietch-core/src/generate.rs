@@ -89,7 +89,10 @@ pub(crate) const CLOUD_MODELS: [&str; 3] =
 
 impl Backend {
     pub(crate) fn cloud_models(&self, space: &str) -> Vec<&'static str> {
-        if !self.store.board(space).is_ok_and(|b| !b.local_only) {
+        self.cloud_models_for_policy(store::local_only(space))
+    }
+    pub(crate) fn cloud_models_for_policy(&self, local_only: Option<bool>) -> Vec<&'static str> {
+        if self.plugins.cloud_image_enabled() || local_only != Some(false) {
             return Vec::new();
         }
         let google = self.settings.key(true).ok().flatten().is_some();
@@ -157,8 +160,16 @@ fn plugin_method(label: String, plugin: &str) -> String {
     }
 }
 impl Backend {
+    pub(crate) fn cloud_alias(&self, model: Option<&str>) -> Option<String> {
+        let id = model.unwrap_or(GEMINI);
+        (CLOUD_MODELS.contains(&id) && self.plugins.cloud_image_enabled())
+            .then(|| format!("cloud-image:{id}"))
+    }
+
     pub(crate) fn generation_method(&self, model: Option<&str>) -> String {
-        model
+        self.cloud_alias(model)
+            .as_deref()
+            .or(model)
             .and_then(|m| self.plugins.find_generator(m))
             .map(|(plugin, _, spec)| plugin_method(spec.label, &plugin))
             .unwrap_or_else(|| method(model))
@@ -177,6 +188,10 @@ impl Backend {
             .find_generator(&model)
             .context("Unknown or inactive plugin generator")?;
         let board = self.store.board(d)?;
+        ensure!(
+            !(spec.cloud && board.local_only),
+            "Cloud models are unavailable in local-only Spaces."
+        );
         let parents = g.parent_ids.unwrap_or_default();
         let files = g.ref_files.unwrap_or_default();
         let count = parents.len() + files.len();
@@ -327,6 +342,10 @@ impl Backend {
         run_id: Option<String>,
         pending_id: Option<String>,
     ) -> Result<CanvasArtifact> {
+        let mut g = g;
+        if let Some(alias) = self.cloud_alias(g.model_id.as_deref()) {
+            g.model_id = Some(alias);
+        }
         if g.model_id.as_deref().is_some_and(|s| s.contains(':')) {
             return self.generate_plugin(d, g, agent, run_id, pending_id).await;
         }
