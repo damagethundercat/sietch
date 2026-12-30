@@ -209,7 +209,7 @@ function FilePreview({ file, onClose, onAdd }: FileProps) {
 
   return (
     <ModalSurface aria-label="파일 미리보기" className="pop-in fixed inset-0 z-[60] flex flex-col bg-stage">
-      <header className="glass-panel z-10 flex h-12 shrink-0 items-center gap-3 border-b border-line bg-band px-3">
+      <header className="modal-titlebar glass-panel z-10 flex h-12 shrink-0 items-center gap-3 border-b border-line bg-band px-3">
         <span className="min-w-0 flex-1 truncate text-[13px] text-fg" title={file.name}>{file.name}</span>
         {onAdd && <button className="btn" onClick={onAdd}>캔버스에 추가</button>}
         <button className="icon-btn" aria-label="닫기" onClick={onClose}><X size={16} /></button>
