@@ -89,7 +89,10 @@ pub(crate) const CLOUD_MODELS: [&str; 3] =
 
 impl Backend {
     pub(crate) fn cloud_models(&self, space: &str) -> Vec<&'static str> {
-        if !self.store.board(space).is_ok_and(|b| !b.local_only) {
+        self.cloud_models_for_policy(store::local_only(space))
+    }
+    pub(crate) fn cloud_models_for_policy(&self, local_only: Option<bool>) -> Vec<&'static str> {
+        if self.plugins.cloud_image_enabled() || local_only != Some(false) {
             return Vec::new();
         }
         let google = self.settings.key(true).ok().flatten().is_some();
@@ -157,8 +160,16 @@ fn plugin_method(label: String, plugin: &str) -> String {
     }
 }
 impl Backend {
+    pub(crate) fn cloud_alias(&self, model: Option<&str>) -> Option<String> {
+        let id = model.unwrap_or(GEMINI);
+        (CLOUD_MODELS.contains(&id) && self.plugins.cloud_image_enabled())
+            .then(|| format!("cloud-image:{id}"))
+    }
+
     pub(crate) fn generation_method(&self, model: Option<&str>) -> String {
-        model
+        self.cloud_alias(model)
+            .as_deref()
+            .or(model)
             .and_then(|m| self.plugins.find_generator(m))
             .map(|(plugin, _, spec)| plugin_method(spec.label, &plugin))
             .unwrap_or_else(|| method(model))
@@ -170,6 +181,7 @@ impl Backend {
         agent: bool,
         run_id: Option<String>,
         pending_id: Option<String>,
+        blind: bool,
     ) -> Result<CanvasArtifact> {
         let model = g.model_id.context("Missing model")?;
         let (plugin, generator, spec) = self
@@ -177,6 +189,10 @@ impl Backend {
             .find_generator(&model)
             .context("Unknown or inactive plugin generator")?;
         let board = self.store.board(d)?;
+        ensure!(
+            !(spec.cloud && board.local_only),
+            "Cloud models are unavailable in local-only Spaces."
+        );
         let parents = g.parent_ids.unwrap_or_default();
         let files = g.ref_files.unwrap_or_default();
         let count = parents.len() + files.len();
@@ -299,6 +315,9 @@ impl Backend {
                 }
             }
             let art = self.store.file(d, path, import.clone())?;
+            if !blind {
+                self.plugins.after_generate(d, &art, &model)
+            }
             import.x = Some(art.x + art.w + 24.);
             import.y = Some(art.y);
             if index == 0 {
@@ -317,7 +336,7 @@ impl Backend {
     }
 
     pub async fn generate(&self, d: &str, g: Generate, agent: bool) -> Result<CanvasArtifact> {
-        self.generate_with_run(d, g, agent, None, None).await
+        self.generate_with_run(d, g, agent, None, None, false).await
     }
     pub(crate) async fn generate_with_run(
         &self,
@@ -326,9 +345,16 @@ impl Backend {
         agent: bool,
         run_id: Option<String>,
         pending_id: Option<String>,
+        blind: bool,
     ) -> Result<CanvasArtifact> {
+        let mut g = g;
+        if let Some(alias) = self.cloud_alias(g.model_id.as_deref()) {
+            g.model_id = Some(alias);
+        }
         if g.model_id.as_deref().is_some_and(|s| s.contains(':')) {
-            return self.generate_plugin(d, g, agent, run_id, pending_id).await;
+            return self
+                .generate_plugin(d, g, agent, run_id, pending_id, blind)
+                .await;
         }
         let board = self.store.board(d)?;
         ensure!(
@@ -432,7 +458,7 @@ impl Backend {
         }
         .and_then(Value::as_str)
         .context("Provider returned no image")?;
-        self.store.commit(
+        let art = self.store.commit(
             d,
             "generated".into(),
             STANDARD.decode(encoded)?,
@@ -443,7 +469,7 @@ impl Backend {
                 media_kind: Some(MediaKind::Image),
                 label: crate::bridge::label_from_summary(g.summary.as_deref()),
                 recipe: Some(ArtifactRecipe {
-                    model: Some(model),
+                    model: Some(model.clone()),
                     provider: Some(if google { "google" } else { "openai" }.into()),
                     prompt: Some(g.prompt),
                     aspect_ratio: Some(ratio),
@@ -458,6 +484,10 @@ impl Backend {
                 }),
                 ..Default::default()
             },
-        )
+        )?;
+        if !blind {
+            self.plugins.after_generate(d, &art, &model)
+        }
+        Ok(art)
     }
 }

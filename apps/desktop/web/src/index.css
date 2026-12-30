@@ -167,7 +167,8 @@
   }
   .dot-grid {
     container-type: size;
-    background-color: var(--mx-workspace-sheet);
+    /* `--mx-canvas-bg` is only set by plugin themes. */
+    background-color: var(--mx-canvas-bg, var(--mx-workspace-sheet));
     background-image: radial-gradient(circle, var(--mx-dot) 1px, transparent 1.2px);
   }
   .checker {

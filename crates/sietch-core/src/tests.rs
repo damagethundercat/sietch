@@ -322,6 +322,7 @@ async fn bridge_roundtrip() {
         .select(
             &b.space_dir,
             SelectionSnapshot {
+                section_ids: vec![],
                 artifact_ids: vec![a.id.clone()],
                 note_ids: vec![n.id.clone()],
             },
@@ -641,6 +642,7 @@ fn selection_roundtrip() {
         .artifact_ids
         .is_empty());
     let selection = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec!["b".into(), "a".into()],
         note_ids: vec!["n".into()],
     };
@@ -898,6 +900,7 @@ fn agy_permission_matrix() {
         agy::permission(mode, &p)["outcome"]["optionId"] == "allow"
     };
     assert!(allowed(Plan, "sietch-bridge guide x"));
+    assert!(allowed(Plan, "sietch-bridge action demo.inspect"));
     assert!(!allowed(Plan, "sietch-bridge generate --prompt x"));
     assert!(allowed(Default, "sietch-bridge generate --prompt x"));
     for suffix in [
@@ -1803,6 +1806,7 @@ fn resume_context_and_image_calls() {
         .unwrap();
     let b = store.board(&b.space_dir).unwrap();
     let s = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec![a.id],
         ..Default::default()
     };
@@ -2048,6 +2052,7 @@ async fn attachment_cache_only_commits_successful_matching_turns() {
         .unwrap();
     let b = store.board(&b.space_dir).unwrap();
     let s = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec![a.id],
         ..Default::default()
     };
@@ -2146,6 +2151,16 @@ fn plugin_stdio_child() {
     for line in std::io::stdin().lock().lines() {
         let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let p = &q["params"];
+        if Path::new("check-cloud-keys").exists()
+            && matches!(
+                q["method"].as_str(),
+                Some("plugin.describe" | "plugin.generate")
+            )
+        {
+            assert!(p["config"]["googleApiKey"] == "mock-google-secret");
+            assert!(p["config"]["openaiApiKey"] == "mock-openai-secret");
+            eprintln!("mock credential echo {}", p["config"]["googleApiKey"]);
+        }
         let result = match q["method"].as_str().unwrap() {
             "plugin.describe" => {
                 assert_eq!(p["hostPlatform"], std::env::consts::OS);
@@ -2174,6 +2189,9 @@ fn plugin_stdio_child() {
                         {"key":"long","label":"Long","kind":"select","options":[{"value":"x".repeat(241),"label":"X"}]},
                         {"key":"file","label":"File","kind":"select","options":[{"value":"/a","label":"A"}]}
                     ]},{"generatorId":"offline","label":"Unavailable","available":false}],"actions":[{"id":"echo","label":"Echo","description":"echo","resourceGroup":std::env::var("SIETCH_TEST_GROUP").ok(),"paramsSchema":[{"key":"message","kind":"text","label":"Message"}]}]});
+                if let Ok(data) = std::fs::read("action-specs.json") {
+                    description["actions"] = serde_json::from_slice(&data).unwrap();
+                }
                 describe_count += 1;
                 description["doctor"][0]["detail"] =
                     json!(format!("{}:{describe_count}", std::process::id()));
@@ -2189,6 +2207,23 @@ fn plugin_stdio_child() {
             "plugin.unload" => {
                 std::fs::write("unloaded", "yes").unwrap();
                 json!({"unloaded":true})
+            }
+            "plugin.action" if p["params"]["hook"].is_string() => {
+                let payload = &p["params"];
+                assert_eq!(p["spaceDir"], payload["spaceDir"]);
+                let mut log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("events.jsonl")
+                    .unwrap();
+                writeln!(log, "{}", payload).unwrap();
+                match payload["label"].as_str() {
+                    Some("cancel") => json!({"cancel":true,"reason":"Rejected"}),
+                    Some("slow") => continue,
+                    _ => {
+                        json!({"label":"  updated  ","annotation":"hook note","metadata":{"extra":1},"stage":"draft","runId":"bad","sourcePath":"bad"})
+                    }
+                }
             }
             "plugin.action" => match p["params"]["op"].as_str() {
                 Some("refresh") => {
@@ -2228,6 +2263,13 @@ fn plugin_stdio_child() {
                 json!({"cancelled":true})
             }
             "plugin.generate" => {
+                if Path::new("check-cloud-keys").exists() {
+                    assert_eq!(p["generatorId"], generate::GEMINI);
+                    let path = Path::new(p["outputDir"].as_str().unwrap()).join("cloud.png");
+                    image::RgbaImage::new(4, 2).save(path).unwrap();
+                    send(json!({"jsonrpc":"2.0","id":q["id"],"result":{"path":"cloud.png"}}));
+                    continue;
+                }
                 assert_eq!(p["generatorId"], "draw");
                 let dir = Path::new(p["outputDir"].as_str().unwrap());
                 assert!(dir.is_dir());
@@ -2353,7 +2395,7 @@ async fn plugin_registry_and_lifecycle() {
     fresh.stop_all().await;
     assert_eq!(fresh.list()[0].status, PluginStatus::Stopped);
     fresh.start_all().await;
-    assert_eq!(fresh.list()[0].status, PluginStatus::Running);
+    assert_eq!(fresh.list()[0].status, PluginStatus::Idle);
     fresh
         .run_action(MOCK, "echo", json!({"op":"logs"}), None)
         .await
@@ -3068,6 +3110,8 @@ async fn plugin_tool_discovery() {
                 assert_eq!(v.as_array().unwrap().len(), 2);
                 assert_eq!(v[0]["id"], "mock_1-a:draw");
                 assert_eq!(v[1]["endpoint"], "/plugins/mock_1-a/echo");
+                assert_eq!(v[1]["readOnly"], false);
+                assert_eq!(v[1]["touchesMedia"], true);
                 assert!(!body.contains("label") && !body.contains("params"));
             }
             "tools/mock_1-a:draw" => {
@@ -5352,7 +5396,7 @@ fn account_migration_and_crud() {
     let cfg = s.config().unwrap();
     assert!(cfg.auto_failover && cfg.agent_profiles.is_empty());
     assert_eq!(cfg.codex_model, "legacy");
-    assert_eq!(cfg.accounts.len(), 3);
+    assert_eq!(cfg.accounts.len(), 4);
     assert!(cfg
         .accounts
         .iter()
@@ -5373,7 +5417,7 @@ fn account_migration_and_crud() {
             .iter()
             .filter(|a| a.is_default == Some(true))
             .count(),
-        3
+        4
     );
     s.remove_account(&a.id).unwrap();
     assert!(!dir.exists());
@@ -6440,6 +6484,7 @@ async fn blind_mode_hides_canvas_media_and_prompts_but_preserves_settings() {
     let mut b = store.board(&board.space_dir).unwrap();
     b.artifacts[0].thumb_path = Some("secret-thumb.png".into());
     let selection = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec![a.id.clone()],
         ..Default::default()
     };
@@ -6558,7 +6603,7 @@ async fn harness_preview_and_turn_deltas() {
     assert_eq!(p.layers.len(), 8);
     assert_eq!(
         p.isolation.iter().map(|i| i.isolated).collect::<Vec<_>>(),
-        [true, true, false]
+        [true, true, false, false]
     );
     assert_eq!(p.fresh_chars, p.rendered_fresh.chars().count());
     assert!((450..=700).contains(&p.fresh_chars));
@@ -6608,6 +6653,7 @@ async fn harness_preview_and_turn_deltas() {
     assert_eq!(warm, "go");
     assert!(!warm.contains("SIETCH_RUN_ID"));
     let selected = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec!["image".into()],
         note_ids: vec!["note".into()],
     };
@@ -7792,6 +7838,7 @@ fn audio_artifact_commit_and_aliases() {
             .any(|f| f.name == a.filename && f.is_media && f.mime_type == a.mime_type));
     }
     let selection = SelectionSnapshot {
+        section_ids: vec![],
         artifact_ids: vec![artifacts[0].id.clone(), video.id, artifacts[1].id.clone()],
         ..Default::default()
     };
@@ -7816,6 +7863,235 @@ fn audio_artifact_commit_and_aliases() {
     for key in ["@audio1", "@video1", "@audio2", "durationSecs"] {
         assert!(prompt.contains(key), "{key}");
     }
+}
+
+#[tokio::test]
+async fn local_only_filters_cached_cloud_generators_before_wake() {
+    let (tmp, store, b, _) = fixture();
+    let dir = tmp.path();
+    mock_manifest(dir);
+    std::fs::write(
+        dir.join("reference-specs.json"),
+        json!([
+            {"generatorId":"remote","label":"Remote","cloud":true},
+            {"generatorId":"draw","label":"Local"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let app = Backend::start(store, Settings::new(dir.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    app.plugins.install(dir).await.unwrap();
+    app.plugins.stop_all().await;
+    app.plugins.start_all().await;
+    let d = &b.space_dir;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |path: &str| {
+        client
+            .get(format!("{}/tools{path}", app.url))
+            .bearer_auth(&app.token)
+    };
+    let remote = format!("{MOCK}:remote");
+    assert!(app
+        .plugins
+        .prompt_summary_for_space(d)
+        .unwrap()
+        .contains(&remote));
+    app.store.set_local_only(d, true).unwrap();
+    let summary = app.plugins.prompt_summary_for_space(d).unwrap();
+    assert!(
+        !summary.contains(&remote)
+            && summary.contains("mock_1-a:draw")
+            && summary.contains("mock_1-a.echo")
+    );
+    let tools = get("")
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert!(!tools.iter().any(|t| t["id"] == remote));
+    assert!(tools.iter().any(|t| t["id"] == "mock_1-a:draw"));
+    assert_eq!(
+        get(&format!("/{remote}")).send().await.unwrap().status(),
+        404
+    );
+    let error = app
+        .generate(
+            d,
+            Generate {
+                model_id: Some(remote),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Cloud models are unavailable in local-only Spaces."
+    );
+    assert_eq!(app.plugins.info(MOCK).unwrap().status, PluginStatus::Idle);
+    app.plugins.stop_all().await;
+}
+
+#[tokio::test]
+async fn cloud_image_routes_aliases_and_hands_off_keys_only_in_rpc() {
+    let (tmp, store, b, _) = fixture();
+    let dir = tmp.path();
+    let mut manifest = mock_manifest(dir);
+    manifest["id"] = json!("cloud-image");
+    std::fs::write(dir.join("sietch-plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        dir.join("reference-specs.json"),
+        json!([{"generatorId":generate::GEMINI,"label":"Plugin Gemini","cloud":true}]).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("action-specs.json"), "[]").unwrap();
+    std::fs::write(dir.join("check-cloud-keys"), "").unwrap();
+    std::fs::write(
+        dir.join("secrets.json"),
+        json!({"geminiApiKey":"mock-google-secret","openaiApiKey":"mock-openai-secret"})
+            .to_string(),
+    )
+    .unwrap();
+    let app = Backend::start(store, Settings::new(dir.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let info = app.plugins.install(dir).await.unwrap();
+    assert_eq!(info.status, PluginStatus::Running);
+    assert_eq!(info.config, json!({}));
+    app.plugins
+        .update_config("cloud-image", json!({"googleApiKey":"  "}))
+        .await
+        .unwrap();
+    let d = &b.space_dir;
+    let id = format!("cloud-image:{}", generate::GEMINI);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |path: &str| {
+        client
+            .get(format!("{}{path}", app.url))
+            .bearer_auth(&app.token)
+    };
+    let tools = get("/tools")
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["id"], id);
+    assert_eq!(tools[0]["cloud"], true);
+    assert_eq!(
+        get(&format!("/tools/{}", generate::GEMINI))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["id"],
+        id
+    );
+    let summary = app.tool_context(d, None).1.unwrap();
+    assert_eq!(summary.matches(generate::GEMINI).count(), 1);
+    assert!(summary.contains(&id));
+    for model_id in [None, Some(generate::GEMINI.to_string())] {
+        assert_eq!(app.generation_method(model_id.as_deref()), "Plugin Gemini");
+        let art = app
+            .generate(
+                d,
+                Generate {
+                    model_id,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(art.recipe.unwrap().model.as_deref(), Some(id.as_str()));
+    }
+    let cache = dir.join("plugin-cache/cloud-image.json");
+    let cache_hash = || {
+        serde_json::from_slice::<Value>(&std::fs::read(&cache).unwrap()).unwrap()["key"]
+            ["config_hash"]
+            .clone()
+    };
+    let original_hash = cache_hash();
+    assert!(original_hash.is_array());
+    std::fs::write(
+        dir.join("secrets.json"),
+        json!({"geminiApiKey":"rotated-secret","openaiApiKey":"mock-openai-secret"}).to_string(),
+    )
+    .unwrap();
+    let info = app
+        .plugins
+        .update_config("cloud-image", json!({"googleApiKey":"mock-google-secret"}))
+        .await
+        .unwrap();
+    assert_eq!(info.status, PluginStatus::Running);
+    assert_eq!(info.config, json!({}));
+    assert_eq!(cache_hash(), original_hash);
+    assert!(!app
+        .plugins
+        .logs("cloud-image")
+        .unwrap()
+        .join(" ")
+        .contains("mock-google-secret"));
+    for file in ["plugins.json", "plugin-cache/cloud-image.json"] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(!text.contains("mock-google-secret") && !text.contains("mock-openai-secret"));
+    }
+    app.store.set_local_only(d, true).unwrap();
+    assert!(app.tool_context(d, None).1.is_none());
+    assert_eq!(
+        get(&format!("/tools/{}", generate::GEMINI))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        get("/plugins")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!([])
+    );
+    // A fresh manager has no session overrides. Blank stored keys also mask any
+    // developer environment variables, making this cache test deterministic.
+    app.plugins.stop_all().await;
+    std::fs::remove_file(dir.join("check-cloud-keys")).unwrap();
+    let fresh = test_manager(dir);
+    fresh.start_all().await;
+    assert_eq!(
+        fresh.info("cloud-image").unwrap().status,
+        PluginStatus::Idle
+    );
+    fresh.stop_all().await;
+    std::fs::write(
+        dir.join("secrets.json"),
+        json!({"geminiApiKey":"","openaiApiKey":"mock-openai-secret"}).to_string(),
+    )
+    .unwrap();
+    fresh.start_all().await;
+    assert_eq!(
+        fresh.info("cloud-image").unwrap().status,
+        PluginStatus::Running
+    );
+    assert_ne!(cache_hash(), original_hash);
+    fresh.stop_all().await;
+    app.plugins.set_enabled("cloud-image", false).await.unwrap();
+    app.store.set_local_only(d, false).unwrap();
+    assert!(app.cloud_models(d).contains(&generate::GEMINI));
+    app.plugins.stop_all().await;
 }
 
 #[tokio::test]
@@ -8136,4 +8412,439 @@ async fn bridge_plan_containment_and_placement() {
             .all(|&(a, b, c, d)| x + w <= a || a + c <= x || y + h <= b || b + d <= y));
         rects.push((x, y, w, h));
     }
+}
+
+#[tokio::test]
+async fn plugin_action_permissions_follow_run_and_live_description() {
+    let (tmp, store, board, _) = fixture();
+    let dir = tmp.path();
+    let app = Backend::start(store, Settings::new(dir.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    mock_manifest(dir);
+    let specs = dir.join("action-specs.json");
+    std::fs::write(
+        &specs,
+        json!([
+            {"id":"safe","label":"Safe","description":"","readOnly":true,"touchesMedia":false},
+            {"id":"legacy","label":"Legacy","description":""},
+            {"id":"view","label":"View","description":"","readOnly":true,"touchesMedia":true},
+            {"id":"write","label":"Write","description":"","readOnly":false,"touchesMedia":false}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    app.plugins.install(dir).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |run: &str, action: &str, query: bool| {
+        let mut request = client
+            .post(format!("{}/plugins/{MOCK}/{action}", app.url))
+            .bearer_auth(&app.token);
+        if query {
+            request = request.query(&[("runId", run)]);
+        }
+        request
+            .json(&json!({"runId":if query {"ignored"} else {run}}))
+            .send()
+    };
+    for (run, plan, blind) in [
+        ("plan", true, false),
+        ("blind", false, true),
+        ("both", true, true),
+    ] {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: run.into(),
+                space_dir: board.space_dir.clone(),
+                access_mode: plan.then_some(AgentAccessMode::Plan),
+                blind_mode: blind,
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+        for (action, allowed) in [
+            ("safe", true),
+            ("view", !blind),
+            ("write", !plan),
+            ("legacy", false),
+            ("unknown", false),
+        ] {
+            for query in [false, true] {
+                assert_eq!(
+                    post(run, action, query).await.unwrap().status(),
+                    if allowed { 200 } else { 403 },
+                    "{run} {action} {query}"
+                );
+            }
+        }
+    }
+    app.plugins.stop_all().await;
+    std::fs::write(
+        specs,
+        json!([{"id":"safe","label":"Changed","description":""}]).to_string(),
+    )
+    .unwrap();
+    app.plugins.start_all().await;
+    assert_eq!(app.plugins.info(MOCK).unwrap().status, PluginStatus::Idle);
+    assert_eq!(post("plan", "safe", true).await.unwrap().status(), 403);
+    app.plugins.stop_all().await;
+}
+
+#[tokio::test]
+async fn plugin_discovery_cache_startup_and_wake() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut manifest = mock_manifest(dir);
+    let host = test_manager(dir);
+    let live = host.install(dir).await.unwrap();
+    let cache = dir.join(format!("plugin-cache/{MOCK}.json"));
+    let raw = std::fs::read_to_string(&cache).unwrap();
+    assert!(!raw.contains("doctor") && !raw.contains(&live.doctor[0].detail));
+    host.stop_all().await;
+    let host = test_manager(dir);
+    host.start_all().await;
+    let idle = host.info(MOCK).unwrap();
+    assert_eq!(idle.status, PluginStatus::Idle);
+    assert!(idle.healthy && idle.doctor.is_empty() && host.logs(MOCK).unwrap().is_empty());
+    assert_eq!(idle.actions[0].id, "echo");
+    assert_eq!(idle.generators[0].generator_id, "draw");
+    assert_eq!(
+        host.run_action(MOCK, "echo", json!({}), None)
+            .await
+            .unwrap()["action"],
+        "echo"
+    );
+    assert_eq!(host.info(MOCK).unwrap().status, PluginStatus::Running);
+    host.stop_all().await;
+    host.start_all().await;
+    host.wake_for_options(&format!("{MOCK}:draw"))
+        .await
+        .unwrap();
+    assert_eq!(host.info(MOCK).unwrap().status, PluginStatus::Running);
+    host.stop_all().await;
+    host.start_all().await;
+    assert!(!host.diagnose(MOCK).await.unwrap().doctor.is_empty());
+    host.stop_all().await;
+
+    let registry = dir.join("plugins.json");
+    let mut items: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    items[0]["config"] = json!({"key":"private-test-value"});
+    std::fs::write(registry, items.to_string()).unwrap();
+    host.start_all().await;
+    assert_eq!(host.info(MOCK).unwrap().status, PluginStatus::Running);
+    assert!(!std::fs::read_to_string(&cache)
+        .unwrap()
+        .contains("private-test-value"));
+    host.stop_all().await;
+    let mut stale: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    stale["key"]["command_len"] = json!(0);
+    std::fs::write(&cache, stale.to_string()).unwrap();
+    host.start_all().await;
+    assert_eq!(host.info(MOCK).unwrap().status, PluginStatus::Running);
+    host.stop_all().await;
+    for (key, value) in [
+        ("version", json!("2")),
+        ("activation", json!("eager")),
+        ("idleTimeoutSecs", json!(0)),
+    ] {
+        manifest["activation"] = json!("on-demand");
+        manifest[key] = value;
+        std::fs::write(dir.join("sietch-plugin.json"), manifest.to_string()).unwrap();
+        for pass in 0..2 {
+            host.start_all().await;
+            let expected = if pass == 1 && key == "version" {
+                PluginStatus::Idle
+            } else {
+                PluginStatus::Running
+            };
+            assert_eq!(
+                host.info(MOCK).unwrap().status,
+                expected,
+                "{key} pass {pass}"
+            );
+            host.stop_all().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn plugin_card_actions_and_theme_manifest_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let host = test_manager(dir);
+    let manifest = json!({"id":"demo","name":"Demo","version":"1","protocolVersion":2,"backend":{"type":"ui-only"},
+        "panels":[{"id":"fx","title":"FX","entry":"fx.html"}],
+        "cardActions":[
+            {"id":"run","label":"Run","backendAction":"echo","targets":[]},
+            {"id":"open","label":"Open","mode":"panel","panelId":"fx","icon":"wand","targets":["image","video"],"multiSelect":true},
+            {"id":"ask","label":"Ask","mode":"prompt","promptTemplate":"Explain"}],
+        "themes":[{"id":"night","label":"Night","hint":"Dark","tokens":{"--color-deep":"#123","--mx-shadow":"0 2px 4px rgba(0,0,0,.5)"},
+            "preview":{"bg":"#000","tile":"#aaa","rim":"rgb(0 0 0 / 30%)","ink":"#fff"}}]});
+    let write = |m: &Value| std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+    write(&manifest);
+    let info = host.install(dir).await.unwrap();
+    assert_eq!(info.status, PluginStatus::Running);
+    assert_eq!(info.card_actions[0].id, "card-action:demo:run");
+    assert_eq!(info.card_actions[0].targets, [PluginCardTarget::Any]);
+    assert_eq!(info.card_actions[0].mode, PluginCardActionMode::Action);
+    assert_eq!(info.themes[0].id, "plugin:demo:night");
+    assert_eq!(info.themes[0].base, PluginThemeBase::Dark);
+    for (pointer, bad) in [
+        ("/cardActions/0/backendAction", json!(" ")),
+        ("/cardActions/1/panelId", Value::Null),
+        ("/cardActions/1/panelId", json!("missing")),
+        ("/cardActions/1/id", json!("run")),
+        ("/cardActions/1/icon", json!("unsafe icon")),
+        ("/cardActions/2/promptTemplate", json!("x".repeat(2001))),
+        ("/themes/0/tokens", json!({"--unknown":"red"})),
+        ("/themes/0/preview/bg", json!("url(x)")),
+        ("/themes/0/label", json!(" ")),
+        ("/themes/0/hint", json!("x".repeat(101))),
+        ("/themes", json!(vec![manifest["themes"][0].clone(); 9])),
+        (
+            "/cardActions",
+            json!(vec![manifest["cardActions"][0].clone(); 17]),
+        ),
+    ] {
+        let mut m = manifest.clone();
+        *m.pointer_mut(pointer).unwrap() = bad;
+        write(&m);
+        assert!(host.install(dir).await.is_err(), "{pointer}");
+    }
+    for bad in [
+        "red; background: url(x)",
+        "UrL(x)",
+        "EXPRESSION(x)",
+        "/*x*/",
+        "@import",
+        "javascript:x",
+        "{x}",
+        "red\n",
+        "a\0b",
+        &"x".repeat(121),
+    ] {
+        let mut m = manifest.clone();
+        m["themes"][0]["tokens"]["--color-deep"] = json!(bad);
+        write(&m);
+        assert!(host.install(dir).await.is_err(), "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn stage_three_manifest_and_renderer() {
+    let (tmp, store, _, _) = fixture();
+    let dir = tmp.path();
+    let app = Backend::start(store, Settings::new(dir.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let m = json!({"protocolVersion":2,"id":"demo","name":"Demo","version":"1","backend":{"type":"ui-only"},
+ "cardRenderers":[{"id":"draw","entry":"index.html","title":"Draw","match":{"mimeTypes":["image/"]},"priority":101}],
+ "slashCommands":[{"id":"ask","name":"ask","label":"Ask","mode":"prompt","promptTemplate":"Explain"}],
+ "composerControls":[{"id":"pick","kind":"select","label":"Pick","options":[{"value":"a","label":"A"}]},{"id":"more","kind":"toggle","label":"More","promptPrefix":"Detail"},{"id":"go","kind":"action","label":"Go","backendAction":"go"}]});
+    std::fs::write(dir.join("index.html"), "renderer").unwrap();
+    let write = |m: &Value| std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+    for (path, v) in [
+        ("/cardRenderers/0/match", json!({})),
+        ("/cardRenderers/0/match", json!({"extensions":[".SVG"]})),
+        ("/cardRenderers/0/entry", json!("../index.html")),
+        ("/cardRenderers/0/entry", json!("missing.html")),
+        (
+            "/cardRenderers",
+            json!(vec![m["cardRenderers"][0].clone(); 5]),
+        ),
+        ("/slashCommands/0/name", json!("compact")),
+        ("/slashCommands/0/name", json!("Bad")),
+        ("/slashCommands/0/name", json!("_bad")),
+        ("/slashCommands/0/mode", json!("panel")),
+        ("/slashCommands/0/mode", json!("action")),
+        ("/slashCommands/0/promptTemplate", json!(" ")),
+        ("/composerControls/0/options", json!([])),
+        (
+            "/composerControls/0/options",
+            json!(vec![m["composerControls"][0]["options"][0].clone(); 2]),
+        ),
+        ("/composerControls/1/promptPrefix", json!(" ")),
+        ("/composerControls/2/backendAction", Value::Null),
+    ] {
+        let mut bad = m.clone();
+        *bad.pointer_mut(path).unwrap() = v;
+        write(&bad);
+        assert!(app.plugins.install(dir).await.is_err(), "{path}");
+    }
+    let mut bad = m.clone();
+    bad["hooks"] = json!([{"id":"save","action":"save","event":"beforeCommit"}]);
+    write(&bad);
+    assert!(app
+        .plugins
+        .install(dir)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("ui-only"));
+    write(&m);
+    let info = app.plugins.install(dir).await.unwrap();
+    assert_eq!(info.card_renderers[0].priority, 100);
+    assert_eq!(info.card_renderers[0].id, "card-renderer:demo:draw");
+    assert!(info.slash_commands[0].auto_send);
+    assert_eq!(info.composer_controls[0].id, "composer-control:demo:pick");
+    let session = app.card_renderer_session("demo", "draw").unwrap();
+    assert_eq!(
+        session.media_base_url,
+        format!("{}/plugin-media/{}", app.url, app.ui_nonce)
+    );
+    let url = session.renderer_url;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(
+        client.get(&url).send().await.unwrap().text().await.unwrap(),
+        "renderer"
+    );
+    assert_eq!(
+        client
+            .get(url.replace(&app.ui_nonce, "wrong"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    app.plugins.set_enabled("demo", false).await.unwrap();
+    assert!(app.card_renderer_session("demo", "draw").is_err());
+    assert_eq!(client.get(url).send().await.unwrap().status(), 404);
+    for (plugin, name) in [("shader-lab", "shader-lab"), ("shader-probe", "shader-fx")] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins")
+            .join(plugin);
+        let info = app.plugins.install(&root).await.unwrap();
+        assert_eq!(info.slash_commands[0].name, name);
+    }
+    app.plugins.stop_all().await;
+}
+
+#[tokio::test]
+async fn stage_three_live_hooks() {
+    let (tmp, store, b, _) = fixture();
+    let root = tmp.path();
+    let mut m = mock_manifest(root);
+    m["hooks"] = json!([
+ {"id":"save","action":"echo","event":"beforeCommit","timeoutMs":1},
+ {"id":"generated","action":"echo","event":"afterGenerate","timeoutMs":8000},
+ {"id":"select","action":"echo","event":"onSelectionChange"},
+ {"id":"video","action":"echo","event":"beforeCommit","mediaKinds":["video"]}]);
+    std::fs::write(root.join("sietch-plugin.json"), m.to_string()).unwrap();
+    let app = Backend::start(store, Settings::new(root.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let info = app.plugins.install(root).await.unwrap();
+    assert_eq!(
+        info.hooks
+            .iter()
+            .map(|h| h.timeout_ms.unwrap())
+            .collect::<Vec<_>>(),
+        [5000, 100, 3000, 1500]
+    );
+    let d = &b.space_dir;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let post = |route: &str, body: Value| {
+        client
+            .post(format!("{}/{route}", app.url))
+            .bearer_auth(&app.token)
+            .json(&body)
+            .send()
+    };
+    let save = |label: &str| {
+        post(
+            "commit",
+            json!({"spaceDir":d,"path":"scratch/sample.png","label":label,"metadata":{"keep":2}}),
+        )
+    };
+    let a = save("original")
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(a["label"], "updated");
+    assert_eq!(a["annotation"], "hook note");
+    assert_eq!(a["recipe"]["metadata"], json!({"keep":2,"extra":1}));
+    assert_eq!(a["recipe"]["stage"], "draft");
+    assert!(a["recipe"]["runId"].is_null());
+    let cancel = save("cancel").await.unwrap();
+    assert_eq!(cancel.status(), 422);
+    assert_eq!(cancel.text().await.unwrap(), "Rejected");
+    assert_eq!(app.store.board(d).unwrap().artifacts.len(), 1);
+    assert_eq!(
+        save("slow").await.unwrap().json::<Value>().await.unwrap()["label"],
+        "slow"
+    );
+    let generate = |run: Option<&str>| {
+        post(
+            "generate",
+            json!({"spaceDir":d,"runId":run,"modelId":"mock_1-a:draw","prompt":"test","params":{"batchCount":3}}),
+        )
+    };
+    let result = generate(None).await.unwrap();
+    assert!(
+        result.status().is_success(),
+        "{}",
+        result.text().await.unwrap()
+    );
+    let events = || {
+        std::fs::read_to_string(root.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect::<Vec<_>>()
+    };
+    wait_for_probe(|| events().len() >= 6).await;
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "blind".into(),
+            blind_mode: true,
+            space_dir: d.clone(),
+            status: "running".into(),
+            ..Default::default()
+        },
+        tx,
+    )
+    .unwrap();
+    assert!(post(
+        "commit",
+        json!({"path":"scratch/sample.png","label":"cancel","runId":"blind"})
+    )
+    .await
+    .unwrap()
+    .status()
+    .is_success());
+    assert!(generate(Some("blind")).await.unwrap().status().is_success());
+    for i in 0..20 {
+        app.set_selection(
+            d,
+            SelectionSnapshot {
+                artifact_ids: vec![i.to_string()],
+                section_ids: vec!["s".into()],
+                note_ids: vec!["n".into()],
+            },
+        )
+        .unwrap();
+    }
+    wait_for_probe(|| events().iter().any(|v| v["hook"] == "onSelectionChange")).await;
+    app.plugins.stop_all().await;
+    let log = events();
+    assert_eq!(log.len(), 7, "{log:?}");
+    assert_eq!(log[0]["mediaKind"], "image");
+    assert_eq!(log[3]["hook"], "afterGenerate");
+    assert_eq!(log[3]["prompt"], "test");
+    assert_eq!(log[3]["modelId"], "mock_1-a:draw");
+    assert!(Path::new(log[3]["artifact"]["filePath"].as_str().unwrap()).is_file());
+    assert_eq!(
+        log[6],
+        json!({"hook":"onSelectionChange","spaceDir":d,"artifactIds":["19"],"sectionIds":["s"],"noteIds":["n"]})
+    );
 }

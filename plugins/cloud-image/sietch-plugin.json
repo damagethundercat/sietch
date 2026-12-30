@@ -1,0 +1,26 @@
+{
+  "protocolVersion": 2,
+  "id": "cloud-image",
+  "name": "클라우드 이미지 생성",
+  "version": "0.1.0",
+  "description": "Google Gemini와 OpenAI 호환 API로 이미지를 생성하고 편집합니다.",
+  "activation": "on-demand",
+  "idleTimeoutSecs": 300,
+  "platforms": ["windows", "macos", "linux"],
+  "capabilities": ["generate"],
+  "backend": {
+    "type": "stdio-jsonrpc",
+    "command": {
+      "windows": "target/release/sietch-plugin-cloud-image.exe",
+      "default": "target/release/sietch-plugin-cloud-image"
+    }
+  },
+  "settingsSchema": [
+    {"key":"googleApiKey","kind":"text","label":"Google Gemini API 키","placeholder":"비워두면 Sietch 기본 Google API 키 사용"},
+    {"key":"openaiApiKey","kind":"text","label":"OpenAI API 키","placeholder":"비워두면 Sietch 기본 OpenAI API 키 사용"},
+    {"key":"googleBaseUrl","kind":"text","label":"Google API 기본 URL (선택)","defaultValue":"https://generativelanguage.googleapis.com"},
+    {"key":"openaiBaseUrl","kind":"text","label":"OpenAI 호환 API 기본 URL (선택)","defaultValue":"https://api.openai.com"},
+    {"key":"extraGoogleModels","kind":"text","label":"추가 Google 이미지 모델 ID (쉼표·줄바꿈 구분)"},
+    {"key":"extraOpenaiModels","kind":"text","label":"추가 OpenAI 호환 이미지 모델 ID (쉼표·줄바꿈 구분)"}
+  ]
+}

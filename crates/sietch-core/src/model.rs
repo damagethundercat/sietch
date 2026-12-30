@@ -128,6 +128,20 @@ pub struct SpaceSummary {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub custom_acp_providers: Vec<AcpProviderSpec>,
+    #[serde(default = "default_acp_id")]
+    pub acp_provider_id: String,
+    #[serde(default)]
+    pub acp_model: String,
+    #[serde(default)]
+    pub acp_access_mode: AgentAccessMode,
+    #[serde(default = "default_effort")]
+    pub acp_reasoning_effort: String,
+    #[serde(default)]
+    pub acp_providers: Vec<AcpProviderStatus>,
+    #[serde(default)]
+    pub acp_available: bool,
     pub context_guard: crate::settings::ContextGuardConfig,
     #[serde(default)]
     pub harness: crate::settings::HarnessConfig,
@@ -191,6 +205,16 @@ pub struct AppSettings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
+    #[serde(default)]
+    pub custom_acp_providers: Option<Vec<AcpProviderSpec>>,
+    #[serde(default)]
+    pub acp_provider_id: Option<String>,
+    #[serde(default)]
+    pub acp_model: Option<String>,
+    #[serde(default)]
+    pub acp_access_mode: Option<AgentAccessMode>,
+    #[serde(default)]
+    pub acp_reasoning_effort: Option<String>,
     pub context_guard: Option<crate::settings::ContextGuardConfig>,
     #[serde(default)]
     pub harness: Option<crate::settings::HarnessConfig>,
@@ -240,6 +264,8 @@ pub struct SettingsUpdate {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectionSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_ids: Vec<String>,
     pub artifact_ids: Vec<String>,
     pub note_ids: Vec<String>,
 }
@@ -288,6 +314,8 @@ pub struct Generate {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Import {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -495,6 +523,34 @@ pub enum AgentEvent {
     },
 }
 
+pub(crate) fn default_acp_id() -> String {
+    "opencode".into()
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpProviderSpec {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub builtin: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpProviderStatus {
+    pub spec: AcpProviderSpec,
+    pub available: bool,
+    pub resolved_path: Option<String>,
+    pub version: Option<String>,
+}
 pub(crate) fn default_effort() -> String {
     "medium".into()
 }
@@ -518,6 +574,7 @@ pub enum AgentProvider {
     #[default]
     Codex,
     Antigravity,
+    Acp,
     Claude,
 }
 
@@ -542,6 +599,8 @@ pub struct SteerResult {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_provider_id: Option<String>,
     #[serde(default)]
     pub blind_mode: bool,
     #[serde(default)]
@@ -735,6 +794,8 @@ pub struct UsageSnapshot {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_provider_id: Option<String>,
     #[serde(default)]
     pub blind_mode: bool,
     #[serde(default)]
@@ -833,6 +894,8 @@ pub struct PluginFieldSchema {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginGeneratorSpec {
+    #[serde(default)]
+    pub cloud: bool,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub prompt_guides: HashMap<String, PromptGuideSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -868,6 +931,10 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginActionSpec {
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default = "default_true")]
+    pub touches_media: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_group: Option<String>,
     pub id: String,
@@ -943,9 +1010,115 @@ pub struct PluginWidgetSpec {
     pub popover: Option<PluginWidgetPopover>,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginActivation {
+    #[default]
+    OnDemand,
+    Eager,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginCardTarget {
+    Image,
+    Video,
+    Audio,
+    Mask,
+    Note,
+    Section,
+    Any,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginCardActionMode {
+    #[default]
+    Action,
+    Panel,
+    Prompt,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCardActionSpec {
+    pub id: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub action_id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<PluginCardTarget>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub mode: PluginCardActionMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginThemeBase {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemePreview {
+    pub bg: String,
+    pub tile: String,
+    pub rim: String,
+    pub ink: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemeSpec {
+    pub id: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub theme_id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub base: PluginThemeBase,
+    pub tokens: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PluginThemePreview>,
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub card_renderers: Vec<PluginCardRendererSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slash_commands: Vec<PluginSlashCommandSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composer_controls: Vec<PluginComposerControlSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<PluginHookSpec>,
+
+    #[serde(default)]
+    pub activation: PluginActivation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub card_actions: Vec<PluginCardActionSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<PluginThemeSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub widgets: Vec<PluginWidgetSpec>,
     #[serde(default)]
@@ -1177,6 +1350,8 @@ pub struct ProviderAccount {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1436,4 +1611,151 @@ pub enum HostTransport {
     Local,
     Direct,
     Relay,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCardRendererMatch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_kinds: Vec<MediaKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mime_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipe_plugin_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipe_methods: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCardRendererSpec {
+    pub id: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub renderer_id: String,
+    pub title: String,
+    pub entry: String,
+    pub r#match: PluginCardRendererMatch,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub interactive: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCardRendererSessionInfo {
+    pub renderer_url: String,
+    pub media_base_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Copy, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PluginSlashCommandMode {
+    Prompt,
+    Action,
+    Panel,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSlashCommandSpec {
+    pub id: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub command_id: String,
+    pub name: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub mode: PluginSlashCommandMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_template: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_send: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Copy, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PluginComposerControlKind {
+    Toggle,
+    Select,
+    Action,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginComposerControlOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_prefix: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginComposerControlSpec {
+    pub id: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub control_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub kind: PluginComposerControlKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub default_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<PluginComposerControlOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Copy, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PluginHookEvent {
+    BeforeCommit,
+    AfterGenerate,
+    OnSelectionChange,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHookSpec {
+    pub id: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub hook_id: String,
+    pub event: PluginHookEvent,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_kinds: Vec<MediaKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<i64>,
 }

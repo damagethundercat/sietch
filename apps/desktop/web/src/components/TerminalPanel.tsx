@@ -5,14 +5,14 @@ import { RotateCcw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useHostApi } from "../lib/useHostApi";
 import { errorText, onTerminalData, onTerminalExit } from "../api";
-import { isGlassTheme } from "../lib/theme";
-import type { AppTheme } from "../types";
+import { isGlassTheme, useTheme } from "../lib/theme";
+import type { BuiltinTheme, PluginThemeSpec } from "../types";
 
 interface Props {
   tileId: string;
   /** The shell starts here. */
   spaceDir: string;
-  theme: AppTheme;
+  theme: BuiltinTheme;
   /** Height covered by the floating tile header. */
   topInset?: number;
   onClose: () => void;
@@ -41,7 +41,13 @@ const LIGHT: ITheme = {
 };
 /** Fully transparent on glass: the tile behind already carries the tint. */
 const GLASS: ITheme = { ...DARK, background: "rgba(0, 0, 0, 0)", foreground: "#f2f2f5", brightBlack: "#b4b4bd" };
-const xtermTheme = (theme: AppTheme) => (theme === "light" ? LIGHT : isGlassTheme(theme) ? GLASS : DARK);
+const HEX = /^#[0-9a-f]{6}$/i;
+function xtermTheme(theme: BuiltinTheme, plugin?: PluginThemeSpec): ITheme {
+  const base = theme === "light" ? LIGHT : isGlassTheme(theme) ? GLASS : DARK;
+  // xterm takes no CSS variables. Plain hex colors keep the terminal in step with the tile around it.
+  const { "--color-sheet": sheet = "", "--color-fg": fg = "" } = plugin?.tokens ?? {};
+  return { ...base, ...(HEX.test(sheet) ? { background: sheet, cursorAccent: sheet } : {}), ...(HEX.test(fg) ? { foreground: fg } : {}) };
+}
 
 /** Spawns and closes of one id run in order. A remounted tile reuses its id, so a late close would end the new shell. */
 const queues = new Map<string, Promise<void>>();
@@ -57,14 +63,15 @@ export function TerminalPanel({ tileId, spaceDir, theme, topInset = 0, onClose }
   const restart = useRef(() => {});
   /** Why there is no shell, or null while one runs. */
   const [ended, setEnded] = useState<string | null>(null);
-  const initialTheme = useRef(theme);
+  const { pluginTheme } = useTheme();
+  const initialTheme = useRef(xtermTheme(theme, pluginTheme));
 
   useEffect(() => {
     const ptyId = `${tileId}-${crypto.randomUUID().slice(0, 8)}`;
     const el = host.current!;
     const term = new Terminal({
       allowTransparency: true, cursorBlink: true, fontFamily: FONT, fontSize: 13, lineHeight: 1.25,
-      minimumContrastRatio: 4.5, scrollback: 5000, theme: xtermTheme(initialTheme.current),
+      minimumContrastRatio: 4.5, scrollback: 5000, theme: initialTheme.current,
     });
     terminal.current = term;
     const fitter = new FitAddon();
@@ -181,8 +188,8 @@ export function TerminalPanel({ tileId, spaceDir, theme, topInset = 0, onClose }
   }, [tileId, spaceDir]);
 
   useEffect(() => {
-    if (terminal.current) terminal.current.options.theme = xtermTheme(theme);
-  }, [theme]);
+    if (terminal.current) terminal.current.options.theme = xtermTheme(theme, pluginTheme);
+  }, [theme, pluginTheme]);
 
   return (
     <div className="terminal-panel flex h-full min-h-0 flex-col bg-sheet" style={{ paddingTop: topInset }}>

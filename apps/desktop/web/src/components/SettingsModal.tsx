@@ -1,4 +1,4 @@
-import { access, accessOptions, agentOptions, effortLabels, hasFastMode, Menu, Picker, profileSettings, providerKey } from "./AgentControls";
+import { access, accessOptions, agentOptions, effortLabels, effortTitle, hasFastMode, Menu, Picker, profileSettings, providerKey, providerModels, reasoningEfforts } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   BookOpen, Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Keyboard,
@@ -9,12 +9,14 @@ import { HarnessSettings } from "./HarnessSettings";
 import { PluginsSettings } from "./PluginsSettings";
 import { RemoteSettings } from "./RemoteSettings";
 import { SkillsSettings } from "./SkillsSettings";
-import { ProviderLogo, providerNames } from "./ProviderLogo";
-import type { HostEntry, PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
-import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
+import { ProviderLogo, providerLabel, providerNames } from "./ProviderLogo";
+import type { HostEntry, AcpProviderSpec, PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, BuiltinTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
+import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, usePluginThemes, useTheme } from "../lib/theme";
+import { isPluginThemeId, themeSwatch } from "../lib/pluginThemes";
 import { compactTokens, defaultContextWindow, pct, refreshUsage, resetClock, resetCountdown, useUsage } from "../lib/usage";
 import { QuotaWindowToggle } from "./QuotaRings";
 import { UI_SCALES, setUiScale, useUiScale, setQuotaPosition, setToggle, useQuotaPosition, useToggle, type TogglePref } from "../lib/prefs";
+import { acpCommandLine, acpProvidersOf, DEFAULT_ACP_PROVIDER, defaultAcpProviderId, EMPTY_ACP_DRAFT, parseAcpDraft, shortVersion } from "../lib/acp";
 import { ModalSurface } from "./ModalSurface";
 import { osLabel } from "../lib/hosts";
 
@@ -341,6 +343,7 @@ export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initia
                           <div className="flex h-11 items-center gap-2.5 pr-2.5 pl-4">
                             <ProviderLogo provider={id} size={16} />
                             <h4 className="text-[13.5px] font-medium text-fg" title={version ?? undefined}>{title}</h4>
+                            {available && version && <VersionPill version={version} />}
                             <span className="text-[12px] text-fg-muted tabular-nums">{available ? `계정 ${accounts.length}개` : "CLI 미감지"}</span>
                             <div className="ml-auto flex items-center gap-0.5">
                               <button className={`icon-btn h-7! w-7! ${quiet}`} title="다시 확인" aria-label={`${title} 다시 확인`} disabled={locked} onClick={refresh}>
@@ -375,6 +378,11 @@ export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initia
                     })}
                   </div>
                 </section>
+                <AcpProviders settings={settings} disabled={locked} adding={editing === "acp:"} setAdding={(on) => setEditing(on ? "acp:" : null)} save={save}
+                  onRefresh={() => mutate(async () => {
+                    const acpProviders = await api.listAcpProviders();
+                    return { ...settings, acpProviders, acpAvailable: acpProviders.some((p) => p.available) };
+                  }, undefined, "ACP 에이전트 상태를 확인하지 못했습니다")} />
                 <Card title="자동 이어달리기">
                   <SwitchRow title="한도 도달 시 자동 전환" description="실행 중 크레딧·한도에 도달하면 같은 프로바이더의 다음 활성 계정으로 자동 이어달리기"
                     on={settings.autoFailover} disabled={locked} onClick={() => void save({ autoFailover: !settings.autoFailover })} />
@@ -440,7 +448,7 @@ export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initia
   );
 }
 
-const SWATCH: Record<AppTheme, { bg: string; tile: string; rim: string; ink: string; glass?: boolean }> = {
+const SWATCH: Record<BuiltinTheme, { bg: string; tile: string; rim: string; ink: string; glass?: boolean }> = {
   dark: { bg: "#18181b", tile: "#111113", rim: "rgba(255,255,255,0.1)", ink: "rgba(233,233,233,0.5)" },
   light: { bg: "#e8e8ec", tile: "#f8f8fa", rim: "rgba(0,0,0,0.1)", ink: "rgba(24,24,27,0.35)" },
   "glass-anime": { bg: "", tile: "rgba(17,17,21,0.6)", rim: "rgba(255,255,255,0.2)", ink: "rgba(244,244,246,0.6)", glass: true },
@@ -450,6 +458,7 @@ const IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 
 function Appearance({ onToast }: { onToast: Props["onToast"] }) {
   const { theme, customWallpaper, glassBlur, glassOpacity } = useTheme();
+  const pluginThemes = usePluginThemes();
   const scale = useUiScale();
   const glass = isGlassTheme(theme);
   const fileName = customWallpaper.split(/[\\/]/).pop();
@@ -479,8 +488,10 @@ function Appearance({ onToast }: { onToast: Props["onToast"] }) {
         </div>
       </div>
       <div role="radiogroup" aria-label="테마" className="grid grid-cols-2 gap-2 p-3 @[560px]:grid-cols-4">
-        {THEMES.map(({ id, label, hint }) => {
-          const sw = SWATCH[id];
+        {[
+          ...THEMES.map((t) => ({ ...t, sw: SWATCH[t.id] })),
+          ...pluginThemes.map((t) => ({ id: t.id as AppTheme, label: t.label, hint: t.hint, sw: { ...themeSwatch(t, SWATCH[t.base]), glass: false } })),
+        ].map(({ id, label, hint, sw }) => {
           const bg = sw.glass
             ? `${toCssUrl(id === theme && customWallpaper ? localMediaSrc(customWallpaper) : bundledWallpaper(id))} center / cover, ${id === "liquid-glass" ? "#0d1324" : "#0c0c11"}`
             : sw.bg;
@@ -501,8 +512,11 @@ function Appearance({ onToast }: { onToast: Props["onToast"] }) {
               </span>
               <span className="flex items-start justify-between gap-1.5 px-1">
                 <span className="min-w-0">
-                  <span className="block text-[12.5px] leading-snug font-medium text-fg">{label}</span>
-                  <span className="mt-0.5 block text-[11.5px] leading-snug whitespace-normal text-fg-muted">{hint}</span>
+                  <span className="block text-[12.5px] leading-snug font-medium [overflow-wrap:anywhere] whitespace-normal text-fg">{label}</span>
+                  {hint && <span className="mt-0.5 block text-[11.5px] leading-snug whitespace-normal text-fg-muted">{hint}</span>}
+                  {isPluginThemeId(id) && (
+                    <span className="mt-1 inline-block rounded-[4px] border-[0.5px] border-line-2 px-1 text-[10.5px] leading-[15px] text-fg-muted">플러그인</span>
+                  )}
                 </span>
                 {theme === id && <Check size={14} className="mt-px shrink-0 text-accent" />}
               </span>
@@ -595,6 +609,104 @@ function QuotaPlacement() {
         <QuotaWindowToggle />
       </div>
     </Card>
+  );
+}
+
+/** The number alone. The full version string is in the tooltip. */
+function VersionPill({ version }: { version: string }) {
+  return <span className={badge + " max-w-[120px] truncate font-mono tabular-nums"} title={version}>{shortVersion(version)}</span>;
+}
+
+/** CLIs that speak ACP. They sign in by themselves, so there is only something to detect here. */
+function AcpProviders({ settings, disabled, adding, setAdding, save, onRefresh }: {
+  settings: AppSettings; disabled: boolean; adding: boolean; setAdding: (on: boolean) => void;
+  save: (update: SettingsUpdate, message?: string) => Promise<boolean>; onRefresh: () => Promise<boolean>;
+}) {
+  const [probing, setProbing] = useState(false);
+  const providers = acpProvidersOf(settings);
+  const custom = settings.customAcpProviders ?? [];
+  const refresh = async () => {
+    setProbing(true);
+    await onRefresh();
+    setProbing(false);
+  };
+  const remove = (id: string) => void save({
+    customAcpProviders: custom.filter((c) => c.id !== id),
+    // The saved choice has to stay a provider that exists.
+    ...(settings.acpProviderId === id && { acpProviderId: DEFAULT_ACP_PROVIDER, acpModel: "" }),
+  }, "ACP 프로바이더를 삭제했습니다");
+  return (
+    <Card title="ACP 에이전트 프로바이더" action={
+      <div className="flex items-center gap-1">
+        <button className={`flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[12px] text-fg-soft hover:bg-hover hover:text-fg disabled:opacity-50 ${quiet}`}
+          disabled={disabled} aria-busy={probing} onClick={() => void refresh()}>
+          <RefreshCw size={12} className={probing ? "animate-spin" : ""} />상태 새로고침
+        </button>
+        <AddButton onClick={() => setAdding(true)}>커스텀 ACP 추가</AddButton>
+      </div>
+    }>
+      {adding && (
+        <AcpForm taken={[...providers.map((p) => p.spec.id), ...custom.map((c) => c.id)]} disabled={disabled} cancel={() => setAdding(false)}
+          commit={async (spec) => {
+            if (await save({ customAcpProviders: [...custom, spec] }, `${spec.name} 프로바이더를 추가했습니다`)) setAdding(false);
+          }} />
+      )}
+      {providers.map(({ spec, available, version, resolvedPath }) => {
+        const command = acpCommandLine(spec);
+        return (
+          <div key={spec.id} data-acp-provider={spec.id} className="flex items-center gap-3 px-4 py-3">
+            <ProviderLogo provider="acp" size={16} />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="truncate text-[13px] font-medium text-fg" title={spec.id}>{spec.name}</span>
+                <span className={badge + " flex items-center gap-1"}><Dot active={available} />{available ? "설치됨" : "미설치"}</span>
+                {available && version && <VersionPill version={version} />}
+              </div>
+              <div className="mt-0.5 truncate font-mono text-[11.5px] leading-[18px] text-fg-muted" title={resolvedPath || command}>
+                {command}{spec.defaultModel && ` · ${spec.defaultModel}`}
+              </div>
+            </div>
+            {custom.some((c) => c.id === spec.id) && <RemoveButton name={spec.name} disabled={disabled} onRemove={() => remove(spec.id)} />}
+          </div>
+        );
+      })}
+      {!providers.length && <p className={muted + " px-4 py-3.5"}>감지된 정보가 없습니다. 상태를 새로고침하세요.</p>}
+      <p className={muted + " px-4 py-2.5"}>로그인과 사용량은 각 CLI에서 관리합니다. 커스텀 명령은 이 컴퓨터에서 그대로 실행되므로 신뢰하는 프로그램만 추가하세요.</p>
+    </Card>
+  );
+}
+
+function AcpForm({ taken, disabled, commit, cancel }: {
+  taken: string[]; disabled: boolean; commit: (spec: AcpProviderSpec) => void; cancel: () => void;
+}) {
+  const [draft, setDraft] = useState(EMPTY_ACP_DRAFT);
+  const { spec, errors } = parseAcpDraft(draft, taken);
+  const inputs = [
+    ["id", "ID", "my-agent", 48], ["name", "이름", "My Agent", 60], ["command", "실행 명령", "my-agent 또는 전체 경로", 1000],
+    ["args", "인자 (공백 구분)", "acp --stdio", 2000], ["defaultModel", "기본 모델 (선택)", "CLI 기본 모델", 200],
+  ] as const;
+  // An empty field is not a mistake yet.
+  const problem = inputs.map(([key]) => draft[key].trim() && errors[key]).find(Boolean);
+  return (
+    <form aria-label="커스텀 ACP 추가" className="space-y-3 px-4 py-3.5" onSubmit={(event) => {
+      event.preventDefault();
+      if (spec && !disabled) commit(spec);
+    }}>
+      <div className="grid gap-x-3 gap-y-2.5 @[460px]:grid-cols-2">
+        {inputs.map(([key, name, placeholder, maxLength], index) => (
+          <label key={key} className="grid min-w-0 gap-1 text-[12px] text-fg-muted">{name}
+            <input autoFocus={index === 0} className={field + " outline-none! focus:border-line-3" + (key === "name" ? "" : " font-mono")} placeholder={placeholder}
+              maxLength={maxLength} spellCheck={false} autoComplete="off" autoCapitalize="off" value={draft[key]}
+              aria-invalid={!!draft[key].trim() && !!errors[key]} onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} />
+          </label>
+        ))}
+      </div>
+      <div className="flex items-center justify-end gap-2">
+        <span role="status" className="mr-auto min-w-0 text-[12px] leading-[18px] text-danger">{problem}</span>
+        <button type="button" className={`${button} btn-ghost`} onClick={cancel}>취소</button>
+        <button className={primary(!!spec)} disabled={!spec || disabled}>추가</button>
+      </div>
+    </form>
   );
 }
 
@@ -816,10 +928,11 @@ function ProfileItem({ profile, settings, disabled, onDefault, onEdit, onRemove 
   profile: AgentProfile; settings: AppSettings; disabled: boolean; onDefault: () => void; onEdit: () => void; onRemove: () => void;
 }) {
   const isDefault = settings.defaultProfileId === profile.id;
-  const model = profile.model ? settings[`${providerKey(profile.provider)}Models`].find((m) => m.slug === profile.model)?.displayName ?? profile.model : "기본 모델";
+  const model = profile.model ? providerModels(settings, profile.provider).find((m) => m.slug === profile.model)?.displayName ?? profile.model : "기본 모델";
+  const acp = profile.provider === "acp";
   const detail = [
-    model, effortLabels[profile.reasoningEffort] ?? profile.reasoningEffort, access.find((a) => a.value === profile.accessMode)?.label,
-    settings.accounts.find((a) => a.id === profile.accountId)?.label ?? "자동",
+    acp && providerLabel("acp", profile.acpProviderId ?? defaultAcpProviderId(settings), settings.acpProviders), model, effortLabels[profile.reasoningEffort] ?? profile.reasoningEffort, access.find((a) => a.value === profile.accessMode)?.label,
+    !acp && (settings.accounts.find((a) => a.id === profile.accountId)?.label ?? "자동"),
     hasFastMode(profile.provider) && profile.fastMode && "Fast",
     !!profile.contextWindow && `컨텍스트 ${compactTokens(profile.contextWindow)}`,
   ].filter(Boolean).join(" · ");
@@ -851,10 +964,14 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
     ?? { id: "", name: "", provider: "codex", model: "", reasoningEffort: settings.codexReasoningEffort, accessMode: settings.codexAccessMode });
   const set = (patch: Partial<AgentProfile>) => setDraft((d) => ({ ...d, ...patch }));
   const { provider } = draft;
-  const models = settings[`${providerKey(provider)}Models`];
+  const models = providerModels(settings, provider);
+  const acp = provider === "acp";
+  const acpProviders = acpProvidersOf(settings);
+  const acpProviderId = acp ? draft.acpProviderId ?? defaultAcpProviderId(settings) : undefined;
+  const acpProvider = acpProviders.find((p) => p.spec.id === acpProviderId);
   // What a run with this draft would use, so an effort the model lacks is never shown or saved.
   const { model, reasoningEffort, fastMode } = agentOptions(profileSettings(settings, draft), provider);
-  const efforts = models.find((m) => m.slug === model)?.reasoningEfforts ?? [];
+  const efforts = reasoningEfforts(settings, provider, model);
   const accounts = settings.accounts.filter((a) => a.provider === provider);
   const [limit, setLimit] = useState(profile?.contextWindow ? String(profile.contextWindow / 1000) : "");
   const contextWindow = parseLimit(limit);
@@ -865,7 +982,7 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
     <form className="space-y-3 px-4 py-3.5" onSubmit={(event) => {
       event.preventDefault();
       if (ready) commit({
-        ...draft, name: draft.name.trim(), role: draft.role?.trim() || undefined, reasoningEffort: reasoningEffort || "medium", fastMode,
+        ...draft, acpProviderId, model: draft.model.trim(), name: draft.name.trim(), role: draft.role?.trim() || undefined, reasoningEffort: reasoningEffort || "medium", fastMode,
         systemPrompt: draft.systemPrompt?.trim() || undefined, notes: draft.notes?.trim() || undefined, contextWindow: contextWindow ?? undefined,
       });
     }}>
@@ -873,24 +990,43 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
         <input autoFocus required className={field + " flex-[2]"} aria-label="이름" placeholder="이름" maxLength={40} value={draft.name} onChange={(e) => set({ name: e.target.value })} />
         <input className={field + " flex-1"} aria-label="역할" placeholder="역할 (예: 구현)" maxLength={12} value={draft.role ?? ""} onChange={(e) => set({ role: e.target.value })} />
       </div>
-      <ProviderSegments value={provider} onChange={(next) => next !== provider && set({ provider: next, model: "", accountId: undefined, ...(!hasFastMode(next) && { fastMode: undefined }) })} />
+      <ProviderSegments value={provider} onChange={(next) => next !== provider && set({ provider: next, acpProviderId: undefined, model: "", accountId: undefined, ...(!hasFastMode(next) && { fastMode: undefined }) })} />
       <div className="grid gap-x-8 gap-y-2 @[460px]:grid-cols-2">
-        <div className={cell}>모델
-          <Picker title="모델" value={draft.model} change={(value) => set({ model: value })}
-            options={[{ value: "", label: "기본값" }, ...models.map((m) => ({ value: m.slug, label: m.displayName }))]} />
-        </div>
+        {acp && (
+          <div className={cell}>ACP 프로바이더
+            <Picker title="ACP 프로바이더" value={acpProviderId} change={(value) => value !== acpProviderId && set({ acpProviderId: value, model: "" })}
+              options={[
+                ...acpProviders.map(({ spec, available }) => ({ value: spec.id, label: spec.name, desc: available ? undefined : "미설치" })),
+                // Deleted in the meantime.
+                ...(acpProvider ? [] : [{ value: acpProviderId!, label: acpProviderId!, desc: "등록되지 않음" }]),
+              ]} />
+          </div>
+        )}
+        {acp ? (
+          <label className={cell}>모델
+            <input className={field + " h-[26px]! w-[150px] font-mono outline-none! focus:border-line-3"} placeholder={acpProvider?.spec.defaultModel || "CLI 기본 모델"} maxLength={200}
+              spellCheck={false} autoComplete="off" value={draft.model} onChange={(event) => set({ model: event.target.value })} />
+          </label>
+        ) : (
+          <div className={cell}>모델
+            <Picker title="모델" value={draft.model} change={(value) => set({ model: value })}
+              options={[{ value: "", label: "기본값" }, ...models.map((m) => ({ value: m.slug, label: m.displayName }))]} />
+          </div>
+        )}
         <div className={cell}>추론 강도
-          {efforts.length ? <Picker title="추론 강도" value={reasoningEffort} change={(value) => set({ reasoningEffort: value })}
+          {efforts.length ? <Picker title={effortTitle(provider)} value={reasoningEffort} change={(value) => set({ reasoningEffort: value })}
             options={efforts.map((value) => ({ value, label: effortLabels[value] ?? value }))} /> : <span className={muted}>모델 기본값</span>}
         </div>
         <div className={cell}>실행 모드
           <Picker title="실행 모드" value={draft.accessMode} options={accessOptions(provider)}
             change={(value) => set({ accessMode: value as AgentProfile["accessMode"] })} />
         </div>
-        <div className={cell}>계정
-          <Picker title="계정" value={draft.accountId ?? ""} change={(value) => set({ accountId: value || undefined })}
-            options={[{ value: "", label: "자동 (Failover)" }, ...accounts.map((a) => ({ value: a.id, label: a.label }))]} />
-        </div>
+        {!acp && (
+          <div className={cell}>계정
+            <Picker title="계정" value={draft.accountId ?? ""} change={(value) => set({ accountId: value || undefined })}
+              options={[{ value: "", label: "자동 (Failover)" }, ...accounts.map((a) => ({ value: a.id, label: a.label }))]} />
+          </div>
+        )}
         <label className={cell}>컨텍스트 한도 (K 토큰)
           <input className={field + " h-[26px]! w-[104px] text-right tabular-nums"} inputMode="decimal" placeholder="모델 기본값" value={limit}
             aria-invalid={badLimit} title={badLimit ? `${LIMIT_K.min}–${LIMIT_K.max.toLocaleString("ko-KR")} 사이로 입력하세요` : "비워 두면 모델 기본값을 사용합니다"}
@@ -918,7 +1054,7 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
 function ProviderSegments({ value, onChange }: { value: AgentProvider; onChange: (provider: AgentProvider) => void }) {
   return (
     <div role="group" aria-label="프로바이더" className="flex flex-wrap gap-1">
-      {(["codex", "claude", "antigravity"] as const).map((id) => (
+      {(["codex", "claude", "antigravity", "acp"] as const).map((id) => (
         <button key={id} type="button" aria-pressed={value === id} className={`segment flex items-center gap-1.5 aria-pressed:border-line-3! ${quiet}`} onClick={() => onChange(id)}>
           <ProviderLogo provider={id} size={12} />{providerNames[id]}
         </button>

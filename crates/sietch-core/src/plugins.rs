@@ -1,4 +1,7 @@
 use crate::*;
+use sha2::{Digest, Sha256};
+mod contributions;
+mod hooks;
 use anyhow::{anyhow, ensure, Context, Result};
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
@@ -32,6 +35,23 @@ struct Registration {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    card_renderers: Vec<PluginCardRendererSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slash_commands: Vec<PluginSlashCommandSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    composer_controls: Vec<PluginComposerControlSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hooks: Vec<PluginHookSpec>,
+
+    #[serde(skip)]
+    manifest_hash: [u8; 32],
+    #[serde(default)]
+    activation: PluginActivation,
+    #[serde(default)]
+    card_actions: Vec<PluginCardActionSpec>,
+    #[serde(default)]
+    themes: Vec<PluginThemeSpec>,
     #[serde(default)]
     panels: Vec<Panel>,
     #[serde(default)]
@@ -84,7 +104,7 @@ fn current_platform() -> &'static str {
     std::env::consts::OS
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Panel {
     id: String,
@@ -197,7 +217,10 @@ impl Manifest {
         } else {
             dir.join("plugin.json")
         };
-        let m: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let bytes = fs::read(path)?;
+        let mut m: Self = serde_json::from_slice(&bytes)?;
+        m.manifest_hash = Sha256::digest(&bytes).into();
+        m.prepare_contributions(dir)?;
         widget_specs(&m.id, &m.widgets)?;
         panel_specs(&m.id, &m.panels)?;
         ensure!(
@@ -397,7 +420,52 @@ enum Dispatch {
     Generate(Arc<Execution>, ProgressContext),
     Cancel(Arc<Execution>),
 }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Description {
+    panels: Option<Vec<Panel>>,
+    resource_group: Option<String>,
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    generators: Vec<PluginGeneratorSpec>,
+    #[serde(default)]
+    actions: Vec<PluginActionSpec>,
+    settings_schema: Option<Vec<PluginFieldSchema>>,
+    #[serde(default, skip_serializing)]
+    doctor: Vec<PluginDoctorCheck>,
+    healthy: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+struct CacheKey {
+    manifest_hash: [u8; 32],
+    command_modified: SystemTime,
+    command_len: u64,
+    config_hash: [u8; 32],
+}
+impl Manifest {
+    fn cache_key(&self, info: &PluginInfo, config: &Value) -> Option<CacheKey> {
+        if self.activation == PluginActivation::Eager || self.idle_timeout_secs == Some(0) {
+            return None;
+        }
+        let meta = fs::metadata(Path::new(&info.path).join(self.command().ok()?)).ok()?;
+        Some(CacheKey {
+            manifest_hash: self.manifest_hash,
+            command_modified: meta.modified().ok()?,
+            command_len: meta.len(),
+            config_hash: Sha256::digest(serde_json::to_vec(config).ok()?).into(),
+        })
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct CachedDescription<T = Description> {
+    key: CacheKey,
+    description: T,
+}
+
 struct Runtime {
+    cloud_image: bool,
+    cache_key: Option<CacheKey>,
     activity: Mutex<Activity>,
     rpc: Arc<Rpc>,
     send: mpsc::Sender<Vec<u8>>,
@@ -465,7 +533,28 @@ impl Runtime {
         } else {
             permit.send(line);
         }
-        rx.await.context("Plugin disconnected")?
+        let reply = rx.await.context("Plugin disconnected")?;
+        if self.cloud_image && matches!(method, "plugin.describe" | "plugin.generate") {
+            // Reject accidental echoes before a response can reach discovery, recipes or logs.
+            let text = match &reply {
+                Ok(value) => value.to_string(),
+                Err(error) => error.to_string(),
+            };
+            for name in ["googleApiKey", "openaiApiKey"] {
+                if let Some(key) = params["config"][name]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|k| k.len() >= 12)
+                {
+                    let quoted = serde_json::to_string(key)?;
+                    ensure!(
+                        !text.contains(&quoted[1..quoted.len() - 1]),
+                        "Cloud plugin response contained credentials"
+                    );
+                }
+            }
+        }
+        reply
     }
     async fn stop(&self) {
         if let Some(tx) = self.shutdown.lock().unwrap().take() {
@@ -493,7 +582,7 @@ fn bridge_plugin_json(info: &PluginInfo, full: bool) -> Value {
         .actions
         .iter()
         .map(|a| {
-            let mut action = json!({"id":a.id,"label":a.label,"description":a.description});
+            let mut action = json!({"id":a.id,"label":a.label,"description":a.description,"readOnly":a.read_only,"touchesMedia":a.touches_media});
             if let Some(group) = &a.resource_group {
                 action["resourceGroup"] = json!(group);
             }
@@ -515,7 +604,7 @@ fn bridge_plugin_json(info: &PluginInfo, full: bool) -> Value {
             field
         }).collect();
         let mut generator=json!({
-            "modelId":g.model_id,"pluginId":g.plugin_id,"generatorId":g.generator_id,
+            "cloud":g.cloud,"modelId":g.model_id,"pluginId":g.plugin_id,"generatorId":g.generator_id,
             "label":g.label,"description":g.description,"mediaKind":g.media_kind,
             "supportsReferences":g.supports_references,"supportsMask":g.supports_mask,
             "resourceGroup":g.resource_group
@@ -749,12 +838,29 @@ fn option_guide<'a>(
         .get(f.options.iter().find(|o| o.value == v)?.guide_id.as_ref()?)
 }
 impl Discovery {
-    fn build(entries: &BTreeMap<String, Entry>) -> Self {
+    fn build(entries: &BTreeMap<String, Entry>, local_only: bool) -> Self {
         let mut out = Self::default();
         for full in [false, true] {
             let mut list = Vec::new();
             for entry in entries.values() {
                 let p = &entry.info;
+                let filtered;
+                let p = if local_only && p.generators.iter().any(|g| g.cloud) {
+                    if p.generators.iter().all(|g| g.cloud)
+                        && p.actions.is_empty()
+                        && p.panels.is_empty()
+                    {
+                        continue;
+                    }
+                    filtered = {
+                        let mut info = p.clone();
+                        info.generators.retain(|g| !g.cloud);
+                        info
+                    };
+                    &filtered
+                } else {
+                    p
+                };
                 let view = bridge_plugin_json(p, full);
                 out.details.entry(p.id.clone()).or_default()[full as usize] = encoded(&view);
                 list.push(view);
@@ -809,8 +915,12 @@ impl Discovery {
             out.ids.push(id);
         };
         for p in active.clone() {
-            for g in p.generators.iter().filter(|g| g.available) {
-                let mut op = json!({"id":g.model_id,"kind":"generator","pluginId":p.id,"output":g.media_kind,
+            for g in p
+                .generators
+                .iter()
+                .filter(|g| g.available && !(local_only && g.cloud))
+            {
+                let mut op = json!({"id":g.model_id,"cloud":g.cloud,"kind":"generator","pluginId":p.id,"output":g.media_kind,
                 "supportsReferences":g.supports_references,"supportsMask":g.supports_mask});
                 if let Some(group) = g.resource_group.as_ref().or(p.resource_group.as_ref()) {
                     op["resourceGroup"] = json!(group);
@@ -821,7 +931,7 @@ impl Discovery {
         }
         for p in active {
             for a in &p.actions {
-                let mut op = json!({"id":format!("{}.{}",p.id,a.id),"kind":"action","pluginId":p.id,"endpoint":format!("/plugins/{}/{}",p.id,a.id)});
+                let mut op = json!({"id":format!("{}.{}",p.id,a.id),"kind":"action","pluginId":p.id,"readOnly":a.read_only,"touchesMedia":a.touches_media,"endpoint":format!("/plugins/{}/{}",p.id,a.id)});
                 if !a.description.is_empty() {
                     op["description"] = json!(a.description);
                 }
@@ -898,12 +1008,12 @@ impl Discovery {
 #[derive(Default)]
 struct DiscoveryCache {
     revision: AtomicU64,
-    snapshot: Mutex<Option<Arc<Discovery>>>,
+    snapshot: Mutex<[Option<Arc<Discovery>>; 2]>,
 }
 impl DiscoveryCache {
     fn invalidate(&self) {
         let mut cache = self.snapshot.lock().unwrap();
-        *cache = None;
+        *cache = [None, None];
         self.revision.fetch_add(1, Ordering::Release);
     }
 }
@@ -1004,6 +1114,8 @@ impl Drop for GroupGuard {
 }
 #[derive(Clone)]
 pub struct PluginManager {
+    selections: hooks::Selections,
+    selection_hooks: Arc<std::sync::atomic::AtomicBool>,
     pub commit: CommitHandler,
     pub gpu: Arc<Mutex<Option<GpuCallback>>>,
     cache: Arc<DiscoveryCache>,
@@ -1012,6 +1124,7 @@ pub struct PluginManager {
     groups: Gates,
     watcher: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     path: PathBuf,
+    cloud_overrides: Arc<Mutex<Value>>,
     entries: Arc<Mutex<BTreeMap<String, Entry>>>,
     reload_seqs: Arc<Mutex<HashMap<String, u64>>>,
     plugin_locks: Gates,
@@ -1025,6 +1138,8 @@ impl PluginManager {
         let cache = Arc::new(DiscoveryCache::default());
         let updates = cache.clone();
         Self {
+            selections: Default::default(),
+            selection_hooks: Default::default(),
             commit: Default::default(),
             gpu: Default::default(),
             cache,
@@ -1039,6 +1154,7 @@ impl PluginManager {
             groups: Default::default(),
             watcher: Default::default(),
             path: settings_dir.join("plugins.json"),
+            cloud_overrides: Default::default(),
             entries: Default::default(),
             reload_seqs: Default::default(),
             plugin_locks: Default::default(),
@@ -1066,11 +1182,13 @@ impl PluginManager {
         self.cache.revision.load(Ordering::Acquire)
     }
     pub(crate) fn discovery(&self) -> Arc<Discovery> {
-        self.cache
-            .snapshot
-            .lock()
-            .unwrap()
-            .get_or_insert_with(|| Arc::new(Discovery::build(&self.entries.lock().unwrap())))
+        self.discovery_for_policy(false)
+    }
+    pub(crate) fn discovery_for_policy(&self, local_only: bool) -> Arc<Discovery> {
+        self.cache.snapshot.lock().unwrap()[local_only as usize]
+            .get_or_insert_with(|| {
+                Arc::new(Discovery::build(&self.entries.lock().unwrap(), local_only))
+            })
             .clone()
     }
     pub fn record_usage(&self, space_dir: &str, operation_id: &str) {
@@ -1102,9 +1220,29 @@ impl PluginManager {
         }
     }
     fn changed(&self) {
+        {
+            let entries = self.entries.lock().unwrap();
+            self.selection_hooks.store(
+                entries.values().any(|e| {
+                    e.info.enabled
+                        && e.info.supported
+                        && e.info
+                            .hooks
+                            .iter()
+                            .any(|h| h.event == PluginHookEvent::OnSelectionChange)
+                }),
+                Ordering::Release,
+            );
+        }
         (self.change)(self.list())
     }
-    fn spawn(&self, m: &Manifest, dir: &Path, logs: Logs) -> Result<Arc<Runtime>> {
+    fn spawn(
+        &self,
+        m: &Manifest,
+        dir: &Path,
+        logs: Logs,
+        cache_key: Option<CacheKey>,
+    ) -> Result<Arc<Runtime>> {
         let mut cmd = Command::new(dir.join(m.command()?));
         cmd.args(&m.backend.args)
             .envs(&m.backend.env)
@@ -1129,7 +1267,10 @@ impl PluginManager {
             logs: logs.clone(),
             ..Default::default()
         });
+        let cloud_image = m.id == "cloud-image";
         let runtime = Arc::new(Runtime {
+            cloud_image,
+            cache_key,
             activity: Mutex::new(Activity {
                 active: 0,
                 last_activity: Instant::now(),
@@ -1142,7 +1283,10 @@ impl PluginManager {
         let stderr_logs = logs.clone();
         let stderr = tokio::spawn(async move {
             while let Ok(Some(line)) = errors.next_line().await {
-                log(&stderr_logs, line);
+                // Unstructured provider diagnostics may include request credentials.
+                if !cloud_image {
+                    log(&stderr_logs, line);
+                }
             }
         });
         let reader = rpc.clone();
@@ -1248,12 +1392,87 @@ impl PluginManager {
             Default::default()
         }
     }
-    async fn describe(runtime: &Arc<Runtime>, info: &mut PluginInfo, m: &Manifest) -> Result<()> {
+    fn cache_path(&self, id: &str) -> PathBuf {
+        self.path
+            .with_file_name("plugin-cache")
+            .join(format!("{id}.json"))
+    }
+    fn restore_cache(&self, info: &mut PluginInfo, m: &Manifest, key: &CacheKey) -> Result<()> {
+        let cached: CachedDescription =
+            serde_json::from_slice(&fs::read(self.cache_path(&info.id))?)?;
+        ensure!(
+            &cached.key == key && cached.description.healthy,
+            "Stale plugin discovery"
+        );
+        Self::apply_description(info, m, cached.description)?;
+        info.doctor.clear();
+        info.status = PluginStatus::Idle;
+        Ok(())
+    }
+    pub(crate) fn cloud_image_enabled(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .get("cloud-image")
+            .is_some_and(|e| e.info.enabled && e.info.supported)
+    }
+
+    // The registry and PluginInfo retain the original config. Only RPCs get the keys.
+    fn rpc_config(&self, info: &PluginInfo) -> Value {
+        let mut config = info.config.clone();
+        if info.id == "cloud-image" {
+            let settings = settings::Settings::new(self.path.parent().unwrap().into());
+            let overrides = self.cloud_overrides.lock().unwrap().clone();
+            for (name, url_key, default_url, google) in [
+                (
+                    "googleApiKey",
+                    "googleBaseUrl",
+                    "https://generativelanguage.googleapis.com",
+                    true,
+                ),
+                (
+                    "openaiApiKey",
+                    "openaiBaseUrl",
+                    "https://api.openai.com",
+                    false,
+                ),
+            ] {
+                if overrides[name].is_string() {
+                    config[name] = overrides[name].clone();
+                }
+                let custom_host = config[url_key].as_str().is_some_and(|u| {
+                    let u = u.trim().trim_end_matches('/');
+                    !u.is_empty() && !u.eq_ignore_ascii_case(default_url)
+                });
+                if !custom_host && config[name].as_str().is_none_or(|s| s.trim().is_empty()) {
+                    if let Ok(Some(key)) = settings.key(google) {
+                        config[name] = Value::String(key);
+                    }
+                }
+            }
+        }
+        config
+    }
+
+    fn cloud_cache_config(mut config: Value) -> Value {
+        for name in ["googleApiKey", "openaiApiKey"] {
+            config[name] = json!(config[name].as_str().is_some_and(|s| !s.trim().is_empty()));
+        }
+        config
+    }
+
+    async fn describe(
+        &self,
+        runtime: &Arc<Runtime>,
+        info: &mut PluginInfo,
+        m: &Manifest,
+    ) -> Result<()> {
+        let config = self.rpc_config(info);
         let mut description = timeout(
             Duration::from_secs(20),
             runtime.call(
                 "plugin.describe",
-                json!({"config":info.config,"hostPlatform":current_platform()}),
+                json!({"config":config,"hostPlatform":current_platform()}),
                 None,
             ),
         )
@@ -1278,22 +1497,39 @@ impl PluginManager {
                 spec["generatorId"] = json!(generator);
             }
         }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Description {
-            panels: Option<Vec<Panel>>,
-            resource_group: Option<String>,
-            idle_timeout_secs: Option<u64>,
-            #[serde(default)]
-            generators: Vec<PluginGeneratorSpec>,
-            #[serde(default)]
-            actions: Vec<PluginActionSpec>,
-            settings_schema: Option<Vec<PluginFieldSchema>>,
-            #[serde(default)]
-            doctor: Vec<PluginDoctorCheck>,
-            healthy: bool,
-        }
         let desc: Description = serde_json::from_value(description)?;
+        // A refreshed description still belongs to the executable and manifest
+        // used at spawn, even if either was replaced while the process ran.
+        let cache = runtime.cache_key.and_then(|mut key| {
+            if runtime.cloud_image {
+                // Keys may have changed since spawn, including during a live diagnosis.
+                key.config_hash =
+                    Sha256::digest(serde_json::to_vec(&Self::cloud_cache_config(config)).ok()?)
+                        .into();
+            }
+            serde_json::to_vec(&CachedDescription {
+                key,
+                description: &desc,
+            })
+            .ok()
+        });
+        Self::apply_description(info, m, desc)?;
+        runtime.activity.lock().unwrap().last_activity = Instant::now();
+        if let Some(bytes) = cache {
+            let path = self.cache_path(&info.id);
+            if let Err(e) = fs::create_dir_all(path.parent().unwrap())
+                .map_err(anyhow::Error::from)
+                .and_then(|_| store::atomic(&path, &bytes))
+            {
+                log(
+                    &runtime.rpc.logs,
+                    format!("Cannot cache plugin discovery: {e}"),
+                );
+            }
+        }
+        Ok(())
+    }
+    fn apply_description(info: &mut PluginInfo, m: &Manifest, desc: Description) -> Result<()> {
         let mut ids = std::collections::HashSet::new();
         for id in desc.actions.iter().map(|a| &a.id) {
             ensure!(
@@ -1303,12 +1539,27 @@ impl PluginManager {
         }
         ids.clear();
         for g in &desc.generators {
+            ensure!(
+                !g.generator_id.is_empty()
+                    && !g.generator_id.contains([':', '/', '\\'])
+                    && g.plugin_id == info.id
+                    && g.model_id == format!("{}:{}", info.id, g.generator_id),
+                "Invalid generator identity"
+            );
             ensure!(ids.insert(&g.generator_id), "Duplicate generator ID");
+        }
+        let panels = panel_specs(&info.id, desc.panels.as_deref().unwrap_or(&m.panels))?;
+        for a in &m.card_actions {
+            if let Some(id) = &a.panel_id {
+                ensure!(
+                    panels.iter().any(|p| &p.panel_id == id),
+                    "Unknown card action panel"
+                );
+            }
         }
         info.resource_group = desc.resource_group.or(info.resource_group.take());
         info.idle_timeout_secs = desc.idle_timeout_secs.or(info.idle_timeout_secs);
-        runtime.activity.lock().unwrap().last_activity = Instant::now();
-        info.panels = panel_specs(&info.id, desc.panels.as_deref().unwrap_or(&m.panels))?;
+        info.panels = panels;
         info.generators = desc.generators;
         info.actions = desc.actions;
         info.doctor = desc.doctor;
@@ -1319,7 +1570,7 @@ impl PluginManager {
         info.status = PluginStatus::Running;
         Ok(())
     }
-    async fn activate(&self, r: Registration) -> PluginInfo {
+    async fn activate(&self, r: Registration, startup: bool) -> PluginInfo {
         let logs = self.detach(&r.id).await;
         let reload_seq = {
             let mut seqs = self.reload_seqs.lock().unwrap();
@@ -1342,6 +1593,13 @@ impl PluginManager {
             let m = Manifest::read(dir)?;
             ensure!(m.id == r.id, "Manifest id changed");
             ui_only = m.backend.kind == "ui-only";
+            info.card_renderers = m.card_renderers.clone();
+            info.slash_commands = m.slash_commands.clone();
+            info.composer_controls = m.composer_controls.clone();
+            info.hooks = m.hooks.clone();
+            info.activation = m.activation;
+            info.card_actions = m.card_actions.clone();
+            info.themes = m.themes.clone();
             info.resource_group = m.resource_group.clone();
             info.idle_timeout_secs = m.idle_timeout_secs;
             info.panels = panel_specs(&m.id, &m.panels)?;
@@ -1371,9 +1629,19 @@ impl PluginManager {
                 }];
                 return Ok(());
             }
+            let cache_key = if info.id == "cloud-image" {
+                m.cache_key(&info, &Self::cloud_cache_config(self.rpc_config(&info)))
+            } else {
+                m.cache_key(&info, &info.config)
+            };
+            if startup
+                && cache_key.is_some_and(|key| self.restore_cache(&mut info, &m, &key).is_ok())
+            {
+                return Ok(());
+            }
             let runtime = {
                 let mut entries = self.entries.lock().unwrap();
-                let runtime = self.spawn(&m, dir, logs.clone())?;
+                let runtime = self.spawn(&m, dir, logs.clone(), cache_key)?;
                 entries.insert(
                     r.id.clone(),
                     Entry {
@@ -1385,7 +1653,7 @@ impl PluginManager {
                 );
                 runtime
             };
-            Self::describe(&runtime, &mut info, &m).await?;
+            self.describe(&runtime, &mut info, &m).await?;
             Ok(())
         }
         .await;
@@ -1427,7 +1695,7 @@ impl PluginManager {
                     let manager = self.clone();
                     tasks.spawn(async move {
                         // Reload under the plugin lock to avoid resurrecting a removed registration.
-                        if let Err(e) = manager.reload(&r.id).await {
+                        if let Err(e) = manager.update(&r.id, None, None, true).await {
                             eprintln!("Plugin startup: {e}");
                         }
                     });
@@ -1461,7 +1729,7 @@ impl PluginManager {
             self.save(&items)?;
             r
         };
-        Ok(self.activate(r).await)
+        Ok(self.activate(r, false).await)
     }
     pub async fn remove(&self, id: &str) -> Result<()> {
         let _lock = gate(&self.plugin_locks, id).lock_owned().await;
@@ -1474,6 +1742,9 @@ impl PluginManager {
             self.save(&items)?;
         }
         self.detach(id).await;
+        if id == "cloud-image" {
+            *self.cloud_overrides.lock().unwrap() = Value::Null;
+        }
         self.changed();
         Ok(())
     }
@@ -1482,6 +1753,7 @@ impl PluginManager {
         id: &str,
         enabled: Option<bool>,
         config: Option<Value>,
+        startup: bool,
     ) -> Result<PluginInfo> {
         let _lock = gate(&self.plugin_locks, id).lock_owned().await;
         let item = {
@@ -1495,23 +1767,34 @@ impl PluginManager {
             if let Some(v) = enabled {
                 item.enabled = v;
             }
-            if let Some(v) = config {
-                ensure!(v.is_object(), "Expected config object");
+            let mut overrides = None;
+            if let Some(mut v) = config {
+                let fields = v.as_object_mut().context("Expected config object")?;
+                if id == "cloud-image" {
+                    // Explicit overrides live only for this manager's lifetime.
+                    overrides = Some(json!({
+                        "googleApiKey": fields.remove("googleApiKey"),
+                        "openaiApiKey": fields.remove("openaiApiKey"),
+                    }));
+                }
                 item.config = v;
             }
             let item = item.clone();
             if persist {
                 self.save(&items)?;
             }
+            if let Some(keys) = overrides {
+                *self.cloud_overrides.lock().unwrap() = keys;
+            }
             item
         };
-        Ok(self.activate(item).await)
+        Ok(self.activate(item, startup).await)
     }
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<PluginInfo> {
-        self.update(id, Some(enabled), None).await
+        self.update(id, Some(enabled), None, false).await
     }
     pub async fn reload(&self, id: &str) -> Result<PluginInfo> {
-        self.update(id, None, None).await
+        self.update(id, None, None, false).await
     }
     pub async fn diagnose(&self, id: &str) -> Result<PluginInfo> {
         let lock = gate(&self.plugin_locks, id).lock_owned().await;
@@ -1532,7 +1815,7 @@ impl PluginManager {
         info.settings_schema = m.settings_schema.clone();
         info.resource_group = m.resource_group.clone();
         info.idle_timeout_secs = m.idle_timeout_secs;
-        Self::describe(runtime, &mut info, &m).await?;
+        self.describe(runtime, &mut info, &m).await?;
         {
             let mut entries = self.entries.lock().unwrap();
             let entry = entries
@@ -1550,7 +1833,7 @@ impl PluginManager {
         Ok(info)
     }
     pub async fn update_config(&self, id: &str, config: Value) -> Result<PluginInfo> {
-        self.update(id, None, Some(config)).await
+        self.update(id, None, Some(config), false).await
     }
     pub fn logs(&self, id: &str) -> Result<Vec<String>> {
         let logs = self
@@ -1646,7 +1929,7 @@ impl PluginManager {
                 .into_iter()
                 .find(|r| r.id == id)
                 .context("Unknown plugin")?;
-            self.activate(r).await;
+            self.activate(r, false).await;
         }
         let (runtime, info) = self.running(id)?;
         runtime.activity.lock().unwrap().active += 1;
@@ -1720,6 +2003,22 @@ impl PluginManager {
             .insert(group.into(), id.into());
         Ok(guard)
     }
+    pub(crate) async fn wake_for_options(&self, operation: &str) -> Result<()> {
+        if let Some((id, _)) = operation.split_once([':', '.']) {
+            if self.discovery().contracts.contains_key(operation)
+                && self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_some_and(|entry| entry.info.status == PluginStatus::Idle)
+            {
+                self.ensure_running(id).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run_action(
         &self,
         id: &str,
@@ -1727,12 +2026,36 @@ impl PluginManager {
         params: Value,
         space_dir: Option<String>,
     ) -> Result<Value> {
+        self.run_checked_action(id, action, params, space_dir, |_| true)
+            .await?
+            .context("Action denied")
+    }
+
+    // None indicates a policy denial. Check again after waking so a stale
+    // discovery snapshot cannot authorize a changed backend operation.
+    pub(crate) async fn run_checked_action(
+        &self,
+        id: &str,
+        action: &str,
+        params: Value,
+        space_dir: Option<String>,
+        permits: impl Fn(Option<&PluginActionSpec>) -> bool,
+    ) -> Result<Option<Value>> {
+        {
+            let entries = self.entries.lock().unwrap();
+            let spec = entries
+                .get(id)
+                .and_then(|e| e.info.actions.iter().find(|a| a.id == action));
+            if !permits(spec) {
+                return Ok(None);
+            }
+        }
         let (job, info) = self.ensure_running(id).await?;
-        let spec = info
-            .actions
-            .iter()
-            .find(|a| a.id == action)
-            .context("Unknown plugin action")?;
+        let spec = info.actions.iter().find(|a| a.id == action);
+        if !permits(spec) {
+            return Ok(None);
+        }
+        let spec = spec.context("Unknown plugin action")?;
         let group = spec.resource_group.clone();
         let manager = self.clone();
         let id = id.to_owned();
@@ -1752,7 +2075,7 @@ impl PluginManager {
             if let Some(dir) = space_dir {
                 manager.record_usage(&dir, &format!("{id}.{action}"));
             }
-            Ok(result)
+            Ok(Some(result))
         })
         .await?
     }
@@ -1818,6 +2141,11 @@ impl PluginManager {
             .iter()
             .find(|g| g.available && g.generator_id == generator)
             .context("Unknown plugin generator")?;
+        // An idle plugin may return a changed description when it wakes.
+        ensure!(
+            !spec.cloud || store::local_only(&ctx.space_dir) == Some(false),
+            "Cloud models are unavailable in local-only Spaces."
+        );
         let _group = match spec
             .resource_group
             .as_deref()
@@ -1828,7 +2156,7 @@ impl PluginManager {
         };
         let mut params = serde_json::to_value(&req)?;
         params["generatorId"] = json!(generator);
-        params["config"] = info.config;
+        params["config"] = self.rpc_config(&info);
         Ok(serde_json::from_value(
             job.0
                 .call(
@@ -1947,7 +2275,19 @@ impl PluginManager {
         space_dir: &str,
         cached: &mut Option<PromptSummary>,
     ) -> Option<String> {
-        let discovery = self.discovery();
+        self.thread_summary_for_policy(
+            space_dir,
+            cached,
+            store::local_only(space_dir).unwrap_or(false),
+        )
+    }
+    pub(crate) fn thread_summary_for_policy(
+        &self,
+        space_dir: &str,
+        cached: &mut Option<PromptSummary>,
+        local_only: bool,
+    ) -> Option<String> {
+        let discovery = self.discovery_for_policy(local_only);
         if let Some(last) = cached {
             if last.ids == discovery.ids && last.panel_ids == discovery.panel_ids {
                 return last.text.clone();

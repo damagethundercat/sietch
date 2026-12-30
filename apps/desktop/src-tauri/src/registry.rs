@@ -606,7 +606,10 @@ impl HostRegistry {
         let mut v = self.rpc(host, method, params).await?;
         if matches!(
             method,
-            "get_plugin_panel_url" | "get_plugin_widget_url" | "get_plugin_panel_session"
+            "get_plugin_panel_url"
+                | "get_plugin_widget_url"
+                | "get_plugin_panel_session"
+                | "get_plugin_card_renderer_session"
         ) {
             let nonce = self
                 .hosts

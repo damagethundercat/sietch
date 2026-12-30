@@ -22,7 +22,10 @@ import { endArtifactDrag, moveArtifactDrag } from "../lib/artifactDrag";
 import { isAudioPlaying } from "../lib/audio";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import { cardSize, fitView, freeSlot, resizeView, revealView, type Size, type View, type ViewMode } from "../lib/viewport";
-import type { CanvasArtifact, CanvasNote, CanvasSection, MoveSpec, SelectionSnapshot, SpaceBoard } from "../types";
+import { cardActionItems, matchCardActions, type CardItem } from "../lib/pluginCardActions";
+import { collectCardRenderers, matchCardRenderer } from "../lib/pluginCardRenderers";
+import type { CanvasArtifact, CanvasNote, CanvasSection, MoveSpec, PluginCardActionSpec, PluginInfo, SelectionSnapshot, SpaceBoard } from "../types";
+import { CardActionIcon } from "./canvas/CardActionIcon";
 import { ArtifactCard, type ResizeHandle } from "./canvas/ArtifactCard";
 import { NoteCard } from "./canvas/NoteCard";
 import { MediaThumb } from "./MediaThumb";
@@ -50,6 +53,11 @@ interface Props {
   shortcutsEnabled: boolean;
   onImport: (world?: { x: number; y: number }) => void;
   onFocusAgent: () => void;
+  plugins: PluginInfo[];
+  /** Built-in theme that plugin pages on cards branch on. */
+  theme: string;
+  /** Runs a plugin entry of the context menu. The clicked item comes first. */
+  onCardAction: (action: PluginCardActionSpec, items: CardItem[]) => void;
   onOpenMask: (id: string) => void;
   onOpenLightbox: (id: string) => void;
   /** A generation started here finished or failed. Cancelled ones are not reported. */
@@ -138,6 +146,9 @@ function artifactRect(d: Extract<Drag, { kind: "resize-artifact" }>, e: PointerE
   };
 }
 
+/** Below this zoom plugin pages on cards make way for their thumbnails. */
+const CARD_PAGE_MIN_ZOOM = 0.25;
+
 const REVEAL_MS = 260;
 
 /** Expected size of a generated card: the requested pixels, else the requested ratio, else a square. */
@@ -202,6 +213,9 @@ export function InfiniteCanvas({
   shortcutsEnabled,
   onImport,
   onFocusAgent,
+  plugins,
+  theme,
+  onCardAction,
   onOpenMask,
   onOpenLightbox,
   onGenerationEnd,
@@ -238,6 +252,15 @@ export function InfiniteCanvas({
   useEffect(() => {
     if (selection.artifactIds.length || selection.noteIds.length) setSelectedSectionId(null);
   }, [selection]);
+  /** The card whose plugin page takes the pointer. It lasts as long as the card is selected. */
+  const [interactiveCard, setInteractiveCard] = useState<string | null>(null);
+  useEffect(() => {
+    if (interactiveCard && !selection.artifactIds.includes(interactiveCard)) setInteractiveCard(null);
+  }, [selection, interactiveCard]);
+  const onInteractive = useCallback((id: string | null) => {
+    setInteractiveCard(id);
+    if (id) setSelection({ artifactIds: [id], noteIds: [] });
+  }, [setSelection]);
   const [marquee, setMarquee] = useState<Rect | null>(null);
   const [artifactResize, setArtifactResize] = useState<ReturnType<typeof artifactRect> | null>(null);
   const [resize, setResize] = useState<{ id: string; w: number; h: number } | null>(null);
@@ -257,6 +280,15 @@ export function InfiniteCanvas({
   useEffect(() => {
     if (menu) containerRef.current?.querySelector<HTMLButtonElement>(".menu button")?.focus();
   }, [menu]);
+  // Plugins add entries, so the real height is only known once the menu is there.
+  useLayoutEffect(() => {
+    const canvas = containerRef.current;
+    const el = canvas?.querySelector<HTMLElement>(".menu");
+    if (!menu || !canvas || !el) return;
+    const top = Math.max(topInset + 8, Math.min(menu.top, canvas.clientHeight - el.offsetHeight - 8));
+    const left = Math.max(8, Math.min(menu.left, canvas.clientWidth - el.offsetWidth - 8));
+    if (top < menu.top || left < menu.left) setMenu({ ...menu, top, left });
+  }, [menu, topInset]);
   const pendingPosRef = useRef(new Map<string, { x: number; y: number }>());
   const [jobs, setJobs] = useState<Pending[]>([]);
   const localGenerationActive = useLocalGenerationActive();
@@ -777,6 +809,7 @@ export function InfiniteCanvas({
 
   const beginDrag = (d: Drag) => {
     dragRef.current = d;
+    containerRef.current?.toggleAttribute("data-dragging", true);
     window.addEventListener("pointermove", onWinMove);
     window.addEventListener("pointerup", onWinUp);
     window.addEventListener("pointercancel", onWinUp);
@@ -846,6 +879,7 @@ export function InfiniteCanvas({
     const d = dragRef.current;
     if (d?.kind === "pending" && e.type === "pointerup") handlers.current.move(e);
     dragRef.current = null;
+    containerRef.current?.toggleAttribute("data-dragging", false);
     if (!d) return;
     if (d.kind === "pan") {
       setPanning(false);
@@ -1178,6 +1212,7 @@ export function InfiniteCanvas({
       case "Escape":
         if (placing) setPlacing(null);
         else if (popover || menu) closeOverlays();
+        else if (interactiveCard) setInteractiveCard(null);
         else {
           setSelection(EMPTY_SEL);
           setSelectedSectionId(null);
@@ -1232,6 +1267,10 @@ export function InfiniteCanvas({
     ? board.artifacts.map((a) => a.id === artifactResize.id ? { ...a, ...artifactResize } : a)
     : board.artifacts, [board.artifacts, artifactResize]);
 
+  const cardRenderers = useMemo(() => collectCardRenderers(plugins), [plugins]);
+  const rendererOf = useMemo(() => new Map(cardRenderers.length
+    ? board.artifacts.map((a) => [a.id, matchCardRenderer(a, cardRenderers) ?? undefined]) : []), [board.artifacts, cardRenderers]);
+
   // Keep all board geometry available to fit, marquee and wires. Only skip card DOM.
   const { w: vw, h: vh } = sizeRef.current;
   const padX = Math.min(1280, Math.max(240, vw * 0.35) / view.z);
@@ -1275,6 +1314,32 @@ export function InfiniteCanvas({
   }, [artifacts, pos, hoverId, selIndex, pending]);
 
   const selCount = selection.artifactIds.length + selection.noteIds.length;
+  const cardItem = (id: string): CardItem | undefined => {
+    const a = artifactsById.get(id);
+    if (a) return { kind: a.mediaKind, id, label: a.label || a.filename, path: a.filePath };
+    const n = board.notes.find((note) => note.id === id);
+    if (n) return { kind: "note", id, label: n.text.trim() || "메모" };
+    const s = board.sections?.find((section) => section.id === id);
+    return s && { kind: "section", id, label: s.title };
+  };
+  /** Plugin entries of the open menu, with their separator. */
+  const pluginItems = () => {
+    const primary = menu && menu.kind !== "empty" ? cardItem(menu.id) : undefined;
+    if (!primary) return null;
+    const actions = matchCardActions(plugins, primary.kind, primary.kind === "section" ? 1 : selCount);
+    if (!actions.length) return null;
+    const selected = [...selection.artifactIds, ...selection.noteIds].flatMap((id) => cardItem(id) ?? []);
+    return (
+      <>
+        <div className="menu-sep" />
+        {actions.map((action) => (
+          <MenuItem key={action.id} icon={<CardActionIcon token={action.icon} />} title={plugins.find((p) => p.id === action.pluginId)?.name}
+            label={<span className="max-w-[240px] truncate">{action.label}</span>}
+            onClick={() => (setMenu(null), onCardAction(action, cardActionItems(action, primary, selected)))} />
+        ))}
+      </>
+    );
+  };
   const singleImage =
     selection.artifactIds.length === 1 && selection.noteIds.length === 0
       ? board.artifacts.find((a) => a.id === selection.artifactIds[0] && a.mediaKind === "image")
@@ -1386,6 +1451,7 @@ export function InfiniteCanvas({
               !(a.mediaKind === "audio" && isAudioPlaying(a.id)) &&
               !intersects(visible, { ...p, w: a.w, h: a.h })) return null;
           const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+          const staticVideo = a.mediaKind === "video" && (vramSaver || a.w * view.z < 96);
           const preferFullRes = !vramSaver && Math.max(a.w, a.h) * view.z * dpr > 768;
           return (
             <ArtifactCard
@@ -1394,7 +1460,7 @@ export function InfiniteCanvas({
               w={a.w}
               h={a.h}
               preferFullRes={preferFullRes}
-              staticVideo={a.mediaKind === "video" && (vramSaver || a.w * view.z < 96)}
+              staticVideo={staticVideo}
               spaceDir={board.spaceDir}
               onResizeStart={onArtifactResizeStart}
               x={p.x}
@@ -1410,6 +1476,11 @@ export function InfiniteCanvas({
               editingAnnotation={editingAnnotationId === a.id}
               onEditAnnotation={setEditingAnnotationId}
               onAnnotationDone={onAnnotationDone}
+              cardRenderer={staticVideo || view.z < CARD_PAGE_MIN_ZOOM ? undefined : rendererOf.get(a.id)}
+              theme={theme}
+              toast={onToast}
+              interactive={interactiveCard === a.id}
+              onInteractive={onInteractive}
             />
           );
         })}
@@ -1604,6 +1675,7 @@ export function InfiniteCanvas({
                 onClick={() => fileAction(api.copyArtifactFileToClipboard(spaceDir, menu.id), "파일을 복사하지 못했습니다", "파일을 클립보드에 복사했습니다")} />
               <MenuItem icon={<ExternalLink size={15} />} label="외부 앱으로 열기"
                 onClick={() => fileAction(api.openArtifactExternal(spaceDir, menu.id), "외부 앱으로 열지 못했습니다")} />
+              {pluginItems()}
               <div className="menu-sep" />
               <MenuItem icon={<Trash2 size={15} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
             </>
@@ -1612,6 +1684,7 @@ export function InfiniteCanvas({
             <>
               <MenuItem icon={<Pencil size={15} />} label="섹션 이름 변경" onClick={() => (setMenu(null), setEditingSection(menu.id))} />
               <MenuItem icon={<Trash2 size={15} />} label="섹션 삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSection(menu.id))} />
+              {pluginItems()}
             </>
           )}
           {menu.kind === "note" && (
@@ -1626,6 +1699,7 @@ export function InfiniteCanvas({
               />
               <MenuItem icon={<StickyNote size={15} />} label="메모 편집" onClick={() => (setMenu(null), startEditNote(menu.id))} />
               <MenuItem icon={<Frame size={15} />} label="섹션으로 묶기" kbd="F" onClick={wrapSelection} />
+              {pluginItems()}
               <div className="menu-sep" />
               <MenuItem icon={<Trash2 size={15} />} label="삭제" kbd="Del" danger onClick={() => (setMenu(null), deleteSelected())} />
             </>
@@ -1693,9 +1767,9 @@ function BarButton({ icon, label, short = label, title = label, className = "", 
   );
 }
 
-function MenuItem({ icon, label, kbd, danger, onClick }: { icon: ReactNode; label: string; kbd?: string; danger?: boolean; onClick: () => void }) {
+function MenuItem({ icon, label, title, kbd, danger, onClick }: { icon: ReactNode; label: ReactNode; title?: string; kbd?: string; danger?: boolean; onClick: () => void }) {
   return (
-    <button className={`menu-item ${danger ? "hover:text-danger!" : ""}`} onClick={onClick}>
+    <button className={`menu-item ${danger ? "hover:text-danger!" : ""}`} title={title} onClick={onClick}>
       <span className="flex w-4 justify-center text-fg-muted">{icon}</span>
       {label}
       {kbd && <span className="kbd">{kbd}</span>}

@@ -5,7 +5,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
-  PluginInfo, PluginProgressEvent, AgentEvent, RunLogEntry,
+  PluginCardRendererSessionInfo, PluginInfo, PluginProgressEvent, AgentEvent, RunLogEntry,
   GpuBusyEvent,
   HostEntry,
   HostEventEnvelope,
@@ -21,6 +21,8 @@ import type {
   PluginPanelSessionInfo,
   AgentOptions, RunLogUsage,
   AgentProfile,
+  AcpProviderSpec,
+  AcpProviderStatus,
   AgentProvider,
   PanelWindowArgs,
   WorkspaceFileEntry,
@@ -187,6 +189,7 @@ export interface SietchApi {
   getPluginPanelUrl(pluginId: string, panelId: string): Promise<string>;
   getPluginPanelSession(pluginId: string, panelId: string): Promise<PluginPanelSessionInfo>;
   getPluginWidgetUrl(pluginId: string, widgetId: string, popover?: boolean): Promise<string>;
+  getPluginCardRendererSession(pluginId: string, rendererId: string): Promise<PluginCardRendererSessionInfo>;
   getPanelStorage(spaceDir: string, pluginId: string, scope?: PanelStorageScope): Promise<Record<string, unknown>>;
   /** A null value deletes the key. */
   setPanelStorage(spaceDir: string, pluginId: string, key: string, value: unknown, scope?: PanelStorageScope): Promise<void>;
@@ -254,6 +257,8 @@ export interface SietchApi {
   openSkillsFolder(scope: SkillScope, options?: { spaceDir?: string; slug?: string }): Promise<string>;
   cancelAgent(runId: string): Promise<void>;
   getProviderUsage(): Promise<UsageSnapshot>;
+  /** Looks for every registered ACP CLI again. */
+  listAcpProviders(): Promise<AcpProviderStatus[]>;
   getProviderAuth(): Promise<ProviderAuthSnapshot>;
   /** Runs the official CLI's browser login. Resolves when that flow ends, which can take minutes. */
   loginProviderOAuth(provider: AgentProvider): Promise<ProviderAuthStatus>;
@@ -342,6 +347,8 @@ function createTauriApi(host: () => string): SietchApi {
     setRemoteAccess: (opts) => call("set_remote_access", { ...opts }),
     createPairingOffer: (ttlSecs) => call("create_pairing_offer", { ttlSecs }),
     revokePairedClient: (clientId) => call("revoke_paired_client", { clientId }),
+    listAcpProviders: () => call("list_acp_providers"),
+    getPluginCardRendererSession: (pluginId, rendererId) => call("get_plugin_card_renderer_session", { pluginId, rendererId }),
     getSettings: () => call("get_settings"),
     updateSettings: (update) => call("update_settings", { update }),
     previewAgentHarness: (opts) => call<HarnessPreview>("preview_agent_harness", {
@@ -405,7 +412,7 @@ function createTauriApi(host: () => string): SietchApi {
     runAgent: (spaceDir, prompt, threadId, selection, options) =>
       call("run_agent", {
         spaceDir, prompt, threadId, selection,
-        provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode, blindMode: options?.blindMode, creatorMode: options?.creatorMode,
+        provider: options?.provider, acpProviderId: options?.acpProviderId, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode, blindMode: options?.blindMode, creatorMode: options?.creatorMode,
         handoffContext: options?.handoffContext, references: options?.references,
         extraImages: options?.extraImages?.length ? options.extraImages : undefined,
         accountId: options?.accountId, profileId: options?.profileId, autoFailover: options?.autoFailover,
@@ -782,6 +789,49 @@ function mockInstalledPlugin(item: MockMarketplaceItem, config: PluginInfo["conf
     }] : [],
     actions: engine ? ["list_profiles", "save_profile", "list_models", "list_loras", "list_samplers", "warm_server"]
       .map(id => ({ id, label: id, description: "SD.cpp 미리보기" })) : [],
+    cardActions: engine ? [
+      { id: `card-action:${id}:warm`, pluginId: id, actionId: "warm", label: "로컬 엔진 예열", icon: "play",
+        targets: ["any"], multiSelect: true, mode: "action", backendAction: "warm_server" },
+      { id: `card-action:${id}:variations`, pluginId: id, actionId: "variations", label: "변형 요청 작성", icon: "wand",
+        targets: ["image"], multiSelect: true, mode: "prompt", promptTemplate: "{{label}} 등 {{count}}장을 바탕으로 변형 시안을 만들어줘." },
+    ] : [],
+    cardRenderers: engine ? [
+      { id: `card-renderer:${id}:frame-info`, pluginId: id, rendererId: "frame-info", title: "프레임 정보", entry: "card.html",
+        match: { mediaKinds: ["image"], mimeTypes: ["image/"] }, priority: 0, interactive: true },
+    ] : [],
+    slashCommands: engine ? [
+      { id: `slash:${id}:film`, pluginId: id, commandId: "film", name: "film", label: "필름 톤 시안", argumentHint: "<분위기>", icon: "sparkles",
+        description: "선택한 이미지를 필름 톤으로 다시 그립니다", mode: "prompt",
+        promptTemplate: "{{selection}} 이미지를 필름 톤으로 다시 그려줘. 분위기: {{args}}" },
+      { id: `slash:${id}:brief`, pluginId: id, commandId: "brief", name: "brief", label: "시안 브리프 작성", icon: "layers",
+        description: "브리프 양식을 입력창에 채웁니다", mode: "prompt", autoSend: false,
+        promptTemplate: "참조: {{selection}}\n목표: {{args}}\n피할 요소: " },
+      { id: `slash:${id}:warm`, pluginId: id, commandId: "warm", name: "warm", label: "로컬 엔진 예열", icon: "play",
+        description: "첫 생성이 빨라지도록 모델을 미리 올립니다", mode: "action", backendAction: "warm_server" },
+    ] : [],
+    composerControls: engine ? [
+      { id: `composer-control:${id}:cinematic`, pluginId: id, controlId: "cinematic", label: "시네마틱", tooltip: "모든 요청에 시네마틱 조명 지시를 더합니다",
+        icon: "sparkles", kind: "toggle", promptPrefix: "[스타일] 시네마틱 조명과 얕은 심도를 유지한다." },
+      { id: `composer-control:${id}:ratio`, pluginId: id, controlId: "ratio", label: "화면비", tooltip: "생성 화면비", icon: "layers", kind: "select",
+        defaultValue: "auto", options: [
+          { value: "auto", label: "자동" },
+          { value: "wide", label: "16:9", promptPrefix: "[화면비] 16:9 가로 구도로 만든다." },
+          { value: "tall", label: "9:16", promptPrefix: "[화면비] 9:16 세로 구도로 만든다." },
+        ] },
+      { id: `composer-control:${id}:warm`, pluginId: id, controlId: "warm", label: "예열", tooltip: "로컬 엔진을 미리 준비합니다", icon: "play",
+        kind: "action", backendAction: "warm_server" },
+    ] : [],
+    hooks: engine ? [
+      { id: `hook:${id}:label`, pluginId: id, hookId: "label", event: "beforeCommit", action: "on_before_commit", mediaKinds: ["image"], timeoutMs: 1500 },
+    ] : [],
+    themes: engine ? [
+      { id: `plugin:${id}:slate`, pluginId: id, themeId: "slate", label: "Slate", hint: "차분한 청회색", base: "dark", tokens: {
+        "--color-band": "#171b20", "--color-sheet": "#101418", "--color-base": "#20262c", "--color-composer": "#20262c",
+        "--color-line": "rgba(210,225,240,0.09)", "--color-fg-muted": "#a3adb8" } },
+      { id: `plugin:${id}:linen`, pluginId: id, themeId: "linen", label: "Linen", hint: "따뜻한 종이", base: "light", tokens: {
+        "--color-band": "#e9e6e0", "--color-sheet": "#f8f6f2", "--color-fg-muted": "#5c574e" },
+        preview: { bg: "#e9e6e0", tile: "#f8f6f2", rim: "rgba(0,0,0,0.1)", ink: "rgba(60,54,44,0.4)" } },
+    ] : [],
   };
 }
 
@@ -810,6 +860,33 @@ addEventListener("message", ({ data }) => {
 if ($("run")) $("run").onclick = () => post({ type: "sietch:action", id: "status", action: "status" });
 if ($("widget")) $("widget").onclick = () => post({ type: "sietch:widgetTogglePopover" });
 addEventListener("keydown", e => { if (e.key === "Escape") post({ type: "sietch:widgetTogglePopover", open: false }); });
+post({ type: "sietch:ready" });
+<\/script>`;
+
+/** A card page for browser previews: a badge, and composition guides once the card is interactive. Media stays the thumbnail below. */
+const mockCardRendererHtml = `<!doctype html><meta charset="utf-8"><style>
+:root{color-scheme:dark}:root[data-theme=light]{color-scheme:light}
+*{box-sizing:border-box}html,body{height:100%;margin:0;overflow:hidden;background:transparent}
+body{font:11px var(--font-sans,sans-serif);color:#fff}
+#hud{position:absolute;left:8px;top:8px;display:flex;gap:4px}
+#hud>*{height:20px;padding:0 6px;border:0;border-radius:4px;background:rgb(0 0 0/60%);color:inherit;font:inherit;line-height:20px}
+button{cursor:pointer}#guides{display:none;position:absolute;inset:0}#guides.on{display:block}
+#guides i{position:absolute;background:rgb(255 255 255/55%)}
+</style><div id="guides"><i style="left:33.3%;width:1px;height:100%"></i><i style="left:66.6%;width:1px;height:100%"></i><i style="top:33.3%;height:1px;width:100%"></i><i style="top:66.6%;height:1px;width:100%"></i></div>
+<div id="hud"><span id="info"></span><button id="grid">구도선</button><button id="run">예열</button></div><script>
+const post = msg => parent.postMessage(msg, location.origin), $ = id => document.getElementById(id);
+addEventListener("message", ({ data }) => {
+  if (data.type === "sietch:context") {
+    document.documentElement.dataset.theme = data.theme;
+    for (const [key, value] of Object.entries(data.cssVars)) document.documentElement.style.setProperty(key, value);
+    $("info").textContent = data.artifact.width + "×" + data.artifact.height + (data.selected ? " · 선택됨" : "");
+  }
+  if (data.type === "sietch:actionResult") post({ type: "sietch:toast", message: data.ok ? "예열을 마쳤습니다" : data.error, kind: data.ok ? "info" : "error" });
+});
+$("grid").onclick = () => $("guides").classList.toggle("on");
+$("run").onclick = () => post({ type: "sietch:action", id: "warm", action: "warm_server" });
+addEventListener("dblclick", () => post({ type: "sietch:openLightbox" }));
+addEventListener("keydown", e => post({ type: "sietch:keydown", key: e.key, code: e.code, altKey: e.altKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey }));
 post({ type: "sietch:ready" });
 <\/script>`;
 
@@ -904,6 +981,23 @@ const mockClientApi = {
 } satisfies Partial<SietchApi>;
 
 const CLIENT_EVENTS = new Set(["sietch:space-changed", "sietch:focus-artifact"]);
+/** Pi is missing here, and so is every custom provider: the preview cannot look for programs. */
+function mockAcpProviders(custom: AcpProviderSpec[]): AcpProviderStatus[] {
+  const found = (id: string, name: string, command: string, args: string[], homepage: string, version?: string): AcpProviderStatus =>
+    ({ spec: { id, name, command, args, env: {}, homepage, builtin: true }, available: !!version, version, resolvedPath: version && `/usr/local/bin/${command}` });
+  return [
+    found("opencode", "OpenCode", "opencode", ["acp"], "https://opencode.ai", "1.4.2"),
+    found("pi", "Pi", "pi-acp", [], "https://github.com/badlogic/pi-mono"),
+    found("gemini-cli", "Gemini CLI", "gemini", ["--experimental-acp"], "https://github.com/google-gemini/gemini-cli", "0.42.0"),
+    ...custom.map((spec) => ({ spec, available: false })),
+  ];
+}
+/** An ACP CLI signs in by itself, so it has no account, login or quota here. */
+type AccountProvider = keyof ProviderAuthSnapshot;
+function accountProvider(provider: AgentProvider): AccountProvider {
+  if (provider === "acp") throw new Error("ACP 로그인은 각 CLI에서 관리합니다");
+  return provider;
+}
 
 class MockBackend {
   constructor(private readonly hostId: string) {}
@@ -943,7 +1037,7 @@ class MockBackend {
     openaiApiKeyConfigured: false,
     openaiApiKeyHint: null,
     codexAvailable: true,
-    codexVersion: null,
+    codexVersion: "codex-cli 0.150.0",
     claudePath: "",
     claudeModel: "opus",
     claudeReasoningEffort: "medium",
@@ -956,6 +1050,13 @@ class MockBackend {
     ],
     claudeAvailable: true,
     claudeVersion: "2.1.355 (Claude Code)",
+    customAcpProviders: [],
+    acpProviderId: "opencode",
+    acpModel: "",
+    acpAccessMode: "auto",
+    acpReasoningEffort: "medium",
+    acpProviders: mockAcpProviders([]),
+    acpAvailable: true,
     accounts: [
       { id: "codex-default", provider: "codex", label: "기본 계정", isDefault: true, enabled: true },
       { id: "codex-a1b2c3d4", provider: "codex", label: "팀 계정", configDir: "C:\\Users\\preview\\.sietch\\accounts\\codex-a1b2c3d4", isDefault: false, enabled: true },
@@ -1070,12 +1171,12 @@ class MockBackend {
     return account;
   }
   private accountAuth({ id, provider, label }: ProviderAccount): ProviderAccountAuthStatus {
-    const status = id === `${provider}-default` ? this.auth[provider] : this.extraAuth.get(id) ?? { provider, loggedIn: false };
+    const status = id === `${provider}-default` ? this.auth[accountProvider(provider)] : this.extraAuth.get(id) ?? { provider, loggedIn: false };
     return { ...status, accountId: id, label };
   }
   private setAccountAuth(id: string, loggedIn: boolean) {
     const account = this.account(id);
-    const { provider } = account;
+    const provider = accountProvider(account.provider);
     const status = loggedIn ? this.accounts[provider] : { provider, loggedIn };
     if (id === `${provider}-default`) this.auth[provider] = status;
     else this.extraAuth.set(id, status);
@@ -1470,6 +1571,14 @@ class MockBackend {
       if (!widget || (popover && !widget.popover)) throw new Error("사용할 수 없는 위젯입니다.");
       return URL.createObjectURL(new Blob([mockWidgetHtml(popover)], { type: "text/html" }));
     },
+    getPluginCardRendererSession: async (pluginId, rendererId) => {
+      const plugin = this.plugin(pluginId);
+      if (!plugin.enabled || !plugin.cardRenderers?.some((r) => r.rendererId === rendererId)) throw new Error("사용할 수 없는 카드 렌더러입니다.");
+      return {
+        rendererUrl: URL.createObjectURL(new Blob([mockCardRendererHtml], { type: "text/html" })),
+        mediaBaseUrl: new URL("/plugin-media/mock", location.origin).href,
+      };
+    },
     getPanelStorage: async (dir, pluginId, scope) => structuredClone(this.panelStorage.get(this.storageKey(dir, pluginId, scope)) ?? {}),
     setPanelStorage: async (dir, pluginId, key, value, scope) => {
       const id = this.storageKey(dir, pluginId, scope);
@@ -1611,6 +1720,14 @@ class MockBackend {
       s.codexAccessMode = u.codexAccessMode ?? s.codexAccessMode;
       s.codexFastMode = u.codexFastMode ?? s.codexFastMode;
       s.claudeFastMode = u.claudeFastMode ?? s.claudeFastMode;
+      if (u.customAcpProviders) {
+        s.customAcpProviders = structuredClone(u.customAcpProviders);
+        s.acpProviders = mockAcpProviders(s.customAcpProviders);
+      }
+      s.acpProviderId = u.acpProviderId ?? s.acpProviderId;
+      s.acpModel = u.acpModel ?? s.acpModel;
+      s.acpAccessMode = u.acpAccessMode ?? s.acpAccessMode;
+      s.acpReasoningEffort = u.acpReasoningEffort ?? s.acpReasoningEffort;
       s.autoFailover = u.autoFailover ?? s.autoFailover;
       if (u.contextWindowOverrides) s.contextWindowOverrides = { ...u.contextWindowOverrides };
       if (u.customHarnessPrompt !== undefined) s.customHarnessPrompt = u.customHarnessPrompt.trim();
@@ -2107,7 +2224,7 @@ class MockBackend {
     getProviderUsage: async () => {
       const at = (h: number) => new Date(Date.now() + h * 3600_000).toISOString();
       const now = new Date().toISOString();
-      const ifLoggedIn = (usage: ProviderUsage): ProviderUsage => this.auth[usage.provider].loggedIn
+      const ifLoggedIn = (usage: ProviderUsage): ProviderUsage => this.auth[accountProvider(usage.provider)].loggedIn
         ? usage : { provider: usage.provider, status: "unavailable", windows: [], note: "로그인이 필요합니다" };
       return {
         codex: ifLoggedIn({
@@ -2133,14 +2250,19 @@ class MockBackend {
         }),
       } satisfies UsageSnapshot;
     },
+    listAcpProviders: async () => {
+      await new Promise((r) => setTimeout(r, 400));
+      return mockAcpProviders(this.settings.customAcpProviders ?? []);
+    },
     getProviderAuth: async () => ({ ...this.auth }),
     loginProviderOAuth: async (provider) => {
       await new Promise((r) => setTimeout(r, 1800));
-      return (this.auth[provider] = this.accounts[provider]);
+      const key = accountProvider(provider);
+      return (this.auth[key] = this.accounts[key]);
     },
     logoutProviderOAuth: async (provider) => {
       await new Promise((r) => setTimeout(r, 250));
-      return (this.auth[provider] = { provider, loggedIn: false });
+      return (this.auth[accountProvider(provider)] = { provider, loggedIn: false });
     },
     addProviderAccount: async (provider, label) =>
       this.patchSettings({ accounts: [...this.settings.accounts, { id: `${provider}-${uid("a").slice(2, 10)}`, provider, label, isDefault: false, enabled: true }] }),
@@ -2176,7 +2298,7 @@ class MockBackend {
         const owner = { accountId: a.id, label: a.label, provider: a.provider };
         const { loggedIn, plan } = this.accountAuth(a);
         if (!loggedIn) return { ...owner, status: "unavailable", windows: [], note: "로그인이 필요합니다" };
-        if (a.id === `${a.provider}-default`) return { ...usage[a.provider], ...owner };
+        if (a.id === `${a.provider}-default`) return { ...usage[accountProvider(a.provider)], ...owner };
         return {
           ...owner, plan, status: "available", updatedAt: new Date().toISOString(),
           windows: [["primary", "5시간 한도", 300, 100, 5], ["secondary", "주간 한도", 10080, 52, 90]].map(([id, label, windowMinutes, left, hours]) => ({

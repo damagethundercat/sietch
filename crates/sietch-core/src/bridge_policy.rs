@@ -2,6 +2,8 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Access {
     ReadOnly,
+    // The bridge resolves the live plugin action and enforces the bound run policy.
+    CheckedAction,
     Mutating,
 }
 use Access::*;
@@ -29,7 +31,7 @@ const VERBS: &[(&str, Access)] = &[
     ("pending", Mutating),
     ("progress", Mutating),
     ("commit", Mutating),
-    ("action", Mutating),
+    ("action", CheckedAction),
     ("open-panel", Mutating),
     ("panel-open", Mutating),
     ("note", Mutating),
@@ -40,7 +42,7 @@ const VERBS: &[(&str, Access)] = &[
 pub(crate) fn verbs(plan: bool) -> impl Iterator<Item = &'static str> {
     VERBS
         .iter()
-        .filter(move |(_, access)| !plan || *access == ReadOnly)
+        .filter(move |(_, access)| !plan || *access != Mutating)
         .map(|(verb, _)| *verb)
 }
 pub(crate) fn allows(command: &str, plan: bool) -> bool {
@@ -66,7 +68,7 @@ fn command_boundaries() {
     for &(verb, access) in VERBS {
         let cmd = format!("sietch-bridge {verb}");
         assert!(allows(&cmd, false));
-        assert_eq!(allows(&cmd, true), access == ReadOnly);
+        assert_eq!(allows(&cmd, true), access != Mutating);
     }
     for cmd in [
         "generate --prompt-file scratch/p.txt --params-file params.json",

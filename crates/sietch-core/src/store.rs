@@ -96,6 +96,20 @@ fn display_path(path: &Path) -> String {
     }
     s.trim_start_matches(r"\\?\").into()
 }
+// Discovery needs only the privacy flag, without resolving every artifact thumbnail.
+pub(crate) fn local_only(dir: &str) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct Policy {
+        #[serde(default, rename = "localOnly")]
+        local_only: bool,
+    }
+    if dir.is_empty() {
+        return None;
+    }
+    let bytes = fs::read(Path::new(dir).join("board.json")).ok()?;
+    Some(serde_json::from_slice::<Policy>(&bytes).ok()?.local_only)
+}
+
 fn read(dir: &str) -> Result<SpaceBoard> {
     let mut b: SpaceBoard = serde_json::from_slice(&fs::read(Path::new(dir).join("board.json"))?)?;
     b.space_dir = dir.into();
@@ -176,9 +190,21 @@ impl Store {
     }
     pub fn select(&self, d: &str, s: SelectionSnapshot) -> Result<()> {
         let d = absolute(Path::new(d))?;
-        self.session(&d).lock().unwrap().selection = s;
-        *self.active.lock().unwrap() = d;
+        self.select_absolute(d, s, |_, _| {});
         Ok(())
+    }
+    pub(crate) fn select_absolute(
+        &self,
+        d: String,
+        s: SelectionSnapshot,
+        changed: impl FnOnce(&str, &SelectionSnapshot),
+    ) {
+        let session = self.session(&d);
+        let mut session = session.lock().unwrap();
+        session.selection = s;
+        changed(&d, &session.selection);
+        drop(session);
+        *self.active.lock().unwrap() = d;
     }
     pub fn selection(&self, d: &str) -> Result<SelectionSnapshot> {
         let d = absolute(Path::new(d))?;
@@ -924,6 +950,18 @@ impl Store {
                             .context("Parent removed")?;
                         let current = a.recipe.get_or_insert_with(|| recipe.clone());
                         current.stage = Some(ArtifactStage::Final);
+                        if let Some(v) = opt.annotation.clone() {
+                            a.annotation = Some(v)
+                        }
+                        if let Some(m) = recipe.metadata.as_ref().and_then(|v| v.as_object()) {
+                            if let Some(dest) = current
+                                .metadata
+                                .get_or_insert_with(|| serde_json::json!({}))
+                                .as_object_mut()
+                            {
+                                dest.extend(m.clone())
+                            }
+                        }
                         if let Some(v) = explicit_label.filter(|s| !s.trim().is_empty()) {
                             a.label = Some(v)
                         }
@@ -1107,7 +1145,7 @@ impl Store {
                 parent_ids: parents,
                 mask_for_id: opt.mask_for_id,
                 label: opt.label,
-                annotation: None,
+                annotation: opt.annotation,
                 recipe: opt.recipe,
                 created_at: Utc::now().to_rfc3339(),
             };
@@ -1141,7 +1179,7 @@ fn stage(d: &str) -> Result<tempfile::NamedTempFile> {
     let assets = Path::new(&absolute(Path::new(d))?).join("assets");
     Ok(tempfile::NamedTempFile::new_in(assets)?)
 }
-fn media_kind(mime: &str, requested: Option<MediaKind>) -> Result<MediaKind> {
+pub(crate) fn media_kind(mime: &str, requested: Option<MediaKind>) -> Result<MediaKind> {
     let video = mime.starts_with("video/");
     let audio = mime.starts_with("audio/");
     let kind = requested.unwrap_or(if audio {

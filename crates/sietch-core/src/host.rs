@@ -178,6 +178,10 @@ impl HostRuntime {
             "write_terminal" => call!(write_terminal, id: String, data: String),
             "resize_terminal" => call!(resize_terminal, id: String, cols: u16, rows: u16),
             "close_terminal" => call!(close_terminal, id: String),
+            "list_acp_providers" => call!(list_acp_providers),
+            "get_plugin_card_renderer_session" => {
+                call!(get_plugin_card_renderer_session, plugin_id: String, renderer_id: String)
+            }
             "get_plugin_panel_session" => {
                 call!(get_plugin_panel_session, plugin_id: String, panel_id: String)
             }
@@ -314,7 +318,7 @@ impl HostRuntime {
                 call!(compact_agent_thread, space_dir: String, thread_id: String, options: AgentRunOptions)
             }
             "run_agent" => {
-                call!(run_agent, space_dir: String, prompt: String, thread_id: Option<String>, selection: SelectionSnapshot, model: Option<String>, reasoning_effort: Option<String>, provider: Option<AgentProvider>, fast_mode: Option<bool>, blind_mode: Option<bool>, creator_mode: Option<bool>, access_mode: Option<AgentAccessMode>, handoff_context: Option<String>, extra_images: Option<Vec<String>>, references: Option<Vec<RunReference>>, account_id: Option<String>, profile_id: Option<String>, auto_failover: Option<bool>)
+                call!(run_agent, space_dir: String, prompt: String, thread_id: Option<String>, selection: SelectionSnapshot, model: Option<String>, reasoning_effort: Option<String>, provider: Option<AgentProvider>, acp_provider_id: Option<String>, fast_mode: Option<bool>, blind_mode: Option<bool>, creator_mode: Option<bool>, access_mode: Option<AgentAccessMode>, handoff_context: Option<String>, extra_images: Option<Vec<String>>, references: Option<Vec<RunReference>>, account_id: Option<String>, profile_id: Option<String>, auto_failover: Option<bool>)
             }
             "cancel_agent" => call!(cancel_agent, run_id: String),
             "get_plugin_widget_url" => {
@@ -412,6 +416,22 @@ impl HostRuntime {
 
         terminals.close(&id);
         Ok(())
+    }
+
+    async fn list_acp_providers(&self) -> Result<Vec<AcpProviderStatus>, String> {
+        self.backend
+            .settings
+            .list_acp_providers()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn get_plugin_card_renderer_session(
+        &self,
+        plugin_id: String,
+        renderer_id: String,
+    ) -> Result<PluginCardRendererSessionInfo, String> {
+        self.backend.card_renderer_session(&plugin_id, &renderer_id)
     }
 
     async fn get_plugin_panel_session(
@@ -806,6 +826,7 @@ impl HostRuntime {
                 mime_type,
                 bytes_base64,
                 Import {
+                    annotation: None,
                     section_id: None,
                     x,
                     y,
@@ -1019,9 +1040,8 @@ impl HostRuntime {
         selection: SelectionSnapshot,
     ) -> Result<(), String> {
         let handle = self.events.clone();
-        let app = &self.backend;
-        app.store
-            .select(&space_dir, selection.clone())
+        self.backend
+            .set_selection(&space_dir, selection.clone())
             .map_err(|e| e.to_string())?;
         let _ = handle.send(HostEvent::SelectionChanged(SelectionChangedEvent {
             space_dir,
@@ -1318,6 +1338,7 @@ impl HostRuntime {
         model: Option<String>,
         reasoning_effort: Option<String>,
         provider: Option<AgentProvider>,
+        acp_provider_id: Option<String>,
         fast_mode: Option<bool>,
         blind_mode: Option<bool>,
         creator_mode: Option<bool>,
@@ -1340,6 +1361,7 @@ impl HostRuntime {
             references: references.unwrap_or_default(),
             handoff_context,
             provider,
+            acp_provider_id,
             model,
             reasoning_effort,
             access_mode,

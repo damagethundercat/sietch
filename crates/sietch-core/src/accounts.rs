@@ -27,10 +27,11 @@ fn prefix(provider: AgentProvider) -> &'static str {
         Codex => "codex",
         Claude => "claude",
         Antigravity => "antigravity",
+        Acp => "acp",
     }
 }
 pub(super) fn seed() -> Vec<ProviderAccount> {
-    [Codex, Claude, Antigravity]
+    [Codex, Claude, Antigravity, Acp]
         .into_iter()
         .map(|provider| ProviderAccount {
             id: format!("{}-default", prefix(provider)),
@@ -188,7 +189,7 @@ impl ProviderAccount {
             let key = match self.provider {
                 Codex => "CODEX_HOME",
                 Claude => "CLAUDE_CONFIG_DIR",
-                Antigravity => return Ok(()),
+                Antigravity | Acp => return Ok(()),
             };
             fs::create_dir_all(d)?;
             cmd.env(key, d);
@@ -445,6 +446,17 @@ impl Settings {
             .map(|s| s.chars().take(4000).collect());
         profile.account_id = profile.account_id.and_then(clean);
         self.edit(|c| {
+            if profile.provider == Acp {
+                crate::acp_registry::selected(
+                    c,
+                    profile
+                        .acp_provider_id
+                        .as_deref()
+                        .unwrap_or(&c.acp_provider_id),
+                )?;
+            } else {
+                profile.acp_provider_id = None;
+            }
             if let Some(id) = &profile.account_id {
                 ensure!(
                     c.account(id)?.provider == profile.provider,
@@ -510,11 +522,13 @@ impl Settings {
     }
     pub(crate) fn account_usage(&self, c: &Config, a: &ProviderAccount) -> ProviderUsage {
         let note = match a.provider {
+            Acp => "ACP 사용량 조회는 CLI에서 관리합니다.",
             Codex => "최근 Codex 세션에서 한도 정보를 찾지 못했습니다. Codex로 작업한 뒤 다시 확인하세요.",
             Claude => "최근 Claude 실행에서 한도 정보를 찾지 못했습니다. Claude로 한 번 작업한 뒤 다시 확인하세요.",
             Antigravity => "AGY 사용량을 확인할 수 없습니다. CLI 설치, 로그인 및 네트워크 상태를 확인하세요.",
         };
         let value = match a.provider {
+            Acp => None,
             Codex => tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

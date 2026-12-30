@@ -21,6 +21,8 @@ use std::{
 
 mod creator;
 
+const ACTION_ROUTE: &str = "/plugins/{plugin_id}/{action}";
+
 pub(crate) const SLOT_HEADER: &str = "x-sietch-slot";
 
 /// Run currently served by a resident CLI process, whose environment outlives a turn.
@@ -75,6 +77,14 @@ pub struct Backend {
 }
 type App = Arc<Backend>;
 impl Backend {
+    pub fn set_selection(&self, d: &str, s: SelectionSnapshot) -> anyhow::Result<()> {
+        self.store.select_absolute(
+            store::absolute(std::path::Path::new(d))?,
+            s,
+            |dir, snapshot| self.plugins.selection_changed(dir, snapshot),
+        );
+        Ok(())
+    }
     pub async fn start(
         store: Store,
         settings: Settings,
@@ -138,7 +148,7 @@ impl Backend {
             .route("/tools/{id}/options/{key}", get(tool_options))
             .route("/plugins", get(plugin_list))
             .route("/plugins/{plugin_id}", get(plugin_detail))
-            .route("/plugins/{plugin_id}/{action}", post(plugin_action))
+            .route(ACTION_ROUTE, post(plugin_action))
             .route("/context", get(context))
             .route("/skills", get(skill_list))
             .route("/skills/{slug}", get(skill_read))
@@ -201,6 +211,34 @@ impl Backend {
             .filter(|i| i.enabled && i.supported)?;
         let spec = info.panels.iter().find(|p| p.panel_id == panel)?;
         Some((info.path.into(), PathBuf::from(&spec.entry)))
+    }
+    fn renderer(&self, plugin: &str, renderer: &str) -> Option<(PathBuf, PathBuf, u64)> {
+        let info = self
+            .plugins
+            .info(plugin)
+            .filter(|i| i.enabled && i.supported)?;
+        let spec = info
+            .card_renderers
+            .iter()
+            .find(|r| r.renderer_id == renderer)?;
+        Some((info.path.into(), spec.entry.clone().into(), info.reload_seq))
+    }
+    pub fn card_renderer_session(
+        &self,
+        plugin: &str,
+        renderer: &str,
+    ) -> Result<PluginCardRendererSessionInfo, String> {
+        let (_, entry, seq) = self
+            .renderer(plugin, renderer)
+            .ok_or("Unavailable card renderer")?;
+        let mut url = self.ui_url(plugin, &format!("card-renderer:{renderer}"), &entry)?;
+        url.query_pairs_mut()
+            .append_pair("token", &self.ui_nonce)
+            .append_pair("rev", &seq.to_string());
+        Ok(PluginCardRendererSessionInfo {
+            renderer_url: url.into(),
+            media_base_url: format!("{}/plugin-media/{}", self.url, self.ui_nonce),
+        })
     }
     fn widget(&self, plugin: &str, widget: &str, popover: bool) -> Option<(PathBuf, PathBuf, u64)> {
         let info = self
@@ -305,6 +343,11 @@ async fn auth(
     }
     // Creator has its own header precedence and structured authorization errors.
     if !req.uri().path().starts_with("/creator/") {
+        // Plugin actions apply their own policy after resolving the run and action.
+        let action_route = req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|path| path.as_str() == ACTION_ROUTE);
         let run = if req.headers().contains_key(SLOT_HEADER) {
             Some(
                 app.resolve_slot(req.headers())
@@ -329,7 +372,8 @@ async fn auth(
                 Some(r)
                     if r.log.access_mode == Some(AgentAccessMode::Plan)
                         && req.method() != axum::http::Method::GET
-                        && req.uri().path() != "/swarm/wait" =>
+                        && req.uri().path() != "/swarm/wait"
+                        && !action_route =>
                 {
                     return Err(StatusCode::FORBIDDEN)
                 }
@@ -551,6 +595,7 @@ async fn context(
             log.references.clone(),
             log.blind_mode,
             SelectionSnapshot {
+                section_ids: vec![],
                 artifact_ids: log.selected_artifact_ids.clone(),
                 note_ids: log.selected_note_ids.clone(),
             },
@@ -777,11 +822,12 @@ async fn commit(
                 AgentProvider::Claude => "claude",
                 AgentProvider::Codex => "codex",
                 AgentProvider::Antigravity => "antigravity",
+                AgentProvider::Acp => "acp",
             }
             .into()
         })
     });
-    let explicit_label = c.options.label.clone();
+    let mut explicit_label = c.options.label.clone();
     if c.options
         .label
         .as_deref()
@@ -813,17 +859,31 @@ async fn commit(
         ..Default::default()
     });
     let root = PathBuf::from(&d);
-    let mut a = store::contained_file(&root, &root.join(c.path))
-        .and_then(|source| {
-            app.store
-                .agent_file(&d, std::path::Path::new(&source), c.options, explicit_label)
-        })
-        .map_err(|e| {
-            if let (Some(run), Some(pid)) = (&c.target.run_id, &c.pending_id) {
-                app.finish_pending(run, pid, None)
-            }
-            bad(e)
-        })?;
+    let cleanup = |e| {
+        if let (Some(run), Some(pid)) = (&c.target.run_id, &c.pending_id) {
+            app.finish_pending(run, pid, None)
+        }
+        e
+    };
+    let source = store::contained_file(&root, &root.join(c.path))
+        .map_err(bad)
+        .map_err(cleanup)?;
+    let source = std::path::Path::new(&source);
+    if !blind {
+        app.plugins
+            .before_commit(&d, source, &mut c.options, &mut explicit_label)
+            .await
+            .map_err(|reason| cleanup((StatusCode::UNPROCESSABLE_ENTITY, reason)))?;
+        // A plugin may have replaced the source with a symlink while we awaited its reply.
+        store::contained_file(&root, source)
+            .map_err(bad)
+            .map_err(cleanup)?;
+    }
+    let mut a = app
+        .store
+        .agent_file(&d, source, c.options, explicit_label)
+        .map_err(bad)
+        .map_err(cleanup)?;
     app.notify(c.target.run_id, c.pending_id, &a);
     if blind {
         redact_artifact(&mut a);
@@ -1015,15 +1075,26 @@ fn cached_json(bytes: &axum::body::Bytes) -> Response {
     )
         .into_response()
 }
-async fn plugin_list(State(app): State<App>, Query(q): Query<PluginQuery>) -> Response {
-    cached_json(&app.plugins.discovery().plugins[q.full as usize])
+async fn plugin_list(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(mut target): Query<Target>,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    cached_json(&app.plugins.discovery_for_policy(local).plugins[q.full as usize])
 }
 async fn plugin_detail(
     State(app): State<App>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<PluginQuery>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(mut target): Query<Target>,
 ) -> Result<Response, StatusCode> {
-    let cache = app.plugins.discovery();
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    let cache = app.plugins.discovery_for_policy(local);
     Ok(cached_json(
         &cache.details.get(&id).ok_or(StatusCode::NOT_FOUND)?[q.full as usize],
     ))
@@ -1045,8 +1116,10 @@ async fn tool_list(
     Query(mut target): Query<Target>,
 ) -> Result<Response, StatusCode> {
     target.bind(bound);
-    let models = app.cloud_models(&target.dir(&app));
-    let discovery = app.plugins.discovery();
+    let space = target.dir(&app);
+    let local = store::local_only(&space);
+    let models = app.cloud_models_for_policy(local);
+    let discovery = app.plugins.discovery_for_policy(local.unwrap_or(false));
     if models.is_empty() {
         return Ok(cached_json(&discovery.tools));
     }
@@ -1061,9 +1134,11 @@ async fn tool_detail(
     Query(mut target): Query<Target>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
-    let discovery = app.plugins.discovery();
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    let discovery = app.plugins.discovery_for_policy(local);
+    let id = app.cloud_alias(Some(&id)).unwrap_or(id);
     if generate::CLOUD_MODELS.contains(&id.as_str()) {
-        target.bind(bound);
         if !app.cloud_models(&target.dir(&app)).contains(&id.as_str()) {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -1095,9 +1170,26 @@ async fn tool_options(
     State(app): State<App>,
     axum::extract::Path((id, key)): axum::extract::Path<(String, String)>,
     Query(q): Query<OptionsQuery>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(mut target): Query<Target>,
 ) -> Result<Json<Value>, StatusCode> {
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    let id = app.cloud_alias(Some(&id)).unwrap_or(id);
+    if !app
+        .plugins
+        .discovery_for_policy(local)
+        .contracts
+        .contains_key(&id)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
     app.plugins
-        .discovery()
+        .wake_for_options(&id)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    app.plugins
+        .discovery_for_policy(local)
         .search(
             &id,
             &key,
@@ -1147,34 +1239,58 @@ async fn plugin_action(
     axum::Extension(bound): axum::Extension<Target>,
     Json(mut body): Json<ActionRequest>,
 ) -> Reply<Value> {
-    body.target.authorize_write(&app, bound)?;
+    body.target.bind(bound);
+    let (plan, blind) = if let Some(run) = &body.target.run_id {
+        let runs = app.runs.lock().unwrap();
+        let log = &runs.get(run).ok_or_else(forbidden)?.log;
+        body.target.space_dir = Some(log.space_dir.clone());
+        (
+            log.access_mode == Some(AgentAccessMode::Plan),
+            log.blind_mode,
+        )
+    } else {
+        (false, false)
+    };
     let dir = body.target.dir(&app);
-    app.plugins
-        .run_action(
+    let mut result = app
+        .plugins
+        .run_checked_action(
             &id,
             &action,
             body.params.unwrap_or_else(|| json!({})),
             (!dir.is_empty()).then_some(dir),
+            |spec| {
+                (!plan || spec.is_some_and(|a| a.read_only))
+                    && (!blind || spec.is_some_and(|a| !a.touches_media))
+            },
         )
         .await
-        .map(|mut result| {
-            // Plugins may echo the host request, including its private config.
-            if let Some(object) = result.as_object_mut() {
-                for key in ["config", "settingsSchema", "path"] {
-                    object.remove(key);
-                }
-            }
-            summarize_binary("", &mut result);
-            Json(result)
-        })
-        .map_err(bad)
+        .map_err(bad)?
+        .ok_or_else(forbidden)?;
+    // Plugins may echo the host request, including its private config.
+    if let Some(object) = result.as_object_mut() {
+        for key in ["config", "settingsSchema", "path"] {
+            object.remove(key);
+        }
+    }
+    summarize_binary("", &mut result);
+    Ok(Json(result))
 }
 async fn tool_guide(
     State(app): State<App>,
+    Query(mut target): Query<Target>,
+    axum::Extension(bound): axum::Extension<Target>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, StatusCode> {
-    if let Some(guide) = app.plugins.discovery().panel_guides.get(&id) {
+    target.bind(bound);
+    let local = store::local_only(&target.dir(&app)).unwrap_or(false);
+    let discovery = app.plugins.discovery_for_policy(local);
+    let id = app.cloud_alias(Some(&id)).unwrap_or(id);
+    if !discovery.contracts.contains_key(&id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(guide) = discovery.panel_guides.get(&id) {
         return Ok(Json(json!({"operationId":id,"guide":guide})));
     }
     let guide = app
@@ -1221,7 +1337,7 @@ async fn generate(
         .section_id
         .clone()
         .filter(|_| g.options.target_x.is_none() && g.options.target_y.is_none());
-    let request = app.generate_with_run(&dir, g.options, true, run.clone(), pid.clone());
+    let request = app.generate_with_run(&dir, g.options, true, run.clone(), pid.clone(), blind);
     let result = match section {
         Some(id) => crate::store::GENERATION_SECTION.scope(id, request).await,
         None => request.await,
@@ -1271,10 +1387,13 @@ async fn panel_asset(
     }
     // A colon cannot occur in a manifest panel ID. Relative assets retain the UI nonce.
     let (dir, entry) = match panel.split_once(':') {
-        Some((kind @ ("widget" | "popover"), widget)) => {
-            let (dir, entry, _) = app
-                .widget(&plugin, widget, kind == "popover")
-                .ok_or(missing)?;
+        Some((kind @ ("widget" | "popover" | "card-renderer"), widget)) => {
+            let (dir, entry, _) = if kind == "card-renderer" {
+                app.renderer(&plugin, widget)
+            } else {
+                app.widget(&plugin, widget, kind == "popover")
+            }
+            .ok_or(missing)?;
             if entry.file_name().and_then(|n| n.to_str()) == Some(asset.as_str()) {
                 let query =
                     Query::<HashMap<String, String>>::try_from_uri(&uri).map_err(|_| missing)?;

@@ -4,7 +4,25 @@ export type MediaKind = "image" | "video" | "mask" | "audio";
 
 export type ArtifactStage = "draft" | "final";
 
-export type AgentProvider = "codex" | "antigravity" | "claude";
+export type AgentProvider = "codex" | "antigravity" | "claude" | "acp";
+
+/** A CLI that speaks the Agent Client Protocol over stdio. */
+export interface AcpProviderSpec {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+  defaultModel?: string;
+  homepage?: string;
+  builtin?: boolean;
+}
+export interface AcpProviderStatus {
+  spec: AcpProviderSpec;
+  available: boolean;
+  resolvedPath?: string | null;
+  version?: string | null;
+}
 
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
@@ -86,6 +104,7 @@ export interface PluginFieldSchema {
 }
 
 export interface PluginGeneratorSpec {
+  cloud?: boolean;
   available?: boolean;
   acceptedReferenceKinds?: string[];
   maxReferences?: number;
@@ -105,6 +124,8 @@ export interface PluginGeneratorSpec {
 
 export interface PluginActionSpec {
   resourceGroup?: string;
+  readOnly?: boolean;
+  touchesMedia?: boolean;
   id: string;
   label: string;
   description: string;
@@ -146,9 +167,132 @@ export interface PluginWidgetSpec {
   width?: number;
   popover?: PluginWidgetPopover;
 }
+export type PluginActivation = "on-demand" | "eager";
+export type PluginCardTarget = "image" | "video" | "audio" | "mask" | "note" | "section" | "any";
+export type PluginCardActionMode = "action" | "panel" | "prompt";
+export interface PluginCardActionSpec {
+  /** `card-action:<pluginId>:<actionId>` */
+  id: string;
+  pluginId: string;
+  actionId: string;
+  label: string;
+  icon?: string;
+  targets: PluginCardTarget[];
+  multiSelect?: boolean;
+  mode: PluginCardActionMode;
+  backendAction?: string;
+  panelId?: string;
+  promptTemplate?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginThemeBase = "dark" | "light";
+export interface PluginThemePreview {
+  bg: string;
+  tile: string;
+  rim: string;
+  ink: string;
+}
+export interface PluginThemeSpec {
+  /** `plugin:<pluginId>:<themeId>` */
+  id: string;
+  pluginId: string;
+  themeId: string;
+  label: string;
+  hint?: string;
+  base: PluginThemeBase;
+  tokens: Record<string, string>;
+  preview?: PluginThemePreview;
+}
+export interface PluginCardRendererMatch {
+  mediaKinds?: MediaKind[];
+  /** Exact lowercase types, or prefixes ending with "/". */
+  mimeTypes?: string[];
+  /** Lowercase, without the leading dot. */
+  extensions?: string[];
+  recipePluginIds?: string[];
+  recipeMethods?: string[];
+}
+export interface PluginCardRendererSpec {
+  /** `card-renderer:<pluginId>:<rendererId>` */
+  id: string;
+  pluginId: string;
+  rendererId: string;
+  title: string;
+  entry: string;
+  match: PluginCardRendererMatch;
+  /** Default 0. */
+  priority?: number;
+  /** Default false. */
+  interactive?: boolean;
+}
+export interface PluginCardRendererSessionInfo {
+  rendererUrl: string;
+  mediaBaseUrl: string;
+}
+export type PluginSlashCommandMode = "prompt" | "action" | "panel";
+export interface PluginSlashCommandSpec {
+  /** `slash:<pluginId>:<commandId>` */
+  id: string;
+  pluginId: string;
+  commandId: string;
+  /** Trigger without the leading "/". */
+  name: string;
+  label: string;
+  description?: string;
+  argumentHint?: string;
+  icon?: string;
+  mode: PluginSlashCommandMode;
+  promptTemplate?: string;
+  /** Default true for `prompt`. */
+  autoSend?: boolean;
+  backendAction?: string;
+  panelId?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginComposerControlKind = "toggle" | "select" | "action";
+export interface PluginComposerControlOption {
+  value: string;
+  label: string;
+  promptPrefix?: string;
+}
+export interface PluginComposerControlSpec {
+  /** `composer-control:<pluginId>:<controlId>` */
+  id: string;
+  pluginId: string;
+  controlId: string;
+  label: string;
+  tooltip?: string;
+  icon?: string;
+  kind: PluginComposerControlKind;
+  defaultValue?: string;
+  defaultEnabled?: boolean;
+  promptPrefix?: string;
+  options?: PluginComposerControlOption[];
+  backendAction?: string;
+  panelId?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginHookEvent = "beforeCommit" | "afterGenerate" | "onSelectionChange";
+export interface PluginHookSpec {
+  /** `hook:<pluginId>:<hookId>` */
+  id: string;
+  pluginId: string;
+  hookId: string;
+  event: PluginHookEvent;
+  action: string;
+  mediaKinds?: MediaKind[];
+  timeoutMs?: number;
+}
 export interface PluginInfo {
+  activation?: PluginActivation;
   panels: PluginPanelSpec[];
   widgets?: PluginWidgetSpec[];
+  cardActions?: PluginCardActionSpec[];
+  themes?: PluginThemeSpec[];
+  cardRenderers?: PluginCardRendererSpec[];
+  slashCommands?: PluginSlashCommandSpec[];
+  composerControls?: PluginComposerControlSpec[];
+  hooks?: PluginHookSpec[];
   /** Grows with every reload, so open panels and widgets know to load again. */
   reloadSeq?: number;
   resourceGroup?: string;
@@ -247,7 +391,8 @@ export interface RunLogCommand {
   output?: string;
 }
 
-export type AppTheme = "dark" | "light" | "glass-anime" | "liquid-glass";
+export type BuiltinTheme = "dark" | "light" | "glass-anime" | "liquid-glass";
+export type AppTheme = BuiltinTheme | `plugin:${string}:${string}`;
 
 export interface RunLogUsage {
   inputTokens: number;
@@ -317,6 +462,8 @@ export interface AgentProfile {
   name: string;
   role?: string;
   provider: AgentProvider;
+  /** Which ACP provider, when `provider` is `acp`. */
+  acpProviderId?: string;
   model: string;
   reasoningEffort: string;
   accessMode: AgentAccessMode;
@@ -417,6 +564,7 @@ export interface RunLogEntry {
   role?: string;
   spaceDir: string;
   provider: AgentProvider;
+  acpProviderId?: string;
   accountId?: string;
   profileId?: string;
   model?: string;
@@ -594,6 +742,14 @@ export interface AppSettings {
   claudeModels: CodexModelOption[];
   claudeAvailable: boolean;
   claudeVersion: string | null;
+  customAcpProviders?: AcpProviderSpec[];
+  acpProviderId?: string;
+  /** Belongs to `acpProviderId`. Empty uses that provider's default. */
+  acpModel?: string;
+  acpAccessMode?: AgentAccessMode;
+  acpReasoningEffort?: string;
+  acpProviders?: AcpProviderStatus[]; // Read-only: built-in and custom ones with their detection result
+  acpAvailable?: boolean;
   accounts: ProviderAccount[];
   agentProfiles: AgentProfile[];
   defaultProfileId?: string;
@@ -620,6 +776,11 @@ export interface SettingsUpdate {
   claudeReasoningEffort?: string;
   claudeAccessMode?: AgentAccessMode;
   claudeFastMode?: boolean;
+  customAcpProviders?: AcpProviderSpec[];
+  acpProviderId?: string;
+  acpModel?: string;
+  acpAccessMode?: AgentAccessMode;
+  acpReasoningEffort?: string;
   geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
   defaultProfileId?: string;
@@ -828,10 +989,13 @@ export type AgentEvent =
   | { kind: "error"; runId: string; message: string; errorKind?: AgentErrorKind };
 
 export interface AgentOptions {
+  /** Put before the prompt on its way to the agent. The chat keeps showing what the user wrote. Never sent as an option. */
+  promptPrefixes?: string[];
   blindMode?: boolean;
   /** Lets the agent create, edit and reload plugins. */
   creatorMode?: boolean;
   provider?: AgentProvider;
+  acpProviderId?: string;
   model?: string;
   reasoningEffort?: string;
   accessMode?: AgentAccessMode;

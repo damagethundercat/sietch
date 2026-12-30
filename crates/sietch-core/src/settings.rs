@@ -157,6 +157,11 @@ fn context_guard_defaults_and_bounds() {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(remote = "Self", rename_all = "camelCase", default)]
 pub struct Config {
+    pub custom_acp_providers: Vec<AcpProviderSpec>,
+    pub acp_provider_id: String,
+    pub acp_model: String,
+    pub acp_access_mode: AgentAccessMode,
+    pub acp_reasoning_effort: String,
     pub context_guard: ContextGuardConfig,
     pub harness: HarnessConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -213,6 +218,11 @@ impl<'de> Deserialize<'de> for Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            custom_acp_providers: vec![],
+            acp_provider_id: default_acp_id(),
+            acp_model: String::new(),
+            acp_access_mode: AgentAccessMode::Auto,
+            acp_reasoning_effort: default_effort(),
             accounts: accounts::seed(),
             agent_profiles: vec![],
             context_window_overrides: Default::default(),
@@ -249,6 +259,8 @@ struct Secrets {
 pub struct Settings {
     dir: PathBuf,
     lock: Mutex<()>,
+    acp_cache: crate::acp_registry::StatusCache,
+    codex_cache: tokio::sync::Mutex<Option<CliCache>>,
     agy_cache: tokio::sync::Mutex<Option<CliCache>>,
     claude_cache: tokio::sync::Mutex<Option<CliCache>>,
 }
@@ -265,6 +277,8 @@ impl Settings {
         Self {
             dir,
             lock: Mutex::new(()),
+            acp_cache: Default::default(),
+            codex_cache: Default::default(),
             agy_cache: Default::default(),
             claude_cache: Default::default(),
         }
@@ -384,6 +398,27 @@ impl Settings {
         if let Some(mode) = u.claude_access_mode {
             c.claude_access_mode = mode;
         }
+        if let Some(custom) = u.custom_acp_providers {
+            c.custom_acp_providers = custom;
+        }
+        if let Some(id) = u.acp_provider_id {
+            c.acp_provider_id = id;
+        }
+        crate::acp_registry::selected(&c, &c.acp_provider_id)?;
+        if let Some(model) = u.acp_model {
+            c.acp_model = model.trim().into();
+        }
+        if let Some(mode) = u.acp_access_mode {
+            c.acp_access_mode = mode;
+        }
+        if let Some(effort) = u.acp_reasoning_effort {
+            let effort = effort.trim();
+            anyhow::ensure!(
+                effort.is_empty() || valid_effort(effort),
+                "Invalid ACP reasoning effort"
+            );
+            c.acp_reasoning_effort = effort.into();
+        }
         if let Some(path) = u.agy_path {
             c.agy_path = path.trim().into();
         }
@@ -424,6 +459,9 @@ impl Settings {
             s.openai_api_key.or_else(|| var("OPENAI_API_KEY"))
         })
     }
+    pub async fn list_acp_providers(&self) -> Result<Vec<AcpProviderStatus>> {
+        self.acp_cache.list(&self.config()?, true).await
+    }
     pub async fn get(&self) -> Result<AppSettings> {
         let c = self.config()?;
         let g = self.key(true)?;
@@ -432,12 +470,39 @@ impl Settings {
         let home = codex.codex_home();
         let mut cmd = command(&c.codex_path);
         codex.apply(&mut cmd)?;
-        let (version, (agy_version, agy_models), (claude_version, claude_models)) = tokio::join!(
-            probe(cmd),
+        let (statuses, version, (agy_version, agy_models), (claude_version, claude_models)) = tokio::join!(
+            self.acp_cache.list(&c, false),
+            async {
+                let path = resolve(&c.codex_path);
+                let mut cache = self.codex_cache.lock().await;
+                if let Some(c) = cache
+                    .as_ref()
+                    .filter(|c| c.account_id == codex.id && c.valid_for(&path))
+                {
+                    return c.version.clone();
+                }
+                let version = probe(cmd).await;
+                *cache = Some(CliCache {
+                    account_id: codex.id.clone(),
+                    path,
+                    version: version.clone(),
+                    models: Vec::new(),
+                    at: std::time::Instant::now(),
+                });
+                version
+            },
             self.discover_agy(&c.agy_path, c.default_account(AgentProvider::Antigravity)),
             self.discover_claude(&c.claude_path, c.default_account(AgentProvider::Claude))
         );
+        let statuses = statuses?;
         Ok(AppSettings {
+            acp_available: statuses.iter().any(|s| s.available),
+            acp_providers: statuses,
+            custom_acp_providers: c.custom_acp_providers,
+            acp_provider_id: c.acp_provider_id,
+            acp_model: c.acp_model,
+            acp_access_mode: c.acp_access_mode,
+            acp_reasoning_effort: c.acp_reasoning_effort,
             context_guard: c.context_guard,
             accounts: c.accounts,
             agent_profiles: c.agent_profiles,
@@ -647,7 +712,7 @@ pub fn hydrate_login_shell_path() {
 pub fn command(path: &str) -> Command {
     cli_command(resolve(path))
 }
-fn cli_command(p: PathBuf) -> Command {
+pub(crate) fn cli_command(p: PathBuf) -> Command {
     #[cfg(windows)]
     {
         let mut c = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ps1")) {
@@ -673,9 +738,9 @@ fn cli_command(p: PathBuf) -> Command {
         c
     }
 }
-async fn probe(mut cmd: Command) -> Option<String> {
+pub(crate) async fn probe(mut cmd: Command) -> Option<String> {
     let out = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(2),
         cmd.kill_on_drop(true).arg("--version").output(),
     )
     .await
@@ -770,14 +835,19 @@ pub(crate) fn model_options(home: Option<&Path>) -> Vec<CodexModelOption> {
 struct CliCache {
     account_id: String,
     path: PathBuf,
-    version: String,
+    version: Option<String>,
     models: Vec<CodexModelOption>,
     at: std::time::Instant,
 }
 
 impl CliCache {
     fn valid_for(&self, path: &Path) -> bool {
-        self.path == path && self.at.elapsed() < Duration::from_secs(300) && path.is_file()
+        self.path == path
+            && if self.version.is_some() {
+                self.at.elapsed() < Duration::from_secs(300) && path.is_file()
+            } else {
+                self.at.elapsed() < Duration::from_secs(30)
+            }
     }
 }
 
@@ -833,10 +903,17 @@ impl Settings {
             .as_ref()
             .filter(|c| c.account_id == account.id && c.valid_for(&path))
         {
-            return (Some(c.version.clone()), c.models.clone());
+            return (c.version.clone(), c.models.clone());
         }
         *cache = None;
-        let Some(version) = agy_output(account, &path, "--version", 4).await else {
+        let Some(version) = agy_output(account, &path, "--version", 2).await else {
+            *cache = Some(CliCache {
+                account_id: account.id.clone(),
+                path,
+                version: None,
+                models: vec![],
+                at: std::time::Instant::now(),
+            });
             return (None, vec![]);
         };
         let mut models = parse_agy_models(
@@ -865,7 +942,7 @@ impl Settings {
         *cache = Some(CliCache {
             account_id: account.id.clone(),
             path,
-            version: version.clone(),
+            version: Some(version.clone()),
             models: models.clone(),
             at: std::time::Instant::now(),
         });
@@ -1166,7 +1243,7 @@ impl Settings {
             .as_ref()
             .filter(|c| c.account_id == account.id && c.valid_for(&path))
         {
-            return (Some(c.version.clone()), c.models.clone());
+            return (c.version.clone(), c.models.clone());
         }
         *cache = None;
         let mut cmd = claude_command(custom);
@@ -1174,6 +1251,13 @@ impl Settings {
             return (None, claude_models());
         }
         let Some(version) = probe(cmd).await else {
+            *cache = Some(CliCache {
+                account_id: account.id.clone(),
+                path,
+                version: None,
+                models: claude_models(),
+                at: std::time::Instant::now(),
+            });
             return (None, claude_models());
         };
         let mut models = probe_claude_models(custom, account)
@@ -1185,7 +1269,7 @@ impl Settings {
         *cache = Some(CliCache {
             account_id: account.id.clone(),
             path,
-            version: version.clone(),
+            version: Some(version.clone()),
             models: models.clone(),
             at: std::time::Instant::now(),
         });
@@ -1420,6 +1504,7 @@ pub(crate) fn parse_auth(
                 status.detail = Some("OAuth 로그인이 필요합니다".into());
             }
         }
+        AgentProvider::Acp => status.logged_in = false,
         AgentProvider::Codex | AgentProvider::Antigravity => {
             let lines = stdout.lines().chain(stderr.lines());
             let line = lines
@@ -1490,12 +1575,14 @@ impl Config {
             }
         }
         let (mut cmd, name) = match provider {
+            Acp => anyhow::bail!("ACP authentication is managed by the CLI"),
             Claude => (claude_command(&self.claude_path), "Claude"),
             Codex => (command(&self.codex_path), "Codex"),
             Antigravity => (cli_command(resolve_agy(&self.agy_path)), "Antigravity"),
         };
         account.apply(&mut cmd)?;
         let args: &[&str] = match (provider, action) {
+            (Acp, _) => unreachable!(),
             (Claude, Status) => &["auth", "status", "--json"],
             (Codex, Status) => &["login", "status"],
             (Antigravity, Status) => &["login", "--status"],

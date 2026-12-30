@@ -979,7 +979,7 @@ impl Backend {
                     )
                     .await
                 }
-                AgentProvider::Antigravity => {
+                AgentProvider::Antigravity | AgentProvider::Acp => {
                     agy::execute(
                         self,
                         &run,
@@ -1044,13 +1044,15 @@ impl Backend {
              "기존 OAuth 인증을 사용하고 외부 MCP, 스킬, 훅과 CLAUDE.md를 제한합니다. 내장 기능은 유지됩니다."),
             (AgentProvider::Antigravity, "ACP 부분 격리",
              "빈 mcpServers 목록을 전달합니다. CLI 자체 설정은 유지됩니다."),
+            (AgentProvider::Acp, "ACP 프로바이더 (빈 mcpServers 전달)",
+             "CLI 자체 설정은 유지됩니다."),
         ].into_iter().map(|(provider,summary,details)| {
-            let agy = provider == AgentProvider::Antigravity;
+            let acp = matches!(provider, AgentProvider::Antigravity | AgentProvider::Acp);
             ProviderIsolationStatus {
                 provider,
-                isolated: iso && !agy,
-                summary: if iso || agy { summary } else { "격리 꺼짐" }.into(),
-                details: vec![if iso || agy { details } else { "외부 CLI의 기존 설정을 사용합니다." }.into()],
+                isolated: iso && !acp,
+                summary: if iso || acp { summary } else { "격리 꺼짐" }.into(),
+                details: vec![if iso || acp { details } else { "외부 CLI의 기존 설정을 사용합니다." }.into()],
             }
         }).collect();
         Ok(HarnessPreview {
@@ -1070,6 +1072,7 @@ const CREATOR_GUIDE: &str = r#"
 Sietch Creator Mode
 Run sietch-bridge creator runtime to inspect installed paths, slots and SDK. Create personal plugins in customPluginsDir/<plugin-id>. Start with plugin.json v2:
 {"protocolVersion":2,"id":"clock","name":"Clock","version":"1.0","backend":{"type":"ui-only"},"panels":[{"id":"view","title":"Clock","entry":"ui/view.html"}],"widgets":[{"id":"time","title":"Time","entry":"ui/time.html","slot":"topbar-right","width":80,"popover":{"entry":"ui/detail.html","width":320,"height":240}}]}
+plugin.json v2 also supports cardActions (action, panel or prompt) and themes (allowlisted CSS tokens), even in ui-only plugins.
 Keep only needed panels or widgets. Use topbar-left or topbar-right. Popover is optional. For backend calls use {"type":"stdio-jsonrpc","command":"./backend"} and implement plugin.describe.
 Load /plugin-sdk/v2/sietch-panel.css and /plugin-sdk/v2/sietch-panel.js. Use Mixdog Graphite variables --color-fg, --color-fg-muted, --color-base, --color-line-2, --color-accent. Set const sietch = SietchPanel.connect(). Use sietch.resizeWidget(px), sietch.togglePopover() and sietch.action(name, params).
 After every change run sietch-bridge creator install <path> for new plugins or sietch-bridge creator reload <id> for edits. Check status and sietch-bridge creator logs <id> for errors. Use sietch-bridge creator enable <id> [--disable] to change availability. Optionally open panels with sietch-bridge panel-open <plugin:panel>.
@@ -1325,7 +1328,7 @@ pub(crate) async fn stop(child: &mut Child) {
 
 pub(crate) fn mode_prompt(mode: AgentAccessMode, input: String) -> String {
     if mode == AgentAccessMode::Plan {
-        format!("Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan. Read-only sietch-bridge commands: {}.\n{input}", bridge_policy::verbs(true).collect::<Vec<_>>().join(", "))
+        format!("Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan. Read-only sietch-bridge commands: {}. Use action only for tools declaring readOnly: true.\n{input}", bridge_policy::verbs(true).collect::<Vec<_>>().join(", "))
     } else {
         input
     }
@@ -1395,8 +1398,13 @@ pub(crate) fn exec_args(
 
 impl Backend {
     fn generator_summary(&self, space: &str, last: &mut Announcement) -> Option<String> {
-        let plugins = self.plugins.thread_summary(space, &mut last.plugins);
-        let models = self.cloud_models(space);
+        let local_only = store::local_only(space);
+        let plugins = self.plugins.thread_summary_for_policy(
+            space,
+            &mut last.plugins,
+            local_only.unwrap_or(false),
+        );
+        let models = self.cloud_models_for_policy(local_only);
         if models.is_empty() {
             return plugins;
         }
@@ -1433,7 +1441,7 @@ impl Backend {
             "External agents are unavailable in local-only Spaces."
         );
         if options.parent_run_id.is_none() {
-            self.store.select(&dir, s.clone())?;
+            self.set_selection(&dir, s.clone())?;
         }
         let cfg = self.settings.config()?;
         let mut options = options;
@@ -1444,6 +1452,9 @@ impl Backend {
             .find(|p| Some(&p.id) == options.profile_id.as_ref());
         if let Some(p) = profile {
             options.provider = Some(p.provider);
+            if p.provider == AgentProvider::Acp && p.acp_provider_id.is_some() {
+                options.acp_provider_id = p.acp_provider_id.clone();
+            }
             if options
                 .model
                 .as_deref()
@@ -1466,10 +1477,20 @@ impl Backend {
             options.references = selection_references(&b, &s);
         }
         let provider = options.provider.unwrap_or_default();
+        options.acp_provider_id = if provider == AgentProvider::Acp {
+            let id = options
+                .acp_provider_id
+                .as_deref()
+                .unwrap_or(&cfg.acp_provider_id);
+            Some(crate::acp_registry::selected(&cfg, id)?.id)
+        } else {
+            None
+        };
         let mut mode = options.access_mode.unwrap_or(match provider {
             AgentProvider::Codex => cfg.codex_access_mode,
             AgentProvider::Claude => cfg.claude_access_mode,
             AgentProvider::Antigravity => cfg.agy_access_mode,
+            AgentProvider::Acp => cfg.acp_access_mode,
         });
         // Resolve after profile overrides so a worker cannot restore a stronger mode.
         if let Some(parent) = &options.parent_run_id {
@@ -1512,6 +1533,7 @@ impl Backend {
         let runner = self.runners.subscribe();
         self.begin_run(
             RunLogEntry {
+                acp_provider_id: options.acp_provider_id.clone(),
                 blind_mode: options.blind_mode,
                 creator_mode: options.creator_mode,
                 parent_run_id: options.parent_run_id.clone(),
@@ -1624,7 +1646,7 @@ impl Backend {
                         )
                         .await
                     }
-                    AgentProvider::Antigravity => {
+                    AgentProvider::Antigravity | AgentProvider::Acp => {
                         agy::execute(
                             &app,
                             &run_id,

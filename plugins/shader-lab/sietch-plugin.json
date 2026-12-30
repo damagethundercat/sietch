@@ -7,6 +7,12 @@
   "platforms": ["windows", "macos", "linux"],
   "capabilities": ["panel"],
   "backend": { "type": "ui-only" },
+  "slashCommands": [
+    {"id":"open-lab","name":"shader-lab","label":"Shader Lab 열기","description":"실시간 GLSL 셰이더 랩 패널을 엽니다","icon":"sliders","mode":"panel","panelId":"lab"}
+  ],
+  "cardActions": [
+    {"id":"open-lab","label":"Shader Lab으로 열기","icon":"sliders","targets":["image","video","audio"],"mode":"panel","panelId":"lab"}
+  ],
   "panels": [
     { "id": "lab", "title": "Shader Lab", "entry": "ui/index.html", "minWidth": 400, "minHeight": 320 }
   ]

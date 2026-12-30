@@ -10,7 +10,7 @@ export type MediaKind = "image" | "video" | "audio" | "mask";
 
 export type ArtifactStage = "draft" | "final";
 
-export type AgentProvider = "codex" | "antigravity" | "claude"; // Defaults to Codex when omitted
+export type AgentProvider = "codex" | "antigravity" | "claude" | "acp"; // Defaults to Codex when omitted
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
 export interface CodexModelOption {
@@ -91,6 +91,7 @@ export interface PluginFieldSchema {
 }
 
 export interface PluginGeneratorSpec {
+  cloud?: boolean;
   resourceGroup?: string;
   /** Fully-qualified modelId used in generate_image & POST /generate: "<pluginId>:<generatorId>" */
   modelId: string;
@@ -113,6 +114,8 @@ export interface PluginGeneratorSpec {
 }
 
 export interface PluginActionSpec {
+  readOnly?: boolean; // default false
+  touchesMedia?: boolean; // default true
   resourceGroup?: string;
   id: string;
   label: string;
@@ -154,7 +157,114 @@ export interface PluginWidgetSpec {
   width?: number
   popover?: PluginWidgetPopover
 }
+export type PluginActivation = "on-demand" | "eager";
+export type PluginCardTarget = "image" | "video" | "audio" | "mask" | "note" | "section" | "any";
+export type PluginCardActionMode = "action" | "panel" | "prompt";
+export interface PluginCardActionSpec {
+  id: string; // card-action:<pluginId>:<actionId>
+  pluginId: string;
+  actionId: string;
+  label: string;
+  icon?: string;
+  targets: PluginCardTarget[];
+  multiSelect: boolean;
+  mode: PluginCardActionMode;
+  backendAction?: string;
+  panelId?: string;
+  promptTemplate?: string;
+  params?: unknown;
+}
+export type PluginThemeBase = "dark" | "light";
+export interface PluginThemePreview { bg: string; tile: string; rim: string; ink: string }
+export interface PluginThemeSpec {
+  id: string; // plugin:<pluginId>:<themeId>
+  pluginId: string;
+  themeId: string;
+  label: string;
+  hint?: string;
+  base: PluginThemeBase;
+  tokens: Record<string, string>;
+  preview?: PluginThemePreview;
+}
+export interface PluginCardRendererMatch {
+  mediaKinds?: MediaKind[];
+  mimeTypes?: string[];
+  extensions?: string[];
+  recipePluginIds?: string[];
+  recipeMethods?: string[];
+}
+export interface PluginCardRendererSpec {
+  id: string;
+  pluginId: string;
+  rendererId: string;
+  title: string;
+  entry: string;
+  match: PluginCardRendererMatch;
+  priority?: number;
+  interactive?: boolean;
+}
+export interface PluginCardRendererSessionInfo {
+  rendererUrl: string;
+  mediaBaseUrl: string;
+}
+export type PluginSlashCommandMode = "prompt" | "action" | "panel";
+export interface PluginSlashCommandSpec {
+  id: string;
+  pluginId: string;
+  commandId: string;
+  name: string;
+  label: string;
+  description?: string;
+  argumentHint?: string;
+  icon?: string;
+  mode: PluginSlashCommandMode;
+  promptTemplate?: string;
+  autoSend?: boolean;
+  backendAction?: string;
+  panelId?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginComposerControlKind = "toggle" | "select" | "action";
+export interface PluginComposerControlOption {
+  value: string;
+  label: string;
+  promptPrefix?: string;
+}
+export interface PluginComposerControlSpec {
+  id: string;
+  pluginId: string;
+  controlId: string;
+  label: string;
+  tooltip?: string;
+  icon?: string;
+  kind: PluginComposerControlKind;
+  defaultValue?: string;
+  defaultEnabled?: boolean;
+  promptPrefix?: string;
+  options?: PluginComposerControlOption[];
+  backendAction?: string;
+  panelId?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginHookEvent = "beforeCommit" | "afterGenerate" | "onSelectionChange";
+export interface PluginHookSpec {
+  id: string;
+  pluginId: string;
+  hookId: string;
+  event: PluginHookEvent;
+  action: string;
+  mediaKinds?: MediaKind[];
+  timeoutMs?: number;
+}
+
 export interface PluginInfo {
+  cardRenderers?: PluginCardRendererSpec[];
+  slashCommands?: PluginSlashCommandSpec[];
+  composerControls?: PluginComposerControlSpec[];
+  hooks?: PluginHookSpec[];
+  activation: PluginActivation;
+  cardActions?: PluginCardActionSpec[];
+  themes?: PluginThemeSpec[];
   widgets?: PluginWidgetSpec[]
   reloadSeq: number
   panels: PluginPanelSpec[];
@@ -320,6 +430,7 @@ export interface ProviderAccountUsage extends ProviderUsage {
 }
 
 export interface AgentProfile {
+  acpProviderId?: string;
   notes?: string;            // Worker selection guidance exposed on demand by GET /swarm/profiles
   id: string;
   name: string;
@@ -342,6 +453,7 @@ export interface UsageSnapshot {
 }
 
 export interface RunLogEntry {
+  acpProviderId?: string;
   creatorMode: boolean
   runId: string;
   parentRunId?: string;
@@ -532,7 +644,30 @@ export interface HarnessConfig {
 // to "available" only with configured profiles and includeSwarm !== false.
 // A legacy patch with only includeSwarm selects "available" (true) or "off" (false).
 // Explicit delegation wins over includeSwarm.
+export interface AcpProviderSpec {
+  id: string; // [a-z0-9][a-z0-9_-]{0,47}
+  name: string; // 1–60 characters, must contain non-whitespace
+  command: string; // Executable name or path
+  args: string[]; // Defaults to []
+  env: Record<string, string>; // Defaults to {}, rejects PATH and SIETCH_* case-insensitively
+  defaultModel?: string;
+  homepage?: string;
+  builtin: boolean; // Defaults to false, determined by ID after merging
+}
+export interface AcpProviderStatus {
+  spec: AcpProviderSpec;
+  available: boolean; // Executable resolved, independent of version support or login
+  resolvedPath: string | null;
+  version: string | null;
+}
 export interface AppSettings {
+  customAcpProviders: AcpProviderSpec[]; // Up to 32 unique overrides or additions
+  acpProviderId: string; // Default "opencode"
+  acpModel: string; // Default "", falls back to spec.defaultModel
+  acpAccessMode: AgentAccessMode; // Default "auto"
+  acpReasoningEffort: string; // Default "medium"
+  acpProviders: AcpProviderStatus[];
+  acpAvailable: boolean; // Any registered executable available
   harness: HarnessConfig;
   contextGuard: ContextGuardConfig;
   spacesRoot: string;        // Default ~/Documents/Sietch on Windows/macOS when Documents exists, otherwise ~/Sietch/Spaces
@@ -570,6 +705,11 @@ export interface AppSettings {
 }
 
 export interface SettingsUpdate {
+  customAcpProviders?: AcpProviderSpec[];
+  acpProviderId?: string;
+  acpModel?: string;
+  acpAccessMode?: AgentAccessMode;
+  acpReasoningEffort?: string;
   harness?: HarnessConfig | { includeSwarm: boolean };
   contextGuard?: ContextGuardConfig;
   spacesRoot?: string;
@@ -594,6 +734,7 @@ export interface SettingsUpdate {
 }
 
 export interface SelectionSnapshot {
+  sectionIds?: string[];
   artifactIds: string[];     // Ordered selection (1, 2, 3...)
   noteIds: string[];
 }
@@ -715,7 +856,7 @@ export type AgentEvent =
     }
   | { kind: "thread"; runId: string; threadId: string; accountId?: string }
   | { kind: "thinking"; runId: string; text: string; delta?: boolean }
-  | { kind: "questions_asked"; runId: string; id: string; questions: { question: string; options: string[]; multiSelect: boolean }[] } // Once per Antigravity ask_question tool call, keyed by toolCallId
+  | { kind: "questions_asked"; runId: string; id: string; questions: { question: string; options: string[]; multiSelect: boolean }[] } // Once per ACP ask_question tool call, keyed by toolCallId
   | { kind: "command_start"; runId: string; id: string; command: string }
   | { kind: "command_end"; runId: string; id: string; command: string; exitCode?: number; output?: string }
   | { kind: "message_delta"; runId: string; text: string }
@@ -770,7 +911,8 @@ Multi-host events:
 - **`sietch:hosts-changed`**: payload `HostEntry[]`
 - **`sietch:host-event`**: payload `HostEventEnvelope` (`{ hostId: string, event: string, payload: unknown }`)
 
-1. **`get_settings`** `()` -> `AppSettings`
+1. **`get_settings`** `()` -> `AppSettings`. The host caches CLI version probes in memory for up to five minutes. Each `--version` probe has a two-second timeout. Missing versions are null for Codex, Claude, Antigravity and registry entries.
+1a. **`list_acp_providers`** `()` -> `AcpProviderStatus[]`. Refreshes executable paths and versions for OpenCode (`opencode acp`), Pi (`pi-acp`), Gemini CLI (`gemini --experimental-acp`) and custom entries. Matching built-in IDs replace the launch settings and retain built-in identity. Only configure trusted programs. Custom environment values are stored in settings and returned to the desktop.
 2. **`update_settings`** `({ update: SettingsUpdate })` -> `AppSettings`
 3. **`list_spaces`** `()` -> `SpaceSummary[]`
 4. **`create_space`** `({ title: string, customDir?: string })` -> `SpaceBoard`
@@ -791,8 +933,9 @@ Multi-host events:
 18. **`generate_image`** `({ spaceDir: string, modelId: string, prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number, params?: Record<string, unknown>, jobId?: string })` -> `CanvasArtifact`
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
     - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
-18a. **`compact_agent_thread`** `({ spaceDir: string, threadId: string, options: { provider: AgentProvider, accountId?: string, model?: string, reasoningEffort?: string, fastMode?: boolean, blindMode?: boolean, accessMode?: AgentAccessMode } })` -> `{ threadId: string, usage: RunLogUsage | null, compacted: boolean }`. Native session maintenance rejects busy threads and creates no run or user message. The client persists a compact divider in sessions.json.
-19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, fastMode?: boolean, creatorMode?: boolean, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
+18a. **`compact_agent_thread`** `({ spaceDir: string, threadId: string, options: { provider: AgentProvider, acpProviderId?: string, accountId?: string, model?: string, reasoningEffort?: string, fastMode?: boolean, blindMode?: boolean, accessMode?: AgentAccessMode } })` -> `{ threadId: string, usage: RunLogUsage | null, compacted: boolean }`. Native session maintenance rejects busy threads and creates no run or user message. The client persists a compact divider in sessions.json.
+19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, acpProviderId?: string, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, fastMode?: boolean, creatorMode?: boolean, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
+    - For `acp` the profile's explicit `acpProviderId` takes precedence over the run override and then the configured selection. The log records the resolved ID. Keep session IDs scoped to this ID. Generic ACP uses JSON-RPC over stdio, passes empty `mcpServers`, reuses warm sessions and attempts `session/load` on cold resume. Unsupported config options are tolerated. Auto and Full Access approve ACP permission requests. Other modes apply the Antigravity permission policy. Authentication is managed by the selected CLI.
     - Keep thread IDs scoped to their provider and account. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and per-account `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied, the host injects a bounded prior-conversation handoff block into the initial prompt. When `references` is provided, the host uses its exact ordered aliases (`@image1`, `@video1`, etc.), prioritizes explicit references for image attachment slots, persists them in `RunLogEntry`, and exposes them in `GET /context`. When `autoFailover` is enabled (defaults to `Config.autoFailover`, `true`) and a run fails with `errorKind === "quota"`, the runner automatically switches to the next enabled account of the same provider, emits a visible failover notice, starts a fresh thread with handoff context, and reports the new `accountId`/`threadId`.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
 21. **`open_panel_window`** `({ panelId: string, instanceId?: string, title: string, spaceDir: string, width?: number, height?: number, x?: number, y?: number })` -> `{ windowLabel: string }`
@@ -818,6 +961,7 @@ Multi-host events:
 
 40. **`get_plugin_panel_url`** `({ pluginId: string, panelId: string })` -> `string` (enabled, supported plugins only)
 40a. **`get_plugin_widget_url`** `({ pluginId: string, widgetId: string, popover?: boolean })` -> `string` (enabled, supported plugins only). The default loads the widget. Passing `true` requires a declared popover. The localhost URL uses the panel asset server with `?token=<ui_nonce>&rev=<reloadSeq>`. The token is scoped to the UI.
+- **`get_plugin_card_renderer_session`** `({ pluginId: string, rendererId: string })` -> `PluginCardRendererSessionInfo` for enabled, supported plugins. Pass the local renderer ID. The nonce-protected `rendererUrl` serves the entry and relative assets under its directory. `mediaBaseUrl` uses the same `/plugin-media/{nonce}` scope as panels.
 41. **`get_plugin_panel_session`** `({ pluginId: string, panelId: string })` -> `PluginPanelSessionInfo` (enabled, supported plugins only; provides same-origin loopback URLs for panel entry, media reads, binary commits, and snapshots without exposing `$SIETCH_API_TOKEN`)
 42. **`get_panel_storage`** `({ spaceDir: string, pluginId: string, scope?: "space" | "global" })` -> `Record<string, unknown>` (persisted in `<spaceDir>/panel_storage.json` or `~/.sietch/panel_storage.json`)
 43. **`set_panel_storage`** `({ spaceDir: string, pluginId: string, key: string, value: unknown, scope?: "space" | "global" })` -> `void` (atomic write; `value === null` deletes `key`)
@@ -847,7 +991,7 @@ Multi-host events:
 67. **`delete_sections`** `({ spaceDir: string, ids: string[] })` -> `SpaceBoard`
 68. **`get_space_storage_summary`** `({ spaceDir: string })` -> `SpaceStorageSummary` (computes disk usage for `assets/`, `scratch/`, `runs/`, and top-level `scratch/` entries sorted by size descending without following symlinks/junctions)
 69. **`delete_scratch_paths`** `({ spaceDir: string, relativePaths: string[] })` -> `SpaceStorageSummary` (validates strict containment inside `<spaceDir>/scratch/`, deletes selected scratch files/directories safely without following symlinks, and returns updated summary)
-70. **`generate_session_title`** `({ spaceDir: string, provider: AgentProvider, prompt: string, responseSnippet?: string })` -> `string` (runs a fast single-turn lightweight-model title request: Claude -> Haiku, Codex -> Luna, Antigravity -> Helium; blocked in `localOnly` Spaces)
+70. **`generate_session_title`** `({ spaceDir: string, provider: AgentProvider, prompt: string, responseSnippet?: string })` -> `string` (runs a fast single-turn lightweight-model title request: Claude -> Haiku, Codex -> Luna, Antigravity -> Helium. Network title generation is blocked in `localOnly` Spaces. Generic ACP derives a local title from the prompt)
 71. **`update_artifact_annotation`** `({ spaceDir: string, artifactId: string, annotation: string | null })` -> `SpaceBoard` (updates or clears the explicit user annotation shown above a canvas artifact card)
 72. **`spawn_terminal`** `({ id?: string, cwd: string, cols: number, rows: number, shell?: string })` -> `TerminalInfo` (spawns an interactive OS PTY shell rooted at `cwd`, streaming `sietch:terminal-data` and `sietch:terminal-exit`)
 73. **`write_terminal`** `({ id: string, data: string })` -> `void` (writes UTF-8 input bytes to a running PTY)
@@ -863,7 +1007,7 @@ Multi-host events:
 83. **`upsert_agent_profile`** `({ profile: AgentProfile })` -> `AppSettings` (creates or updates a named Paseo-style agent profile)
 84. **`delete_agent_profile`** `({ id: string })` -> `AppSettings`
 85. **`open_space_folder`** `({ spaceDir: string })` -> `void` (validates that `spaceDir` is a Sietch Space directory and opens it in the OS file manager)
-86. **`steer_agent`** `({ runId: string, prompt: string, extraImages?: string[] })` -> `SteerResult` (injects a mid-turn follow-up message into an active streaming agent run without interrupting it when supported by the provider, Antigravity ACP follow-up `session/prompt`, Claude `stream-json` stdin or Codex app-server `turn/steer` once a turn starts, excluding the legacy `exec` fallback; emits `user_steered` on delivery, or returns `{ delivered: false, reason: "unsupported" | "not_running" | "closed" }`)
+86. **`steer_agent`** `({ runId: string, prompt: string, extraImages?: string[] })` -> `SteerResult` (injects a mid-turn follow-up message into an active streaming agent run without interrupting it when supported by the provider, Antigravity and generic ACP follow-up `session/prompt`, Claude `stream-json` stdin or Codex app-server `turn/steer` once a turn starts, excluding the legacy `exec` fallback; emits `user_steered` on delivery, or returns `{ delivered: false, reason: "unsupported" | "not_running" | "closed" }`)
 87. **`save_pasted_image`** `({ spaceDir: string, filename?: string, mimeType: string, bytesBase64: string })` -> `WorkspaceFileEntry` (validates image MIME type and max 16 MiB size, atomically writes to `<spaceDir>/scratch/pasted-<ts>-<id>.<ext>`, and returns its workspace file entry for chat attachment without cluttering the canvas)
 88. **`cleanup_space_caches`** `({ spaceDir: string, options: CacheCleanupOptions })` -> `SpaceStorageSummary` (rechecks SHA-256 duplicates against assets, orphan thumbnails by live artifact ID and whole plugin job trees idle for at least 10 minutes. Skips symlinks and junctions.)
 89. **`compress_space_assets`** `({ spaceDir: string, request: CompressAssetsRequest })` -> `CompressAssetsResult` (WebP quality 92 by default or lossless, MP4 H.265 with H.264 fallback, CRF defaults to 24 and clamps to 18–32. Only smaller outputs replace originals after atomic board persistence. Emits `sietch:board-changed` on each replacement.)
@@ -904,7 +1048,7 @@ Capabilities in `apps/desktop/src-tauri/capabilities/default.json` cover `["main
 
 Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `X-Sietch-Slot: <slotId>` (optional request header, from `$SIETCH_SESSION_SLOT`) identifies a resident CLI process that serves many turns, so its `SIETCH_RUN_ID` may be stale. While the backend has the slot bound to a run, the binding's `runId` and `spaceDir` override those in the body or query on every endpoint that accepts them, including `/docs`, `/panels` and `/swarm`. An unknown or unbound slot returns HTTP 403. An explicit unresolved run on `/context` or a canvas write also returns 403. With neither identifier, legacy active-Space calls remain supported.
-- Plan runs cannot mutate the canvas, publish pending/progress events, run plugin actions, write documents, open panels, change Creator plugins or spawn/stop workers. Plugin actions are treated as mutating because the action schema provides no read-only guarantee. Worker modes are capped after profile resolution and the effective mode is recorded in the run log.
+- Plan runs cannot mutate the canvas, publish pending/progress events, write documents, open panels, change Creator plugins or spawn/stop workers. Plan requires an explicit `readOnly: true` for the requested plugin action. Blind runs require `touchesMedia: false`. Both restrictions apply together. Missing or disallowed actions return HTTP 403 in restricted runs. The bridge checks the live description again after wake. Worker modes are capped after profile resolution and the effective mode is recorded in the run log.
 - In blind mode, `/context`, `/commit` and `/generate` redact artifact names, paths, labels, recipe prompts, summaries, commands and nested prompt fields from responses. The stored board and desktop events retain the original artifact.
 - Agent commit paths must resolve to files inside the target Space, including after symlink resolution. Notes and empty sections without coordinates use non-overlapping placement inside the board update.
 - `GET /context` returns space paths, title, selection, selected artifacts and notes, counts and allAvailable. An active runId pins the selection to run start. Add ?all=1 or ?all=true to include the full board in board.
@@ -916,7 +1060,7 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /generate` (`{ spaceDir?, runId?, jobId?, modelId?, guideRev?, prompt, aspectRatio?, imageSize?, parentIds?, refFiles?, targetX?, targetY?, stage?, sectionId?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models). When the resolved generator/recipe declares a `PromptGuideSpec` and `guideRev` is missing or mismatches `guide.revision`, returns **`409 Conflict`** JSON `{ error: "prompt_guide_required", guideRev: guide.revision, guide }` without creating a pending card or starting generation.
   - Optional `refFiles: string[]` (repeat `--ref-file PATH`) accepts Space-relative or contained absolute PNG/JPEG/WebP/GIF paths up to 16 MiB each. Generators receive these images in order after `parentIds`, subject to reference kind and count limits. Files create no cards or parent links.
 - `GET /tools` includes configured built-in image generators (`gemini-nano-banana-3` for Google, `gpt-image-2.6-flare` and `gpt-image-2.6-sunburst` for OpenAI) with `builtin: true`, provider, label, reference support, aspect ratios and sizes. List and detail use the slot-bound, requested or active Space and hide cloud generators for localOnly Spaces or missing keys. Built-in details include CLI usage.
-- `GET /tools` lists operations from running and idle plugins. Generators with available=false are excluded from discovery, tool details and generation. Actions remain usable. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, acceptedReferenceKinds?, maxReferences?, resourceGroup?, hasPromptGuide? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description?, resourceGroup? }`.
+- `GET /tools` lists operations from running and idle plugins. Generators with available=false are excluded from discovery, tool details and generation. Actions remain usable. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, acceptedReferenceKinds?, maxReferences?, resourceGroup?, hasPromptGuide? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", readOnly, touchesMedia, description?, resourceGroup? }`.
 - `GET /tools/{operationId}` adds `endpoint` (`/generate` for generators), `params` keyed by field name, and when guides exist: `promptGuide?` (generator default), `promptGuideKeys?` (`Record<string, string>` mapping guide ID to 1-line summary), and `guideEndpoint` (`/tools/{operationId}/guide`). Each field has `type` and optional `required`, `default`, `min`, `max`, `step`, `description` and `enum`. Inline at most eight values totalling at most 240 UTF-8 bytes without path separators. Other option sets use `catalog: true` and `optionsCount`. Path-valued defaults are omitted.
 - `GET /tools/{operationId}/guide?key=<guideIdOrOptionValue>` resolves a prompt guide for the generator (matching option `guideId`, direct key in `promptGuides`, or falling back to generator-level `promptGuide`). Returns `{ operationId, guide: PromptGuideSpec }` or 404.
 - `GET /docs/{pluginId}?spaceDir=...`, `GET /docs/{pluginId}/{*path}?spaceDir=...`, `PUT /docs/{pluginId}/{*path}` (`{ spaceDir?, content, expectedRevision? }`) read/write watched plugin documents under `<spaceDir>/docs/<pluginId>/`.
@@ -938,7 +1082,7 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
   - `layout --moves-file PATH` accepts a UTF-8 JSON object (optional BOM) containing at least one of the `artifacts`, `notes` or `sections` arrays.
   - The helper is the native `crates/sietch-bridge` binary when `sietch-bridge(.exe)` sits next to the running app executable, so release builds must build it too (`cargo build --release -p sietch-desktop -p sietch-bridge`). On Windows an extensionless `sh` shim runs the same `.exe` from Git Bash. Without that binary, Sietch installs the slower PowerShell (Windows) or Python (macOS/Unix) script with the same commands.
   - It prints the response body on 2xx. Otherwise it prints `HTTP <code> <reason>` and the body to stderr and exits 1. It only connects to loopback `http://` URLs, ignores proxies and never follows redirects. Timeouts: 660s for `swarm wait`, 600s for `generate` and `action`, 60s for the rest.
-- `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
+- `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` wakes an idle plugin before searching values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
 - `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas and options. Plugin and tool discovery always omit `doctor`. Both plugin views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`. HTTP plugin actions replace large binary fields (over 16 KiB encoded or 16,384 bytes in arrays) with omission metadata. Tauri `plugin_action` preserves the payload.
 - Successful actions and imported generations update `<settings_dir>/plugin_usage.json` atomically as `spaceDir -> operationId -> lastUsedUnixSecs`. Legacy plugin-only keys remain readable but do not rank individual operations. Prompts show up to three recent active operations or six cold-start IDs (generators first). Resumed Codex threads receive updates only on a new discovery revision.
 - `POST /plugins/{pluginId}/{action}` (`{ spaceDir?, runId?, params? }`) -> `unknown` (executes a plugin action, stripping top-level management fields from object replies)
@@ -987,9 +1131,13 @@ Manifest `<pluginDir>/sietch-plugin.json`:
   "settingsSchema": []
 }
 ```
-- Protocol v1 manifests may set `resourceGroup?: string` and `idleTimeoutSecs?: number`. Values returned by `plugin.describe` override the manifest. A generator's `resourceGroup` takes precedence over the plugin default. Actions opt in only through their own `resourceGroup`. Operations within a group serialize and the host requests unload from the previous owner on handoff (5s timeout).
+- Generator specs may declare `cloud: true` in `plugin.describe` (default false). Discovery preserves the flag. Local-only Spaces omit cloud generators from tool and plugin listings and agent summaries, retain local generators, actions and panels, and reject cloud generation before dispatch.
+- When enabled and supported, `cloud-image` owns the three legacy cloud model IDs. An omitted model defaults to `gemini-nano-banana-3`. Generation and tool detail lookups resolve these aliases to `cloud-image:<id>`, and lists advertise only qualified IDs. Without the plugin, the built-in providers remain available. Extra models use qualified IDs.
+- For `cloud-image` only, missing or blank `googleApiKey` and `openaiApiKey` values in describe and generate RPCs fall back to provider settings (secrets.json, then environment). Explicit API key overrides are session-only. The host never copies keys to the registry or discovery cache. Discovery hashes key availability only. Plugins must never echo keys into descriptions, output metadata, errors or logs.
+- Manifest `activation` defaults to `"on-demand"`. At startup, supported and enabled stdio plugins with `"eager"` or manifest `idleTimeoutSecs: 0` always start. Others reuse healthy discovery at `<settings_dir>/plugin-cache/<plugin-id>.json` when the manifest SHA-256, command modification time and length, and config SHA-256 match. Cache hits expose generators and actions as healthy `idle` without spawning. The cache excludes doctor checks and raw config. On a miss the host runs `plugin.describe` once and applies normal idle policy. Action, generation, options and diagnosis requests wake idle backends. Explicit reload always starts a fresh backend.
+- Protocol v1 and v2 manifests may set `resourceGroup?: string` and `idleTimeoutSecs?: number`. Values returned by `plugin.describe` override the manifest. A generator's `resourceGroup` takes precedence over the plugin default. Actions opt in only through their own `resourceGroup`. Operations within a group serialize and the host requests unload from the previous owner on handoff (5s timeout).
 - A positive idle timeout suspends healthy processes with no active jobs after that many seconds (absent or zero disables suspension). The host requests unload (2s timeout), stops the process and retains cached metadata. Status `"idle"` remains enabled and discoverable. Actions and generations automatically restart and describe the process.
-- `backend.type` may be `"stdio-jsonrpc"` (default subprocess backend) or `"ui-only"` (panel-only cross-platform plugin with no subprocess; `command` omitted; status `"running"` and `healthy: true` when enabled & supported).
+- `backend.type` may be `"stdio-jsonrpc"` (default subprocess backend) or `"ui-only"` (UI-only cross-platform plugin with no subprocess; `command` omitted; status `"running"` and `healthy: true` when enabled & supported).
 - `command` may be a string or an OS map (`windows` / `macos` / `linux` / `default`). Relative paths resolve against `<pluginDir>`.
 - One JSON-RPC 2.0 message per line over stdin/stdout; stderr lines are captured into plugin logs.
 - **Host → Plugin requests**:
@@ -1003,6 +1151,12 @@ Manifest `<pluginDir>/sietch-plugin.json`:
   - `plugin.progress`: `{ jobId, percent?, stage?, message?, previewPath? }`
 
 ## Plugin panels (protocol v1 + SDK v2, backward-compatible)
+
+Both stdio and UI-only manifests can contribute `cardActions` and `themes`. Each entry uses a unique local `id` within its array matching `^[a-zA-Z0-9_-]+$`. The host supplies qualified IDs, `pluginId` and `actionId` or `themeId` in PluginInfo. Empty arrays are omitted.
+
+- Up to 16 card actions can provide a nonblank label, an optional icon token (1–32 ASCII letters, digits, hyphens or underscores), optional JSON params and `multiSelect` (default false). Omitted or empty targets become `["any"]`. Mode `action` is the default and requires a nonblank `backendAction`. Mode `panel` requires a local `panelId` declared by this plugin and present in its effective panel list. Mode `prompt` requires a nonblank `promptTemplate` of up to 2,000 characters.
+- Up to eight themes can supply a nonblank label (60 characters maximum), optional hint (100 characters maximum), base (default `dark`), a tokens map and optional preview colors. Preview accepts hex, common named colors and numeric RGB, HSL, OKLab and OKLCH forms.
+- Allowed token keys are `--color-` followed by one of `deep, band, sheet, base, layer-1, layer-2, layer-3, composer, fg, fg-soft, fg-muted, fg-faint, accent, line, line-2, line-3` or `--mx-` followed by one of `canvas-bg, canvas-dot, hover, active, border, border-strong, rail-rim, shadow, accent, accent-soft`. Values and preview colors must be nonblank and at most 120 UTF-8 bytes. The host rejects control characters, backslashes, semicolons, braces, CSS comment delimiters, `url(`, `expression(`, `@import` and `javascript:` regardless of case or embedded whitespace.
 
 Manifest and `plugin.describe` accept `panels?: { id: string, title: string, entry: string, minWidth?: number, minHeight?: number, peerPlugins?: string[] }[]`. A supplied describe list replaces the manifest list, including an empty list. Local IDs must be unique and match `^[a-zA-Z0-9_-]+$`. Titles must be nonblank. Entries are relative POSIX paths without traversal. Optional `peerPlugins` lists peer plugin IDs that this panel is authorized to bridge via `sietch:action`, `sietch:generate`, `sietch:cancel`, and `sietch:progress` without hardcoding plugin IDs in host code. The host assigns `plugin:<pluginId>:<panelId>` and defaults tile minima to 340 × 240. An action returning `{refreshDescribe:true}` refreshes discovery and emits `sietch:plugins-changed` before returning.
 
@@ -1041,3 +1195,26 @@ Use `postMessage` with the exact peer origin. The host checks both origin and fr
 - Host replies `{type:"sietch:response",requestId,ok:true,result}` or `{type:"sietch:response",requestId,ok:false,error,toasted?:boolean}`. When `toasted:true`, the host already showed a notification. Display the error inline without sending another toast.
 - Panel may send `{type:"sietch:focusArtifact",artifactId}` and `{type:"sietch:toast",message,kind}`.
 - Panel may send `{type:"sietch:dropSupport",artifacts:boolean}` at any time after `sietch:ready` to start or stop taking Canvas card drops. Off by default, and reset by every `sietch:ready`.
+
+## Plugin Platform v2 Stage 3 contributions
+
+Each optional manifest array uses unique local IDs matching `^[a-zA-Z0-9_-]+$`. PluginInfo omits empty arrays and supplies `pluginId`, the local ID field and a qualified `id`. These contributions are available without starting the backend.
+
+| Array | Limit | Qualified ID |
+| --- | ---: | --- |
+| cardRenderers | 4 | `card-renderer:<pluginId>:<rendererId>` |
+| slashCommands | 12 | `slash:<pluginId>:<commandId>` |
+| composerControls | 4 | `composer-control:<pluginId>:<controlId>` |
+| hooks | 8 | `hook:<pluginId>:<hookId>` |
+
+- Renderers require a 1–60 character title, an existing safe relative HTML entry inside the plugin root and at least one nonempty match list. Each string list allows up to 16 values. MIME types are lowercase exact values or prefixes ending in `/`. Extensions are lowercase without a leading dot. Recipe filters use `recipe.pluginId` and `recipe.method`. Priority defaults to 0 and clamps to −100…100. Interactive defaults to false.
+- Slash names must be unique within the plugin, match `^[a-z0-9][a-z0-9_-]{0,31}$` and exclude `compact`. Labels require 1–60 characters. Description and argument hint allow 140 and 60 characters respectively. Prompt mode requires a nonblank template up to 2000 characters and defaults autoSend to true. Action mode requires a nonblank backendAction. Panel mode requires panelId.
+- Composer labels require 1–32 characters and tooltips allow 140. All prompt prefixes allow 400 characters. Toggle requires a prefix or backend action and defaults defaultEnabled to false. Action requires a prefix, backend action or panel. Select requires 1–16 options with unique values of 1–48 characters and labels of 1–40 characters. A supplied defaultValue must match an option. For commands and controls, icon must be a valid plugin ID up to 32 characters and panelId must reference a declared panel.
+
+### Lifecycle hooks
+
+Only stdio-jsonrpc manifests may declare hooks. Each event calls matching enabled and supported plugins in ascending plugin ID and hook ID order via `plugin.action` with the declared nonblank `action`, `spaceDir`, plugin config and the following `params`. Empty media filters match all media. Errors and timeouts are logged and fail open. Blind runs skip both media events.
+
+- `beforeCommit` runs synchronously after path containment checks on `/commit`. Params contain `{hook, spaceDir, sourcePath, mediaKind, label, annotation, sectionId, stage, recipe}`. Timeout defaults to 1500 ms and clamps to 100–3000 ms per hook. A result of `{cancel:true, reason}` returns HTTP 422. Only a trimmed nonblank label up to 200 characters, annotation up to 500 characters, draft/final stage and a shallow object merge of metadata into recipe.metadata can change the commit. Later hooks see earlier edits.
+- `afterGenerate` runs asynchronously per saved output with `{hook, spaceDir, artifact:{id, label, mediaKind, width, height, filePath, stage, recipe}, modelId, prompt}`.
+- `onSelectionChange` sends the latest `{hook, spaceDir, artifactIds, noteIds, sectionIds}` after 150 ms of inactivity per Space. Missing section IDs become an empty array. Both asynchronous events ignore responses and default to 3000 ms per hook, clamped to 100–5000 ms.

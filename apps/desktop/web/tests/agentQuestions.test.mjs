@@ -8,7 +8,7 @@ const single = { question: "톤은?", options: ["따뜻하게", "차갑게"] };
 const multi = { question: "비율은?", options: ["1:1", "16:9", "9:16"], multiSelect: true };
 
 test("every built-in provider steers", () => {
-  for (const provider of ["claude", "codex", "antigravity"]) assert.ok(canSteer(provider));
+  for (const provider of ["claude", "codex", "antigravity", "acp"]) assert.ok(canSteer(provider));
   assert.ok(!canSteer("other"));
 });
 test("malformed questions are dropped or repaired", () => {

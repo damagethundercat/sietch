@@ -9,7 +9,7 @@ import { ProviderLogo } from "./ProviderLogo";
 
 const MAX_PROMPT = 8000;
 const deliveries: Record<HarnessLayer["delivery"], string> = { fresh: "첫 턴", changed: "변경 시", "on-demand": "온디맨드", always: "항상" };
-const providerTitles: Record<AgentProvider, string> = { codex: "Codex", claude: "Claude", antigravity: "Antigravity" };
+const providerTitles: Record<AgentProvider, string> = { codex: "Codex", claude: "Claude", antigravity: "Antigravity", acp: "ACP" };
 type Toggle = "includeBridgeGuide" | "includePlugins" | "includeSkills";
 const toggles: Partial<Record<HarnessLayer["id"], Toggle>> = {
   bridge: "includeBridgeGuide", plugins: "includePlugins", skills: "includeSkills",
