@@ -635,19 +635,21 @@ export default function App() {
     };
   }, []);
 
+  const openPluginPanel = (panelId: string, label: string) => {
+    const panel = panelSpecs.get(panelId);
+    if (!panel) return toast(`${label}: 패널을 찾지 못했습니다`, "error");
+    if (!popout) return openRequestedPanel(panel.id);
+    // Only the main window owns a dock.
+    if (spaceDir) void api.openPanelWindow({ panelId: panel.id, title: panel.title, spaceDir }).catch((e) => toast(errorText(e), "error"));
+  };
+
   const runCardAction = async (action: PluginCardActionSpec, items: CardItem[]) => {
     if (!spaceDir) return;
     if (action.mode === "prompt") {
       const text = fillPrompt(action.promptTemplate ?? action.label, items);
       return focusAgent(undefined, { spaceDir, text, itemIds: items.map((i) => i.id) });
     }
-    if (action.mode === "panel") {
-      const panel = panelSpecs.get(cardActionPanel(action) ?? "");
-      if (!panel) return toast(`${action.label}: 패널을 찾지 못했습니다`, "error");
-      // Only the main window owns a dock.
-      if (popout) return void api.openPanelWindow({ panelId: panel.id, title: panel.title, spaceDir }).catch((e) => toast(errorText(e), "error"));
-      return openRequestedPanel(panel.id);
-    }
+    if (action.mode === "panel") return openPluginPanel(cardActionPanel(action) ?? "", action.label);
     try {
       toast(`${action.label} 실행 중…`);
       await api.runPluginAction(action.pluginId, action.backendAction ?? action.actionId, cardActionParams(action, items, spaceDir), spaceDir);
@@ -814,6 +816,7 @@ export default function App() {
       onImport={(at) => void importViaPicker(at)}
       onFocusAgent={() => focusAgent()}
       plugins={plugins}
+      theme={theme}
       onCardAction={(action, items) => void runCardAction(action, items)}
       onOpenMask={(id) => {
         setLightboxFor(null);
@@ -859,6 +862,9 @@ export default function App() {
       update={update}
       board={board}
       selection={selection}
+      plugins={plugins}
+      toast={toast}
+      onOpenPluginPanel={openPluginPanel}
       onOpenSettings={openSettings}
       onFocusArtifact={focusArtifact}
       onAttach={() => void importViaPicker()}

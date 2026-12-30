@@ -186,7 +186,82 @@ export interface PluginThemeSpec {
   tokens: Record<string, string>;
   preview?: PluginThemePreview;
 }
+export interface PluginCardRendererMatch {
+  mediaKinds?: MediaKind[];
+  mimeTypes?: string[];
+  extensions?: string[];
+  recipePluginIds?: string[];
+  recipeMethods?: string[];
+}
+export interface PluginCardRendererSpec {
+  id: string;
+  pluginId: string;
+  rendererId: string;
+  title: string;
+  entry: string;
+  match: PluginCardRendererMatch;
+  priority?: number;
+  interactive?: boolean;
+}
+export interface PluginCardRendererSessionInfo {
+  rendererUrl: string;
+  mediaBaseUrl: string;
+}
+export type PluginSlashCommandMode = "prompt" | "action" | "panel";
+export interface PluginSlashCommandSpec {
+  id: string;
+  pluginId: string;
+  commandId: string;
+  name: string;
+  label: string;
+  description?: string;
+  argumentHint?: string;
+  icon?: string;
+  mode: PluginSlashCommandMode;
+  promptTemplate?: string;
+  autoSend?: boolean;
+  backendAction?: string;
+  panelId?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginComposerControlKind = "toggle" | "select" | "action";
+export interface PluginComposerControlOption {
+  value: string;
+  label: string;
+  promptPrefix?: string;
+}
+export interface PluginComposerControlSpec {
+  id: string;
+  pluginId: string;
+  controlId: string;
+  label: string;
+  tooltip?: string;
+  icon?: string;
+  kind: PluginComposerControlKind;
+  defaultValue?: string;
+  defaultEnabled?: boolean;
+  promptPrefix?: string;
+  options?: PluginComposerControlOption[];
+  backendAction?: string;
+  panelId?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginHookEvent = "beforeCommit" | "afterGenerate" | "onSelectionChange";
+export interface PluginHookSpec {
+  id: string;
+  pluginId: string;
+  hookId: string;
+  event: PluginHookEvent;
+  action: string;
+  mediaKinds?: MediaKind[];
+  timeoutMs?: number;
+}
+
 export interface PluginInfo {
+  cardRenderers?: PluginCardRendererSpec[];
+  slashCommands?: PluginSlashCommandSpec[];
+  composerControls?: PluginComposerControlSpec[];
+  hooks?: PluginHookSpec[];
   activation: PluginActivation;
   cardActions?: PluginCardActionSpec[];
   themes?: PluginThemeSpec[];
@@ -659,6 +734,7 @@ export interface SettingsUpdate {
 }
 
 export interface SelectionSnapshot {
+  sectionIds?: string[];
   artifactIds: string[];     // Ordered selection (1, 2, 3...)
   noteIds: string[];
 }
@@ -863,6 +939,7 @@ export type AgentEvent =
 
 40. **`get_plugin_panel_url`** `({ pluginId: string, panelId: string })` -> `string` (enabled, supported plugins only)
 40a. **`get_plugin_widget_url`** `({ pluginId: string, widgetId: string, popover?: boolean })` -> `string` (enabled, supported plugins only). The default loads the widget. Passing `true` requires a declared popover. The localhost URL uses the panel asset server with `?token=<ui_nonce>&rev=<reloadSeq>`. The token is scoped to the UI.
+- **`get_plugin_card_renderer_session`** `({ pluginId: string, rendererId: string })` -> `PluginCardRendererSessionInfo` for enabled, supported plugins. Pass the local renderer ID. The nonce-protected `rendererUrl` serves the entry and relative assets under its directory. `mediaBaseUrl` uses the same `/plugin-media/{nonce}` scope as panels.
 41. **`get_plugin_panel_session`** `({ pluginId: string, panelId: string })` -> `PluginPanelSessionInfo` (enabled, supported plugins only; provides same-origin loopback URLs for panel entry, media reads, binary commits, and snapshots without exposing `$SIETCH_API_TOKEN`)
 42. **`get_panel_storage`** `({ spaceDir: string, pluginId: string, scope?: "space" | "global" })` -> `Record<string, unknown>` (persisted in `<spaceDir>/panel_storage.json` or `~/.sietch/panel_storage.json`)
 43. **`set_panel_storage`** `({ spaceDir: string, pluginId: string, key: string, value: unknown, scope?: "space" | "global" })` -> `void` (atomic write; `value === null` deletes `key`)
@@ -1094,3 +1171,26 @@ Use `postMessage` with the exact peer origin. The host checks both origin and fr
 - Host replies `{type:"sietch:response",requestId,ok:true,result}` or `{type:"sietch:response",requestId,ok:false,error,toasted?:boolean}`. When `toasted:true`, the host already showed a notification. Display the error inline without sending another toast.
 - Panel may send `{type:"sietch:focusArtifact",artifactId}` and `{type:"sietch:toast",message,kind}`.
 - Panel may send `{type:"sietch:dropSupport",artifacts:boolean}` at any time after `sietch:ready` to start or stop taking Canvas card drops. Off by default, and reset by every `sietch:ready`.
+
+## Plugin Platform v2 Stage 3 contributions
+
+Each optional manifest array uses unique local IDs matching `^[a-zA-Z0-9_-]+$`. PluginInfo omits empty arrays and supplies `pluginId`, the local ID field and a qualified `id`. These contributions are available without starting the backend.
+
+| Array | Limit | Qualified ID |
+| --- | ---: | --- |
+| cardRenderers | 4 | `card-renderer:<pluginId>:<rendererId>` |
+| slashCommands | 12 | `slash:<pluginId>:<commandId>` |
+| composerControls | 4 | `composer-control:<pluginId>:<controlId>` |
+| hooks | 8 | `hook:<pluginId>:<hookId>` |
+
+- Renderers require a 1–60 character title, an existing safe relative HTML entry inside the plugin root and at least one nonempty match list. Each string list allows up to 16 values. MIME types are lowercase exact values or prefixes ending in `/`. Extensions are lowercase without a leading dot. Recipe filters use `recipe.pluginId` and `recipe.method`. Priority defaults to 0 and clamps to −100…100. Interactive defaults to false.
+- Slash names must be unique within the plugin, match `^[a-z0-9][a-z0-9_-]{0,31}$` and exclude `compact`. Labels require 1–60 characters. Description and argument hint allow 140 and 60 characters respectively. Prompt mode requires a nonblank template up to 2000 characters and defaults autoSend to true. Action mode requires a nonblank backendAction. Panel mode requires panelId.
+- Composer labels require 1–32 characters and tooltips allow 140. All prompt prefixes allow 400 characters. Toggle requires a prefix or backend action and defaults defaultEnabled to false. Action requires a prefix, backend action or panel. Select requires 1–16 options with unique values of 1–48 characters and labels of 1–40 characters. A supplied defaultValue must match an option. For commands and controls, icon must be a valid plugin ID up to 32 characters and panelId must reference a declared panel.
+
+### Lifecycle hooks
+
+Only stdio-jsonrpc manifests may declare hooks. Each event calls matching enabled and supported plugins in ascending plugin ID and hook ID order via `plugin.action` with the declared nonblank `action`, `spaceDir`, plugin config and the following `params`. Empty media filters match all media. Errors and timeouts are logged and fail open. Blind runs skip both media events.
+
+- `beforeCommit` runs synchronously after path containment checks on `/commit`. Params contain `{hook, spaceDir, sourcePath, mediaKind, label, annotation, sectionId, stage, recipe}`. Timeout defaults to 1500 ms and clamps to 100–3000 ms per hook. A result of `{cancel:true, reason}` returns HTTP 422. Only a trimmed nonblank label up to 200 characters, annotation up to 500 characters, draft/final stage and a shallow object merge of metadata into recipe.metadata can change the commit. Later hooks see earlier edits.
+- `afterGenerate` runs asynchronously per saved output with `{hook, spaceDir, artifact:{id, label, mediaKind, width, height, filePath, stage, recipe}, modelId, prompt}`.
+- `onSelectionChange` sends the latest `{hook, spaceDir, artifactIds, noteIds, sectionIds}` after 150 ms of inactivity per Space. Missing section IDs become an empty array. Both asynchronous events ignore responses and default to 3000 ms per hook, clamped to 100–5000 ms.

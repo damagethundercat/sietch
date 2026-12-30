@@ -7,6 +7,9 @@
   "platforms": ["windows", "macos", "linux"],
   "capabilities": ["panel"],
   "backend": { "type": "ui-only" },
+  "slashCommands": [
+    {"id":"open-fx","name":"shader-fx","label":"Shader Probe FX 열기","description":"선택한 이미지에 실시간 GLSL FX를 적용합니다","icon":"sparkles","mode":"panel","panelId":"fx"}
+  ],
   "cardActions": [
     {"id":"open-fx","label":"Shader Probe FX로 열기","icon":"sparkles","targets":["image"],"mode":"panel","panelId":"fx"}
   ],

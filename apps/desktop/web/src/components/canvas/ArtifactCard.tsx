@@ -1,8 +1,10 @@
-import { Brush, Film, Maximize2, Play, Trash2 } from "lucide-react";
-import { memo, useEffect, useRef, useState, type MouseEvent, type PointerEvent, type SyntheticEvent } from "react";
+import { Brush, Film, Maximize2, MousePointerClick, Play, Trash2 } from "lucide-react";
+import { memo, useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent, type SyntheticEvent } from "react";
 import { artifactCaption, useArtifactSrc } from "../../lib/artifact";
+import type { CardRendererEntry } from "../../lib/pluginCardRenderers";
 import type { CanvasArtifact } from "../../types";
 import { AudioCardFace } from "../AudioPlayer";
+import { PluginCardFrame } from "./PluginCardFrame";
 
 export type ResizeHandle = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
 
@@ -47,6 +49,14 @@ interface Props {
   onEditAnnotation: (id: string) => void;
   /** `null` when editing was cancelled. */
   onAnnotationDone: (id: string, value: string | null) => void;
+  /** Plugin page that draws this card. Left out while the canvas has to stay light. */
+  cardRenderer?: CardRendererEntry;
+  theme: string;
+  toast: (message: string, kind?: "info" | "error") => void;
+  /** The plugin page takes the pointer instead of the canvas. */
+  interactive: boolean;
+  /** `null` gives the pointer back to the canvas. */
+  onInteractive: (id: string | null) => void;
 }
 
 export const ArtifactCard = memo(function ArtifactCard({
@@ -70,6 +80,11 @@ export const ArtifactCard = memo(function ArtifactCard({
   editingAnnotation,
   onEditAnnotation,
   onAnnotationDone,
+  cardRenderer,
+  theme,
+  toast,
+  interactive,
+  onInteractive,
 }: Props) {
   const selected = selectionIndex >= 0;
   const isMask = a.mediaKind === "mask";
@@ -96,6 +111,7 @@ export const ArtifactCard = memo(function ArtifactCard({
   }, [canPlay]);
 
   const stop = (e: PointerEvent | MouseEvent) => e.stopPropagation();
+  const exitInteractive = useCallback(() => onInteractive(null), [onInteractive]);
 
   return (
     <div
@@ -179,6 +195,11 @@ export const ArtifactCard = memo(function ArtifactCard({
         )}
         {isMask && <div className="pointer-events-none absolute inset-0 bg-danger/25 mix-blend-multiply" />}
 
+        {cardRenderer && spaceDir && (
+          <PluginCardFrame {...cardRenderer} artifact={a} spaceDir={spaceDir} theme={theme} selected={selected} hovered={hovered}
+            interactive={interactive} onExitInteractive={exitInteractive} onOpenLightbox={onOpenLightbox} toast={toast} />
+        )}
+
         {/* Kind badges */}
         <div className="pointer-events-none absolute right-2 bottom-1 z-10 flex gap-1">
           {isVideo && !unplayable && (
@@ -194,7 +215,7 @@ export const ArtifactCard = memo(function ArtifactCard({
         </div>
 
         {/* Hover caption. An audio card shows its own, and has its controls here. */}
-        {!isAudio && <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+        {!isAudio && !interactive && <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
           <div className="truncate pr-16 text-[12px] text-white">{artifactCaption(a)}</div>
           {(a.recipe?.method || a.recipe?.model) && <div className="truncate pr-16 text-[11px] text-white/70">{a.recipe.method || a.recipe.model}</div>}
         </div>}
@@ -205,6 +226,17 @@ export const ArtifactCard = memo(function ArtifactCard({
           onPointerDown={stop}
           onDoubleClick={stop}
         >
+          {cardRenderer?.renderer.interactive && (
+            <button title="카드 조작 모드" aria-label="카드 조작 모드" aria-pressed={interactive}
+              className={`icon-btn h-[24px]! w-[24px]! ${interactive ? "bg-hover text-accent!" : ""}`}
+              onClick={(e) => {
+                // Canvas shortcuts such as Escape pause while a button has the focus.
+                e.currentTarget.blur();
+                onInteractive(interactive ? null : a.id);
+              }}>
+              <MousePointerClick size={15} />
+            </button>
+          )}
           {a.mediaKind === "image" && (
             <button title="브러시 마스크" className="icon-btn h-[24px]! w-[24px]!" onClick={() => onOpenMask(a.id)}>
               <Brush size={15} />

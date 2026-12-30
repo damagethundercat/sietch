@@ -21,6 +21,7 @@ import { isAudioPlaying } from "../lib/audio";
 import { boundsOf, clamp, gridArrange, intersects, lineageArrange, lineageParents, wirePath, ZOOM_MAX, ZOOM_MIN, type Rect } from "../lib/layout";
 import { cardSize, fitView, freeSlot, resizeView, revealView, type Size, type View, type ViewMode } from "../lib/viewport";
 import { cardActionItems, matchCardActions, type CardItem } from "../lib/pluginCardActions";
+import { collectCardRenderers, matchCardRenderer } from "../lib/pluginCardRenderers";
 import type { CanvasArtifact, CanvasNote, CanvasSection, MoveSpec, PluginCardActionSpec, PluginInfo, SelectionSnapshot, SpaceBoard } from "../types";
 import { CardActionIcon } from "./canvas/CardActionIcon";
 import { ArtifactCard, type ResizeHandle } from "./canvas/ArtifactCard";
@@ -49,6 +50,8 @@ interface Props {
   onImport: (world?: { x: number; y: number }) => void;
   onFocusAgent: () => void;
   plugins: PluginInfo[];
+  /** Built-in theme that plugin pages on cards branch on. */
+  theme: string;
   /** Runs a plugin entry of the context menu. The clicked item comes first. */
   onCardAction: (action: PluginCardActionSpec, items: CardItem[]) => void;
   onOpenMask: (id: string) => void;
@@ -139,6 +142,9 @@ function artifactRect(d: Extract<Drag, { kind: "resize-artifact" }>, e: PointerE
   };
 }
 
+/** Below this zoom plugin pages on cards make way for their thumbnails. */
+const CARD_PAGE_MIN_ZOOM = 0.25;
+
 const REVEAL_MS = 260;
 
 /** Expected size of a generated card: the requested pixels, else the requested ratio, else a square. */
@@ -203,6 +209,7 @@ export function InfiniteCanvas({
   onImport,
   onFocusAgent,
   plugins,
+  theme,
   onCardAction,
   onOpenMask,
   onOpenLightbox,
@@ -240,6 +247,15 @@ export function InfiniteCanvas({
   useEffect(() => {
     if (selection.artifactIds.length || selection.noteIds.length) setSelectedSectionId(null);
   }, [selection]);
+  /** The card whose plugin page takes the pointer. It lasts as long as the card is selected. */
+  const [interactiveCard, setInteractiveCard] = useState<string | null>(null);
+  useEffect(() => {
+    if (interactiveCard && !selection.artifactIds.includes(interactiveCard)) setInteractiveCard(null);
+  }, [selection, interactiveCard]);
+  const onInteractive = useCallback((id: string | null) => {
+    setInteractiveCard(id);
+    if (id) setSelection({ artifactIds: [id], noteIds: [] });
+  }, [setSelection]);
   const [marquee, setMarquee] = useState<Rect | null>(null);
   const [artifactResize, setArtifactResize] = useState<ReturnType<typeof artifactRect> | null>(null);
   const [resize, setResize] = useState<{ id: string; w: number; h: number } | null>(null);
@@ -787,6 +803,7 @@ export function InfiniteCanvas({
 
   const beginDrag = (d: Drag) => {
     dragRef.current = d;
+    containerRef.current?.toggleAttribute("data-dragging", true);
     window.addEventListener("pointermove", onWinMove);
     window.addEventListener("pointerup", onWinUp);
     window.addEventListener("pointercancel", onWinUp);
@@ -856,6 +873,7 @@ export function InfiniteCanvas({
     const d = dragRef.current;
     if (d?.kind === "pending" && e.type === "pointerup") handlers.current.move(e);
     dragRef.current = null;
+    containerRef.current?.toggleAttribute("data-dragging", false);
     if (!d) return;
     if (d.kind === "pan") {
       setPanning(false);
@@ -1188,6 +1206,7 @@ export function InfiniteCanvas({
       case "Escape":
         if (placing) setPlacing(null);
         else if (popover || menu) closeOverlays();
+        else if (interactiveCard) setInteractiveCard(null);
         else {
           setSelection(EMPTY_SEL);
           setSelectedSectionId(null);
@@ -1241,6 +1260,10 @@ export function InfiniteCanvas({
   const artifacts = useMemo(() => artifactResize
     ? board.artifacts.map((a) => a.id === artifactResize.id ? { ...a, ...artifactResize } : a)
     : board.artifacts, [board.artifacts, artifactResize]);
+
+  const cardRenderers = useMemo(() => collectCardRenderers(plugins), [plugins]);
+  const rendererOf = useMemo(() => new Map(cardRenderers.length
+    ? board.artifacts.map((a) => [a.id, matchCardRenderer(a, cardRenderers) ?? undefined]) : []), [board.artifacts, cardRenderers]);
 
   // Keep all board geometry available to fit, marquee and wires. Only skip card DOM.
   const { w: vw, h: vh } = sizeRef.current;
@@ -1422,6 +1445,7 @@ export function InfiniteCanvas({
               !(a.mediaKind === "audio" && isAudioPlaying(a.id)) &&
               !intersects(visible, { ...p, w: a.w, h: a.h })) return null;
           const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+          const staticVideo = a.mediaKind === "video" && (vramSaver || a.w * view.z < 96);
           const preferFullRes = !vramSaver && Math.max(a.w, a.h) * view.z * dpr > 768;
           return (
             <ArtifactCard
@@ -1430,7 +1454,7 @@ export function InfiniteCanvas({
               w={a.w}
               h={a.h}
               preferFullRes={preferFullRes}
-              staticVideo={a.mediaKind === "video" && (vramSaver || a.w * view.z < 96)}
+              staticVideo={staticVideo}
               spaceDir={board.spaceDir}
               onResizeStart={onArtifactResizeStart}
               x={p.x}
@@ -1446,6 +1470,11 @@ export function InfiniteCanvas({
               editingAnnotation={editingAnnotationId === a.id}
               onEditAnnotation={setEditingAnnotationId}
               onAnnotationDone={onAnnotationDone}
+              cardRenderer={staticVideo || view.z < CARD_PAGE_MIN_ZOOM ? undefined : rendererOf.get(a.id)}
+              theme={theme}
+              toast={onToast}
+              interactive={interactiveCard === a.id}
+              onInteractive={onInteractive}
             />
           );
         })}

@@ -4,7 +4,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
-  PluginInfo, PluginProgressEvent, AgentEvent, RunLogEntry,
+  PluginCardRendererSessionInfo, PluginInfo, PluginProgressEvent, AgentEvent, RunLogEntry,
   GpuBusyEvent,
   PanelDiagnosticsReport,
   PanelOpenRequestEvent,
@@ -115,6 +115,7 @@ export interface SietchApi {
   getPluginPanelUrl(pluginId: string, panelId: string): Promise<string>;
   getPluginPanelSession(pluginId: string, panelId: string): Promise<PluginPanelSessionInfo>;
   getPluginWidgetUrl(pluginId: string, widgetId: string, popover?: boolean): Promise<string>;
+  getPluginCardRendererSession(pluginId: string, rendererId: string): Promise<PluginCardRendererSessionInfo>;
   getPanelStorage(spaceDir: string, pluginId: string, scope?: PanelStorageScope): Promise<Record<string, unknown>>;
   /** A null value deletes the key. */
   setPanelStorage(spaceDir: string, pluginId: string, key: string, value: unknown, scope?: PanelStorageScope): Promise<void>;
@@ -278,6 +279,7 @@ const tauriApi: SietchApi = {
   getPluginPanelUrl: (pluginId, panelId) => invoke("get_plugin_panel_url", { pluginId, panelId }),
   getPluginPanelSession: (pluginId, panelId) => invoke("get_plugin_panel_session", { pluginId, panelId }),
   getPluginWidgetUrl: (pluginId, widgetId, popover) => invoke<string>("get_plugin_widget_url", { pluginId, widgetId, popover: !!popover }),
+  getPluginCardRendererSession: (pluginId, rendererId) => invoke("get_plugin_card_renderer_session", { pluginId, rendererId }),
   getPanelStorage: (spaceDir, pluginId, scope) => invoke("get_panel_storage", { spaceDir, pluginId, scope }),
   setPanelStorage: (spaceDir, pluginId, key, value, scope) =>
     invoke("set_panel_storage", { spaceDir, pluginId, key, value: value ?? null, scope }),
@@ -627,6 +629,35 @@ function mockInstalledPlugin(item: MockMarketplaceItem, config: PluginInfo["conf
       { id: `card-action:${id}:variations`, pluginId: id, actionId: "variations", label: "변형 요청 작성", icon: "wand",
         targets: ["image"], multiSelect: true, mode: "prompt", promptTemplate: "{{label}} 등 {{count}}장을 바탕으로 변형 시안을 만들어줘." },
     ] : [],
+    cardRenderers: engine ? [
+      { id: `card-renderer:${id}:frame-info`, pluginId: id, rendererId: "frame-info", title: "프레임 정보", entry: "card.html",
+        match: { mediaKinds: ["image"], mimeTypes: ["image/"] }, priority: 0, interactive: true },
+    ] : [],
+    slashCommands: engine ? [
+      { id: `slash:${id}:film`, pluginId: id, commandId: "film", name: "film", label: "필름 톤 시안", argumentHint: "<분위기>", icon: "sparkles",
+        description: "선택한 이미지를 필름 톤으로 다시 그립니다", mode: "prompt",
+        promptTemplate: "{{selection}} 이미지를 필름 톤으로 다시 그려줘. 분위기: {{args}}" },
+      { id: `slash:${id}:brief`, pluginId: id, commandId: "brief", name: "brief", label: "시안 브리프 작성", icon: "layers",
+        description: "브리프 양식을 입력창에 채웁니다", mode: "prompt", autoSend: false,
+        promptTemplate: "참조: {{selection}}\n목표: {{args}}\n피할 요소: " },
+      { id: `slash:${id}:warm`, pluginId: id, commandId: "warm", name: "warm", label: "로컬 엔진 예열", icon: "play",
+        description: "첫 생성이 빨라지도록 모델을 미리 올립니다", mode: "action", backendAction: "warm_server" },
+    ] : [],
+    composerControls: engine ? [
+      { id: `composer-control:${id}:cinematic`, pluginId: id, controlId: "cinematic", label: "시네마틱", tooltip: "모든 요청에 시네마틱 조명 지시를 더합니다",
+        icon: "sparkles", kind: "toggle", promptPrefix: "[스타일] 시네마틱 조명과 얕은 심도를 유지한다." },
+      { id: `composer-control:${id}:ratio`, pluginId: id, controlId: "ratio", label: "화면비", tooltip: "생성 화면비", icon: "layers", kind: "select",
+        defaultValue: "auto", options: [
+          { value: "auto", label: "자동" },
+          { value: "wide", label: "16:9", promptPrefix: "[화면비] 16:9 가로 구도로 만든다." },
+          { value: "tall", label: "9:16", promptPrefix: "[화면비] 9:16 세로 구도로 만든다." },
+        ] },
+      { id: `composer-control:${id}:warm`, pluginId: id, controlId: "warm", label: "예열", tooltip: "로컬 엔진을 미리 준비합니다", icon: "play",
+        kind: "action", backendAction: "warm_server" },
+    ] : [],
+    hooks: engine ? [
+      { id: `hook:${id}:label`, pluginId: id, hookId: "label", event: "beforeCommit", action: "on_before_commit", mediaKinds: ["image"], timeoutMs: 1500 },
+    ] : [],
     themes: engine ? [
       { id: `plugin:${id}:slate`, pluginId: id, themeId: "slate", label: "Slate", hint: "차분한 청회색", base: "dark", tokens: {
         "--color-band": "#171b20", "--color-sheet": "#101418", "--color-base": "#20262c", "--color-composer": "#20262c",
@@ -663,6 +694,33 @@ addEventListener("message", ({ data }) => {
 if ($("run")) $("run").onclick = () => post({ type: "sietch:action", id: "status", action: "status" });
 if ($("widget")) $("widget").onclick = () => post({ type: "sietch:widgetTogglePopover" });
 addEventListener("keydown", e => { if (e.key === "Escape") post({ type: "sietch:widgetTogglePopover", open: false }); });
+post({ type: "sietch:ready" });
+<\/script>`;
+
+/** A card page for browser previews: a badge, and composition guides once the card is interactive. Media stays the thumbnail below. */
+const mockCardRendererHtml = `<!doctype html><meta charset="utf-8"><style>
+:root{color-scheme:dark}:root[data-theme=light]{color-scheme:light}
+*{box-sizing:border-box}html,body{height:100%;margin:0;overflow:hidden;background:transparent}
+body{font:11px var(--font-sans,sans-serif);color:#fff}
+#hud{position:absolute;left:8px;top:8px;display:flex;gap:4px}
+#hud>*{height:20px;padding:0 6px;border:0;border-radius:4px;background:rgb(0 0 0/60%);color:inherit;font:inherit;line-height:20px}
+button{cursor:pointer}#guides{display:none;position:absolute;inset:0}#guides.on{display:block}
+#guides i{position:absolute;background:rgb(255 255 255/55%)}
+</style><div id="guides"><i style="left:33.3%;width:1px;height:100%"></i><i style="left:66.6%;width:1px;height:100%"></i><i style="top:33.3%;height:1px;width:100%"></i><i style="top:66.6%;height:1px;width:100%"></i></div>
+<div id="hud"><span id="info"></span><button id="grid">구도선</button><button id="run">예열</button></div><script>
+const post = msg => parent.postMessage(msg, location.origin), $ = id => document.getElementById(id);
+addEventListener("message", ({ data }) => {
+  if (data.type === "sietch:context") {
+    document.documentElement.dataset.theme = data.theme;
+    for (const [key, value] of Object.entries(data.cssVars)) document.documentElement.style.setProperty(key, value);
+    $("info").textContent = data.artifact.width + "×" + data.artifact.height + (data.selected ? " · 선택됨" : "");
+  }
+  if (data.type === "sietch:actionResult") post({ type: "sietch:toast", message: data.ok ? "예열을 마쳤습니다" : data.error, kind: data.ok ? "info" : "error" });
+});
+$("grid").onclick = () => $("guides").classList.toggle("on");
+$("run").onclick = () => post({ type: "sietch:action", id: "warm", action: "warm_server" });
+addEventListener("dblclick", () => post({ type: "sietch:openLightbox" }));
+addEventListener("keydown", e => post({ type: "sietch:keydown", key: e.key, code: e.code, altKey: e.altKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey }));
 post({ type: "sietch:ready" });
 <\/script>`;
 
@@ -1259,6 +1317,14 @@ class MockBackend {
       const widget = this.plugin(pluginId).widgets?.find((w) => w.widgetId === widgetId);
       if (!widget || (popover && !widget.popover)) throw new Error("사용할 수 없는 위젯입니다.");
       return URL.createObjectURL(new Blob([mockWidgetHtml(popover)], { type: "text/html" }));
+    },
+    getPluginCardRendererSession: async (pluginId, rendererId) => {
+      const plugin = this.plugin(pluginId);
+      if (!plugin.enabled || !plugin.cardRenderers?.some((r) => r.rendererId === rendererId)) throw new Error("사용할 수 없는 카드 렌더러입니다.");
+      return {
+        rendererUrl: URL.createObjectURL(new Blob([mockCardRendererHtml], { type: "text/html" })),
+        mediaBaseUrl: new URL("/plugin-media/mock", location.origin).href,
+      };
     },
     getPanelStorage: async (dir, pluginId, scope) => structuredClone(this.panelStorage.get(this.storageKey(dir, pluginId, scope)) ?? {}),
     setPanelStorage: async (dir, pluginId, key, value, scope) => {

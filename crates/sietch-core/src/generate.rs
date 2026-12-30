@@ -181,6 +181,7 @@ impl Backend {
         agent: bool,
         run_id: Option<String>,
         pending_id: Option<String>,
+        blind: bool,
     ) -> Result<CanvasArtifact> {
         let model = g.model_id.context("Missing model")?;
         let (plugin, generator, spec) = self
@@ -314,6 +315,9 @@ impl Backend {
                 }
             }
             let art = self.store.file(d, path, import.clone())?;
+            if !blind {
+                self.plugins.after_generate(d, &art, &model)
+            }
             import.x = Some(art.x + art.w + 24.);
             import.y = Some(art.y);
             if index == 0 {
@@ -332,7 +336,7 @@ impl Backend {
     }
 
     pub async fn generate(&self, d: &str, g: Generate, agent: bool) -> Result<CanvasArtifact> {
-        self.generate_with_run(d, g, agent, None, None).await
+        self.generate_with_run(d, g, agent, None, None, false).await
     }
     pub(crate) async fn generate_with_run(
         &self,
@@ -341,13 +345,16 @@ impl Backend {
         agent: bool,
         run_id: Option<String>,
         pending_id: Option<String>,
+        blind: bool,
     ) -> Result<CanvasArtifact> {
         let mut g = g;
         if let Some(alias) = self.cloud_alias(g.model_id.as_deref()) {
             g.model_id = Some(alias);
         }
         if g.model_id.as_deref().is_some_and(|s| s.contains(':')) {
-            return self.generate_plugin(d, g, agent, run_id, pending_id).await;
+            return self
+                .generate_plugin(d, g, agent, run_id, pending_id, blind)
+                .await;
         }
         let board = self.store.board(d)?;
         ensure!(
@@ -451,7 +458,7 @@ impl Backend {
         }
         .and_then(Value::as_str)
         .context("Provider returned no image")?;
-        self.store.commit(
+        let art = self.store.commit(
             d,
             "generated".into(),
             STANDARD.decode(encoded)?,
@@ -462,7 +469,7 @@ impl Backend {
                 media_kind: Some(MediaKind::Image),
                 label: crate::bridge::label_from_summary(g.summary.as_deref()),
                 recipe: Some(ArtifactRecipe {
-                    model: Some(model),
+                    model: Some(model.clone()),
                     provider: Some(if google { "google" } else { "openai" }.into()),
                     prompt: Some(g.prompt),
                     aspect_ratio: Some(ratio),
@@ -477,6 +484,10 @@ impl Backend {
                 }),
                 ..Default::default()
             },
-        )
+        )?;
+        if !blind {
+            self.plugins.after_generate(d, &art, &model)
+        }
+        Ok(art)
     }
 }
