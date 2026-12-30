@@ -128,6 +128,20 @@ pub struct SpaceSummary {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub custom_acp_providers: Vec<AcpProviderSpec>,
+    #[serde(default = "default_acp_id")]
+    pub acp_provider_id: String,
+    #[serde(default)]
+    pub acp_model: String,
+    #[serde(default)]
+    pub acp_access_mode: AgentAccessMode,
+    #[serde(default = "default_effort")]
+    pub acp_reasoning_effort: String,
+    #[serde(default)]
+    pub acp_providers: Vec<AcpProviderStatus>,
+    #[serde(default)]
+    pub acp_available: bool,
     pub context_guard: crate::settings::ContextGuardConfig,
     #[serde(default)]
     pub harness: crate::settings::HarnessConfig,
@@ -191,6 +205,16 @@ pub struct AppSettings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
+    #[serde(default)]
+    pub custom_acp_providers: Option<Vec<AcpProviderSpec>>,
+    #[serde(default)]
+    pub acp_provider_id: Option<String>,
+    #[serde(default)]
+    pub acp_model: Option<String>,
+    #[serde(default)]
+    pub acp_access_mode: Option<AgentAccessMode>,
+    #[serde(default)]
+    pub acp_reasoning_effort: Option<String>,
     pub context_guard: Option<crate::settings::ContextGuardConfig>,
     #[serde(default)]
     pub harness: Option<crate::settings::HarnessConfig>,
@@ -495,6 +519,34 @@ pub enum AgentEvent {
     },
 }
 
+pub(crate) fn default_acp_id() -> String {
+    "opencode".into()
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpProviderSpec {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub builtin: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpProviderStatus {
+    pub spec: AcpProviderSpec,
+    pub available: bool,
+    pub resolved_path: Option<String>,
+    pub version: Option<String>,
+}
 pub(crate) fn default_effort() -> String {
     "medium".into()
 }
@@ -518,6 +570,7 @@ pub enum AgentProvider {
     #[default]
     Codex,
     Antigravity,
+    Acp,
     Claude,
 }
 
@@ -542,6 +595,8 @@ pub struct SteerResult {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_provider_id: Option<String>,
     #[serde(default)]
     pub blind_mode: bool,
     #[serde(default)]
@@ -731,6 +786,8 @@ pub struct UsageSnapshot {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_provider_id: Option<String>,
     #[serde(default)]
     pub blind_mode: bool,
     #[serde(default)]
@@ -1276,6 +1333,8 @@ pub struct ProviderAccount {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

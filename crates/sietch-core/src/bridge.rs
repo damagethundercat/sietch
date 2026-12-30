@@ -785,6 +785,7 @@ async fn commit(
                 AgentProvider::Claude => "claude",
                 AgentProvider::Codex => "codex",
                 AgentProvider::Antigravity => "antigravity",
+                AgentProvider::Acp => "acp",
             }
             .into()
         })

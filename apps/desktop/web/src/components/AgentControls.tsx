@@ -1,15 +1,29 @@
 import { Brain, Check, ChevronDown, CircleUser, Shield, UserCog, Zap } from "lucide-react";
 import { useId, useRef, useState, type ReactNode } from "react";
 import type { AgentAccessMode, AgentOptions, AgentProfile, AgentProvider, AppSettings, SettingsUpdate } from "../types";
-import { ProviderLogo, providerNames } from "./ProviderLogo";
+import { acpProvidersOf, defaultAcpProviderId, findAcpProvider } from "../lib/acp";
+import { ProviderLogo, providerLabel, providerNames } from "./ProviderLogo";
 
 /** Prefix of a provider's fields in `AppSettings` and `SettingsUpdate`. */
-export function providerKey(provider: AgentProvider): "codex" | "agy" | "claude" {
+export function providerKey(provider: BuiltinProvider): "codex" | "agy" | "claude";
+export function providerKey(provider: AgentProvider): "codex" | "agy" | "claude" | "acp";
+export function providerKey(provider: AgentProvider) {
   return provider === "antigravity" ? "agy" : provider;
 }
+/** Providers whose models, accounts and quota Sietch reads. An ACP CLI keeps those to itself. */
+type BuiltinProvider = Exclude<AgentProvider, "acp">;
+
+/** ACP has no model list, so its models are typed in. */
+export const providerModels = (s: AppSettings, provider: AgentProvider) => (provider === "acp" ? [] : s[`${providerKey(provider)}Models`]);
+
+/** Sent to any ACP CLI. One without such an option ignores it. */
+const ACP_EFFORTS = ["low", "medium", "high", "xhigh"];
+export const reasoningEfforts = (s: AppSettings, provider: AgentProvider, model?: string) =>
+  provider === "acp" ? ACP_EFFORTS : providerModels(s, provider).find((m) => m.slug === model)?.reasoningEfforts ?? [];
+export const effortTitle = (provider: AgentProvider) => (provider === "acp" ? "추론 강도 (지원하는 CLI만)" : "추론 강도");
 
 /** Fast Mode exists for Codex and Claude only. */
-export const hasFastMode = (provider: AgentProvider) => provider !== "antigravity";
+export const hasFastMode = (provider: AgentProvider) => provider === "codex" || provider === "claude";
 
 export const effortLabels: Record<string, string> = {
   minimal: "최소",
@@ -48,6 +62,13 @@ export function accessOptions(provider: AgentProvider) {
 }
 
 export function agentOptions(s: AppSettings, provider: AgentProvider = "codex"): AgentOptions {
+  if (provider === "acp") {
+    const acpProviderId = defaultAcpProviderId(s);
+    return {
+      provider, acpProviderId, model: s.acpModel || findAcpProvider(s, acpProviderId)?.spec.defaultModel || undefined,
+      reasoningEffort: s.acpReasoningEffort || "medium", accessMode: s.acpAccessMode ?? "auto",
+    };
+  }
   const key = providerKey(provider);
   const models = s[`${key}Models`];
   const saved = s[`${key}Model`];
@@ -64,6 +85,14 @@ export function profileSettings(settings: AppSettings, profile?: AgentProfile): 
   return profile ? { ...settings, ...profileUpdate(settings, profile) } : settings;
 }
 export function profileUpdate(settings: AppSettings, profile: AgentProfile): SettingsUpdate {
+  if (profile.provider === "acp") {
+    const saved = defaultAcpProviderId(settings);
+    const acpProviderId = profile.acpProviderId || saved;
+    return {
+      acpProviderId, acpModel: profile.model || (acpProviderId === saved ? settings.acpModel : "") || "",
+      acpReasoningEffort: profile.reasoningEffort, acpAccessMode: profile.accessMode,
+    };
+  }
   const key = providerKey(profile.provider);
   return {
     [`${key}Model`]: profile.model || settings[`${key}Model`],
@@ -102,7 +131,7 @@ export function Menu({ title, trigger, children, below = false, chevron = !below
             const el = e.currentTarget;
             const current = el.querySelector<HTMLButtonElement>('.menu-item[aria-pressed="true"]')
               ?? el.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
-            (el.querySelector("input") ?? current ?? el.querySelector("button"))?.focus();
+            (el.querySelector("input:not([data-secondary])") as HTMLElement | null ?? current ?? el.querySelector("button"))?.focus();
             current?.scrollIntoView({ block: "nearest" });
           } else onClose?.();
         }}
@@ -194,7 +223,7 @@ interface ControlProps {
   provider: AgentProvider;
   /** Running or loading chats keep their provider. */
   locked: boolean;
-  onProviderChange: (p: AgentProvider) => void;
+  onProviderChange: (p: AgentProvider, acpProviderId?: string) => void;
   profileId?: string;
   onProfile: (profile: AgentProfile | null) => void;
   accountId?: string;
@@ -210,7 +239,7 @@ function ChatIdentity({ settings, provider, locked, profileId, onProfile, accoun
     <>
       {profiles.length > 0 && (
         <Segments lead title="프로필" icon={<UserCog size={12} />} value={profileId} disabled={locked}
-          options={profiles.map((p) => ({ value: p.id, label: p.name, desc: [p.role, providerNames[p.provider]].filter(Boolean).join(" · ") }))}
+          options={profiles.map((p) => ({ value: p.id, label: p.name, desc: [p.role, providerLabel(p.provider, p.acpProviderId, settings.acpProviders)].filter(Boolean).join(" · ") }))}
           change={(id) => onProfile(id === profileId ? null : profiles.find((p) => p.id === id)!)} />
       )}
       {accounts.length > 1 && (
@@ -236,6 +265,8 @@ function ModelList({ settings, update, provider, locked, onProviderChange, class
   const search = groups.reduce((n, g) => n + g.models.length, 0) > 10;
   const needle = query.trim().toLowerCase();
   const active = agentOptions(settings, provider).model;
+  const acpProviders = acpProvidersOf(settings).filter(({ spec }) => `${spec.name} ${spec.id} acp`.toLowerCase().includes(needle));
+  const activeAcp = provider === "acp" ? defaultAcpProviderId(settings) : undefined;
   return (
     <>
       {search && (
@@ -270,8 +301,54 @@ function ModelList({ settings, update, provider, locked, onProviderChange, class
             </div>
           );
         })}
+        {acpProviders.length > 0 && (
+          <div role="group" aria-label="ACP 에이전트">
+            <div className="flex items-center gap-1.5 px-2.5 pt-2 pb-1 text-[11.5px] text-fg-muted"><ProviderLogo provider="acp" size={12} />ACP 에이전트</div>
+            {acpProviders.map(({ spec, available }) => {
+              const on = spec.id === activeAcp;
+              return (
+                <button key={spec.id} type="button" aria-pressed={on} disabled={!on && (locked || !available)} className="menu-item disabled:opacity-40"
+                  onClick={() => {
+                    if (on) return;
+                    onProviderChange("acp", spec.id);
+                    // A model name means nothing to another CLI.
+                    if (settings.acpProviderId !== spec.id) update({ acpProviderId: spec.id, acpModel: "" });
+                  }}>
+                  <span>{spec.name}</span>
+                  {on ? <Check className="ml-auto shrink-0 text-accent" size={14} /> : !available && <small className="ml-auto shrink-0 text-fg-faint">미설치</small>}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </>
+  );
+}
+
+/** The model an ACP chat asks for. Saved on Enter or when focus leaves, since every save goes to the settings file. */
+function AcpModel({ settings, update, provider }: ControlProps) {
+  const id = defaultAcpProviderId(settings);
+  const saved = settings.acpModel ?? "";
+  const [draft, setDraft] = useState<string>();
+  if (provider !== "acp") return null;
+  const commit = () => {
+    if (draft !== undefined && draft.trim() !== saved) update({ acpModel: draft.trim() });
+    setDraft(undefined);
+  };
+  return (
+    <div role="group" aria-label="ACP 모델" className="shrink-0" onClick={(e) => e.stopPropagation()}>
+      <div className="menu-sep" />
+      <div className="px-2.5 pt-1 pb-1.5 text-[11.5px] text-fg-muted">모델 (선택)</div>
+      <div className="flex items-center gap-1 px-2 pb-1.5">
+        <input data-secondary aria-label="ACP 모델 ID" spellCheck={false} autoComplete="off" maxLength={200} value={draft ?? saved}
+          placeholder={findAcpProvider(settings, id)?.spec.defaultModel || "CLI 기본 모델"}
+          className="h-7 min-w-0 flex-1 rounded-[7px] border-[0.5px] border-line-2 bg-sheet px-2 text-[12px] text-fg outline-none! placeholder:text-fg-faint focus:border-line-3"
+          onChange={(e) => setDraft(e.target.value)} onBlur={commit}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); commit(); } }} />
+        <button type="button" aria-pressed={!saved && !draft} className="segment shrink-0" onMouseDown={(e) => e.preventDefault() /* No blur, which would save the draft. */} onClick={() => { setDraft(undefined); if (saved) update({ acpModel: "" }); }}>기본값</button>
+      </div>
+    </div>
   );
 }
 
@@ -294,9 +371,10 @@ export function AgentControls({ compact, ...props }: ControlProps & { compact: b
   const { settings, update, provider } = props;
   const key = providerKey(provider);
   const { model, reasoningEffort, accessMode } = agentOptions(settings, provider);
-  const current = settings[`${key}Models`].find((m) => m.slug === model);
-  const name = current?.displayName ?? model ?? "기본 모델";
-  const efforts = (current?.reasoningEfforts ?? []).map((value) => ({ value, label: effortLabels[value] ?? value }));
+  const name = provider === "acp"
+    ? [providerLabel(provider, defaultAcpProviderId(settings), acpProvidersOf(settings)), model].filter(Boolean).join(" · ")
+    : providerModels(settings, provider).find((m) => m.slug === model)?.displayName ?? model ?? "기본 모델";
+  const efforts = reasoningEfforts(settings, provider, model).map((value) => ({ value, label: effortLabels[value] ?? value }));
   const effort = efforts.find((e) => e.value === reasoningEffort)?.label;
   const setEffort = (value: string) => update({ [`${key}ReasoningEffort`]: value });
   const setAccess = (value: string) => update({ [`${key}AccessMode`]: value });
@@ -307,8 +385,9 @@ export function AgentControls({ compact, ...props }: ControlProps & { compact: b
         <Menu title={`모델 · ${name}`} trigger={<><ProviderLogo provider={provider} /><span className="ml-0.5">{name}</span></>}>
           <ChatIdentity {...props} />
           <ModelList {...props} />
+          <AcpModel {...props} />
         </Menu>
-        {efforts.length > 0 && <Picker title="추론 강도" icon={<Brain size={14} />} value={reasoningEffort} options={efforts} change={setEffort} />}
+        {efforts.length > 0 && <Picker title={effortTitle(provider)} icon={<Brain size={14} />} value={reasoningEffort} options={efforts} change={setEffort} />}
         <Picker title="실행 모드" icon={<Shield size={14} />} value={accessMode} options={accessOptions(provider)} change={setAccess} />
         <FastToggle {...props} />
       </>
@@ -322,8 +401,9 @@ export function AgentControls({ compact, ...props }: ControlProps & { compact: b
           <ChatIdentity {...props} />
           {/* Only the models scroll. Effort and access stay in view below them. */}
           <ModelList {...props} className="scroll-thin max-h-[220px] min-h-[64px] overflow-y-auto" />
+          <AcpModel {...props} />
           {efforts.length > 0 && (
-            <Segments title="추론 강도" icon={<Brain size={12} />} value={reasoningEffort} options={efforts} change={setEffort} />
+            <Segments title={effortTitle(provider)} icon={<Brain size={12} />} value={reasoningEffort} options={efforts} change={setEffort} />
           )}
           <Segments title="실행 모드" icon={<Shield size={12} />} value={accessMode} options={accessOptions(provider)} change={setAccess} />
         </div>

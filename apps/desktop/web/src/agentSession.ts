@@ -2,6 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { decideCompaction, TURN_SETTLE_MS } from "./lib/contextGuard";
 import { addQuestions, canSteer, markAnswered, sanitizeQuestionsItem } from "./lib/agentQuestions";
 import { compactTokens } from "./lib/usage";
+import { isAgentProvider } from "./lib/acp";
 import type { ContextGuardConfig } from "./types";
 import { api, errorText } from "./api";
 import type { AgentOptions, AgentProfile, AgentProvider, AgentEvent, AgentQuestion, PlanStep, PlanStepStatus, CanvasArtifact, MediaKind, RunLogEntry, RunLogUsage, SelectionSnapshot } from "./types";
@@ -70,6 +71,8 @@ export interface QueuedMessage {
 export interface Chat {
   plan?: PlanStep[];
   provider: AgentProvider;
+  /** The ACP CLI this chat talks to. Its thread means nothing to another one. */
+  acpProviderId?: string;
   /** Account the thread belongs to. Missing means the default account. */
   accountId?: string;
   profileId?: string;
@@ -90,22 +93,23 @@ export interface Chat {
   /** Latest context usage, restored from a compaction notice or the run logs. */
   usage?: RunLogUsage;
   compacting?: boolean;
-  slotOptions?: Pick<AgentOptions, "model" | "reasoningEffort" | "accessMode" | "fastMode">;
+  slotOptions?: Pick<AgentOptions, "acpProviderId" | "model" | "reasoningEffort" | "accessMode" | "fastMode">;
   /** Sent one by one as runs finish. Never saved. */
   queued?: QueuedMessage[];
 }
 /** `loading` until sessions.json is read; `error` if it could not be read (never overwrite it then). */
 export type Hydration = "loading" | "ready" | "error";
+type ProfileChoice = Pick<AgentProfile, "id" | "provider" | "acpProviderId" | "accountId">;
 type State = { sessions: Chat[]; activeSessionId: string; hydration: Hydration };
 type Action =
-  | { kind: "ensure" | "create"; id: string; provider?: AgentProvider }
-  | { kind: "provider"; id: string; provider: AgentProvider }
+  | { kind: "ensure" | "create"; id: string; provider?: AgentProvider; acpProviderId?: string }
+  | { kind: "provider"; id: string; provider: AgentProvider; acpProviderId?: string }
   | { kind: "request" }
   | { kind: "compact"; id: string }
   | { kind: "rename"; id: string; title: string; customized?: boolean }
   | { kind: "select" | "remove" | "cancel"; id: string }
   | { kind: "account"; id: string; accountId?: string }
-  | { kind: "profile"; id: string; profile: Pick<AgentProfile, "id" | "provider" | "accountId"> | null }
+  | { kind: "profile"; id: string; profile: ProfileChoice | null }
   | { kind: "blind"; id: string; blindMode: boolean }
   | { kind: "creator"; id: string; creatorMode: boolean }
   | { kind: "fast"; id: string; fastMode: boolean }
@@ -414,7 +418,7 @@ function sanitizeSubagent(raw: unknown): SubagentRun | null {
     parentRunId,
     title: text(w.title) ?? DEFAULT_WORKER_TITLE,
     role: text(w.role),
-    provider: w.provider === "antigravity" || w.provider === "claude" ? w.provider : "codex",
+    provider: isAgentProvider(w.provider) ? w.provider : "codex",
     model: text(w.model),
     profileId: text(w.profileId),
     status: w.status === "done" || w.status === "cancelled" ? w.status : "error",
@@ -482,7 +486,8 @@ function sanitizeLoaded(raw: unknown): State | null {
     const s = entry as Record<string, unknown>;
     if (!isAgentId(s.id) || seen.has(s.id)) continue;
     seen.add(s.id);
-    const provider: AgentProvider = s.provider === "antigravity" || s.provider === "claude" ? s.provider : "codex";
+    const provider: AgentProvider = isAgentProvider(s.provider) ? s.provider : "codex";
+    const acpProviderId = provider === "acp" && typeof s.acpProviderId === "string" && s.acpProviderId ? s.acpProviderId : undefined;
     const title = typeof s.title === "string" && s.title ? s.title : agentTitle(s.id);
     const threadId = typeof s.threadId === "string" && s.threadId ? s.threadId : undefined;
     const turns = Array.isArray(s.turns) ? s.turns.map(sanitizeTurn).filter((x): x is Turn => x !== null) : [];
@@ -493,7 +498,7 @@ function sanitizeLoaded(raw: unknown): State | null {
     const profileId = typeof s.profileId === "string" && s.profileId ? s.profileId : undefined;
     const last = turns.at(-1);
     const plan = last?.role === "assistant" ? last.plan : undefined;
-    sessions.push({ id: s.id, slotOptions: s.slotOptions as Chat["slotOptions"], plan, provider, accountId, profileId, fastMode, blindMode: s.blindMode === true, creatorMode: s.creatorMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
+    sessions.push({ id: s.id, slotOptions: s.slotOptions as Chat["slotOptions"], plan, provider, acpProviderId, accountId, profileId, fastMode, blindMode: s.blindMode === true, creatorMode: s.creatorMode === true, title, titleCustomized, threadId, turns, lastActiveAt, runId: null, running: false });
   }
   if (!sessions.length) return null;
   const activeSessionId =
@@ -511,8 +516,8 @@ function mergeTurns(saved: Turn[], live: Turn[]): Turn[] {
 
 function createSpaceSessions(dir: string, detached: boolean) {
   let count = 1;
-  const create = (id: string, provider: AgentProvider = "codex"): Chat => ({
-    provider,
+  const create = (id: string, provider: AgentProvider = "codex", acpProviderId?: string): Chat => ({
+    provider, acpProviderId,
     id, title: agentTitle(id), turns: [], runId: null, running: false,
   });
   const first = create("agent-1");
@@ -534,13 +539,15 @@ function createSpaceSessions(dir: string, detached: boolean) {
   /** Sessions born here whose provider, account and profile nobody has chosen yet. They follow the default profile. */
   const untouched = new Set([first.id]);
 
-  function withProfile(chat: Chat, profile: Pick<AgentProfile, "id" | "provider" | "accountId">): Chat {
-    const sameProvider = chat.provider === profile.provider;
+  function withProfile(chat: Chat, profile: ProfileChoice): Chat {
+    // A profile without an ACP provider of its own keeps the one in use.
+    const acpProviderId = profile.provider === "acp" ? profile.acpProviderId ?? chat.acpProviderId : undefined;
+    const sameProvider = chat.provider === profile.provider && chat.acpProviderId === acpProviderId;
     // An automatic profile has no opinion on the account, so the conversation stays on its own.
     const accountId = profile.accountId || (sameProvider ? chat.accountId : undefined);
     const sameThread = sameProvider && accountId === chat.accountId;
     return {
-      ...chat, provider: profile.provider, profileId: profile.id, fastMode: undefined, accountId,
+      ...chat, provider: profile.provider, acpProviderId, profileId: profile.id, fastMode: undefined, accountId,
       threadId: sameThread ? chat.threadId : undefined, usage: sameThread ? chat.usage : undefined,
     };
   }
@@ -548,7 +555,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
     if (detached || !ready() || !defaultProfile) return;
     const profile = defaultProfile;
     const sessions = state.sessions.map((s) =>
-      untouched.has(s.id) && !s.turns.length && !s.running && (s.profileId !== profile.id || s.provider !== profile.provider || (s.accountId ?? "") !== (profile.accountId ?? ""))
+      untouched.has(s.id) && !s.turns.length && !s.running && (s.profileId !== profile.id || s.provider !== profile.provider || (!!profile.acpProviderId && s.acpProviderId !== profile.acpProviderId) || (s.accountId ?? "") !== (profile.accountId ?? ""))
         ? withProfile({ ...s, accountId: undefined }, profile) : s);
     if (sessions.some((s, i) => s !== state.sessions[i])) publish({ ...state, sessions }, "debounce");
   }
@@ -556,10 +563,11 @@ function createSpaceSessions(dir: string, detached: boolean) {
   function snapshotPayload() {
     return {
       activeSessionId: state.activeSessionId,
-      sessions: state.sessions.map(({ id, provider, accountId, profileId, fastMode, blindMode, creatorMode, title, titleCustomized, threadId, turns, lastActiveAt, slotOptions }) => ({
+      sessions: state.sessions.map(({ id, provider, acpProviderId, accountId, profileId, fastMode, blindMode, creatorMode, title, titleCustomized, threadId, turns, lastActiveAt, slotOptions }) => ({
         slotOptions,
         id,
         provider,
+        acpProviderId,
         accountId,
         profileId,
         fastMode,
@@ -729,7 +737,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
     try {
       const { model, reasoningEffort, accessMode, fastMode } = chat.slotOptions ?? {};
       const result = await api.compactAgentThread(dir, threadId, {
-        provider: chat.provider, accountId: chat.accountId, blindMode: chat.blindMode, creatorMode: !!chat.creatorMode,
+        provider: chat.provider, acpProviderId: chat.acpProviderId, accountId: chat.accountId, blindMode: chat.blindMode, creatorMode: !!chat.creatorMode,
         model, reasoningEffort, accessMode, fastMode: fastMode ?? chat.fastMode,
       });
       if (!result.compacted) throw new Error("Compaction unconfirmed");
@@ -887,7 +895,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         const lastActiveAt = s.lastActiveAt ?? own[0]?.finishedAt ?? own[0]?.startedAt;
         const latest = own[0];
         const slotOptions = s.slotOptions ?? (latest && {
-          model: latest.model, reasoningEffort: latest.reasoningEffort, accessMode: latest.accessMode, fastMode: s.fastMode,
+          acpProviderId: latest.acpProviderId, model: latest.model, reasoningEffort: latest.reasoningEffort, accessMode: latest.accessMode, fastMode: s.fastMode,
         });
         return usage === s.usage && lastActiveAt === s.lastActiveAt && slotOptions === s.slotOptions
           ? s : { ...s, usage, lastActiveAt, slotOptions };
@@ -947,7 +955,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
     if (action.kind === "create" || action.kind === "ensure") {
       if (current) return;
       count = Math.max(count, Number(action.id.slice(6)));
-      const chat = create(action.id, action.provider);
+      const chat = create(action.id, action.provider, action.acpProviderId);
       if (action.kind === "create") chat.lastActiveAt = new Date().toISOString();
       dirty = true;
       untouched.add(chat.id);
@@ -969,11 +977,11 @@ function createSpaceSessions(dir: string, detached: boolean) {
         return update({ ...current, title, titleCustomized: action.customized ?? true }, "immediate");
       }
       case "provider":
-        if (current.running || current.provider === action.provider) return;
+        if (current.running || (current.provider === action.provider && current.acpProviderId === action.acpProviderId)) return;
         dirty = true;
         untouched.delete(id);
         return update(
-          { ...current, provider: action.provider, accountId: undefined, profileId: undefined, fastMode: undefined, threadId: undefined, usage: undefined },
+          { ...current, provider: action.provider, acpProviderId: action.acpProviderId, accountId: undefined, profileId: undefined, fastMode: undefined, threadId: undefined, usage: undefined },
           "immediate",
         );
       case "account":
@@ -1008,7 +1016,7 @@ function createSpaceSessions(dir: string, detached: boolean) {
         update({ ...current, queued: current.queued?.filter((q) => q !== next) });
         const { prompt, selection, refs } = next;
         // After an error the conversation may have moved to another provider, where the old model means nothing.
-        const options = next.options.provider === current.provider ? next.options
+        const options = next.options.provider === current.provider && next.options.acpProviderId === current.acpProviderId ? next.options
           : { references: next.options.references, extraImages: next.options.extraImages, blindMode: next.options.blindMode, creatorMode: next.options.creatorMode };
         return dispatch({ kind: "send", id, prompt, selection, refs, options });
       }
@@ -1037,10 +1045,10 @@ function createSpaceSessions(dir: string, detached: boolean) {
           // Events of a running subagent only reach the original.
           ? { ...t, subagents: t.subagents.map((w) => (w.status === "running" ? { ...w, status: "cancelled", finishedAt: now } : w)) } : t);
         const title = chatTitle(current).replace(/ \(분기\)$/, "");
-        const { provider, accountId, profileId, fastMode } = current;
+        const { provider, acpProviderId, accountId, profileId, fastMode } = current;
         // No thread: the next message hands over the copied turns instead.
         const chat: Chat = {
-          ...create(action.newId, provider), plan: last?.role === "assistant" ? last.plan : undefined, accountId, profileId, fastMode, blindMode: current.blindMode, creatorMode: current.creatorMode, turns, lastActiveAt: now,
+          ...create(action.newId, provider, acpProviderId), plan: last?.role === "assistant" ? last.plan : undefined, accountId, profileId, fastMode, blindMode: current.blindMode, creatorMode: current.creatorMode, turns, lastActiveAt: now,
           title: snippet(title, MAX_TITLE - FORK_SUFFIX.length) + FORK_SUFFIX,
         };
         dirty = true;
@@ -1117,12 +1125,14 @@ function createSpaceSessions(dir: string, detached: boolean) {
         dirty = true;
         untouched.delete(id);
         const { model, reasoningEffort, accessMode, fastMode } = options;
-        update({ ...current, slotOptions: { model, reasoningEffort, accessMode, fastMode }, plan: undefined, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
+        // From here on the thread belongs to this CLI, whatever the settings change to.
+        const acpProviderId = current.provider === "acp" ? current.acpProviderId ?? options.acpProviderId : undefined;
+        update({ ...current, acpProviderId, slotOptions: { acpProviderId, model, reasoningEffort, accessMode, fastMode }, plan: undefined, lastActiveAt, running: true, turns: [...turns, reply] }, "immediate");
         try {
           // Without a thread (another provider, or an error before one started) the CLI knows nothing of this chat.
           const handoffContext = current.blindMode ? undefined : options.handoffContext ?? buildHandoff(current.turns);
           const { runId } = await api.runAgent(dir, prompt, current.threadId, selection, {
-            ...options, provider: current.provider, accountId: current.accountId, blindMode: current.blindMode, creatorMode: !!current.creatorMode, handoffContext,
+            ...options, provider: current.provider, acpProviderId, accountId: current.accountId, blindMode: current.blindMode, creatorMode: !!current.creatorMode, handoffContext,
           });
           if (find(id)?.turns.at(-1)?.id !== reply.id) {
             void api.cancelAgent(runId).catch(() => {});
@@ -1175,10 +1185,10 @@ function createSpaceSessions(dir: string, detached: boolean) {
       await dispatch({ kind: "fork", id, newId, turnId });
       return newId;
     },
-    async create(provider: AgentProvider = "codex"): Promise<string | null> {
+    async create(provider: AgentProvider = "codex", acpProviderId?: string): Promise<string | null> {
       if (state.hydration === "loading") return null;
       const id = "agent-" + ++count;
-      await dispatch({ kind: "create", id, provider });
+      await dispatch({ kind: "create", id, provider, acpProviderId });
       return id;
     },
     subscribe(fn: () => void) {
@@ -1254,7 +1264,7 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     forkAt: store.forkAt,
     /** False while persisted sessions.json is still loading (mutations are blocked). */
     hydrated: state.hydration !== "loading",
-    setProvider: (id: string, provider: AgentProvider) => store.dispatch({ kind: "provider", id, provider }),
+    setProvider: (id: string, provider: AgentProvider, acpProviderId?: string) => store.dispatch({ kind: "provider", id, provider, acpProviderId }),
     /** No account means the default one. A thread never moves to another account. */
     setAccount: (id: string, accountId?: string) => store.dispatch({ kind: "account", id, accountId }),
     setBlindMode: (id: string, blindMode: boolean) => store.dispatch({ kind: "blind", id, blindMode }),
@@ -1263,8 +1273,8 @@ export function useAgentSession(spaceDir = "", detached = false, defaultProfile?
     setFastMode: (id: string, fastMode: boolean) => store.dispatch({ kind: "fast", id, fastMode }),
     /** `null` lets go of the current profile. */
     applyProfile: (id: string, profile: AgentProfile | null) =>
-      store.dispatch({ kind: "profile", id, profile: profile && { id: profile.id, provider: profile.provider, accountId: profile.accountId } }),
-    /** Reaches a working Claude, Codex or Antigravity run right away. Otherwise it sends once the current run is done, or now when nothing is running. */
+      store.dispatch({ kind: "profile", id, profile: profile && { id: profile.id, provider: profile.provider, acpProviderId: profile.acpProviderId, accountId: profile.accountId } }),
+    /** Reaches a working run right away. Otherwise it sends once the current run is done, or now when nothing is running. */
     enqueueFor: (id: string, prompt: string, selection: SelectionSnapshot, refs: TurnRef[], options: AgentOptions) =>
       store.dispatch({ kind: "enqueue", id, prompt, selection, refs, options }),
     /** Closes a question card with one answer per question, and sends `prompt` like any other message. */

@@ -9,7 +9,7 @@ const file = name => __dirname+'/'+name;
 const record = obj => fs.appendFileSync(file('wire'),JSON.stringify(obj)+'\n');
 const send = obj => console.log(JSON.stringify({jsonrpc:'2.0',...obj}));
 const mode = fs.readFileSync(file('mode'),'utf8');
-record({pid:process.pid, args:process.argv.slice(2), slot:env.SIETCH_SESSION_SLOT,
+record({pid:process.pid, marker:env.MOCK_ACP, args:process.argv.slice(2), slot:env.SIETCH_SESSION_SLOT,
     run:env.SIETCH_RUN_ID, space:env.SIETCH_SPACE_DIR, scratch:env.SIETCH_SCRATCH_DIR});
 let sessions=0, prompt, timer;
 const finish = result => {
@@ -29,10 +29,14 @@ require('readline').createInterface({input:process.stdin}).on('line',line=>{
     case 'initialize': return send({id,result:{protocolVersion:1,
         _meta:{antigravity:{systemPrompt:{append:mode==='append'}}}}});
     case 'session/new': return send({id,result:{sessionId:'s'+(++sessions)}});
+    case 'session/load':
+        chunk(params.sessionId,'already displayed');
+        return send({id,result:{}});
     case 'session/resume':
         if(params.sessionId==='gone')return send({id,error:{code:-32602,message:'unknown session'}});
         return send({id,result:{}});
     case 'session/set_config_option':
+        if(mode==='generic')return send({id,error:{code:-32601,message:'unsupported'}});
         if(params.configId==='thought_level')return send({id,error:{code:-32602,message:'unsupported'}});
         return send({id,result:{}});
     case 'session/prompt':
@@ -249,13 +253,15 @@ impl Mock {
     }
 
     fn process_running(&self) -> bool {
-        let pid = &self.spawns()[0]["pid"];
-        std::process::Command::new("node")
-            .args(["-e", &format!("process.kill({pid}, 0)")])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
+        self.spawns().iter().any(|spawn| {
+            let pid = &spawn["pid"];
+            std::process::Command::new("node")
+                .args(["-e", &format!("process.kill({pid}, 0)")])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        })
     }
 }
 
@@ -632,4 +638,85 @@ async fn swarm_profiles_are_deferred_and_do_not_change_native_prefix() {
     assert!(!texts[2].contains("swarm"));
     assert!(!texts[2].contains("Check pacing"));
     m.app.shutdown().await;
+}
+
+#[tokio::test]
+async fn generic_acp_permissions_steering_reuse_and_shutdown() {
+    let mut m = Mock::new("generic").await;
+    let spec: AcpProviderSpec = serde_json::from_value(json!({
+        "id": "mock-acp", "name": "Mock ACP", "command": m.path,
+        "args": ["serve"], "env": {"MOCK_ACP": "ok"}, "defaultModel": "mock-model"
+    }))
+    .unwrap();
+    let mut second = spec.clone();
+    second.id = "second-acp".into();
+    m.app
+        .settings
+        .update(SettingsUpdate {
+            custom_acp_providers: Some(vec![spec, second]),
+            ..Default::default()
+        })
+        .unwrap();
+    for (mode, thread, id) in [
+        (AgentAccessMode::Plan, None, "mock-acp"),
+        (AgentAccessMode::Auto, Some("s1"), "mock-acp"),
+        (AgentAccessMode::Auto, Some("s1"), "second-acp"),
+    ] {
+        let run = m
+            .app
+            .run(
+                m.board.space_dir.clone(),
+                "test".into(),
+                thread.map(String::from),
+                Default::default(),
+                AgentRunOptions {
+                    provider: Some(AgentProvider::Acp),
+                    acp_provider_id: Some(id.into()),
+                    access_mode: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        loop {
+            match m.next().await {
+                AgentEvent::Started { .. } | AgentEvent::Thread { .. } => {}
+                AgentEvent::MessageDelta { text, .. } => {
+                    assert_eq!(text, "hello");
+                    break;
+                }
+                other => panic!("{}", json!(other)),
+            }
+        }
+        assert_eq!(
+            m.app.runs.lock().unwrap()[&run]
+                .log
+                .acp_provider_id
+                .as_deref(),
+            Some(id)
+        );
+        if thread.is_some() && id == "mock-acp" {
+            assert_eq!(m.spawns().len(), 1);
+            assert_eq!(m.count("session/load"), 0);
+            steer(&mut m, &run, "second").await;
+        }
+        std::fs::write(m.tmp.path().join("gate"), "").unwrap();
+        assert!(matches!(m.next().await,AgentEvent::Finished{thread_id:Some(sid),..} if sid=="s1"));
+    }
+    let permissions: Vec<_> = m
+        .wire()
+        .into_iter()
+        .filter(|v| v["id"] == "ask")
+        .map(|v| v["result"]["outcome"]["optionId"].clone())
+        .collect();
+    assert_eq!(permissions, ["no", "yes", "yes", "yes"]);
+    assert_eq!(m.spawns().len(), 2);
+    assert_eq!(m.spawns()[0]["args"], json!(["serve"]));
+    assert_eq!(m.spawns()[0]["marker"], "ok");
+    assert_eq!(m.count("initialize"), 2);
+    assert_eq!(m.count("session/new"), 1);
+    assert_eq!(m.count("session/load"), 1);
+    assert_eq!(m.count("session/prompt"), 4);
+    assert!(m.configured().contains(&"model=mock-model".into()));
+    m.app.shutdown().await;
+    assert!(!m.process_running());
 }

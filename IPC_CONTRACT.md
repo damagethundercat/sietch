@@ -10,7 +10,7 @@ export type MediaKind = "image" | "video" | "audio" | "mask";
 
 export type ArtifactStage = "draft" | "final";
 
-export type AgentProvider = "codex" | "antigravity" | "claude"; // Defaults to Codex when omitted
+export type AgentProvider = "codex" | "antigravity" | "claude" | "acp"; // Defaults to Codex when omitted
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
 export interface CodexModelOption {
@@ -355,6 +355,7 @@ export interface ProviderAccountUsage extends ProviderUsage {
 }
 
 export interface AgentProfile {
+  acpProviderId?: string;
   notes?: string;            // Worker selection guidance exposed on demand by GET /swarm/profiles
   id: string;
   name: string;
@@ -377,6 +378,7 @@ export interface UsageSnapshot {
 }
 
 export interface RunLogEntry {
+  acpProviderId?: string;
   creatorMode: boolean
   runId: string;
   parentRunId?: string;
@@ -567,7 +569,30 @@ export interface HarnessConfig {
 // to "available" only with configured profiles and includeSwarm !== false.
 // A legacy patch with only includeSwarm selects "available" (true) or "off" (false).
 // Explicit delegation wins over includeSwarm.
+export interface AcpProviderSpec {
+  id: string; // [a-z0-9][a-z0-9_-]{0,47}
+  name: string; // 1–60 characters, must contain non-whitespace
+  command: string; // Executable name or path
+  args: string[]; // Defaults to []
+  env: Record<string, string>; // Defaults to {}, rejects PATH and SIETCH_* case-insensitively
+  defaultModel?: string;
+  homepage?: string;
+  builtin: boolean; // Defaults to false, determined by ID after merging
+}
+export interface AcpProviderStatus {
+  spec: AcpProviderSpec;
+  available: boolean; // Executable resolved, independent of version support or login
+  resolvedPath: string | null;
+  version: string | null;
+}
 export interface AppSettings {
+  customAcpProviders: AcpProviderSpec[]; // Up to 32 unique overrides or additions
+  acpProviderId: string; // Default "opencode"
+  acpModel: string; // Default "", falls back to spec.defaultModel
+  acpAccessMode: AgentAccessMode; // Default "auto"
+  acpReasoningEffort: string; // Default "medium"
+  acpProviders: AcpProviderStatus[];
+  acpAvailable: boolean; // Any registered executable available
   harness: HarnessConfig;
   contextGuard: ContextGuardConfig;
   spacesRoot: string;        // Default ~/Documents/Sietch on Windows/macOS when Documents exists, otherwise ~/Sietch/Spaces
@@ -605,6 +630,11 @@ export interface AppSettings {
 }
 
 export interface SettingsUpdate {
+  customAcpProviders?: AcpProviderSpec[];
+  acpProviderId?: string;
+  acpModel?: string;
+  acpAccessMode?: AgentAccessMode;
+  acpReasoningEffort?: string;
   harness?: HarnessConfig | { includeSwarm: boolean };
   contextGuard?: ContextGuardConfig;
   spacesRoot?: string;
@@ -750,7 +780,7 @@ export type AgentEvent =
     }
   | { kind: "thread"; runId: string; threadId: string; accountId?: string }
   | { kind: "thinking"; runId: string; text: string; delta?: boolean }
-  | { kind: "questions_asked"; runId: string; id: string; questions: { question: string; options: string[]; multiSelect: boolean }[] } // Once per Antigravity ask_question tool call, keyed by toolCallId
+  | { kind: "questions_asked"; runId: string; id: string; questions: { question: string; options: string[]; multiSelect: boolean }[] } // Once per ACP ask_question tool call, keyed by toolCallId
   | { kind: "command_start"; runId: string; id: string; command: string }
   | { kind: "command_end"; runId: string; id: string; command: string; exitCode?: number; output?: string }
   | { kind: "message_delta"; runId: string; text: string }
@@ -783,7 +813,8 @@ export type AgentEvent =
 
 ## Tauri Commands (`invoke`)
 
-1. **`get_settings`** `()` -> `AppSettings`
+1. **`get_settings`** `()` -> `AppSettings`. The host caches CLI version probes in memory for up to five minutes. Each `--version` probe has a two-second timeout. Missing versions are null for Codex, Claude, Antigravity and registry entries.
+1a. **`list_acp_providers`** `()` -> `AcpProviderStatus[]`. Refreshes executable paths and versions for OpenCode (`opencode acp`), Pi (`pi-acp`), Gemini CLI (`gemini --experimental-acp`) and custom entries. Matching built-in IDs replace the launch settings and retain built-in identity. Only configure trusted programs. Custom environment values are stored in settings and returned to the desktop.
 2. **`update_settings`** `({ update: SettingsUpdate })` -> `AppSettings`
 3. **`list_spaces`** `()` -> `SpaceSummary[]`
 4. **`create_space`** `({ title: string, customDir?: string })` -> `SpaceBoard`
@@ -804,8 +835,9 @@ export type AgentEvent =
 18. **`generate_image`** `({ spaceDir: string, modelId: string, prompt: string, aspectRatio?: string, imageSize?: "1K" | "2K" | "4K", parentIds?: string[], targetX?: number, targetY?: number, params?: Record<string, unknown>, jobId?: string })` -> `CanvasArtifact`
     - Cloud models: `"gemini-nano-banana-3" | "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"`.
     - Plugin models: `"<pluginId>:<generatorId>"` (routed to the matching enabled plugin; `params` passes schema-driven generator options; the host persists the supplied or generated `jobId` in the recipe. An optional `jobId` lets UI track `sietch:plugin-progress` and call `cancel_plugin_job`).
-18a. **`compact_agent_thread`** `({ spaceDir: string, threadId: string, options: { provider: AgentProvider, accountId?: string, model?: string, reasoningEffort?: string, fastMode?: boolean, blindMode?: boolean, accessMode?: AgentAccessMode } })` -> `{ threadId: string, usage: RunLogUsage | null, compacted: boolean }`. Native session maintenance rejects busy threads and creates no run or user message. The client persists a compact divider in sessions.json.
-19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, fastMode?: boolean, creatorMode?: boolean, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
+18a. **`compact_agent_thread`** `({ spaceDir: string, threadId: string, options: { provider: AgentProvider, acpProviderId?: string, accountId?: string, model?: string, reasoningEffort?: string, fastMode?: boolean, blindMode?: boolean, accessMode?: AgentAccessMode } })` -> `{ threadId: string, usage: RunLogUsage | null, compacted: boolean }`. Native session maintenance rejects busy threads and creates no run or user message. The client persists a compact divider in sessions.json.
+19. **`run_agent`** `({ spaceDir: string, prompt: string, threadId?: string, selection: SelectionSnapshot, provider?: AgentProvider, acpProviderId?: string, model?: string, reasoningEffort?: string, accessMode?: AgentAccessMode, fastMode?: boolean, creatorMode?: boolean, handoffContext?: string, references?: RunReference[], accountId?: string, profileId?: string, autoFailover?: boolean })` -> `{ runId: string }`
+    - For `acp` the profile's explicit `acpProviderId` takes precedence over the run override and then the configured selection. The log records the resolved ID. Keep session IDs scoped to this ID. Generic ACP uses JSON-RPC over stdio, passes empty `mcpServers`, reuses warm sessions and attempts `session/load` on cold resume. Unsupported config options are tolerated. Auto and Full Access approve ACP permission requests. Other modes apply the Antigravity permission policy. Authentication is managed by the selected CLI.
     - Keep thread IDs scoped to their provider and account. Antigravity uses ACP over stdio and opens a new session if resume fails. Claude uses official `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` with `--resume <session_id>`, base64 image content blocks, and per-account `rate_limit_event` persistence. Auto approves workspace actions; Full Access additionally bypasses CLI permission checks. When `threadId` is absent and `handoffContext` is supplied, the host injects a bounded prior-conversation handoff block into the initial prompt. When `references` is provided, the host uses its exact ordered aliases (`@image1`, `@video1`, etc.), prioritizes explicit references for image attachment slots, persists them in `RunLogEntry`, and exposes them in `GET /context`. When `autoFailover` is enabled (defaults to `Config.autoFailover`, `true`) and a run fails with `errorKind === "quota"`, the runner automatically switches to the next enabled account of the same provider, emits a visible failover notice, starts a fresh thread with handoff context, and reports the new `accountId`/`threadId`.
 20. **`cancel_agent`** `({ runId: string })` -> `void`
 21. **`open_panel_window`** `({ panelId: string, instanceId?: string, title: string, spaceDir: string, width?: number, height?: number, x?: number, y?: number })` -> `{ windowLabel: string }`
@@ -860,7 +892,7 @@ export type AgentEvent =
 67. **`delete_sections`** `({ spaceDir: string, ids: string[] })` -> `SpaceBoard`
 68. **`get_space_storage_summary`** `({ spaceDir: string })` -> `SpaceStorageSummary` (computes disk usage for `assets/`, `scratch/`, `runs/`, and top-level `scratch/` entries sorted by size descending without following symlinks/junctions)
 69. **`delete_scratch_paths`** `({ spaceDir: string, relativePaths: string[] })` -> `SpaceStorageSummary` (validates strict containment inside `<spaceDir>/scratch/`, deletes selected scratch files/directories safely without following symlinks, and returns updated summary)
-70. **`generate_session_title`** `({ spaceDir: string, provider: AgentProvider, prompt: string, responseSnippet?: string })` -> `string` (runs a fast single-turn lightweight-model title request: Claude -> Haiku, Codex -> Luna, Antigravity -> Helium; blocked in `localOnly` Spaces)
+70. **`generate_session_title`** `({ spaceDir: string, provider: AgentProvider, prompt: string, responseSnippet?: string })` -> `string` (runs a fast single-turn lightweight-model title request: Claude -> Haiku, Codex -> Luna, Antigravity -> Helium. Network title generation is blocked in `localOnly` Spaces. Generic ACP derives a local title from the prompt)
 71. **`update_artifact_annotation`** `({ spaceDir: string, artifactId: string, annotation: string | null })` -> `SpaceBoard` (updates or clears the explicit user annotation shown above a canvas artifact card)
 72. **`spawn_terminal`** `({ id?: string, cwd: string, cols: number, rows: number, shell?: string })` -> `TerminalInfo` (spawns an interactive OS PTY shell rooted at `cwd`, streaming `sietch:terminal-data` and `sietch:terminal-exit`)
 73. **`write_terminal`** `({ id: string, data: string })` -> `void` (writes UTF-8 input bytes to a running PTY)
@@ -876,7 +908,7 @@ export type AgentEvent =
 83. **`upsert_agent_profile`** `({ profile: AgentProfile })` -> `AppSettings` (creates or updates a named Paseo-style agent profile)
 84. **`delete_agent_profile`** `({ id: string })` -> `AppSettings`
 85. **`open_space_folder`** `({ spaceDir: string })` -> `void` (validates that `spaceDir` is a Sietch Space directory and opens it in the OS file manager)
-86. **`steer_agent`** `({ runId: string, prompt: string, extraImages?: string[] })` -> `SteerResult` (injects a mid-turn follow-up message into an active streaming agent run without interrupting it when supported by the provider, Antigravity ACP follow-up `session/prompt`, Claude `stream-json` stdin or Codex app-server `turn/steer` once a turn starts, excluding the legacy `exec` fallback; emits `user_steered` on delivery, or returns `{ delivered: false, reason: "unsupported" | "not_running" | "closed" }`)
+86. **`steer_agent`** `({ runId: string, prompt: string, extraImages?: string[] })` -> `SteerResult` (injects a mid-turn follow-up message into an active streaming agent run without interrupting it when supported by the provider, Antigravity and generic ACP follow-up `session/prompt`, Claude `stream-json` stdin or Codex app-server `turn/steer` once a turn starts, excluding the legacy `exec` fallback; emits `user_steered` on delivery, or returns `{ delivered: false, reason: "unsupported" | "not_running" | "closed" }`)
 87. **`save_pasted_image`** `({ spaceDir: string, filename?: string, mimeType: string, bytesBase64: string })` -> `WorkspaceFileEntry` (validates image MIME type and max 16 MiB size, atomically writes to `<spaceDir>/scratch/pasted-<ts>-<id>.<ext>`, and returns its workspace file entry for chat attachment without cluttering the canvas)
 88. **`cleanup_space_caches`** `({ spaceDir: string, options: CacheCleanupOptions })` -> `SpaceStorageSummary` (rechecks SHA-256 duplicates against assets, orphan thumbnails by live artifact ID and whole plugin job trees idle for at least 10 minutes. Skips symlinks and junctions.)
 89. **`compress_space_assets`** `({ spaceDir: string, request: CompressAssetsRequest })` -> `CompressAssetsResult` (WebP quality 92 by default or lossless, MP4 H.265 with H.264 fallback, CRF defaults to 24 and clamps to 18–32. Only smaller outputs replace originals after atomic board persistence. Emits `sietch:board-changed` on each replacement.)

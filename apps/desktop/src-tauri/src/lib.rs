@@ -306,6 +306,15 @@ async fn preview_agent_harness(
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
+async fn list_acp_providers(
+    app: State<'_, Arc<Backend>>,
+) -> Result<Vec<AcpProviderStatus>, String> {
+    app.settings
+        .list_acp_providers()
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn get_settings(app: State<'_, Arc<Backend>>) -> Result<AppSettings, String> {
     async { app.settings.get().await }
         .await
@@ -1565,6 +1574,7 @@ async fn run_agent(
     model: Option<String>,
     reasoning_effort: Option<String>,
     provider: Option<AgentProvider>,
+    acp_provider_id: Option<String>,
     fast_mode: Option<bool>,
     blind_mode: Option<bool>,
     creator_mode: Option<bool>,
@@ -1577,6 +1587,7 @@ async fn run_agent(
     auto_failover: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let options = AgentRunOptions {
+        acp_provider_id,
         blind_mode: blind_mode.unwrap_or_default(),
         creator_mode: creator_mode.unwrap_or_default(),
         extra_images: extra_images.unwrap_or_default(),
@@ -1890,6 +1901,7 @@ pub fn run() {
             get_provider_usage,
             repair_thumbnail,
             preview_agent_harness,
+            list_acp_providers,
             get_settings,
             update_settings,
             list_spaces,

@@ -14,6 +14,7 @@ import {
 import { compactTokens, contextUsage, pct } from "../lib/usage";
 import { HoverCard, SlimBar, useHoverCard } from "./HoverCard";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
+import { defaultAcpProviderId, findAcpProvider, providerLabel, withAcpProvider } from "../lib/acp";
 import { Ring } from "./Ring";
 import {
   activeReferences, aliasQuery, canvasReferences, matchReferences, mentionedAliases, removeMention, splitMentions, toRunReference,
@@ -64,6 +65,7 @@ const missingCli: Record<AgentProvider, string> = {
   codex: "Codex를 찾지 못했습니다",
   antigravity: "Antigravity (agy)를 찾지 못했습니다",
   claude: "Claude Code (claude)를 찾지 못했습니다",
+  acp: "ACP 에이전트를 찾지 못했습니다",
 };
 
 /** Below this composer width the toolbar collapses into one button. */
@@ -135,12 +137,16 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   const id = sessionId ?? session.id;
   // sessions.json still loading: block every mutation so nothing can be saved over it.
   const loading = !session.hydrated;
-  const { turns = [], compacting, threadId, plan, running = false, provider = "codex", usage, accountId, profileId, fastMode, blindMode = false, creatorMode = false, queued = [] } = session.get(id) ?? {};
+  const { turns = [], compacting, threadId, plan, running = false, provider = "codex", usage, accountId, acpProviderId: chatAcpId, slotOptions, profileId, fastMode, blindMode = false, creatorMode = false, queued = [] } = session.get(id) ?? {};
   // A profile deleted in Settings simply stops applying.
-  const savedProfile = settings?.agentProfiles.find((p) => p.id === profileId && p.provider === provider);
+  const acpProviderId = provider === "acp" && settings ? chatAcpId ?? defaultAcpProviderId(settings) : undefined;
+  const savedProfile = settings?.agentProfiles.find((p) => p.id === profileId && p.provider === provider
+    && (!acpProviderId || !p.acpProviderId || p.acpProviderId === acpProviderId));
   // Fast Mode set by hand wins over the profile and leaves the rest of it alone.
   const profile = savedProfile && fastMode !== undefined ? { ...savedProfile, fastMode } : savedProfile;
-  const chatSettings = settings && profileSettings(settings, profile);
+  const baseSettings = settings && acpProviderId
+    ? withAcpProvider(settings, acpProviderId, slotOptions?.acpProviderId === acpProviderId ? slotOptions.model : undefined) : settings;
+  const chatSettings = baseSettings && profileSettings(baseSettings, profile);
   const draftKey = JSON.stringify([board?.spaceDir, id]);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const draft = drafts[draftKey] ?? savedDrafts.get(draftKey) ?? EMPTY_DRAFT;
@@ -420,7 +426,9 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   const change: Props["update"] = (patch) => {
     const own = profile && Object.keys(patch).some((k) => k.startsWith(providerKey(provider)));
     if (own) void session.applyProfile(id, null);
-    update(own ? { ...profileUpdate(settings!, profile), ...patch } : patch);
+    // The saved ACP model goes with the saved ACP provider, so both follow this chat.
+    const acp = acpProviderId && Object.keys(patch).some((k) => k.startsWith("acp")) && { acpProviderId, acpModel: chatSettings?.acpModel ?? "" };
+    update({ ...(own && profileUpdate(baseSettings!, profile)), ...acp, ...patch });
   };
 
   const setFastMode = (on: boolean) => {
@@ -428,12 +436,15 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
     else update({ [`${providerKey(provider)}FastMode`]: on });
   };
 
-  const available = settings?.[`${providerKey(provider)}Available`];
+  const acpStatus = settings && acpProviderId ? findAcpProvider(settings, acpProviderId) : undefined;
+  const available = acpProviderId && settings?.acpProviders ? acpStatus?.available : settings?.[`${providerKey(provider)}Available`];
+  const missing = acpProviderId
+    ? `${providerLabel(provider, acpProviderId, settings?.acpProviders)}${acpStatus ? ` (${acpStatus.spec.command})` : ""} CLI를 찾지 못했습니다` : missingCli[provider];
 
   const context = contextUsage(usage, {
     provider, profile, model: chatSettings ? agentOptions(chatSettings, provider).model : undefined, overrides: settings?.contextWindowOverrides,
   });
-  /** Claude, Codex and Antigravity take mid-turn steering. */
+  /** Every provider takes mid-turn steering. */
   const steers = running && canSteer(provider);
   const composerRef = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(true);
@@ -453,7 +464,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
     <div className="agent-panel flex h-full min-w-0 flex-col bg-sheet">
       {!available && (
         <div className="flex items-center gap-2 border-b border-line px-3 py-1 text-[12px] text-fg-muted">
-          <TriangleAlert size={14} /> {missingCli[provider]}
+          <TriangleAlert size={14} /> {missing}
           <button className="btn btn-ghost ml-auto" onClick={onOpenSettings}>
             설정 열기
           </button>
@@ -632,7 +643,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
               else setDraft(input, [...attached, artifactId]);
             }} />}
             {chatSettings && <AgentControls compact={compact} settings={chatSettings} update={change} provider={provider} locked={loading || running}
-              onProviderChange={(p) => void session.setProvider(id, p)}
+              onProviderChange={(p, acpId) => void session.setProvider(id, p, acpId)}
               profileId={profile?.id} onProfile={(p) => void session.applyProfile(id, p)}
               accountId={accountId} onAccount={(a) => void session.setAccount(id, a)}
               onFastMode={setFastMode} />}

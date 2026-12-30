@@ -4,7 +4,25 @@ export type MediaKind = "image" | "video" | "mask" | "audio";
 
 export type ArtifactStage = "draft" | "final";
 
-export type AgentProvider = "codex" | "antigravity" | "claude";
+export type AgentProvider = "codex" | "antigravity" | "claude" | "acp";
+
+/** A CLI that speaks the Agent Client Protocol over stdio. */
+export interface AcpProviderSpec {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+  defaultModel?: string;
+  homepage?: string;
+  builtin?: boolean;
+}
+export interface AcpProviderStatus {
+  spec: AcpProviderSpec;
+  available: boolean;
+  resolvedPath?: string | null;
+  version?: string | null;
+}
 
 export type AgentAccessMode = "default" | "plan" | "accept-edits" | "auto" | "full-access";
 
@@ -360,6 +378,8 @@ export interface AgentProfile {
   name: string;
   role?: string;
   provider: AgentProvider;
+  /** Which ACP provider, when `provider` is `acp`. */
+  acpProviderId?: string;
   model: string;
   reasoningEffort: string;
   accessMode: AgentAccessMode;
@@ -460,6 +480,7 @@ export interface RunLogEntry {
   role?: string;
   spaceDir: string;
   provider: AgentProvider;
+  acpProviderId?: string;
   accountId?: string;
   profileId?: string;
   model?: string;
@@ -637,6 +658,14 @@ export interface AppSettings {
   claudeModels: CodexModelOption[];
   claudeAvailable: boolean;
   claudeVersion: string | null;
+  customAcpProviders?: AcpProviderSpec[];
+  acpProviderId?: string;
+  /** Belongs to `acpProviderId`. Empty uses that provider's default. */
+  acpModel?: string;
+  acpAccessMode?: AgentAccessMode;
+  acpReasoningEffort?: string;
+  acpProviders?: AcpProviderStatus[]; // Read-only: built-in and custom ones with their detection result
+  acpAvailable?: boolean;
   accounts: ProviderAccount[];
   agentProfiles: AgentProfile[];
   defaultProfileId?: string;
@@ -663,6 +692,11 @@ export interface SettingsUpdate {
   claudeReasoningEffort?: string;
   claudeAccessMode?: AgentAccessMode;
   claudeFastMode?: boolean;
+  customAcpProviders?: AcpProviderSpec[];
+  acpProviderId?: string;
+  acpModel?: string;
+  acpAccessMode?: AgentAccessMode;
+  acpReasoningEffort?: string;
   geminiApiKey?: string;     // Empty string "" clears key; undefined leaves unchanged
   openaiApiKey?: string;
   defaultProfileId?: string;
@@ -873,6 +907,7 @@ export interface AgentOptions {
   /** Lets the agent create, edit and reload plugins. */
   creatorMode?: boolean;
   provider?: AgentProvider;
+  acpProviderId?: string;
   model?: string;
   reasoningEffort?: string;
   accessMode?: AgentAccessMode;

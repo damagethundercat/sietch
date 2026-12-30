@@ -14,6 +14,8 @@ import type {
   PluginPanelSessionInfo,
   AgentOptions, RunLogUsage,
   AgentProfile,
+  AcpProviderSpec,
+  AcpProviderStatus,
   AgentProvider,
   PanelWindowArgs,
   WorkspaceFileEntry,
@@ -179,6 +181,8 @@ export interface SietchApi {
   openSkillsFolder(scope: SkillScope, options?: { spaceDir?: string; slug?: string }): Promise<string>;
   cancelAgent(runId: string): Promise<void>;
   getProviderUsage(): Promise<UsageSnapshot>;
+  /** Looks for every registered ACP CLI again. */
+  listAcpProviders(): Promise<AcpProviderStatus[]>;
   getProviderAuth(): Promise<ProviderAuthSnapshot>;
   /** Runs the official CLI's browser login. Resolves when that flow ends, which can take minutes. */
   loginProviderOAuth(provider: AgentProvider): Promise<ProviderAuthStatus>;
@@ -302,7 +306,7 @@ const tauriApi: SietchApi = {
   runAgent: (spaceDir, prompt, threadId, selection, options) =>
     invoke("run_agent", {
       spaceDir, prompt, threadId, selection,
-      provider: options?.provider, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode, blindMode: options?.blindMode, creatorMode: options?.creatorMode,
+      provider: options?.provider, acpProviderId: options?.acpProviderId, model: options?.model, reasoningEffort: options?.reasoningEffort, accessMode: options?.accessMode, fastMode: options?.fastMode, blindMode: options?.blindMode, creatorMode: options?.creatorMode,
       handoffContext: options?.handoffContext, references: options?.references,
       extraImages: options?.extraImages?.length ? options.extraImages : undefined,
       accountId: options?.accountId, profileId: options?.profileId, autoFailover: options?.autoFailover,
@@ -333,6 +337,7 @@ const tauriApi: SietchApi = {
   openSkillsFolder: (scope, options) => invoke("open_skills_folder", { scope, spaceDir: options?.spaceDir ?? null, slug: options?.slug ?? null }),
   cancelAgent: (runId) => invoke("cancel_agent", { runId }),
   getProviderUsage: () => invoke("get_provider_usage"),
+  listAcpProviders: () => invoke("list_acp_providers"),
   getProviderAuth: () => invoke("get_provider_auth"),
   loginProviderOAuth: (provider) => invoke("login_provider_oauth", { provider }),
   logoutProviderOAuth: (provider) => invoke("logout_provider_oauth", { provider }),
@@ -696,6 +701,24 @@ Use sietch-bridge for canvas and generation work. It handles auth and runId; nev
 const MOCK_BRIDGE_GUIDE = `sietch-bridge generate --prompt "..." --model MODEL | pending | progress | commit <path> | tools [id]
 Before slow work create a pending card, then commit the result to it.`;
 
+/** Pi is missing here, and so is every custom provider: the preview cannot look for programs. */
+function mockAcpProviders(custom: AcpProviderSpec[]): AcpProviderStatus[] {
+  const found = (id: string, name: string, command: string, args: string[], homepage: string, version?: string): AcpProviderStatus =>
+    ({ spec: { id, name, command, args, env: {}, homepage, builtin: true }, available: !!version, version, resolvedPath: version && `/usr/local/bin/${command}` });
+  return [
+    found("opencode", "OpenCode", "opencode", ["acp"], "https://opencode.ai", "1.4.2"),
+    found("pi", "Pi", "pi-acp", [], "https://github.com/badlogic/pi-mono"),
+    found("gemini-cli", "Gemini CLI", "gemini", ["--experimental-acp"], "https://github.com/google-gemini/gemini-cli", "0.42.0"),
+    ...custom.map((spec) => ({ spec, available: false })),
+  ];
+}
+/** An ACP CLI signs in by itself, so it has no account, login or quota here. */
+type AccountProvider = keyof ProviderAuthSnapshot;
+function accountProvider(provider: AgentProvider): AccountProvider {
+  if (provider === "acp") throw new Error("ACP 로그인은 각 CLI에서 관리합니다");
+  return provider;
+}
+
 class MockBackend {
   media = new Map<string, string>();
   private selections = new Map<string, SelectionSnapshot>();
@@ -734,7 +757,7 @@ class MockBackend {
     openaiApiKeyConfigured: false,
     openaiApiKeyHint: null,
     codexAvailable: true,
-    codexVersion: null,
+    codexVersion: "codex-cli 0.150.0",
     claudePath: "",
     claudeModel: "opus",
     claudeReasoningEffort: "medium",
@@ -747,6 +770,13 @@ class MockBackend {
     ],
     claudeAvailable: true,
     claudeVersion: "2.1.355 (Claude Code)",
+    customAcpProviders: [],
+    acpProviderId: "opencode",
+    acpModel: "",
+    acpAccessMode: "auto",
+    acpReasoningEffort: "medium",
+    acpProviders: mockAcpProviders([]),
+    acpAvailable: true,
     accounts: [
       { id: "codex-default", provider: "codex", label: "기본 계정", isDefault: true, enabled: true },
       { id: "codex-a1b2c3d4", provider: "codex", label: "팀 계정", configDir: "C:\\Users\\preview\\.sietch\\accounts\\codex-a1b2c3d4", isDefault: false, enabled: true },
@@ -861,12 +891,12 @@ class MockBackend {
     return account;
   }
   private accountAuth({ id, provider, label }: ProviderAccount): ProviderAccountAuthStatus {
-    const status = id === `${provider}-default` ? this.auth[provider] : this.extraAuth.get(id) ?? { provider, loggedIn: false };
+    const status = id === `${provider}-default` ? this.auth[accountProvider(provider)] : this.extraAuth.get(id) ?? { provider, loggedIn: false };
     return { ...status, accountId: id, label };
   }
   private setAccountAuth(id: string, loggedIn: boolean) {
     const account = this.account(id);
-    const { provider } = account;
+    const provider = accountProvider(account.provider);
     const status = loggedIn ? this.accounts[provider] : { provider, loggedIn };
     if (id === `${provider}-default`) this.auth[provider] = status;
     else this.extraAuth.set(id, status);
@@ -1371,6 +1401,14 @@ class MockBackend {
       s.codexAccessMode = u.codexAccessMode ?? s.codexAccessMode;
       s.codexFastMode = u.codexFastMode ?? s.codexFastMode;
       s.claudeFastMode = u.claudeFastMode ?? s.claudeFastMode;
+      if (u.customAcpProviders) {
+        s.customAcpProviders = structuredClone(u.customAcpProviders);
+        s.acpProviders = mockAcpProviders(s.customAcpProviders);
+      }
+      s.acpProviderId = u.acpProviderId ?? s.acpProviderId;
+      s.acpModel = u.acpModel ?? s.acpModel;
+      s.acpAccessMode = u.acpAccessMode ?? s.acpAccessMode;
+      s.acpReasoningEffort = u.acpReasoningEffort ?? s.acpReasoningEffort;
       s.autoFailover = u.autoFailover ?? s.autoFailover;
       if (u.contextWindowOverrides) s.contextWindowOverrides = { ...u.contextWindowOverrides };
       if (u.customHarnessPrompt !== undefined) s.customHarnessPrompt = u.customHarnessPrompt.trim();
@@ -1866,7 +1904,7 @@ class MockBackend {
     getProviderUsage: async () => {
       const at = (h: number) => new Date(Date.now() + h * 3600_000).toISOString();
       const now = new Date().toISOString();
-      const ifLoggedIn = (usage: ProviderUsage): ProviderUsage => this.auth[usage.provider].loggedIn
+      const ifLoggedIn = (usage: ProviderUsage): ProviderUsage => this.auth[accountProvider(usage.provider)].loggedIn
         ? usage : { provider: usage.provider, status: "unavailable", windows: [], note: "로그인이 필요합니다" };
       return {
         codex: ifLoggedIn({
@@ -1892,14 +1930,19 @@ class MockBackend {
         }),
       } satisfies UsageSnapshot;
     },
+    listAcpProviders: async () => {
+      await new Promise((r) => setTimeout(r, 400));
+      return mockAcpProviders(this.settings.customAcpProviders ?? []);
+    },
     getProviderAuth: async () => ({ ...this.auth }),
     loginProviderOAuth: async (provider) => {
       await new Promise((r) => setTimeout(r, 1800));
-      return (this.auth[provider] = this.accounts[provider]);
+      const key = accountProvider(provider);
+      return (this.auth[key] = this.accounts[key]);
     },
     logoutProviderOAuth: async (provider) => {
       await new Promise((r) => setTimeout(r, 250));
-      return (this.auth[provider] = { provider, loggedIn: false });
+      return (this.auth[accountProvider(provider)] = { provider, loggedIn: false });
     },
     addProviderAccount: async (provider, label) =>
       this.patchSettings({ accounts: [...this.settings.accounts, { id: `${provider}-${uid("a").slice(2, 10)}`, provider, label, isDefault: false, enabled: true }] }),
@@ -1935,7 +1978,7 @@ class MockBackend {
         const owner = { accountId: a.id, label: a.label, provider: a.provider };
         const { loggedIn, plan } = this.accountAuth(a);
         if (!loggedIn) return { ...owner, status: "unavailable", windows: [], note: "로그인이 필요합니다" };
-        if (a.id === `${a.provider}-default`) return { ...usage[a.provider], ...owner };
+        if (a.id === `${a.provider}-default`) return { ...usage[accountProvider(a.provider)], ...owner };
         return {
           ...owner, plan, status: "available", updatedAt: new Date().toISOString(),
           windows: [["primary", "5시간 한도", 300, 100, 5], ["secondary", "주간 한도", 10080, 52, 90]].map(([id, label, windowMinutes, left, hours]) => ({

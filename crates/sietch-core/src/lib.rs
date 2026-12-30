@@ -1,3 +1,4 @@
+pub mod acp_registry;
 mod agy;
 pub mod bridge;
 mod bridge_policy;

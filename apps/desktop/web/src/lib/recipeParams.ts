@@ -192,7 +192,7 @@ export function recipeSheet({ filename, recipe }: Pick<CanvasArtifact, "filename
   const negative = take("negativePrompt", "negative");
 
   const provider = recipe?.provider?.toLowerCase();
-  const agent = provider === "antigravity" || provider === "agy" ? " · AGY" : provider === "codex" ? " · Codex" : provider === "claude" ? " · Claude" : "";
+  const agent = provider === "antigravity" || provider === "agy" ? " · AGY" : provider === "codex" ? " · Codex" : provider === "claude" ? " · Claude" : provider === "acp" ? " · ACP" : "";
   if (recipe?.createdBy === "agent") add(specs, "createdBy", "주체", "에이전트" + agent);
   else add(details, "createdBy", "주체", "사용자");
   add(details, "method", "방식", recipe?.method);
