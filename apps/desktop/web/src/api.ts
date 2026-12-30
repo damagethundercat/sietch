@@ -616,6 +616,20 @@ function mockInstalledPlugin(item: MockMarketplaceItem, config: PluginInfo["conf
     }] : [],
     actions: engine ? ["list_profiles", "save_profile", "list_models", "list_loras", "list_samplers", "warm_server"]
       .map(id => ({ id, label: id, description: "SD.cpp 미리보기" })) : [],
+    cardActions: engine ? [
+      { id: `card-action:${id}:warm`, pluginId: id, actionId: "warm", label: "로컬 엔진 예열", icon: "play",
+        targets: ["any"], multiSelect: true, mode: "action", backendAction: "warm_server" },
+      { id: `card-action:${id}:variations`, pluginId: id, actionId: "variations", label: "변형 요청 작성", icon: "wand",
+        targets: ["image"], multiSelect: true, mode: "prompt", promptTemplate: "{{label}} 등 {{count}}장을 바탕으로 변형 시안을 만들어줘." },
+    ] : [],
+    themes: engine ? [
+      { id: `plugin:${id}:slate`, pluginId: id, themeId: "slate", label: "Slate", hint: "차분한 청회색", base: "dark", tokens: {
+        "--color-band": "#171b20", "--color-sheet": "#101418", "--color-base": "#20262c", "--color-composer": "#20262c",
+        "--color-line": "rgba(210,225,240,0.09)", "--color-fg-muted": "#a3adb8" } },
+      { id: `plugin:${id}:linen`, pluginId: id, themeId: "linen", label: "Linen", hint: "따뜻한 종이", base: "light", tokens: {
+        "--color-band": "#e9e6e0", "--color-sheet": "#f8f6f2", "--color-fg-muted": "#5c574e" },
+        preview: { bg: "#e9e6e0", tile: "#f8f6f2", rim: "rgba(0,0,0,0.1)", ink: "rgba(60,54,44,0.4)" } },
+    ] : [],
   };
 }
 

@@ -113,6 +113,8 @@ export interface PluginGeneratorSpec {
 }
 
 export interface PluginActionSpec {
+  readOnly?: boolean; // default false
+  touchesMedia?: boolean; // default true
   resourceGroup?: string;
   id: string;
   label: string;
@@ -154,7 +156,39 @@ export interface PluginWidgetSpec {
   width?: number
   popover?: PluginWidgetPopover
 }
+export type PluginActivation = "on-demand" | "eager";
+export type PluginCardTarget = "image" | "video" | "audio" | "mask" | "note" | "section" | "any";
+export type PluginCardActionMode = "action" | "panel" | "prompt";
+export interface PluginCardActionSpec {
+  id: string; // card-action:<pluginId>:<actionId>
+  pluginId: string;
+  actionId: string;
+  label: string;
+  icon?: string;
+  targets: PluginCardTarget[];
+  multiSelect: boolean;
+  mode: PluginCardActionMode;
+  backendAction?: string;
+  panelId?: string;
+  promptTemplate?: string;
+  params?: unknown;
+}
+export type PluginThemeBase = "dark" | "light";
+export interface PluginThemePreview { bg: string; tile: string; rim: string; ink: string }
+export interface PluginThemeSpec {
+  id: string; // plugin:<pluginId>:<themeId>
+  pluginId: string;
+  themeId: string;
+  label: string;
+  hint?: string;
+  base: PluginThemeBase;
+  tokens: Record<string, string>;
+  preview?: PluginThemePreview;
+}
 export interface PluginInfo {
+  activation: PluginActivation;
+  cardActions?: PluginCardActionSpec[];
+  themes?: PluginThemeSpec[];
   widgets?: PluginWidgetSpec[]
   reloadSeq: number
   panels: PluginPanelSpec[];
@@ -880,7 +914,7 @@ Capabilities in `apps/desktop/src-tauri/capabilities/default.json` cover `["main
 
 Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `X-Sietch-Slot: <slotId>` (optional request header, from `$SIETCH_SESSION_SLOT`) identifies a resident CLI process that serves many turns, so its `SIETCH_RUN_ID` may be stale. While the backend has the slot bound to a run, the binding's `runId` and `spaceDir` override those in the body or query on every endpoint that accepts them, including `/docs`, `/panels` and `/swarm`. An unknown or unbound slot returns HTTP 403. An explicit unresolved run on `/context` or a canvas write also returns 403. With neither identifier, legacy active-Space calls remain supported.
-- Plan runs cannot mutate the canvas, publish pending/progress events, run plugin actions, write documents, open panels, change Creator plugins or spawn/stop workers. Plugin actions are treated as mutating because the action schema provides no read-only guarantee. Worker modes are capped after profile resolution and the effective mode is recorded in the run log.
+- Plan runs cannot mutate the canvas, publish pending/progress events, write documents, open panels, change Creator plugins or spawn/stop workers. Plan requires an explicit `readOnly: true` for the requested plugin action. Blind runs require `touchesMedia: false`. Both restrictions apply together. Missing or disallowed actions return HTTP 403 in restricted runs. The bridge checks the live description again after wake. Worker modes are capped after profile resolution and the effective mode is recorded in the run log.
 - In blind mode, `/context`, `/commit` and `/generate` redact artifact names, paths, labels, recipe prompts, summaries, commands and nested prompt fields from responses. The stored board and desktop events retain the original artifact.
 - Agent commit paths must resolve to files inside the target Space, including after symlink resolution. Notes and empty sections without coordinates use non-overlapping placement inside the board update.
 - `GET /context` returns space paths, title, selection, selected artifacts and notes, counts and allAvailable. An active runId pins the selection to run start. Add ?all=1 or ?all=true to include the full board in board.
@@ -892,7 +926,7 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /generate` (`{ spaceDir?, runId?, jobId?, modelId?, guideRev?, prompt, aspectRatio?, imageSize?, parentIds?, refFiles?, targetX?, targetY?, stage?, sectionId?, summary?, params? }`) -> `CanvasArtifact` (auto-emits `artifact_pending` at start and `artifact_pending_done` + `artifact_committed` on finish; supports both cloud models and `<pluginId>:<generatorId>` plugin models). When the resolved generator/recipe declares a `PromptGuideSpec` and `guideRev` is missing or mismatches `guide.revision`, returns **`409 Conflict`** JSON `{ error: "prompt_guide_required", guideRev: guide.revision, guide }` without creating a pending card or starting generation.
   - Optional `refFiles: string[]` (repeat `--ref-file PATH`) accepts Space-relative or contained absolute PNG/JPEG/WebP/GIF paths up to 16 MiB each. Generators receive these images in order after `parentIds`, subject to reference kind and count limits. Files create no cards or parent links.
 - `GET /tools` includes configured built-in image generators (`gemini-nano-banana-3` for Google, `gpt-image-2.6-flare` and `gpt-image-2.6-sunburst` for OpenAI) with `builtin: true`, provider, label, reference support, aspect ratios and sizes. List and detail use the slot-bound, requested or active Space and hide cloud generators for localOnly Spaces or missing keys. Built-in details include CLI usage.
-- `GET /tools` lists operations from running and idle plugins. Generators with available=false are excluded from discovery, tool details and generation. Actions remain usable. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, acceptedReferenceKinds?, maxReferences?, resourceGroup?, hasPromptGuide? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", description?, resourceGroup? }`.
+- `GET /tools` lists operations from running and idle plugins. Generators with available=false are excluded from discovery, tool details and generation. Actions remain usable. Generators expose `{ id, kind: "generator", pluginId, output, supportsReferences, supportsMask, acceptedReferenceKinds?, maxReferences?, resourceGroup?, hasPromptGuide? }`. Use `<pluginId>:<generatorId>` as the `modelId` for `POST /generate`. Actions expose `{ id: "<pluginId>.<actionId>", kind: "action", pluginId, endpoint: "/plugins/<pluginId>/<actionId>", readOnly, touchesMedia, description?, resourceGroup? }`.
 - `GET /tools/{operationId}` adds `endpoint` (`/generate` for generators), `params` keyed by field name, and when guides exist: `promptGuide?` (generator default), `promptGuideKeys?` (`Record<string, string>` mapping guide ID to 1-line summary), and `guideEndpoint` (`/tools/{operationId}/guide`). Each field has `type` and optional `required`, `default`, `min`, `max`, `step`, `description` and `enum`. Inline at most eight values totalling at most 240 UTF-8 bytes without path separators. Other option sets use `catalog: true` and `optionsCount`. Path-valued defaults are omitted.
 - `GET /tools/{operationId}/guide?key=<guideIdOrOptionValue>` resolves a prompt guide for the generator (matching option `guideId`, direct key in `promptGuides`, or falling back to generator-level `promptGuide`). Returns `{ operationId, guide: PromptGuideSpec }` or 404.
 - `GET /docs/{pluginId}?spaceDir=...`, `GET /docs/{pluginId}/{*path}?spaceDir=...`, `PUT /docs/{pluginId}/{*path}` (`{ spaceDir?, content, expectedRevision? }`) read/write watched plugin documents under `<spaceDir>/docs/<pluginId>/`.
@@ -914,7 +948,7 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
   - `layout --moves-file PATH` accepts a UTF-8 JSON object (optional BOM) containing at least one of the `artifacts`, `notes` or `sections` arrays.
   - The helper is the native `crates/sietch-bridge` binary when `sietch-bridge(.exe)` sits next to the running app executable, so release builds must build it too (`cargo build --release -p sietch-desktop -p sietch-bridge`). On Windows an extensionless `sh` shim runs the same `.exe` from Git Bash. Without that binary, Sietch installs the slower PowerShell (Windows) or Python (macOS/Unix) script with the same commands.
   - It prints the response body on 2xx. Otherwise it prints `HTTP <code> <reason>` and the body to stderr and exits 1. It only connects to loopback `http://` URLs, ignores proxies and never follows redirects. Timeouts: 660s for `swarm wait`, 600s for `generate` and `action`, 60s for the rest.
-- `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
+- `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` wakes an idle plugin before searching values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
 - `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas and options. Plugin and tool discovery always omit `doctor`. Both plugin views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`. HTTP plugin actions replace large binary fields (over 16 KiB encoded or 16,384 bytes in arrays) with omission metadata. Tauri `plugin_action` preserves the payload.
 - Successful actions and imported generations update `<settings_dir>/plugin_usage.json` atomically as `spaceDir -> operationId -> lastUsedUnixSecs`. Legacy plugin-only keys remain readable but do not rank individual operations. Prompts show up to three recent active operations or six cold-start IDs (generators first). Resumed Codex threads receive updates only on a new discovery revision.
 - `POST /plugins/{pluginId}/{action}` (`{ spaceDir?, runId?, params? }`) -> `unknown` (executes a plugin action, stripping top-level management fields from object replies)
@@ -963,9 +997,10 @@ Manifest `<pluginDir>/sietch-plugin.json`:
   "settingsSchema": []
 }
 ```
-- Protocol v1 manifests may set `resourceGroup?: string` and `idleTimeoutSecs?: number`. Values returned by `plugin.describe` override the manifest. A generator's `resourceGroup` takes precedence over the plugin default. Actions opt in only through their own `resourceGroup`. Operations within a group serialize and the host requests unload from the previous owner on handoff (5s timeout).
+- Manifest `activation` defaults to `"on-demand"`. At startup, supported and enabled stdio plugins with `"eager"` or manifest `idleTimeoutSecs: 0` always start. Others reuse healthy discovery at `<settings_dir>/plugin-cache/<plugin-id>.json` when the manifest SHA-256, command modification time and length, and config SHA-256 match. Cache hits expose generators and actions as healthy `idle` without spawning. The cache excludes doctor checks and raw config. On a miss the host runs `plugin.describe` once and applies normal idle policy. Action, generation, options and diagnosis requests wake idle backends. Explicit reload always starts a fresh backend.
+- Protocol v1 and v2 manifests may set `resourceGroup?: string` and `idleTimeoutSecs?: number`. Values returned by `plugin.describe` override the manifest. A generator's `resourceGroup` takes precedence over the plugin default. Actions opt in only through their own `resourceGroup`. Operations within a group serialize and the host requests unload from the previous owner on handoff (5s timeout).
 - A positive idle timeout suspends healthy processes with no active jobs after that many seconds (absent or zero disables suspension). The host requests unload (2s timeout), stops the process and retains cached metadata. Status `"idle"` remains enabled and discoverable. Actions and generations automatically restart and describe the process.
-- `backend.type` may be `"stdio-jsonrpc"` (default subprocess backend) or `"ui-only"` (panel-only cross-platform plugin with no subprocess; `command` omitted; status `"running"` and `healthy: true` when enabled & supported).
+- `backend.type` may be `"stdio-jsonrpc"` (default subprocess backend) or `"ui-only"` (UI-only cross-platform plugin with no subprocess; `command` omitted; status `"running"` and `healthy: true` when enabled & supported).
 - `command` may be a string or an OS map (`windows` / `macos` / `linux` / `default`). Relative paths resolve against `<pluginDir>`.
 - One JSON-RPC 2.0 message per line over stdin/stdout; stderr lines are captured into plugin logs.
 - **Host → Plugin requests**:
@@ -979,6 +1014,12 @@ Manifest `<pluginDir>/sietch-plugin.json`:
   - `plugin.progress`: `{ jobId, percent?, stage?, message?, previewPath? }`
 
 ## Plugin panels (protocol v1 + SDK v2, backward-compatible)
+
+Both stdio and UI-only manifests can contribute `cardActions` and `themes`. Each entry uses a unique local `id` within its array matching `^[a-zA-Z0-9_-]+$`. The host supplies qualified IDs, `pluginId` and `actionId` or `themeId` in PluginInfo. Empty arrays are omitted.
+
+- Up to 16 card actions can provide a nonblank label, an optional icon token (1–32 ASCII letters, digits, hyphens or underscores), optional JSON params and `multiSelect` (default false). Omitted or empty targets become `["any"]`. Mode `action` is the default and requires a nonblank `backendAction`. Mode `panel` requires a local `panelId` declared by this plugin and present in its effective panel list. Mode `prompt` requires a nonblank `promptTemplate` of up to 2,000 characters.
+- Up to eight themes can supply a nonblank label (60 characters maximum), optional hint (100 characters maximum), base (default `dark`), a tokens map and optional preview colors. Preview accepts hex, common named colors and numeric RGB, HSL, OKLab and OKLCH forms.
+- Allowed token keys are `--color-` followed by one of `deep, band, sheet, base, layer-1, layer-2, layer-3, composer, fg, fg-soft, fg-muted, fg-faint, accent, line, line-2, line-3` or `--mx-` followed by one of `canvas-bg, canvas-dot, hover, active, border, border-strong, rail-rim, shadow, accent, accent-soft`. Values and preview colors must be nonblank and at most 120 UTF-8 bytes. The host rejects control characters, backslashes, semicolons, braces, CSS comment delimiters, `url(`, `expression(`, `@import` and `javascript:` regardless of case or embedded whitespace.
 
 Manifest and `plugin.describe` accept `panels?: { id: string, title: string, entry: string, minWidth?: number, minHeight?: number, peerPlugins?: string[] }[]`. A supplied describe list replaces the manifest list, including an empty list. Local IDs must be unique and match `^[a-zA-Z0-9_-]+$`. Titles must be nonblank. Entries are relative POSIX paths without traversal. Optional `peerPlugins` lists peer plugin IDs that this panel is authorized to bridge via `sietch:action`, `sietch:generate`, `sietch:cancel`, and `sietch:progress` without hardcoding plugin IDs in host code. The host assigns `plugin:<pluginId>:<panelId>` and defaults tile minima to 340 × 240. An action returning `{refreshDescribe:true}` refreshes discovery and emits `sietch:plugins-changed` before returning.
 

@@ -7,6 +7,9 @@
   "platforms": ["windows", "macos", "linux"],
   "capabilities": ["panel"],
   "backend": { "type": "ui-only" },
+  "cardActions": [
+    {"id":"open-lab","label":"Shader Lab으로 열기","icon":"sliders","targets":["image","video","audio"],"mode":"panel","panelId":"lab"}
+  ],
   "panels": [
     { "id": "lab", "title": "Shader Lab", "entry": "ui/index.html", "minWidth": 400, "minHeight": 320 }
   ]

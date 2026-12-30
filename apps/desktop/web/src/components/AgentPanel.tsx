@@ -25,6 +25,8 @@ import type { AgentOptions, AgentProvider, AppSettings, CanvasArtifact, Selectio
 
 export interface AgentPanelHandle {
   focus(insert?: string): void;
+  /** Puts a message in the composer without sending it, with canvas items attached. An unsent message stays above it. */
+  prefill(text: string, itemIds?: string[]): void;
 }
 
 export interface PreviewMediaFile {
@@ -279,6 +281,13 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
     focus(insert?: string) {
       if (insert) insertWord(insert);
       else requestAnimationFrame(() => taRef.current?.focus());
+    },
+    prefill(text: string, itemIds: string[] = []) {
+      const usable = refs.filter((r) => itemIds.includes(r.id) && !(blindMode && r.artifact)).map((r) => r.id);
+      const next = input.trim() ? `${input.trimEnd()}\n\n${text}` : text;
+      setDraft(next, [...new Set([...attached, ...usable])]);
+      setCaret(null);
+      restoreCaret.current = next.length;
     },
   }));
 

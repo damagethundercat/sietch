@@ -21,6 +21,8 @@ use std::{
 
 mod creator;
 
+const ACTION_ROUTE: &str = "/plugins/{plugin_id}/{action}";
+
 pub(crate) const SLOT_HEADER: &str = "x-sietch-slot";
 
 /// Run currently served by a resident CLI process, whose environment outlives a turn.
@@ -138,7 +140,7 @@ impl Backend {
             .route("/tools/{id}/options/{key}", get(tool_options))
             .route("/plugins", get(plugin_list))
             .route("/plugins/{plugin_id}", get(plugin_detail))
-            .route("/plugins/{plugin_id}/{action}", post(plugin_action))
+            .route(ACTION_ROUTE, post(plugin_action))
             .route("/context", get(context))
             .route("/skills", get(skill_list))
             .route("/skills/{slug}", get(skill_read))
@@ -305,6 +307,11 @@ async fn auth(
     }
     // Creator has its own header precedence and structured authorization errors.
     if !req.uri().path().starts_with("/creator/") {
+        // Plugin actions apply their own policy after resolving the run and action.
+        let action_route = req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|path| path.as_str() == ACTION_ROUTE);
         let run = if req.headers().contains_key(SLOT_HEADER) {
             Some(
                 app.resolve_slot(req.headers())
@@ -329,7 +336,8 @@ async fn auth(
                 Some(r)
                     if r.log.access_mode == Some(AgentAccessMode::Plan)
                         && req.method() != axum::http::Method::GET
-                        && req.uri().path() != "/swarm/wait" =>
+                        && req.uri().path() != "/swarm/wait"
+                        && !action_route =>
                 {
                     return Err(StatusCode::FORBIDDEN)
                 }
@@ -1097,6 +1105,10 @@ async fn tool_options(
     Query(q): Query<OptionsQuery>,
 ) -> Result<Json<Value>, StatusCode> {
     app.plugins
+        .wake_for_options(&id)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    app.plugins
         .discovery()
         .search(
             &id,
@@ -1147,27 +1159,42 @@ async fn plugin_action(
     axum::Extension(bound): axum::Extension<Target>,
     Json(mut body): Json<ActionRequest>,
 ) -> Reply<Value> {
-    body.target.authorize_write(&app, bound)?;
+    body.target.bind(bound);
+    let (plan, blind) = if let Some(run) = &body.target.run_id {
+        let runs = app.runs.lock().unwrap();
+        let log = &runs.get(run).ok_or_else(forbidden)?.log;
+        body.target.space_dir = Some(log.space_dir.clone());
+        (
+            log.access_mode == Some(AgentAccessMode::Plan),
+            log.blind_mode,
+        )
+    } else {
+        (false, false)
+    };
     let dir = body.target.dir(&app);
-    app.plugins
-        .run_action(
+    let mut result = app
+        .plugins
+        .run_checked_action(
             &id,
             &action,
             body.params.unwrap_or_else(|| json!({})),
             (!dir.is_empty()).then_some(dir),
+            |spec| {
+                (!plan || spec.is_some_and(|a| a.read_only))
+                    && (!blind || spec.is_some_and(|a| !a.touches_media))
+            },
         )
         .await
-        .map(|mut result| {
-            // Plugins may echo the host request, including its private config.
-            if let Some(object) = result.as_object_mut() {
-                for key in ["config", "settingsSchema", "path"] {
-                    object.remove(key);
-                }
-            }
-            summarize_binary("", &mut result);
-            Json(result)
-        })
-        .map_err(bad)
+        .map_err(bad)?
+        .ok_or_else(forbidden)?;
+    // Plugins may echo the host request, including its private config.
+    if let Some(object) = result.as_object_mut() {
+        for key in ["config", "settingsSchema", "path"] {
+            object.remove(key);
+        }
+    }
+    summarize_binary("", &mut result);
+    Ok(Json(result))
 }
 async fn tool_guide(
     State(app): State<App>,
