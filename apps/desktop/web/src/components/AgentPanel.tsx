@@ -2,11 +2,14 @@ import { AgentPlanPill } from "./AgentPlanPill";
 import { MarkdownView } from "./MarkdownView";
 import { MediaThumb } from "./MediaThumb";
 import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, providerKey } from "./AgentControls";
-import { Minimize2, ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Music, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
+import { Minimize2, ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Music, Pencil, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
+import { Fragment, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { api, blobToBase64, errorText, mediaSrc } from "../api";
 import { artifactCaption, audioFormat, formatDuration } from "../lib/artifact";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
+import {
+  canSteer, draftAnswer, EMPTY_QUESTION_DRAFT, formatAnswers, toggleCustom, toggleOption, type QuestionDraft, type QuestionsItem,
+} from "../lib/agentQuestions";
 import { compactTokens, contextUsage, pct } from "../lib/usage";
 import { HoverCard, SlimBar, useHoverCard } from "./HoverCard";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
@@ -17,7 +20,7 @@ import {
 } from "../lib/references";
 import { matchSkills, skillQuery, useSkillsVersion } from "../lib/skills";
 import { refLabel, type AgentSession, type AssistantItem, type SubagentRun, type Turn, type TurnRef } from "../agentSession";
-import type { AgentProvider, AppSettings, CanvasArtifact, SelectionSnapshot, SkillEntry, SpaceBoard } from "../types";
+import type { AgentOptions, AgentProvider, AppSettings, CanvasArtifact, SelectionSnapshot, SkillEntry, SpaceBoard } from "../types";
 
 export interface AgentPanelHandle {
   focus(insert?: string): void;
@@ -332,6 +335,26 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
     readingRef.current = stickRef.current ? null : readingAnchor(el);
   };
 
+  /** What every message of this conversation runs with. */
+  const runOptions = (): AgentOptions => ({
+    ...(chatSettings ? agentOptions(chatSettings, provider) : { provider }),
+    blindMode: blindMode || undefined,
+    profileId: profile?.id,
+    // A profile bound to one account stays on it.
+    autoFailover: profile?.accountId && profile.accountId === accountId ? false : settings?.autoFailover,
+  });
+  /** An account removed in Settings takes its thread with it. */
+  const dropMissingAccount = () => {
+    if (accountId && settings && !settings.accounts.some((a) => a.id === accountId)) void session.setAccount(id);
+  };
+  const canAnswer = !!board && !board.localOnly && !loading;
+  const answer: AnswerQuestions = (questionId, answers) => {
+    if (!canAnswer) return;
+    stickRef.current = true;
+    dropMissingAccount();
+    void session.answerQuestions(id, questionId, answers, formatAnswers(answers), runOptions());
+  };
+
   const send = () => {
     if (!canSend || !board) return;
     if (input.trim().toLowerCase() === "/compact") {
@@ -373,18 +396,14 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
     setNotice(images.length < pasted.length ? "블라인드 모드에서는 붙여넣은 이미지를 전송하지 않습니다." : null);
     setCaret(null);
     stickRef.current = true;
-    // An account removed in Settings takes its thread with it.
-    if (accountId && settings && !settings.accounts.some((a) => a.id === accountId)) void session.setAccount(id);
+    dropMissingAccount();
     void (running ? session.enqueueFor : session.sendFor)(id, text, sent, turnRefs, {
-      ...(chatSettings ? agentOptions(chatSettings, provider) : { provider }),
+      ...runOptions(),
       references,
       blindMode: blind || undefined,
       // Only the command itself turns the mode on. Other messages follow the conversation.
       creatorMode: creatorCommand || undefined,
       extraImages: images.length ? images.map((p) => p.filePath) : undefined,
-      profileId: profile?.id,
-      // A profile bound to one account stays on it.
-      autoFailover: profile?.accountId && profile.accountId === accountId ? false : settings?.autoFailover,
     });
   };
   /** Changing the model by hand leaves the profile, but keeps the rest of what it had set. */
@@ -404,8 +423,8 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
   const context = contextUsage(usage, {
     provider, profile, model: chatSettings ? agentOptions(chatSettings, provider).model : undefined, overrides: settings?.contextWindowOverrides,
   });
-  /** Claude and Codex take mid-turn steering; others queue until the turn finishes. */
-  const steers = running && (provider === "claude" || provider === "codex");
+  /** Claude, Codex and Antigravity take mid-turn steering. */
+  const steers = running && canSteer(provider);
   const composerRef = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(true);
   useLayoutEffect(() => {
@@ -416,6 +435,8 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+  /** Questions before this turn were answered, on their card or in the composer. */
+  const lastUserTurn = turns.map((t) => t.role).lastIndexOf("user");
   const canSend = !!input.trim() && !!board && !board.localOnly && !loading && !isSaving;
 
   return (
@@ -444,7 +465,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
               캔버스에서 항목을 선택하고 지시하세요
             </div>
           ) : (
-            turns.map((t) => <TurnView key={t.id} turn={t} board={board} onFocusArtifact={onFocusArtifact} onPreviewFile={onPreviewFile}
+            turns.map((t, i) => <TurnView key={t.id} turn={t} answered={i < lastUserTurn} canAnswer={canAnswer} onAnswer={answer} board={board} onFocusArtifact={onFocusArtifact} onPreviewFile={onPreviewFile}
               onOpenSubagent={onOpenSubagent} onStopWorker={session.cancelSubagent} onFork={fork} />)
           )}
         </div>
@@ -779,8 +800,8 @@ function UserBubble({ text, refs, ...view }: ItemProps & { text: string; refs: T
   );
 }
 
-function TurnView({ turn, onStopWorker, onOpenSubagent, onFork, ...view }: ItemProps & Pick<Props, "onOpenSubagent"> & {
-  turn: Turn; onStopWorker: StopWorker; onFork: (turnId: string) => void;
+function TurnView({ turn, answered, canAnswer, onAnswer, onStopWorker, onOpenSubagent, onFork, ...view }: ItemProps & Pick<Props, "onOpenSubagent"> & {
+  turn: Turn; answered: boolean; canAnswer: boolean; onAnswer: AnswerQuestions; onStopWorker: StopWorker; onFork: (turnId: string) => void;
 }) {
   if (turn.role === "compact") return (
     <div className="my-3 flex items-center gap-2 text-[11px] text-fg-muted">
@@ -792,8 +813,13 @@ function TurnView({ turn, onStopWorker, onOpenSubagent, onFork, ...view }: ItemP
     </div>
   );
   if (turn.role === "user") return <UserBubble text={turn.text} refs={turn.refs} {...view} />;
+  // A message sent into the run answers what was asked before it.
+  const lastSteered = turn.items.map((it) => it.type).lastIndexOf("steered");
   return (
     <RunItems
+      renderQuestions={(item) => (
+        <QuestionCard item={item} closed={answered || turn.items.indexOf(item) < lastSteered} canAnswer={canAnswer} onAnswer={onAnswer} />
+      )}
       items={turn.items}
       status={turn.status}
       footer={hasTime(turn) || turn.status !== "running" ? (idle) => <TurnFooter turn={turn} idle={idle} onFork={() => onFork(turn.id)} /> : undefined}
@@ -868,11 +894,13 @@ function TurnFooter({ turn, idle, onFork }: { turn: Timed; idle: boolean; onFork
 }
 
 /** What a run did and said, in order. `children` sit below its opening steps. A `footer` carries the spinner of the whole run. */
-function RunItems({ items: all, status, children, footer, ...view }: ItemProps & {
+function RunItems({ items: all, status, children, footer, renderQuestions, ...view }: ItemProps & {
   items: AssistantItem[];
   status: SubagentRun["status"];
   children?: ReactNode;
   footer?: (idle: boolean) => ReactNode;
+  /** Without it, questions can only be read. */
+  renderQuestions?: (item: QuestionsItem) => ReactNode;
 }) {
   // Some models send thinking blocks without any text.
   const items = all.filter((item) => item.type !== "thinking" || item.text.trim());
@@ -887,6 +915,8 @@ function RunItems({ items: all, status, children, footer, ...view }: ItemProps &
             {group.artifacts.map((a, n) => <ArtifactChip key={n} a={a} {...view} />)}
           </div>
         );
+      case "questions":
+        return <Fragment key={"q:" + group.id}>{renderQuestions?.(group) ?? <QuestionCard item={group} />}</Fragment>;
       default:
         return <AssistantItemView key={i} item={group} {...view} />;
     }
@@ -1237,7 +1267,96 @@ function ArtifactChip({ a, board, onFocusArtifact }: ItemProps & { a: CanvasArti
   );
 }
 
-function AssistantItemView({ item, board, onFocusArtifact, onPreviewFile }: ItemProps & { item: PlainItem }) {
+type AnswerQuestions = (questionId: string, answers: string[]) => void;
+
+const OPTION = `flex w-full items-start gap-2 rounded-[7px] border-[0.5px] px-2 py-1.5 text-left text-[13px] leading-[18px] transition-colors disabled:opacity-50 ${QUIET_FOCUS}`;
+const optionTone = (on: boolean) => (on ? "border-line-3 bg-pressed text-fg" : "border-line text-fg-soft hover:bg-hover hover:text-fg");
+
+/** Questions from the agent. `closed`: the conversation went on. Without `onAnswer` they can only be read. */
+export function QuestionCard({ item, closed, canAnswer = false, onAnswer }: {
+  item: QuestionsItem; closed?: boolean; canAnswer?: boolean; onAnswer?: AnswerQuestions;
+}) {
+  const { questions, answered } = item;
+  const [drafts, setDrafts] = useState<Record<number, QuestionDraft>>({});
+  const labelId = useId();
+  if (answered || closed || !onAnswer) return (
+    <div data-questions="closed" className="space-y-1.5 rounded-[10px] border-[0.5px] border-line bg-band/60 px-3 py-2 text-[12.5px] leading-[18px] select-text">
+      <div className="flex items-center gap-1.5 text-[11.5px] text-fg-muted">
+        {(answered || closed) && <Check size={12} className="shrink-0" />}{answered || closed ? "응답 완료" : "질문"}
+      </div>
+      {questions.map((q, i) => (
+        <div key={i}>
+          <div className="whitespace-pre-wrap text-fg-muted">{questions.length > 1 && `${i + 1}. `}{q.question}</div>
+          {answered?.[i] && <div className="whitespace-pre-wrap text-fg">{answered[i]}</div>}
+        </div>
+      ))}
+    </div>
+  );
+  // Nothing to pick from leaves only typing.
+  const draftOf = (i: number): QuestionDraft => drafts[i] ?? (questions[i].options.length ? EMPTY_QUESTION_DRAFT : { picked: [], custom: "" });
+  const change = (i: number, draft: QuestionDraft) => setDrafts((prev) => ({ ...prev, [i]: draft }));
+  const answers = questions.map((q, i) => draftAnswer(q, draftOf(i)));
+  const ready = canAnswer && answers.every(Boolean);
+  const submit = () => { if (ready) onAnswer(item.id, answers); };
+  return (
+    <div data-questions="open" className="space-y-3 rounded-[10px] border-[0.5px] border-line bg-band/60 p-3">
+      {questions.map((q, i) => {
+        const draft = draftOf(i);
+        const typing = draft.custom !== null;
+        return (
+          <div key={i} role="group" aria-labelledby={`${labelId}-${i}`}>
+            <div className="mb-1.5 flex items-baseline gap-2">
+              <div id={`${labelId}-${i}`} className="min-w-0 flex-1 text-[13.5px] leading-[20px] font-medium whitespace-pre-wrap text-fg select-text">
+                {questions.length > 1 && `${i + 1}. `}{q.question}
+              </div>
+              {q.multiSelect && <span className="shrink-0 text-[11px] text-fg-muted">복수 선택</span>}
+            </div>
+            <div className="space-y-1">
+              {q.options.map((option, n) => {
+                const on = draft.picked.includes(n);
+                return (
+                  <button key={n} type="button" aria-pressed={on} disabled={!canAnswer} className={`${OPTION} ${optionTone(on)}`}
+                    onClick={() => change(i, toggleOption(draft, n, q.multiSelect))}>
+                    <span className="w-[14px] shrink-0 text-center text-[11.5px] text-fg-muted tabular-nums">{n + 1}</span>
+                    <span className="min-w-0 flex-1">{option}</span>
+                    <Check size={13} className={`mt-[2.5px] shrink-0 ${on ? "" : "invisible"}`} />
+                  </button>
+                );
+              })}
+              {q.options.length > 0 && (
+                <button type="button" aria-pressed={typing} disabled={!canAnswer} className={`${OPTION} ${optionTone(typing)}`}
+                  onClick={() => change(i, toggleCustom(draft, q.multiSelect))}>
+                  <Pencil size={11} className="mx-[1.5px] mt-[3.5px] shrink-0 text-fg-muted" />
+                  <span className="min-w-0 flex-1">직접 입력</span>
+                  <Check size={13} className={`mt-[2.5px] shrink-0 ${typing ? "" : "invisible"}`} />
+                </button>
+              )}
+              {typing && (
+                <input autoFocus={q.options.length > 0} aria-label={`${q.question} 직접 입력`} placeholder="답변을 입력하세요" disabled={!canAnswer}
+                  value={draft.custom!} onChange={(e) => change(i, { ...draft, custom: e.target.value })}
+                  onKeyDown={(e) => {
+                    // Enter that ends a Hangul composition is not a submit.
+                    if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    e.preventDefault();
+                    submit();
+                  }}
+                  className={`block h-[30px] w-full rounded-[7px] border-[0.5px] border-line-2 bg-sheet px-2.5 text-[13px] text-fg placeholder:text-fg-faint hover:border-line-3 disabled:opacity-50 ${QUIET_FOCUS}`} />
+              )}
+            </div>
+          </div>
+        );
+      })}
+      <div className="flex justify-end">
+        <button type="button" disabled={!ready} onClick={submit}
+          className={`h-[28px] rounded-[7px] border-[0.5px] border-line-2 bg-layer-1 px-3 text-[12.5px] text-fg hover:border-line-3 hover:bg-layer-2 disabled:pointer-events-none disabled:opacity-45 ${QUIET_FOCUS}`}>
+          선택 전송
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function AssistantItemView({ item, board, onFocusArtifact, onPreviewFile }: ItemProps & { item: Exclude<PlainItem, QuestionsItem> }) {
   switch (item.type) {
     case "text":
       return (

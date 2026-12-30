@@ -16,7 +16,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
 };
@@ -85,10 +85,56 @@ pub(crate) fn permission(mode: AgentAccessMode, p: &Value) -> Value {
     }
 }
 
+pub(crate) enum ToolCall {
+    Command(String),
+    Plan,
+    Question { emitted: bool },
+}
+
+fn questions(input: &Value) -> Option<Vec<AgentQuestion>> {
+    let entries = input["questions"].as_array()?;
+    let parsed: Vec<_> = entries
+        .iter()
+        .filter_map(|q| {
+            let question = q["question"].as_str()?.trim();
+            if question.is_empty() {
+                return None;
+            }
+            let options = q["options"]
+                .as_array()?
+                .iter()
+                .filter_map(|opt| {
+                    opt.as_str()
+                        .or_else(|| opt["label"].as_str())
+                        .or_else(|| opt["text"].as_str())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect();
+            let multi_select = [
+                "is_multi_select",
+                "isMultiSelect",
+                "multiSelect",
+                "multi_select",
+            ]
+            .into_iter()
+            .find_map(|key| q[key].as_bool())
+            .unwrap_or_default();
+            Some(AgentQuestion {
+                question: question.into(),
+                options,
+                multi_select,
+            })
+        })
+        .collect();
+    (!parsed.is_empty()).then_some(parsed)
+}
+
 pub(crate) fn update(
     run: &str,
     u: &Value,
-    titles: &mut HashMap<String, Option<String>>,
+    titles: &mut HashMap<String, ToolCall>,
 ) -> Option<AgentEvent> {
     use AgentEvent::*;
     let run_id = run.to_owned();
@@ -102,6 +148,32 @@ pub(crate) fn update(
     let kind = u["sessionUpdate"].as_str()?;
     if matches!(kind, "tool_call" | "tool_call_update") {
         let id = u["toolCallId"].as_str();
+        if let Some(id) = id {
+            // Keep the emitted marker through terminal updates, which can repeat the input.
+            if matches!(titles.get(id), Some(ToolCall::Question { emitted: true })) {
+                return None;
+            }
+            let parsed = questions(&u["rawInput"]).or_else(|| questions(&u["input"]));
+            if parsed.is_some()
+                || matches!(titles.get(id), Some(ToolCall::Question { .. }))
+                || [&u["title"], &u["name"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                    .any(|name| name.to_ascii_lowercase().contains("ask_question"))
+            {
+                titles.insert(
+                    id.into(),
+                    ToolCall::Question {
+                        emitted: parsed.is_some(),
+                    },
+                );
+                return parsed.map(|questions| QuestionsAsked {
+                    run_id,
+                    id: id.into(),
+                    questions,
+                });
+            }
+        }
         let named_plan = [&u["title"], &u["name"]]
             .into_iter()
             .filter_map(Value::as_str)
@@ -116,13 +188,13 @@ pub(crate) fn update(
         // A plan call has no command title. Its input and terminal status can arrive separately.
         if named_plan
             || steps.is_some()
-            || id.is_some_and(|id| matches!(titles.get(id), Some(None)))
+            || id.is_some_and(|id| matches!(titles.get(id), Some(ToolCall::Plan)))
         {
             if let Some(id) = id {
                 if matches!(u["status"].as_str(), Some("completed" | "failed")) {
                     titles.remove(id);
                 } else {
-                    titles.insert(id.to_owned(), None);
+                    titles.insert(id.to_owned(), ToolCall::Plan);
                 }
             }
             return steps.map(|steps| PlanUpdated { run_id, steps });
@@ -145,7 +217,7 @@ pub(crate) fn update(
         "tool_call" => {
             let id = u["toolCallId"].as_str()?.to_owned();
             let command = title().unwrap_or_else(|| id.clone());
-            titles.insert(id.clone(), Some(command.clone()));
+            titles.insert(id.clone(), ToolCall::Command(command.clone()));
             CommandStart {
                 run_id,
                 id,
@@ -160,7 +232,10 @@ pub(crate) fn update(
             };
             let id = u["toolCallId"].as_str()?.to_owned();
             let command = title()
-                .or(titles.remove(&id).flatten())
+                .or(match titles.remove(&id) {
+                    Some(ToolCall::Command(command)) => Some(command),
+                    _ => None,
+                })
                 .unwrap_or_else(|| id.clone());
             let output = u.get("rawOutput").filter(|v| !v.is_null()).map(|v| {
                 let s = v
@@ -278,6 +353,7 @@ struct Server {
     lines: Lines<BufReader<ChildStdout>>,
     seq: u64,
     initialized: bool,
+    supports_system_prompt_append: bool,
     loaded_session: Option<String>,
     applied: Applied,
     broken: bool,
@@ -387,6 +463,7 @@ impl Server {
             child,
             seq: 0,
             initialized: false,
+            supports_system_prompt_append: false,
             loaded_session: None,
             applied: Applied::default(),
             broken: false,
@@ -461,6 +538,23 @@ impl Server {
     }
 }
 
+fn supports_system_prompt_append(result: &Value) -> bool {
+    [result, &result["agentCapabilities"], &result["agentInfo"]]
+        .into_iter()
+        .any(|v| v["_meta"]["antigravity"]["systemPrompt"]["append"] == true)
+}
+
+fn session_params(cwd: &str, sid: Option<&str>, append: Option<&str>) -> Value {
+    let mut params = json!({"cwd":cwd,"mcpServers":[]});
+    if let Some(sid) = sid {
+        params["sessionId"] = json!(sid);
+    }
+    if let Some(prompt) = append.filter(|s| !s.is_empty()) {
+        params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":prompt}}});
+    }
+    params
+}
+
 fn is_reply(msg: &Value, id: u64) -> bool {
     msg["method"].is_null() && msg["id"] == id
 }
@@ -475,7 +569,7 @@ struct Client<'a> {
     app: &'a Backend,
     run: &'a str,
     mode: AgentAccessMode,
-    titles: HashMap<String, Option<String>>,
+    titles: HashMap<String, ToolCall>,
 }
 
 fn check(reply: Value) -> Result<Value> {
@@ -549,7 +643,8 @@ impl Client<'_> {
                 "clientInfo": {"name": "sietch", "version": "0.2.0"},
                 "clientCapabilities": {}
             });
-            check(self.call("initialize", params).await?)?;
+            let result = check(self.call("initialize", params).await?)?;
+            self.server.supports_system_prompt_append = supports_system_prompt_append(&result);
             self.server.initialized = true;
         }
         Ok(())
@@ -560,6 +655,7 @@ impl Client<'_> {
         &mut self,
         thread: Option<&str>,
         require_resume: bool,
+        append: Option<&str>,
     ) -> Result<(String, bool)> {
         if let Some(sid) = thread.filter(|sid| self.server.loaded_session.as_deref() == Some(*sid))
         {
@@ -570,7 +666,7 @@ impl Client<'_> {
         let cwd = self.dir;
         let mut resumed = None;
         if let Some(sid) = thread {
-            let params = json!({"sessionId":sid,"cwd":cwd,"mcpServers":[]});
+            let params = session_params(cwd, Some(sid), append);
             let reply = self.call("session/resume", params).await?;
             if reply["error"].is_null() {
                 resumed = Some(
@@ -589,7 +685,7 @@ impl Client<'_> {
         let sid = match resumed {
             Some(sid) => sid,
             None => {
-                let params = json!({"cwd":cwd,"mcpServers":[]});
+                let params = session_params(cwd, None, append);
                 check(self.call("session/new", params).await?)?["sessionId"]
                     .as_str()
                     .context("Missing ACP sessionId")?
@@ -638,8 +734,9 @@ impl Client<'_> {
     /// after an error the process is in an unknown state.
     async fn finish_prompt(
         &mut self,
-        id: u64,
+        mut id: u64,
         sid: &str,
+        steer_rx: &mut mpsc::UnboundedReceiver<runs::SteerPayload>,
         cancel: &mut oneshot::Receiver<()>,
     ) -> Result<Option<Value>> {
         loop {
@@ -650,10 +747,25 @@ impl Client<'_> {
                     anyhow::ensure!(matches!(settled, Ok(Ok(()))), CANCELLED);
                     return Ok(None);
                 }
+                Some(payload) = steer_rx.recv() => {
+                    let (prompt, attached) = blocks(payload.prompt, payload.extra_images).await?;
+                    id = self.server.send("session/prompt", json!({"sessionId":sid,"prompt":prompt})).await?;
+                    if let Some(active) = self.app.runs.lock().unwrap().get_mut(self.run) {
+                        active.pending_images.extend(attached);
+                    }
+                    continue;
+                }
                 msg = self.server.read("session/prompt") => msg?,
             };
             if is_reply(&msg, id) {
                 return check(msg).map(Some);
+            }
+            // ACP settles superseded prompts independently. Authentication loss is session-wide.
+            if msg["method"].is_null() && msg["id"].as_u64().is_some_and(|old| old < id) {
+                if msg["error"]["code"] == -32000 || msg["error"]["data"]["fatal"] == true {
+                    check(msg)?;
+                }
+                continue;
             }
             self.handle(&msg).await?;
         }
@@ -770,9 +882,29 @@ pub(crate) async fn execute(
         mode,
         titles: HashMap::new(),
     };
+    // Only a new ACP load can accept system metadata. Warm sessions still need changed layers.
+    let loading = thread.is_none() || client.server.loaded_session != thread;
+    let system_layers = || {
+        let mut layers = codex::harness_layers(
+            &cfg,
+            app.settings.dir(),
+            &b.space_dir,
+            None,
+            false,
+            None,
+            system_prompt,
+            options.blind_mode,
+        );
+        layers.retain(codex::static_layer);
+        layers
+    };
     if compact {
         client.initialize().await?;
-        let (sid, resumed) = client.load_session(thread.as_deref(), true).await?;
+        let append = (loading && client.server.supports_system_prompt_append)
+            .then(|| codex::render(&system_layers(), false, &mut Default::default()));
+        let (sid, resumed) = client
+            .load_session(thread.as_deref(), true, append.as_deref())
+            .await?;
         anyhow::ensure!(
             resumed && thread.as_ref() == Some(&sid),
             "Cannot resume Antigravity session"
@@ -797,9 +929,16 @@ pub(crate) async fn execute(
         app.pool.release(lease).await;
         return Ok((Some(sid), usage));
     }
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<runs::SteerPayload>();
     let start = async {
         client.initialize().await?;
-        let (sid, resumed) = client.load_session(thread.as_deref(), false).await?;
+        let appended = (loading && client.server.supports_system_prompt_append).then(system_layers);
+        let append = appended
+            .as_ref()
+            .map(|layers| codex::render(layers, false, &mut Default::default()));
+        let (sid, resumed) = client
+            .load_session(thread.as_deref(), false, append.as_deref())
+            .await?;
         if thread.is_some() && !resumed {
             app.emit_event(AgentEvent::Thinking{run_id:run.into(),text:"이전 Antigravity 세션을 이어받지 못해 새 세션으로 전환하고 대화 요약을 전달했습니다.".into(),delta:None});
         }
@@ -815,7 +954,22 @@ pub(crate) async fn execute(
         };
         let (mut snapshot, summary) =
             app.tool_context(&b.space_dir, resumed.then_some(sid.as_str()));
-        let (input, images) = codex::context(
+        let mut layers = codex::harness_layers(
+            &cfg,
+            app.settings.dir(),
+            &b.space_dir,
+            Some(&user_prompt),
+            resumed,
+            summary.as_deref(),
+            system_prompt,
+            options.blind_mode,
+        );
+        if let Some(appended) = appended {
+            codex::render(&appended, false, &mut snapshot);
+            layers.retain(|layer| !codex::static_layer(layer));
+        }
+        let harness = codex::render(&layers, resumed, &mut snapshot);
+        let (input, images) = codex::context_with_harness(
             &b,
             &selection,
             &options.references,
@@ -823,14 +977,12 @@ pub(crate) async fn execute(
             options.blind_mode,
             options.creator_mode,
             &user_prompt,
-            &app.settings,
             resumed,
             &previous,
-            summary.as_deref(),
             options.handoff_context.as_deref(),
-            system_prompt,
             AgentProvider::Antigravity,
             &mut snapshot,
+            harness,
         );
         app.emit_event(AgentEvent::Thread {
             account_id: None,
@@ -848,6 +1000,12 @@ pub(crate) async fn execute(
         client.usage = None;
         let params = json!({"sessionId":sid,"prompt":prompt});
         let request = client.server.send("session/prompt", params).await?;
+        app.runs
+            .lock()
+            .unwrap()
+            .get_mut(run)
+            .context("Run cancelled")?
+            .steer_tx = Some(steer_tx);
         Ok::<_, anyhow::Error>((sid, snapshot, request))
     };
     // Interrupting the setup can leave a half-written request behind, so that retires the slot.
@@ -858,11 +1016,14 @@ pub(crate) async fn execute(
     };
     let outcome = match started {
         Ok((sid, snapshot, request)) => client
-            .finish_prompt(request, &sid, rx)
+            .finish_prompt(request, &sid, &mut steer_rx, rx)
             .await
             .map(|reply| reply.map(|reply| (sid, snapshot, reply))),
         Err(error) => Err(error.unwrap_or_else(|| anyhow::anyhow!(CANCELLED))),
     };
+    if let Some(active) = app.runs.lock().unwrap().get_mut(run) {
+        active.steer_tx = None;
+    }
     let mut usage = client.usage.take();
     drop(guard);
     let error = match outcome {

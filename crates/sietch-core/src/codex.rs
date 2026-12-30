@@ -718,11 +718,11 @@ fn estimate(s: &str) -> usize {
     s.len().div_ceil(4)
 }
 #[allow(clippy::too_many_arguments)]
-fn harness_layers(
+pub(crate) fn harness_layers(
     cfg: &settings::Config,
     root: &Path,
     space: &str,
-    prompt: &str,
+    prompt: Option<&str>,
     resuming: bool,
     summary: Option<&str>,
     role: Option<&str>,
@@ -790,7 +790,7 @@ fn harness_layers(
         "changed",
         summary.unwrap_or_default().into(),
     );
-    let skills = if h.include_skills {
+    let skills = if let Some(prompt) = prompt.filter(|_| h.include_skills) {
         crate::skills::disclosure(&root.join("skills"), space, prompt, resuming)
     } else {
         String::new()
@@ -804,20 +804,29 @@ fn harness_layers(
         "on-demand",
         skills,
     );
-    let swarm =
-        if !cfg.agent_profiles.is_empty() && !DELEGATED.try_with(|child| *child).unwrap_or(false) {
-            "Subagents: sietch-bridge swarm profiles | spawn | status | wait | stop"
-        } else {
-            ""
-        };
+    let mut swarm = String::new();
+    if !cfg.agent_profiles.is_empty() && !DELEGATED.try_with(|child| *child).unwrap_or(false) {
+        swarm.push_str(concat!(
+            "For multi-step, parallel, or specialized implementation or research tasks, delegate to configured workers via sietch-bridge swarm profiles | spawn | status | wait | stop. ",
+            "Do not use the CLI built-in invoke_subagent for worker tasks. Use the built-in image-generator only when explicitly requested or image generation is unavailable through the bridge.\n",
+            "Worker profiles (empty model uses provider default):\n"
+        ));
+        for p in &cfg.agent_profiles {
+            let mut worker = json!({"id":p.id,"name":p.name,"role":p.role,"provider":p.provider,"model":p.model});
+            if let Some(notes) = &p.notes {
+                worker["notes"] = json!(notes);
+            }
+            swarm.push_str(&format!("- {worker}\n"));
+        }
+    }
     add(
         "swarm",
         "하위 에이전트",
         "프로필 기반 병렬 작업 안내",
         h.include_swarm,
         true,
-        "fresh",
-        swarm.into(),
+        "changed",
+        swarm,
     );
     for (id, title, desc, header, text) in [
         (
@@ -860,7 +869,14 @@ fn harness_layers(
     );
     layers
 }
-fn render(layers: &[HarnessLayer], resuming: bool, last: &mut Announcement) -> String {
+pub(crate) fn static_layer(layer: &HarnessLayer) -> bool {
+    matches!(
+        layer.id.as_str(),
+        "core" | "bridge" | "swarm" | "custom" | "profile"
+    )
+}
+
+pub(crate) fn render(layers: &[HarnessLayer], resuming: bool, last: &mut Announcement) -> String {
     let mut out = String::new();
     for l in layers {
         let text = if l.enabled { l.content.as_str() } else { "" };
@@ -1002,7 +1018,7 @@ impl Backend {
                 &cfg,
                 self.settings.dir(),
                 space,
-                "",
+                Some(""),
                 resume,
                 summary.as_deref(),
                 role,
@@ -1069,6 +1085,51 @@ pub(crate) fn context(
     system_prompt: Option<&str>,
     provider: AgentProvider,
     snapshot: &mut Announcement,
+) -> (String, Vec<String>) {
+    let config = settings.config().unwrap_or_default();
+    let layers = harness_layers(
+        &config,
+        settings.dir(),
+        &b.space_dir,
+        Some(prompt),
+        resuming,
+        summary,
+        system_prompt,
+        blind_mode,
+    );
+    let msg = render(&layers, resuming, snapshot);
+    context_with_harness(
+        b,
+        s,
+        references,
+        extra_images,
+        blind_mode,
+        creator_mode,
+        prompt,
+        resuming,
+        previously_attached,
+        handoff,
+        provider,
+        snapshot,
+        msg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn context_with_harness(
+    b: &SpaceBoard,
+    s: &SelectionSnapshot,
+    references: &[RunReference],
+    extra_images: &[String],
+    blind_mode: bool,
+    creator_mode: bool,
+    prompt: &str,
+    resuming: bool,
+    previously_attached: &HashSet<String>,
+    handoff: Option<&str>,
+    provider: AgentProvider,
+    snapshot: &mut Announcement,
+    mut msg: String,
 ) -> (String, Vec<String>) {
     let fallback;
     let references = if references.is_empty() {
@@ -1147,18 +1208,6 @@ pub(crate) fn context(
                 path.clone()
             }),
     );
-    let config = settings.config().unwrap_or_default();
-    let layers = harness_layers(
-        &config,
-        settings.dir(),
-        &b.space_dir,
-        prompt,
-        resuming,
-        summary,
-        system_prompt,
-        blind_mode,
-    );
-    let mut msg = render(&layers, resuming, snapshot);
     if creator_mode {
         msg.push_str(CREATOR_GUIDE);
     }

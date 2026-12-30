@@ -74,7 +74,7 @@ async fn profiles(State(app): State<App>) -> Reply {
         .iter()
         .map(|p| {
             compact(json!({
-                "id": p.id, "name": p.name, "role": p.role, "provider": p.provider,
+                "id": p.id, "name": p.name, "role": p.role, "notes": p.notes, "provider": p.provider,
                 "model": p.model, "reasoningEffort": p.reasoning_effort, "accessMode": p.access_mode
             }))
         })
