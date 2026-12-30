@@ -829,6 +829,8 @@ pub struct PluginFieldSchema {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginGeneratorSpec {
+    #[serde(default)]
+    pub cloud: bool,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub prompt_guides: HashMap<String, PromptGuideSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

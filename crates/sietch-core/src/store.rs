@@ -96,6 +96,20 @@ fn display_path(path: &Path) -> String {
     }
     s.trim_start_matches(r"\\?\").into()
 }
+// Discovery needs only the privacy flag, without resolving every artifact thumbnail.
+pub(crate) fn local_only(dir: &str) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct Policy {
+        #[serde(default, rename = "localOnly")]
+        local_only: bool,
+    }
+    if dir.is_empty() {
+        return None;
+    }
+    let bytes = fs::read(Path::new(dir).join("board.json")).ok()?;
+    Some(serde_json::from_slice::<Policy>(&bytes).ok()?.local_only)
+}
+
 fn read(dir: &str) -> Result<SpaceBoard> {
     let mut b: SpaceBoard = serde_json::from_slice(&fs::read(Path::new(dir).join("board.json"))?)?;
     b.space_dir = dir.into();

@@ -1396,8 +1396,13 @@ pub(crate) fn exec_args(
 
 impl Backend {
     fn generator_summary(&self, space: &str, last: &mut Announcement) -> Option<String> {
-        let plugins = self.plugins.thread_summary(space, &mut last.plugins);
-        let models = self.cloud_models(space);
+        let local_only = store::local_only(space);
+        let plugins = self.plugins.thread_summary_for_policy(
+            space,
+            &mut last.plugins,
+            local_only.unwrap_or(false),
+        );
+        let models = self.cloud_models_for_policy(local_only);
         if models.is_empty() {
             return plugins;
         }

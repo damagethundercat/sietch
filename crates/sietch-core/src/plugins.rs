@@ -434,7 +434,7 @@ struct CacheKey {
     config_hash: [u8; 32],
 }
 impl Manifest {
-    fn cache_key(&self, info: &PluginInfo) -> Option<CacheKey> {
+    fn cache_key(&self, info: &PluginInfo, config: &Value) -> Option<CacheKey> {
         if self.activation == PluginActivation::Eager || self.idle_timeout_secs == Some(0) {
             return None;
         }
@@ -443,7 +443,7 @@ impl Manifest {
             manifest_hash: self.manifest_hash,
             command_modified: meta.modified().ok()?,
             command_len: meta.len(),
-            config_hash: Sha256::digest(serde_json::to_vec(&info.config).ok()?).into(),
+            config_hash: Sha256::digest(serde_json::to_vec(config).ok()?).into(),
         })
     }
 }
@@ -454,6 +454,7 @@ struct CachedDescription<T = Description> {
 }
 
 struct Runtime {
+    cloud_image: bool,
     cache_key: Option<CacheKey>,
     activity: Mutex<Activity>,
     rpc: Arc<Rpc>,
@@ -522,7 +523,28 @@ impl Runtime {
         } else {
             permit.send(line);
         }
-        rx.await.context("Plugin disconnected")?
+        let reply = rx.await.context("Plugin disconnected")?;
+        if self.cloud_image && matches!(method, "plugin.describe" | "plugin.generate") {
+            // Reject accidental echoes before a response can reach discovery, recipes or logs.
+            let text = match &reply {
+                Ok(value) => value.to_string(),
+                Err(error) => error.to_string(),
+            };
+            for name in ["googleApiKey", "openaiApiKey"] {
+                if let Some(key) = params["config"][name]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|k| k.len() >= 12)
+                {
+                    let quoted = serde_json::to_string(key)?;
+                    ensure!(
+                        !text.contains(&quoted[1..quoted.len() - 1]),
+                        "Cloud plugin response contained credentials"
+                    );
+                }
+            }
+        }
+        reply
     }
     async fn stop(&self) {
         if let Some(tx) = self.shutdown.lock().unwrap().take() {
@@ -572,7 +594,7 @@ fn bridge_plugin_json(info: &PluginInfo, full: bool) -> Value {
             field
         }).collect();
         let mut generator=json!({
-            "modelId":g.model_id,"pluginId":g.plugin_id,"generatorId":g.generator_id,
+            "cloud":g.cloud,"modelId":g.model_id,"pluginId":g.plugin_id,"generatorId":g.generator_id,
             "label":g.label,"description":g.description,"mediaKind":g.media_kind,
             "supportsReferences":g.supports_references,"supportsMask":g.supports_mask,
             "resourceGroup":g.resource_group
@@ -806,12 +828,29 @@ fn option_guide<'a>(
         .get(f.options.iter().find(|o| o.value == v)?.guide_id.as_ref()?)
 }
 impl Discovery {
-    fn build(entries: &BTreeMap<String, Entry>) -> Self {
+    fn build(entries: &BTreeMap<String, Entry>, local_only: bool) -> Self {
         let mut out = Self::default();
         for full in [false, true] {
             let mut list = Vec::new();
             for entry in entries.values() {
                 let p = &entry.info;
+                let filtered;
+                let p = if local_only && p.generators.iter().any(|g| g.cloud) {
+                    if p.generators.iter().all(|g| g.cloud)
+                        && p.actions.is_empty()
+                        && p.panels.is_empty()
+                    {
+                        continue;
+                    }
+                    filtered = {
+                        let mut info = p.clone();
+                        info.generators.retain(|g| !g.cloud);
+                        info
+                    };
+                    &filtered
+                } else {
+                    p
+                };
                 let view = bridge_plugin_json(p, full);
                 out.details.entry(p.id.clone()).or_default()[full as usize] = encoded(&view);
                 list.push(view);
@@ -866,8 +905,12 @@ impl Discovery {
             out.ids.push(id);
         };
         for p in active.clone() {
-            for g in p.generators.iter().filter(|g| g.available) {
-                let mut op = json!({"id":g.model_id,"kind":"generator","pluginId":p.id,"output":g.media_kind,
+            for g in p
+                .generators
+                .iter()
+                .filter(|g| g.available && !(local_only && g.cloud))
+            {
+                let mut op = json!({"id":g.model_id,"cloud":g.cloud,"kind":"generator","pluginId":p.id,"output":g.media_kind,
                 "supportsReferences":g.supports_references,"supportsMask":g.supports_mask});
                 if let Some(group) = g.resource_group.as_ref().or(p.resource_group.as_ref()) {
                     op["resourceGroup"] = json!(group);
@@ -955,12 +998,12 @@ impl Discovery {
 #[derive(Default)]
 struct DiscoveryCache {
     revision: AtomicU64,
-    snapshot: Mutex<Option<Arc<Discovery>>>,
+    snapshot: Mutex<[Option<Arc<Discovery>>; 2]>,
 }
 impl DiscoveryCache {
     fn invalidate(&self) {
         let mut cache = self.snapshot.lock().unwrap();
-        *cache = None;
+        *cache = [None, None];
         self.revision.fetch_add(1, Ordering::Release);
     }
 }
@@ -1069,6 +1112,7 @@ pub struct PluginManager {
     groups: Gates,
     watcher: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     path: PathBuf,
+    cloud_overrides: Arc<Mutex<Value>>,
     entries: Arc<Mutex<BTreeMap<String, Entry>>>,
     reload_seqs: Arc<Mutex<HashMap<String, u64>>>,
     plugin_locks: Gates,
@@ -1096,6 +1140,7 @@ impl PluginManager {
             groups: Default::default(),
             watcher: Default::default(),
             path: settings_dir.join("plugins.json"),
+            cloud_overrides: Default::default(),
             entries: Default::default(),
             reload_seqs: Default::default(),
             plugin_locks: Default::default(),
@@ -1123,11 +1168,13 @@ impl PluginManager {
         self.cache.revision.load(Ordering::Acquire)
     }
     pub(crate) fn discovery(&self) -> Arc<Discovery> {
-        self.cache
-            .snapshot
-            .lock()
-            .unwrap()
-            .get_or_insert_with(|| Arc::new(Discovery::build(&self.entries.lock().unwrap())))
+        self.discovery_for_policy(false)
+    }
+    pub(crate) fn discovery_for_policy(&self, local_only: bool) -> Arc<Discovery> {
+        self.cache.snapshot.lock().unwrap()[local_only as usize]
+            .get_or_insert_with(|| {
+                Arc::new(Discovery::build(&self.entries.lock().unwrap(), local_only))
+            })
             .clone()
     }
     pub fn record_usage(&self, space_dir: &str, operation_id: &str) {
@@ -1192,7 +1239,9 @@ impl PluginManager {
             logs: logs.clone(),
             ..Default::default()
         });
+        let cloud_image = m.id == "cloud-image";
         let runtime = Arc::new(Runtime {
+            cloud_image,
             cache_key,
             activity: Mutex::new(Activity {
                 active: 0,
@@ -1206,7 +1255,10 @@ impl PluginManager {
         let stderr_logs = logs.clone();
         let stderr = tokio::spawn(async move {
             while let Ok(Some(line)) = errors.next_line().await {
-                log(&stderr_logs, line);
+                // Unstructured provider diagnostics may include request credentials.
+                if !cloud_image {
+                    log(&stderr_logs, line);
+                }
             }
         });
         let reader = rpc.clone();
@@ -1329,17 +1381,70 @@ impl PluginManager {
         info.status = PluginStatus::Idle;
         Ok(())
     }
+    pub(crate) fn cloud_image_enabled(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .get("cloud-image")
+            .is_some_and(|e| e.info.enabled && e.info.supported)
+    }
+
+    // The registry and PluginInfo retain the original config. Only RPCs get the keys.
+    fn rpc_config(&self, info: &PluginInfo) -> Value {
+        let mut config = info.config.clone();
+        if info.id == "cloud-image" {
+            let settings = settings::Settings::new(self.path.parent().unwrap().into());
+            let overrides = self.cloud_overrides.lock().unwrap().clone();
+            for (name, url_key, default_url, google) in [
+                (
+                    "googleApiKey",
+                    "googleBaseUrl",
+                    "https://generativelanguage.googleapis.com",
+                    true,
+                ),
+                (
+                    "openaiApiKey",
+                    "openaiBaseUrl",
+                    "https://api.openai.com",
+                    false,
+                ),
+            ] {
+                if overrides[name].is_string() {
+                    config[name] = overrides[name].clone();
+                }
+                let custom_host = config[url_key].as_str().is_some_and(|u| {
+                    let u = u.trim().trim_end_matches('/');
+                    !u.is_empty() && !u.eq_ignore_ascii_case(default_url)
+                });
+                if !custom_host && config[name].as_str().is_none_or(|s| s.trim().is_empty()) {
+                    if let Ok(Some(key)) = settings.key(google) {
+                        config[name] = Value::String(key);
+                    }
+                }
+            }
+        }
+        config
+    }
+
+    fn cloud_cache_config(mut config: Value) -> Value {
+        for name in ["googleApiKey", "openaiApiKey"] {
+            config[name] = json!(config[name].as_str().is_some_and(|s| !s.trim().is_empty()));
+        }
+        config
+    }
+
     async fn describe(
         &self,
         runtime: &Arc<Runtime>,
         info: &mut PluginInfo,
         m: &Manifest,
     ) -> Result<()> {
+        let config = self.rpc_config(info);
         let mut description = timeout(
             Duration::from_secs(20),
             runtime.call(
                 "plugin.describe",
-                json!({"config":info.config,"hostPlatform":current_platform()}),
+                json!({"config":config,"hostPlatform":current_platform()}),
                 None,
             ),
         )
@@ -1367,7 +1472,13 @@ impl PluginManager {
         let desc: Description = serde_json::from_value(description)?;
         // A refreshed description still belongs to the executable and manifest
         // used at spawn, even if either was replaced while the process ran.
-        let cache = runtime.cache_key.and_then(|key| {
+        let cache = runtime.cache_key.and_then(|mut key| {
+            if runtime.cloud_image {
+                // Keys may have changed since spawn, including during a live diagnosis.
+                key.config_hash =
+                    Sha256::digest(serde_json::to_vec(&Self::cloud_cache_config(config)).ok()?)
+                        .into();
+            }
             serde_json::to_vec(&CachedDescription {
                 key,
                 description: &desc,
@@ -1486,7 +1597,11 @@ impl PluginManager {
                 }];
                 return Ok(());
             }
-            let cache_key = m.cache_key(&info);
+            let cache_key = if info.id == "cloud-image" {
+                m.cache_key(&info, &Self::cloud_cache_config(self.rpc_config(&info)))
+            } else {
+                m.cache_key(&info, &info.config)
+            };
             if startup
                 && cache_key.is_some_and(|key| self.restore_cache(&mut info, &m, &key).is_ok())
             {
@@ -1595,6 +1710,9 @@ impl PluginManager {
             self.save(&items)?;
         }
         self.detach(id).await;
+        if id == "cloud-image" {
+            *self.cloud_overrides.lock().unwrap() = Value::Null;
+        }
         self.changed();
         Ok(())
     }
@@ -1617,13 +1735,24 @@ impl PluginManager {
             if let Some(v) = enabled {
                 item.enabled = v;
             }
-            if let Some(v) = config {
-                ensure!(v.is_object(), "Expected config object");
+            let mut overrides = None;
+            if let Some(mut v) = config {
+                let fields = v.as_object_mut().context("Expected config object")?;
+                if id == "cloud-image" {
+                    // Explicit overrides live only for this manager's lifetime.
+                    overrides = Some(json!({
+                        "googleApiKey": fields.remove("googleApiKey"),
+                        "openaiApiKey": fields.remove("openaiApiKey"),
+                    }));
+                }
                 item.config = v;
             }
             let item = item.clone();
             if persist {
                 self.save(&items)?;
+            }
+            if let Some(keys) = overrides {
+                *self.cloud_overrides.lock().unwrap() = keys;
             }
             item
         };
@@ -1980,6 +2109,11 @@ impl PluginManager {
             .iter()
             .find(|g| g.available && g.generator_id == generator)
             .context("Unknown plugin generator")?;
+        // An idle plugin may return a changed description when it wakes.
+        ensure!(
+            !spec.cloud || store::local_only(&ctx.space_dir) == Some(false),
+            "Cloud models are unavailable in local-only Spaces."
+        );
         let _group = match spec
             .resource_group
             .as_deref()
@@ -1990,7 +2124,7 @@ impl PluginManager {
         };
         let mut params = serde_json::to_value(&req)?;
         params["generatorId"] = json!(generator);
-        params["config"] = info.config;
+        params["config"] = self.rpc_config(&info);
         Ok(serde_json::from_value(
             job.0
                 .call(
@@ -2109,7 +2243,19 @@ impl PluginManager {
         space_dir: &str,
         cached: &mut Option<PromptSummary>,
     ) -> Option<String> {
-        let discovery = self.discovery();
+        self.thread_summary_for_policy(
+            space_dir,
+            cached,
+            store::local_only(space_dir).unwrap_or(false),
+        )
+    }
+    pub(crate) fn thread_summary_for_policy(
+        &self,
+        space_dir: &str,
+        cached: &mut Option<PromptSummary>,
+        local_only: bool,
+    ) -> Option<String> {
+        let discovery = self.discovery_for_policy(local_only);
         if let Some(last) = cached {
             if last.ids == discovery.ids && last.panel_ids == discovery.panel_ids {
                 return last.text.clone();

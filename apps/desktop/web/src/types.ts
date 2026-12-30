@@ -86,6 +86,7 @@ export interface PluginFieldSchema {
 }
 
 export interface PluginGeneratorSpec {
+  cloud?: boolean;
   available?: boolean;
   acceptedReferenceKinds?: string[];
   maxReferences?: number;

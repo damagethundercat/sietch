@@ -91,6 +91,7 @@ export interface PluginFieldSchema {
 }
 
 export interface PluginGeneratorSpec {
+  cloud?: boolean;
   resourceGroup?: string;
   /** Fully-qualified modelId used in generate_image & POST /generate: "<pluginId>:<generatorId>" */
   modelId: string;
@@ -997,6 +998,9 @@ Manifest `<pluginDir>/sietch-plugin.json`:
   "settingsSchema": []
 }
 ```
+- Generator specs may declare `cloud: true` in `plugin.describe` (default false). Discovery preserves the flag. Local-only Spaces omit cloud generators from tool and plugin listings and agent summaries, retain local generators, actions and panels, and reject cloud generation before dispatch.
+- When enabled and supported, `cloud-image` owns the three legacy cloud model IDs. An omitted model defaults to `gemini-nano-banana-3`. Generation and tool detail lookups resolve these aliases to `cloud-image:<id>`, and lists advertise only qualified IDs. Without the plugin, the built-in providers remain available. Extra models use qualified IDs.
+- For `cloud-image` only, missing or blank `googleApiKey` and `openaiApiKey` values in describe and generate RPCs fall back to provider settings (secrets.json, then environment). Explicit API key overrides are session-only. The host never copies keys to the registry or discovery cache. Discovery hashes key availability only. Plugins must never echo keys into descriptions, output metadata, errors or logs.
 - Manifest `activation` defaults to `"on-demand"`. At startup, supported and enabled stdio plugins with `"eager"` or manifest `idleTimeoutSecs: 0` always start. Others reuse healthy discovery at `<settings_dir>/plugin-cache/<plugin-id>.json` when the manifest SHA-256, command modification time and length, and config SHA-256 match. Cache hits expose generators and actions as healthy `idle` without spawning. The cache excludes doctor checks and raw config. On a miss the host runs `plugin.describe` once and applies normal idle policy. Action, generation, options and diagnosis requests wake idle backends. Explicit reload always starts a fresh backend.
 - Protocol v1 and v2 manifests may set `resourceGroup?: string` and `idleTimeoutSecs?: number`. Values returned by `plugin.describe` override the manifest. A generator's `resourceGroup` takes precedence over the plugin default. Actions opt in only through their own `resourceGroup`. Operations within a group serialize and the host requests unload from the previous owner on handoff (5s timeout).
 - A positive idle timeout suspends healthy processes with no active jobs after that many seconds (absent or zero disables suspension). The host requests unload (2s timeout), stops the process and retains cached metadata. Status `"idle"` remains enabled and discoverable. Actions and generations automatically restart and describe the process.

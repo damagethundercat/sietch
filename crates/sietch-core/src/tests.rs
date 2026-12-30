@@ -2147,6 +2147,16 @@ fn plugin_stdio_child() {
     for line in std::io::stdin().lock().lines() {
         let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let p = &q["params"];
+        if Path::new("check-cloud-keys").exists()
+            && matches!(
+                q["method"].as_str(),
+                Some("plugin.describe" | "plugin.generate")
+            )
+        {
+            assert!(p["config"]["googleApiKey"] == "mock-google-secret");
+            assert!(p["config"]["openaiApiKey"] == "mock-openai-secret");
+            eprintln!("mock credential echo {}", p["config"]["googleApiKey"]);
+        }
         let result = match q["method"].as_str().unwrap() {
             "plugin.describe" => {
                 assert_eq!(p["hostPlatform"], std::env::consts::OS);
@@ -2232,6 +2242,13 @@ fn plugin_stdio_child() {
                 json!({"cancelled":true})
             }
             "plugin.generate" => {
+                if Path::new("check-cloud-keys").exists() {
+                    assert_eq!(p["generatorId"], generate::GEMINI);
+                    let path = Path::new(p["outputDir"].as_str().unwrap()).join("cloud.png");
+                    image::RgbaImage::new(4, 2).save(path).unwrap();
+                    send(json!({"jsonrpc":"2.0","id":q["id"],"result":{"path":"cloud.png"}}));
+                    continue;
+                }
                 assert_eq!(p["generatorId"], "draw");
                 let dir = Path::new(p["outputDir"].as_str().unwrap());
                 assert!(dir.is_dir());
@@ -7822,6 +7839,235 @@ fn audio_artifact_commit_and_aliases() {
     for key in ["@audio1", "@video1", "@audio2", "durationSecs"] {
         assert!(prompt.contains(key), "{key}");
     }
+}
+
+#[tokio::test]
+async fn local_only_filters_cached_cloud_generators_before_wake() {
+    let (tmp, store, b, _) = fixture();
+    let dir = tmp.path();
+    mock_manifest(dir);
+    std::fs::write(
+        dir.join("reference-specs.json"),
+        json!([
+            {"generatorId":"remote","label":"Remote","cloud":true},
+            {"generatorId":"draw","label":"Local"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let app = Backend::start(store, Settings::new(dir.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    app.plugins.install(dir).await.unwrap();
+    app.plugins.stop_all().await;
+    app.plugins.start_all().await;
+    let d = &b.space_dir;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |path: &str| {
+        client
+            .get(format!("{}/tools{path}", app.url))
+            .bearer_auth(&app.token)
+    };
+    let remote = format!("{MOCK}:remote");
+    assert!(app
+        .plugins
+        .prompt_summary_for_space(d)
+        .unwrap()
+        .contains(&remote));
+    app.store.set_local_only(d, true).unwrap();
+    let summary = app.plugins.prompt_summary_for_space(d).unwrap();
+    assert!(
+        !summary.contains(&remote)
+            && summary.contains("mock_1-a:draw")
+            && summary.contains("mock_1-a.echo")
+    );
+    let tools = get("")
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert!(!tools.iter().any(|t| t["id"] == remote));
+    assert!(tools.iter().any(|t| t["id"] == "mock_1-a:draw"));
+    assert_eq!(
+        get(&format!("/{remote}")).send().await.unwrap().status(),
+        404
+    );
+    let error = app
+        .generate(
+            d,
+            Generate {
+                model_id: Some(remote),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Cloud models are unavailable in local-only Spaces."
+    );
+    assert_eq!(app.plugins.info(MOCK).unwrap().status, PluginStatus::Idle);
+    app.plugins.stop_all().await;
+}
+
+#[tokio::test]
+async fn cloud_image_routes_aliases_and_hands_off_keys_only_in_rpc() {
+    let (tmp, store, b, _) = fixture();
+    let dir = tmp.path();
+    let mut manifest = mock_manifest(dir);
+    manifest["id"] = json!("cloud-image");
+    std::fs::write(dir.join("sietch-plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        dir.join("reference-specs.json"),
+        json!([{"generatorId":generate::GEMINI,"label":"Plugin Gemini","cloud":true}]).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("action-specs.json"), "[]").unwrap();
+    std::fs::write(dir.join("check-cloud-keys"), "").unwrap();
+    std::fs::write(
+        dir.join("secrets.json"),
+        json!({"geminiApiKey":"mock-google-secret","openaiApiKey":"mock-openai-secret"})
+            .to_string(),
+    )
+    .unwrap();
+    let app = Backend::start(store, Settings::new(dir.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let info = app.plugins.install(dir).await.unwrap();
+    assert_eq!(info.status, PluginStatus::Running);
+    assert_eq!(info.config, json!({}));
+    app.plugins
+        .update_config("cloud-image", json!({"googleApiKey":"  "}))
+        .await
+        .unwrap();
+    let d = &b.space_dir;
+    let id = format!("cloud-image:{}", generate::GEMINI);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |path: &str| {
+        client
+            .get(format!("{}{path}", app.url))
+            .bearer_auth(&app.token)
+    };
+    let tools = get("/tools")
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["id"], id);
+    assert_eq!(tools[0]["cloud"], true);
+    assert_eq!(
+        get(&format!("/tools/{}", generate::GEMINI))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["id"],
+        id
+    );
+    let summary = app.tool_context(d, None).1.unwrap();
+    assert_eq!(summary.matches(generate::GEMINI).count(), 1);
+    assert!(summary.contains(&id));
+    for model_id in [None, Some(generate::GEMINI.to_string())] {
+        assert_eq!(app.generation_method(model_id.as_deref()), "Plugin Gemini");
+        let art = app
+            .generate(
+                d,
+                Generate {
+                    model_id,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(art.recipe.unwrap().model.as_deref(), Some(id.as_str()));
+    }
+    let cache = dir.join("plugin-cache/cloud-image.json");
+    let cache_hash = || {
+        serde_json::from_slice::<Value>(&std::fs::read(&cache).unwrap()).unwrap()["key"]
+            ["config_hash"]
+            .clone()
+    };
+    let original_hash = cache_hash();
+    assert!(original_hash.is_array());
+    std::fs::write(
+        dir.join("secrets.json"),
+        json!({"geminiApiKey":"rotated-secret","openaiApiKey":"mock-openai-secret"}).to_string(),
+    )
+    .unwrap();
+    let info = app
+        .plugins
+        .update_config("cloud-image", json!({"googleApiKey":"mock-google-secret"}))
+        .await
+        .unwrap();
+    assert_eq!(info.status, PluginStatus::Running);
+    assert_eq!(info.config, json!({}));
+    assert_eq!(cache_hash(), original_hash);
+    assert!(!app
+        .plugins
+        .logs("cloud-image")
+        .unwrap()
+        .join(" ")
+        .contains("mock-google-secret"));
+    for file in ["plugins.json", "plugin-cache/cloud-image.json"] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(!text.contains("mock-google-secret") && !text.contains("mock-openai-secret"));
+    }
+    app.store.set_local_only(d, true).unwrap();
+    assert!(app.tool_context(d, None).1.is_none());
+    assert_eq!(
+        get(&format!("/tools/{}", generate::GEMINI))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        get("/plugins")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!([])
+    );
+    // A fresh manager has no session overrides. Blank stored keys also mask any
+    // developer environment variables, making this cache test deterministic.
+    app.plugins.stop_all().await;
+    std::fs::remove_file(dir.join("check-cloud-keys")).unwrap();
+    let fresh = test_manager(dir);
+    fresh.start_all().await;
+    assert_eq!(
+        fresh.info("cloud-image").unwrap().status,
+        PluginStatus::Idle
+    );
+    fresh.stop_all().await;
+    std::fs::write(
+        dir.join("secrets.json"),
+        json!({"geminiApiKey":"","openaiApiKey":"mock-openai-secret"}).to_string(),
+    )
+    .unwrap();
+    fresh.start_all().await;
+    assert_eq!(
+        fresh.info("cloud-image").unwrap().status,
+        PluginStatus::Running
+    );
+    assert_ne!(cache_hash(), original_hash);
+    fresh.stop_all().await;
+    app.plugins.set_enabled("cloud-image", false).await.unwrap();
+    app.store.set_local_only(d, false).unwrap();
+    assert!(app.cloud_models(d).contains(&generate::GEMINI));
+    app.plugins.stop_all().await;
 }
 
 #[tokio::test]
