@@ -23,7 +23,21 @@ pub fn prepend_bin_to_path(settings_dir: &Path) -> OsString {
 
 /// Native helper shipped next to the running executable.
 fn native() -> Option<PathBuf> {
-    let path = env::current_exe().ok()?.with_file_name(NATIVE);
+    native_from(&env::current_exe().ok()?)
+}
+
+/// Cargo puts examples and tests one level below the helper. Never look above any
+/// other directory, where an unrelated executable could be picked up.
+fn native_from(exe: &Path) -> Option<PathBuf> {
+    let sibling = exe.with_file_name(NATIVE);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    let dir = exe.parent()?;
+    if !matches!(dir.file_name()?.to_str()?, "examples" | "deps") {
+        return None;
+    }
+    let path = dir.parent()?.join(NATIVE);
     path.is_file().then_some(path)
 }
 
@@ -552,3 +566,35 @@ except urllib.error.HTTPError as e:
 except Exception as exc:
     sys.exit(str(exc).replace(token, '[redacted]'))
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_helper_lookup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["examples", "deps", "other", "deps/nested"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let find = |dir: &str| native_from(&root.join(dir).join("app"));
+        assert_eq!(find("deps"), None);
+
+        let parent = root.join(NATIVE);
+        fs::write(&parent, "parent").unwrap();
+        assert_eq!(native_from(&root.join("app")), Some(parent.clone()));
+        for dir in ["examples", "deps"] {
+            assert_eq!(find(dir), Some(parent.clone()), "{dir}");
+        }
+        for dir in ["other", "deps/nested"] {
+            assert_eq!(find(dir), None, "{dir}");
+        }
+
+        for dir in ["examples", "deps", "other"] {
+            let sibling = root.join(dir).join(NATIVE);
+            fs::write(&sibling, "sibling").unwrap();
+            assert_eq!(find(dir), Some(sibling), "{dir}");
+        }
+    }
+}
