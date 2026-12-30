@@ -42,18 +42,23 @@ const COMMANDS: &str = "\
 /// In-VM API, shown only by `exec --help`.
 const EXEC_API: &str = "
 Limits:
-  code up to 65536 bytes; --timeout-ms 1000..=300000; --max-generations 1..=32
-JavaScript API:
+  code up to 65536 bytes; --timeout-ms 1000..=300000 (default 30000); --max-generations 1..=32 (default 8)
+JavaScript API (synchronous, do not use await; ? marks optional keys):
   sietch.canvas
-    graph(opts?)  inspect(ids)  arrange(moves)  section(title, opts?)
-    note(text, opts?)  commit(path, opts?)  delete(ids)
-  sietch.tools
-    list()  describe(id)
-  sietch.plugin
-    action(pluginId, action, params?)
-  sietch.generate(opts)  (budget capped by --max-generations)
-  sietch.swarm
-    profiles()  spawn(opts)  status(runId?)  wait(runIds, timeoutMs?)
+    graph({scope?, sectionId?, rootId?, depth?, mediaKind?, stage?, limit?, cursor?})
+      scope: summary (default, selected items only) | selection | section (needs sectionId) | lineage (needs rootId) | all
+      limit: default 20, max 100; pass nextCursor as cursor for the next page
+      -> {seq, counts, sections:[{id,title,x,y,w,h,artifactCount,noteCount}], total, items, nextCursor}
+      items:[{id,kind,label,size:[w,h],aspect,section,sectionAmbiguous,parents,children,masks,stage,model,method}]
+      notes: {id,kind:'note',title,preview,section}; unknown fields are omitted; use inspect for x,y,w,h
+    inspect([id, ...])  1..=10 IDs -> {seq, items:[{...graph fields, x,y,w,h, recipe:{prompt,...} | text}], missing}
+    arrange([{id, x, y, w?, h?}]) -> {ok, seq}
+    section(title, {x?, y?, w?, h?, color?}) -> {id, title, x, y, w, h}
+    note(text, {title?, x?, y?, sectionId?}) -> {id, text, x, y, w, h}
+    commit(path, {label?, stage?, sectionId?, parentIds?, method?}) -> {id, filePath, width, height, x, y, w, h, ...}
+    delete([id, ...]) -> {ok, deletedArtifacts, deletedNotes, deletedSections, seq}
+  sietch.tools: list()  describe(id)    sietch.plugin: action(pluginId, action, params?)
+  sietch.generate(opts)    sietch.swarm: profiles()  spawn(opts)  status(runId?)  wait(runIds, timeoutMs?)
   print(...) or console.log(...) writes output; top-level `return value;` returns the result.
   Plan, Blind, Budget and Cancel are enforced per call. Output over 9.6 KB is offloaded to a file.
 ";
@@ -1468,13 +1473,20 @@ mod tests {
                 "--timeout-ms",
                 "--max-generations",
                 "sietch.canvas",
-                "graph(opts?)",
-                "inspect(ids)",
-                "arrange(moves)",
-                "section(title, opts?)",
-                "note(text, opts?)",
-                "commit(path, opts?)",
-                "delete(ids)",
+                "(default 30000)",
+                "(default 8)",
+                "graph({scope?, sectionId?, rootId?, depth?, mediaKind?, stage?, limit?, cursor?})",
+                "default 20, max 100",
+                "pass nextCursor as cursor",
+                "sections:[{id,title,x,y,w,h,artifactCount,noteCount}], total, items, nextCursor}",
+                "items:[{id,kind,label,size:[w,h],aspect,section,sectionAmbiguous,parents,children,masks,stage,model,method}]",
+                "inspect([id, ...])  1..=10 IDs -> {seq, items:",
+                "missing}",
+                "arrange([{id, x, y, w?, h?}]) -> {ok, seq}",
+                "section(title, {x?, y?, w?, h?, color?}) -> {id, title, x, y, w, h}",
+                "note(text, {title?, x?, y?, sectionId?}) -> {id, text, x, y, w, h}",
+                "commit(path, {label?, stage?, sectionId?, parentIds?, method?}) -> {id, filePath,",
+                "delete([id, ...])",
                 "sietch.tools",
                 "list()",
                 "describe(id)",

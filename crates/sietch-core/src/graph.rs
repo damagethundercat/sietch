@@ -16,6 +16,26 @@ enum Scope {
     All,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CursorInput {
+    Num(usize),
+    Text(String),
+}
+fn parse_cursor<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<usize>, D::Error> {
+    match Option::<CursorInput>::deserialize(d)? {
+        None => Ok(None),
+        Some(CursorInput::Num(n)) => Ok(Some(n)),
+        Some(CursorInput::Text(s)) => s
+            .trim()
+            .parse::<usize>()
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GraphQuery {
@@ -26,6 +46,7 @@ pub(crate) struct GraphQuery {
     depth: Option<usize>,
     media_kind: Option<MediaKind>,
     stage: Option<ArtifactStage>,
+    #[serde(default, deserialize_with = "parse_cursor")]
     cursor: Option<usize>,
     limit: Option<usize>,
 }
@@ -576,5 +597,16 @@ mod tests {
         assert_eq!(page["blindMode"], true);
         assert_eq!(page["items"][2], hidden["items"][0]);
         assert!(!page.to_string().contains("private"));
+    }
+
+    #[test]
+    fn cursor_accepts_string_and_number() {
+        let s: GraphQuery = serde_json::from_value(json!({"cursor": "20"})).unwrap();
+        let n: GraphQuery = serde_json::from_value(json!({"cursor": 20})).unwrap();
+        let none: GraphQuery = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(s.cursor, Some(20));
+        assert_eq!(n.cursor, Some(20));
+        assert_eq!(none.cursor, None);
+        assert!(serde_json::from_value::<GraphQuery>(json!({"cursor": "bad"})).is_err());
     }
 }
