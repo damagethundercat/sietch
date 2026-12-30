@@ -275,6 +275,7 @@ fn title(block: &Value) -> String {
 
 #[derive(Default)]
 struct Stream {
+    final_message: Option<String>,
     compacted: bool,
     in_thinking: bool,
     had_thinking: bool,
@@ -428,6 +429,19 @@ impl Stream {
             }
             "assistant" | "user" => {
                 let m = &v["message"];
+                if kind == "assistant" {
+                    let text = m["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|c| c["type"] == "text")
+                        .filter_map(|c| c["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.trim().is_empty() {
+                        self.final_message = Some(text);
+                    }
+                }
                 if kind == "assistant" && m["usage"].is_object() {
                     self.latest = Some(usage(&m["usage"]).total_tokens)
                 }
@@ -511,6 +525,9 @@ impl Stream {
                     anyhow::bail!("{}", bounded(error))
                 }
                 self.finished = true;
+                if let Some(text) = text {
+                    self.final_message = Some(text.to_owned());
+                }
                 self.usage = result_usage(&v, self.latest);
                 if !self.ever_streamed_text {
                     if let Some(s) = text {
@@ -682,6 +699,17 @@ pub(crate) async fn execute(
     let mut argv = args(mode, model, effort, thread.as_deref(), fast)?;
     if cfg.harness.isolate_cli {
         isolate_args(&mut argv, fast);
+        if compact {
+            // Claude Code 2.1.358 describes this flag as disabling all commands.
+            // Keep hooks, settings sources and MCP isolated for this one-shot resume.
+            argv.retain(|arg| arg != "--disable-slash-commands");
+            app.pool
+                .retire_idle_thread(
+                    AgentProvider::Claude,
+                    thread.as_deref().context("Missing Claude session")?,
+                )
+                .await;
+        }
     }
     let path = settings::resolve_claude(&cfg.claude_path);
     let path = path.to_string_lossy();
@@ -749,7 +777,11 @@ pub(crate) async fn execute(
             "Claude did not confirm compaction"
         );
         slot.thread = Some(sid.clone());
-        app.pool.release(lease).await;
+        if cfg.harness.isolate_cli {
+            app.pool.retire(lease).await;
+        } else {
+            app.pool.release(lease).await;
+        }
         return Ok((Some(sid), stream.usage));
     }
     let previous = thread
@@ -869,6 +901,9 @@ pub(crate) async fn execute(
             });
         }
     };
+    if let Some(active) = app.runs.lock().unwrap().get_mut(run) {
+        active.final_message = stream.final_message;
+    }
     let id = stream.thread.or(thread);
     if let Some(sid) = &id {
         if stream.compacted {
@@ -916,9 +951,12 @@ def text(line):
     return v['message']['content'][0]['text']
 for turn, line in enumerate(sys.stdin, 1):
     if text(line)=='/compact':
+        assert '--disable-slash-commands' not in sys.argv
+        assert '--strict-mcp-config' in sys.argv
         print(json.dumps(dict(type='system',subtype='compact_boundary',session_id=sid)),flush=True)
         print(json.dumps(dict(type='result',result='done',session_id=sid)),flush=True)
         continue
+    assert '--disable-slash-commands' in sys.argv
     assert 'initial' in text(line)
     pathlib.Path('wire').write_text(json.dumps(dict(pid=os.getpid(),slot=slot,sid=sid,resume=resume,turn=turn)))
     print(json.dumps(dict(type='system',subtype='init',session_id=sid)),flush=True)
@@ -1036,6 +1074,12 @@ for turn, line in enumerate(sys.stdin, 1):
                     let (sid, _) = execute.await.unwrap();
                     assert_eq!(sid.as_deref(), wire["sid"].as_str());
                     assert!(app.runs.lock().unwrap()[&run].steer_tx.is_none());
+                    app.emit_event(AgentEvent::Finished {
+                        run_id: run.clone(),
+                        thread_id: sid,
+                        account_id: None,
+                        usage: None,
+                    });
                 }
                 assert!(app.resolve_slot(&headers).is_none());
                 wire
@@ -1047,7 +1091,8 @@ for turn, line in enumerate(sys.stdin, 1):
 
     #[tokio::test]
     async fn compact_resumed_session() {
-        let m = Mock::new().await;
+        let mut m = Mock::new().await;
+        let first = m.turn(Some("sid"), false, false).await;
         let r = m
             .app
             .compact_agent_thread(
@@ -1061,6 +1106,8 @@ for turn, line in enumerate(sys.stdin, 1):
             .await
             .unwrap();
         assert_eq!(r["compacted"], true);
+        let next = m.turn(Some("sid"), false, false).await;
+        assert_ne!(first["slot"], next["slot"]);
         m.app.shutdown().await;
     }
     #[tokio::test]
@@ -1240,6 +1287,7 @@ for turn, line in enumerate(sys.stdin, 1):
                 .unwrap();
         }
         assert_eq!(s.model.as_deref(), Some("actual"));
+        assert_eq!(s.final_message.as_deref(), Some("duplicate"));
         assert!(
             matches!(events.as_slice(),[Thread{thread_id,..},Thinking{text:t,..},MessageDelta{text,..},CommandStart{id,..},CommandEnd{command,exit_code:Some(1),output:Some(out),..}] if thread_id=="sid"&&t=="think"&&text=="[redacted]"&&id=="t"&&command=="pwd"&&out=="[redacted]")
         );

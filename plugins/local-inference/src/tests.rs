@@ -400,6 +400,26 @@ fn portable_discovery_prefers_populated_models_dir() {
 }
 
 #[test]
+fn configured_roots_keep_order_and_skip_missing() {
+    let base =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/roots-{}", std::process::id()));
+    let (a, b) = (base.join("b-first"), base.join("a-second"));
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    let list = [
+        a.clone(),
+        base.join("missing"),
+        "relative".into(),
+        b.clone(),
+        a.clone(),
+    ];
+    let value = std::env::join_paths(list).unwrap();
+    assert_eq!(catalog::configured_roots(Some(value)), [a, b]);
+    assert!(catalog::configured_roots(None).is_empty());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn declarative_profiles_lifecycle_and_override() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("target/profiles-{}.json", std::process::id()));

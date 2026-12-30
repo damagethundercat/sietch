@@ -320,7 +320,7 @@ export interface ProviderAccountUsage extends ProviderUsage {
 }
 
 export interface AgentProfile {
-  notes?: string;            // Worker selection guidance exposed by GET /swarm/profiles and the lead harness
+  notes?: string;            // Worker selection guidance exposed on demand by GET /swarm/profiles
   id: string;
   name: string;
   role?: string;
@@ -516,9 +516,26 @@ export interface ContextGuardConfig {
   cooldownMinutes: number; // 10
 }
 
+export type DelegationMode = "off" | "available" | "orchestrator";
+export interface HarnessConfig {
+  isolateCli: boolean;
+  includeBridgeGuide: boolean;
+  includePlugins: boolean;
+  includeSkills: boolean;
+  delegation: DelegationMode;
+  includeSwarm: boolean; // Legacy mirror of delegation !== "off"
+  corePromptOverride: string;
+  autoAiTitle: boolean;
+}
+
+// Fresh settings default to "off". Legacy settings without delegation migrate
+// to "available" only with configured profiles and includeSwarm !== false.
+// A legacy patch with only includeSwarm selects "available" (true) or "off" (false).
+// Explicit delegation wins over includeSwarm.
 export interface AppSettings {
+  harness: HarnessConfig;
   contextGuard: ContextGuardConfig;
-  spacesRoot: string;        // Default: D:\Projects\Spaces (win) or ~/Projects/Spaces (mac/linux)
+  spacesRoot: string;        // Default ~/Documents/Sietch on Windows/macOS when Documents exists, otherwise ~/Sietch/Spaces
   agyPath: string;           // Empty resolves PATH, then %LOCALAPPDATA%/agy/bin on Windows
   agyModel: string;          // Base slug from agy models
   agyReasoningEffort: string; // Default "medium", empty for models without thought levels
@@ -553,6 +570,7 @@ export interface AppSettings {
 }
 
 export interface SettingsUpdate {
+  harness?: HarnessConfig | { includeSwarm: boolean };
   contextGuard?: ContextGuardConfig;
   spacesRoot?: string;
   agyPath?: string;
@@ -885,10 +903,12 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /canvas/delete` (`{ runId?, spaceDir?, artifactIds?, noteIds?, sectionIds? }`) -> `{ ok: true, deletedArtifacts, deletedNotes, deletedSections, seq }`. Requires at least one ID. One board update removes selected items and clears dangling parent and mask links. Deleted artifacts also lose their unshared assets and thumbnails.
 - `POST /canvas/move` (`{ runId?, spaceDir?, artifacts?: MoveSpec[], notes?: MoveSpec[], sections?: MoveSpec[] }`) -> `{ ok: true, seq }` (batch moves/resizes canvas cards, notes, and sections so agents can organize boards).
 - **Lightweight Swarm (Paseo-style subagents, max depth 1, max 4 concurrent per parent run)**:
-  - `GET /swarm/profiles` -> `{ profiles: { id, name, role?, provider, model, reasoningEffort, accessMode }[] }` (omits `systemPrompt` and private paths).
-  - `POST /swarm/spawn` (`{ runId, profileId?, profile?, title?, prompt, artifactIds?, noteIds? }`) -> `{ runId: string, parentRunId: string, title: string, role?: string, profileId?: string, provider: AgentProvider, model?: string, status: "running" }`. Rejects nested subagents (`parentRunId` already set) with `403`, and >4 concurrent active workers under the same parent with `429`. Cancelling a parent run automatically cascades cancellation to all active child workers.
-  - `GET /swarm/status?runId=<parentRunId>&ids=<comma-separated>` -> `{ workers: { runId, parentRunId, title, role?, provider, model?, status, responseText?, error?, committedArtifactIds, commandCount, startedAt, finishedAt? }[] }`.
+  - All Swarm endpoints return HTTP 403 with `{"error":"Swarm delegation is disabled in Harness settings"}` in `off` mode. With profiles configured, `available` and `orchestrator` add brief discovery guidance to lead turns. The latter defers delegation policy to role or custom instructions. Neither injects profiles into the system prefix.
+  - `GET /swarm/profiles` -> `{ profiles: { id, name, role?, notes?, provider, model, reasoningEffort, accessMode }[] }` (omits `systemPrompt` and private paths).
+  - `POST /swarm/spawn` (`{ runId, profileId?, profile?, title?, prompt, artifactIds?, noteIds? }`) -> `{ runId: string, parentRunId: string, logPath: string, title: string, role?: string, profileId?: string, provider: AgentProvider, model?: string, status: "running" }`. Rejects nested subagents (`parentRunId` already set) with `403`, and >4 concurrent active workers under the same parent with `429`. Cancelling a parent run automatically cascades cancellation to all active child workers.
+  - `GET /swarm/status?runId=<parentRunId>&ids=<comma-separated>` -> `{ workers: { id, runId, parentRunId, title?, profileId?, provider, model?, status, elapsedMs, error?, logPath }[] }`.
   - `POST /swarm/wait` (`{ runId, workerIds?: string[], timeoutSecs?: number }`) -> `{ timedOut: boolean, workers: [...] }` (waits until all targeted workers of `runId` reach a terminal status, the timeout expires — default 300s, clamped to 1..=600s — or the parent run is cancelled).
+  - Status polls omit response text. Each wait result includes the status fields plus `responseText`, `role?`, `committedArtifactIds`, `commandCount`, `startedAt` and `finishedAt?`. `id` and `runId` both identify the worker. `logPath` points to the full run JSON. Output prefers the final assistant message and retains the last 4,000 Unicode characters with a truncation notice when needed.
   - `POST /swarm/stop` (`{ runId, workerId: string }`) -> `{ ok: true, workerId }` (verifies `workerId` belongs to `runId` before cancelling).
 - **Agent CLI helper (`sietch-bridge`)**: Sietch materializes a lightweight cross-platform helper in `~/.sietch/bin/` and prepends it to `PATH` for agent child processes, exposing `sietch-bridge context [--all] | tools [id] | guide <operationId> [--key K] | options <operationId> <fieldKey> [--q Q] [--limit N] | generate --prompt P ... | action <pluginId> <action> [--params-json JSON] | open-panel <pluginId> [panelId] | pending ... | progress <pendingId> ... | commit <path> ... | note <text> | section --title T [--artifact ID]... [--arrange] [--cols N] [--gap N] | delete [--artifact ID]... [--note ID]... [--section ID]... | layout (--moves-json JSON | --moves-file PATH) | swarm profiles | swarm spawn --prompt P [--profile NAME_OR_ID] [--title T] [--artifact ID] | swarm status [--id ID] | swarm wait [--id ID] [--timeout SEC] | swarm stop <workerId>` using `$SIETCH_API_URL`, `$SIETCH_API_TOKEN`, optional `$SIETCH_RUN_ID` and optional `$SIETCH_SESSION_SLOT` (sent as `X-Sietch-Slot`) without printing the token.
   - `layout --moves-file PATH` accepts a UTF-8 JSON object (optional BOM) containing at least one of the `artifacts`, `notes` or `sections` arrays.

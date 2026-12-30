@@ -18,10 +18,12 @@ Register this directory in Sietch's plugin settings. The manifest expects the bi
 
 | Setting | Search order after the configured path |
 | --- | --- |
-| `h3StudioPath` | `H3_STUDIO_PATH`, then `h3-studio` on PATH, then the release build under `D:\Projects\AI\h3-studio` or `~/Projects/AI/h3-studio` |
+| `h3StudioPath` | `H3_STUDIO_PATH`, then `h3-studio` on PATH, then `h3-studio/` or `h3-studio/target/release/` under a search root |
 | `h3DllPath` | H3 Studio's own Tela discovery, including `H3_DLL_PATH` |
-| `sdCliPath` | `SD_CLI_PATH`, then `sd-cli` or `sd` on PATH, then `D:\Projects\AI\tools\sd-cpp\sd-cli.exe` or `D:\Projects\AI\bin\sd-cli.exe` |
-| `modelsRoot` | `SIETCH_MODELS_DIR`, `COMFYUI_MODELS`, then `D:\Projects\AI\ComfyUI-Easy-Install\ComfyUI-Easy-Install\ComfyUI\models` or `D:\Projects\AI\ComfyUI\models` |
+| `sdCliPath` | `SD_CLI_PATH`, then `sd-cli` or `sd` on PATH, then common stable-diffusion.cpp folders (`sd-cpp/`, `stable-diffusion.cpp/build/bin/`, `bin/`) under a search root |
+| `modelsRoot` | `SIETCH_MODELS_DIR`, `COMFYUI_MODELS`, `SD_MODELS_DIR`, then the best populated ComfyUI-style models folder within four levels of a search root |
+
+Search roots are the folders in `SIETCH_LOCAL_INFERENCE_ROOTS` (absolute paths, separated like `PATH`), then standard per-user and system locations such as the home folder. Other drives are never scanned, so set a path or add a root for tools and models kept elsewhere, for example `SIETCH_LOCAL_INFERENCE_ROOTS=E:\ai;F:\models`.
 
 Use absolute paths. Set `sdCliPath` explicitly if another program named `sd` is on PATH. Reload the plugin after changing model files. H3 Studio supplies its catalog through `models --json`. SD.cpp options come from recursive folder scans for GGUF, safetensors and CKPT files. A file match does not guarantee model compatibility. The plugin reports healthy when H3's doctor passes or SD.cpp has an executable and at least one checkpoint candidate.
 

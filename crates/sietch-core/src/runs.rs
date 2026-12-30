@@ -11,6 +11,7 @@ pub(crate) struct SteerPayload {
 pub(crate) struct Active {
     pub steer_tx: Option<tokio::sync::mpsc::UnboundedSender<SteerPayload>>,
     pub log: RunLogEntry,
+    pub final_message: Option<String>,
     pub cancel: oneshot::Sender<()>,
     pub(crate) pending_images: Vec<String>,
     pub(crate) resume_thread: Option<String>,
@@ -18,11 +19,14 @@ pub(crate) struct Active {
     thinking: bool,
     last_was_message_delta: bool,
 }
+pub(crate) fn path(space: &str, id: &str) -> std::path::PathBuf {
+    Path::new(space).join("runs").join(format!("{id}.json"))
+}
 pub(crate) fn save(log: &RunLogEntry, token: &str) -> Result<()> {
     let dir = Path::new(&log.space_dir).join("runs");
     fs::create_dir_all(&dir)?;
     let data = serde_json::to_string_pretty(log)?.replace(token, "[redacted]");
-    store::atomic(&dir.join(format!("{}.json", log.run_id)), data.as_bytes())
+    store::atomic(&path(&log.space_dir, &log.run_id), data.as_bytes())
 }
 pub fn get(space_dir: &str, run_id: &str) -> Result<RunLogEntry> {
     ensure!(
@@ -32,9 +36,7 @@ pub fn get(space_dir: &str, run_id: &str) -> Result<RunLogEntry> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
         "Invalid run ID"
     );
-    let path = Path::new(space_dir)
-        .join("runs")
-        .join(format!("{run_id}.json"));
+    let path = path(space_dir, run_id);
     ensure!(path.symlink_metadata()?.is_file(), "Invalid log file");
     let log: RunLogEntry = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(log.run_id == run_id, "Mismatched run ID");
@@ -235,13 +237,14 @@ impl Backend {
                 .or_default()
                 .push(swarm::Worker {
                     id: log.run_id.clone(),
-                    snapshot: swarm::summary(&log, &self.token),
+                    snapshot: swarm::summary(&log, &self.token, None),
                 });
         }
         runs.insert(
             log.run_id.clone(),
             Active {
                 steer_tx: None,
+                final_message: None,
                 resume_thread: log.thread_id.clone(),
                 pending_images: Vec::new(),
                 log,
@@ -364,7 +367,13 @@ impl Backend {
         let _ = tokio::time::timeout(timeout, self.runners.closed()).await;
     }
     pub(crate) fn mark_compacted(&self, thread_id: &str) {
-        self.announced.lock().unwrap().remove(thread_id);
+        self.announced
+            .lock()
+            .unwrap()
+            .entry(thread_id.to_owned())
+            .or_default()
+            .compact();
+        self.last_context_tokens.lock().unwrap().remove(thread_id);
         self.attached.lock().unwrap().remove(thread_id);
     }
     pub fn cancel_all(&self) {
@@ -476,7 +485,7 @@ impl Backend {
                 .get_mut(parent)
                 .and_then(|ws| ws.iter_mut().find(|w| w.id == id))
             {
-                worker.snapshot = swarm::summary(log, &self.token);
+                worker.snapshot = swarm::summary(log, &self.token, active.final_message.as_deref());
             }
         }
         if !cancelled {
@@ -581,6 +590,22 @@ impl Backend {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ProviderFailure(pub AgentErrorKind, pub String);
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for ProviderFailure {}
+pub(crate) fn provider_error_kind(error: &anyhow::Error) -> AgentErrorKind {
+    error
+        .downcast_ref::<ProviderFailure>()
+        .map(|e| e.0)
+        .unwrap_or_else(|| classify_error(&error.to_string(), false))
+}
+
+// Fallback for upstream CLIs that only report unstructured diagnostics.
 pub fn classify_error(message: &str, cancelled: bool) -> AgentErrorKind {
     use AgentErrorKind::*;
     if cancelled {
@@ -599,7 +624,6 @@ pub fn classify_error(message: &str, cancelled: bool) -> AgentErrorKind {
         "credit balance",
         "limit reached",
         "overloaded",
-        "한도",
     ]) {
         Quota
     } else if has(&[

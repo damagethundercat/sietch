@@ -451,6 +451,9 @@ async fn harness_sent_once_on_new_and_resume() {
         let mut m = Mock::new(mode).await;
         m.turn(None, "a").await;
         m.turn(Some("s1"), "a").await;
+        m.app.mark_compacted("s1");
+        m.turn(Some("s1"), "a").await;
+        m.turn(Some("s1"), "a").await;
         m.turn(Some("other"), "a").await;
         let wire = m.wire();
         let mut count = 0;
@@ -478,8 +481,12 @@ async fn harness_sent_once_on_new_and_resume() {
             let text = msg["params"]["prompt"][0]["text"].as_str().unwrap();
             assert!(text.contains("test"));
             assert_eq!(
+                text.contains("sietch-bridge --help"),
+                mode == "warm" && matches!(index, 0 | 2)
+            );
+            assert_eq!(
                 text.contains(codex::DEFAULT_CORE_PROMPT),
-                mode == "warm" && index != 1
+                mode == "warm" && matches!(index, 0 | 2 | 4)
             );
         }
         m.app.shutdown().await;
@@ -545,7 +552,7 @@ async fn cancellation_after_steering_settles_latest_prompt() {
 }
 
 #[tokio::test]
-async fn swarm_profiles_and_changed_guidance_include_notes() {
+async fn swarm_profiles_are_deferred_and_do_not_change_native_prefix() {
     let mut m = Mock::new("append").await;
     let mut worker: AgentProfile = serde_json::from_value(json!({
         "id":"writer","name":"Writer","role":"Editor","provider":"codex","model":"model-x",
@@ -553,6 +560,26 @@ async fn swarm_profiles_and_changed_guidance_include_notes() {
     }))
     .unwrap();
     m.app.settings.upsert_profile(worker.clone()).unwrap();
+    let set_mode = |mode: &str| {
+        m.app
+            .settings
+            .update(serde_json::from_value(json!({"harness":{"delegation":mode}})).unwrap())
+            .unwrap()
+    };
+    let preview = || {
+        m.app
+            .preview_agent_harness(None, None, None, None, None)
+            .unwrap()
+            .layers
+            .into_iter()
+            .find(|l| l.id == "swarm")
+            .unwrap()
+    };
+    assert_eq!(preview().est_tokens, 0);
+    set_mode("orchestrator");
+    assert_eq!(preview().content.trim(), "Cross-provider worker profiles are available via sietch-bridge swarm profiles | spawn | status | wait | stop. Follow your role or custom instructions for delegation policy.");
+    set_mode("available");
+    assert_eq!(preview().content.trim(), "Optional cross-provider workers are available via sietch-bridge swarm profiles | spawn | status | wait | stop.");
     let profiles = || async {
         reqwest::Client::new()
             .get(format!("{}/swarm/profiles", m.app.url))
@@ -578,19 +605,7 @@ async fn swarm_profiles_and_changed_guidance_include_notes() {
         .unwrap();
     let swarm = preview.layers.iter().find(|l| l.id == "swarm").unwrap();
     assert_eq!(swarm.delivery, "changed");
-    for key in [
-        "writer",
-        "Writer",
-        "Editor",
-        "codex",
-        "model-x",
-        "Review dialogue",
-        "invoke_subagent",
-        "image-generator",
-        "sietch-bridge swarm profiles | spawn | status | wait | stop",
-    ] {
-        assert!(swarm.content.contains(key), "{key}");
-    }
+    assert!(!codex::static_layer(swarm));
     assert!(!swarm.content.contains("private worker instructions"));
     m.turn(None, "a").await;
     m.turn(Some("s1"), "a").await;
@@ -600,10 +615,10 @@ async fn swarm_profiles_and_changed_guidance_include_notes() {
     let wire = m.wire();
     let new = wire.iter().find(|v| v["method"] == "session/new").unwrap();
     assert!(
-        new["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        !new["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
             .as_str()
             .unwrap()
-            .contains("Review dialogue")
+            .contains("swarm")
     );
     let texts: Vec<_> = wire
         .iter()
@@ -612,6 +627,9 @@ async fn swarm_profiles_and_changed_guidance_include_notes() {
         .collect();
     assert!(!texts[0].contains("Review dialogue"));
     assert!(!texts[1].contains("Review dialogue"));
-    assert!(texts[2].contains("Check pacing"));
+    assert!(texts[0].contains("Optional cross-provider"));
+    assert!(!texts[1].contains("swarm"));
+    assert!(!texts[2].contains("swarm"));
+    assert!(!texts[2].contains("Check pacing"));
     m.app.shutdown().await;
 }

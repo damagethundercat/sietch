@@ -1,21 +1,24 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, RefreshCw } from "lucide-react";
 import { api, errorText, estimateTokens } from "../api";
-import type { AgentProvider, AppSettings, HarnessConfig, HarnessLayer, HarnessPreview, PluginInfo, ProviderIsolationStatus, SettingsUpdate } from "../types";
+import { DEFAULT_HARNESS, delegationMode } from "../lib/harness";
+import type { AgentProvider, AppSettings, DelegationMode, HarnessConfig, HarnessLayer, HarnessPreview, PluginInfo, ProviderIsolationStatus, SettingsUpdate } from "../types";
 import { HoverCard, useHoverCard } from "./HoverCard";
 import { button, CopyButton, field, heading, pill, quiet, rowButton, rows, Segmented, Switch, type Toast } from "./pluginUi";
 import { ProviderLogo } from "./ProviderLogo";
 
-const DEFAULTS: HarnessConfig = {
-  isolateCli: true, includeBridgeGuide: true, includePlugins: true, includeSkills: true, includeSwarm: true,
-  corePromptOverride: "", autoAiTitle: false,
-};
 const MAX_PROMPT = 8000;
 const deliveries: Record<HarnessLayer["delivery"], string> = { fresh: "첫 턴", changed: "변경 시", "on-demand": "온디맨드", always: "항상" };
 const providerTitles: Record<AgentProvider, string> = { codex: "Codex", claude: "Claude", antigravity: "Antigravity" };
-type Toggle = "includeBridgeGuide" | "includePlugins" | "includeSkills" | "includeSwarm";
+type Toggle = "includeBridgeGuide" | "includePlugins" | "includeSkills";
 const toggles: Partial<Record<HarnessLayer["id"], Toggle>> = {
-  bridge: "includeBridgeGuide", plugins: "includePlugins", skills: "includeSkills", swarm: "includeSwarm",
+  bridge: "includeBridgeGuide", plugins: "includePlugins", skills: "includeSkills",
+};
+const delegations: readonly (readonly [DelegationMode, string])[] = [["off", "끔"], ["available", "사용 가능"], ["orchestrator", "오케스트레이터"]];
+const delegationHelp: Record<DelegationMode, string> = {
+  off: "단일 에이전트로 작업합니다. 스웜 지침과 추가 토큰이 없습니다.",
+  available: "다른 프로바이더의 워커를 쓸 수 있다고만 알리고, 위임은 에이전트가 필요할 때 선택합니다.",
+  orchestrator: "프로필이나 추가 지침에 적은 방식대로 에이전트가 워커에게 작업을 나눠 맡깁니다.",
 };
 
 const title = "text-[13px] font-medium text-fg";
@@ -30,7 +33,8 @@ export function HarnessSettings({ settings, plugins, spaceDir, disabled, save, o
   settings: AppSettings; plugins: PluginInfo[]; spaceDir?: string; disabled: boolean; save: Save; onToast: Toast; children: ReactNode;
 }) {
   const guard = settings.contextGuard;
-  const harness = settings.harness ?? DEFAULTS;
+  const delegation = delegationMode(settings);
+  const harness: HarnessConfig = { ...(settings.harness ?? DEFAULT_HARNESS), delegation, includeSwarm: delegation !== "off" };
   const [preview, setPreview] = useState<HarnessPreview | null>(null);
   const [error, setError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
@@ -59,7 +63,7 @@ export function HarnessSettings({ settings, plugins, spaceDir, disabled, save, o
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
               {preview && !error ? (
                 <span data-harness-budget className={pill + " px-2.5! leading-[22px]! tabular-nums"}>
-                  첫 턴 ~{num(preview.freshEstTokens)} 토큰 ({num(preview.freshChars)}자) · 이어쓰기 ~{num(preview.resumedEstTokens)} 토큰 ({num(preview.resumedChars)}자)
+                  하네스 추정치 · 첫 턴 ~{num(preview.freshEstTokens)} 토큰 ({num(preview.freshChars)}자) · 이어쓰기 ~{num(preview.resumedEstTokens)} 토큰 ({num(preview.resumedChars)}자)
                 </span>
               ) : <span className={muted + " min-w-0 [overflow-wrap:anywhere]"} role="status">{error ? `미리보기를 불러오지 못했습니다: ${error}` : "계산 중…"}</span>}
               {error
@@ -68,6 +72,7 @@ export function HarnessSettings({ settings, plugins, spaceDir, disabled, save, o
                     <ChevronRight size={13} className={"transition-transform " + (viewing ? "rotate-90" : "")} /> 실제 프롬프트 미리보기
                   </button>}
             </div>
+            <p className={muted + " mt-1.5"}>Sietch가 더하는 지침만 계산한 값입니다. 대화 내용, 이미지, CLI 기본 프롬프트는 포함하지 않습니다.</p>
             {viewing && preview && !error && <PromptViewer preview={preview} onToast={onToast} />}
           </div>
           <SettingRow name="외부 CLI 코딩 설정 격리" on={harness.isolateCli} disabled={disabled}
@@ -79,8 +84,18 @@ export function HarnessSettings({ settings, plugins, spaceDir, disabled, save, o
               </div>
             )}
           </SettingRow>
+          <div className="px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+              <div className={title}>서브에이전트 위임 (Swarm)</div>
+              <Segmented label="서브에이전트 위임" options={delegations} value={delegation} disabled={disabled}
+                change={(mode) => { if (mode !== delegation) void change({ delegation: mode, includeSwarm: mode !== "off" }); }} />
+            </div>
+            <p className={muted + " mt-1"}>
+              {delegationHelp[delegation]}{delegation !== "off" && !settings.agentProfiles.length && " 에이전트 프로필을 추가하면 적용됩니다."}
+            </p>
+          </div>
           <SettingRow name="자동 컴팩션 (Context Guard)" on={guard.enabled} disabled={disabled}
-            description="대화가 유휴 상태이거나 한 턴을 마친 뒤 토큰 상한에 도달하면 컨텍스트를 압축합니다."
+            description="대화가 유휴 상태이거나 한 턴을 마친 뒤 토큰 상한에 도달하면 컨텍스트를 압축합니다. 상한은 모델 컨텍스트의 85%를 넘지 않습니다."
             onClick={() => void save({ contextGuard: { ...guard, enabled: !guard.enabled } })}>
             <details className="mt-2 text-xs text-fg-muted">
               <summary className="cursor-pointer hover:text-fg">시간과 토큰 기준</summary>
@@ -120,7 +135,8 @@ export function HarnessSettings({ settings, plugins, spaceDir, disabled, save, o
               const key = toggles[layer.id];
               return (
                 <LayerRow key={layer.id} layer={layer} open={open === layer.id} onToggle={() => setOpen(open === layer.id ? null : layer.id)}
-                  state={layer.id === "core" ? (harness.corePromptOverride ? "수정됨" : "기본값") : undefined}
+                  state={layer.id === "core" ? (harness.corePromptOverride ? "수정됨" : "기본값")
+                    : layer.id === "swarm" ? delegations.find(([mode]) => mode === delegation)![1] : undefined}
                   control={key && <Switch on={harness[key]} label={layer.title + " 사용"} disabled={disabled}
                     onClick={() => void change({ [key]: !harness[key] })} />}>
                   {layer.id === "core" ? (

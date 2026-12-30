@@ -333,7 +333,7 @@ impl Backend {
         let board = self.store.board(d)?;
         ensure!(
             !board.local_only,
-            "로컬 전용 Space에서는 클라우드 모델을 사용할 수 없습니다"
+            "Cloud models are unavailable in local-only Spaces."
         );
         let method = method(g.model_id.as_deref());
         let model = g.model_id.unwrap_or_else(|| GEMINI.into());

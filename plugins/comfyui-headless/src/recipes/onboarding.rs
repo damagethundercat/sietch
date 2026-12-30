@@ -89,7 +89,7 @@ pub fn import(c: &V, p: &V) -> Result<V> {
     if let Some(nodes) = graph["nodes"].as_array() {
         let active:Vec<_>=nodes.iter().filter(|n|n["mode"].as_i64().unwrap_or(0)==0).map(|n|json!({"id":n["id"],"type":n["type"],"widgets_values":n["widgets_values"],"inputs":n["inputs"]})).collect();
         return Ok(
-            json!({"format":"ui","nodes":active,"links":graph["links"],"message":"UI 포맷 워크플로입니다. ComfyUI에서 1회 실행 후 '방금 실행 가져오기'를 사용하거나 에이전트에게 변환을 요청하세요."}),
+            json!({"format":"ui","nodes":active,"links":graph["links"],"message":"UI-format workflow, not runnable as is. Run it once in ComfyUI and call import_last_run, or convert these nodes to an API graph and import that."}),
         );
     }
     suggest(c, graph, field(p, "filename").or_else(|| field(p, "path")))
@@ -172,7 +172,7 @@ pub fn last_run(c: &V) -> Result<V> {
     let history: V = serde_json::from_reader(io::BufReader::new(
         server::request("GET", server::base(c), "history?max_items=20", 5000)
             .call()
-            .context("ComfyUI 서버가 실행 중이 아닙니다")?
+            .context("ComfyUI server is not running")?
             .into_reader()
             .take(64 * 1024 * 1024),
     ))?;

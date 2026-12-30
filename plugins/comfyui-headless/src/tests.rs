@@ -1815,6 +1815,7 @@ fn rewrite_once(mut config: V, params: V, status: &'static str, body: V) -> Resu
     // The trailing slash must not end up in the path.
     config["ollamaUrl"] = json!(url + "/");
     config["promptLlmMode"] = json!("cpu-only");
+    config["promptLlmModel"] = json!("qwen3:8b");
     let result = catalog::query(&config, "rewrite_prompt", &params);
     ollama.join().unwrap()?;
     let sent = serde_json::from_str(&seen.lock().unwrap()[0].1)?;
@@ -1830,11 +1831,11 @@ fn rewrite_releases_comfy_before_ollama() -> Result<()> {
         &seen,
         vec![("POST /api/chat", "200 OK", reply("a red fox"))],
     )?;
-    let config = json!({"serverUrl":comfy_url,"ollamaUrl":url});
+    let model = "qwen3:8b";
+    let config = json!({"serverUrl":comfy_url,"ollamaUrl":url,"promptLlmModel":model});
     let result = catalog::query(&config, "rewrite_prompt", &json!({"prompt":"붉은 여우"}))?;
     comfy.join().unwrap()?;
     ollama.join().unwrap()?;
-    let model = "huihui_ai/qwen3.5-abliterated:9b";
     assert_eq!(
         result,
         json!({"prompt":"a red fox","originalPrompt":"붉은 여우","model":model,"mode":"gpu-unload","usedVision":false})
@@ -1863,7 +1864,7 @@ fn rewrite_ignores_comfy_failures() -> Result<()> {
     let seen = Seen::default();
     let (comfy_url, comfy) = mock_llm(&seen, vec![("POST /free", "503 Error", json!({}))])?;
     let (url, ollama) = mock_llm(&seen, vec![("POST /api/chat", "200 OK", reply("fox"))])?;
-    let config = json!({"serverUrl":comfy_url,"ollamaUrl":url});
+    let config = json!({"serverUrl":comfy_url,"ollamaUrl":url,"promptLlmModel":"qwen3:8b"});
     let result = catalog::query(&config, "rewrite_prompt", &json!({"prompt":"여우"}))?;
     assert_eq!(result["prompt"], "fox");
     comfy.join().unwrap()?;
@@ -1974,33 +1975,86 @@ fn rewrite_cleans_answers_and_explains_errors() -> Result<()> {
             run(params.clone(), status, body)?.unwrap_err()
         ))
     };
-    assert!(error(&draft, "200 OK", reply("<think>x</think>"))?.contains("빈 프롬프트"));
+    assert!(error(&draft, "200 OK", reply("<think>x</think>"))?.contains("empty prompt"));
     let missing = error(&draft, "404 Not Found", json!({"error":"model not found"}))?;
-    assert!(missing.contains("qwen3.5") && missing.contains("없습니다"));
+    assert!(missing.contains("qwen3:8b") && missing.contains("not installed"));
     let failed = error(&draft, "500 Error", json!({"error":"out of memory"}))?;
-    assert_eq!(failed, "Ollama 요청에 실패했습니다 (out of memory)");
+    assert_eq!(failed, "Ollama request failed (out of memory)");
     let blind = error(
         &json!({"prompt":"여우","images":["AAAA"]}),
         "400 Bad Request",
         json!({"error":"no image support"}),
     )?;
-    assert!(blind.contains("비전") && blind.contains("no image support"));
+    assert!(blind.contains("vision model") && blind.contains("no image support"));
 
     let call = |config: V, params: V| {
         let result = catalog::query(&config, "rewrite_prompt", &params);
         format!("{:#}", result.unwrap_err())
     };
-    let offline = json!({"ollamaUrl":"http://127.0.0.1:1","promptLlmMode":"cpu-only"});
+    let offline = json!({"ollamaUrl":"http://127.0.0.1:1","promptLlmMode":"cpu-only","promptLlmModel":"qwen3:8b"});
     assert_eq!(
         call(offline.clone(), draft.clone()),
-        "Ollama 서버에 연결할 수 없습니다 (http://127.0.0.1:1)"
+        "Cannot connect to Ollama (http://127.0.0.1:1)"
     );
     // Rejected before anything is unloaded.
     assert!(call(json!({"ollamaUrl":"ftp://host"}), draft.clone()).contains("ftp://host"));
-    assert!(call(json!({}), json!({"prompt":" "})).contains("프롬프트"));
+    assert!(call(json!({}), json!({"prompt":" "})).contains("Missing prompt"));
     assert!(call(json!({}), json!({"prompt":"a","mode":"turbo"})).contains("mode"));
     assert!(call(json!({}), json!({"prompt":"a","promptStyle":"haiku"})).contains("promptStyle"));
     Ok(())
+}
+
+#[test]
+fn unset_model_uses_an_installed_one() -> Result<()> {
+    let tags = json!({"models":[
+        {"name":"nomic-embed-text:latest"},
+        {"name":"bge-m3:latest","capabilities":["embedding"]},
+        {"name":"qwen3:8b","capabilities":["completion"]},
+        {"name":"other:4b"}
+    ]});
+    let seen = Seen::default();
+    let (url, ollama) = mock_llm(
+        &seen,
+        vec![
+            ("GET /api/tags", "200 OK", tags.clone()),
+            ("POST /api/chat", "200 OK", reply("fox")),
+        ],
+    )?;
+    // Blank settings count as unset.
+    let config = json!({"ollamaUrl":url,"promptLlmMode":"cpu-only","promptLlmModel":" "});
+    let result = catalog::query(&config, "rewrite_prompt", &json!({"prompt":"여우"}))?;
+    ollama.join().unwrap()?;
+    assert_eq!(result["model"], "qwen3:8b");
+    let sent: V = serde_json::from_str(&seen.lock().unwrap()[1].1)?;
+    assert_eq!(sent["model"], "qwen3:8b");
+
+    let (url, ollama) = mock_llm(
+        &Seen::default(),
+        vec![
+            ("GET /api/tags", "200 OK", tags),
+            (
+                "POST /api/show",
+                "200 OK",
+                json!({"capabilities":["completion"]}),
+            ),
+        ],
+    )?;
+    let status = catalog::query(&json!({"ollamaUrl":url}), "prompt_llm_status", &V::Null)?;
+    ollama.join().unwrap()?;
+    assert_eq!(status["model"], "qwen3:8b");
+    assert_eq!(status["modelInstalled"], true);
+
+    let none = || ("GET /api/tags", "200 OK", json!({"models":[]}));
+    let (url, ollama) = mock_llm(&Seen::default(), vec![none(), none()])?;
+    let config = json!({"ollamaUrl":url});
+    let status = catalog::query(&config, "prompt_llm_status", &V::Null)?;
+    assert_eq!(status["available"], true);
+    assert_eq!(status["model"], "");
+    assert_eq!(status["modelInstalled"], false);
+    let error = catalog::query(&config, "rewrite_prompt", &json!({"prompt":"여우"})).unwrap_err();
+    assert!(error.to_string().contains("ollama pull"));
+    assert_eq!(status["error"], error.to_string());
+    ollama.join().unwrap()
 }
 
 #[test]

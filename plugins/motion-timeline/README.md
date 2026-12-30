@@ -59,8 +59,8 @@ The tray appears only when the document has a non-empty `controls` array. See th
 ```json
 {
   "controls": [
-    {"id":"duration","type":"range","min":2,"max":20,"step":1,"label":"길이"},
-    {"id":"tint","type":"color","default":"#5bb0ff","label":"색"},
+    {"id":"duration","type":"range","min":2,"max":20,"step":1,"label":"Length"},
+    {"id":"tint","type":"color","default":"#5bb0ff","label":"Color"},
     {"id":"export_mp4","type":"action","label":"MP4"}
   ],
   "params": {"tint":"#5bb0ff"},

@@ -1,4 +1,5 @@
 import { DEFAULT_GUARD } from "./lib/contextGuard";
+import { DEFAULT_HARNESS, delegationMode } from "./lib/harness";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -688,7 +689,7 @@ class MockBackend {
   private updatedAt = new Map<string, string>();
   private listeners = new Map<string, Set<Listener>>();
   private settings: AppSettings = {
-    spacesRoot: "D:\\Projects\\Spaces",
+    spacesRoot: "/Users/creator/Sietch/Spaces",
     agyPath: "",
     agyModel: "gemini-4-neon",
     agyReasoningEffort: "medium",
@@ -742,14 +743,12 @@ class MockBackend {
     autoFailover: true,
     customHarnessPrompt: "",
     contextGuard: { ...DEFAULT_GUARD },
-    harness: {
-      isolateCli: true, includeBridgeGuide: true, includePlugins: true, includeSkills: true, includeSwarm: true,
-      corePromptOverride: "", autoAiTitle: false,
-    },
+    harness: { ...DEFAULT_HARNESS },
   };
-  /** Mirrors the backend's layers. Swarm shows without profiles too, so its switch can be tried here. */
+  /** Mirrors the backend's layers. Swarm shows without profiles too, so its modes can be tried here. */
   private harnessPreview({ provider, profileId, blindMode }: HarnessPreviewOptions, skills: SkillEntry[]): HarnessPreview {
     const harness: HarnessConfig = this.settings.harness!;
+    const delegation = delegationMode(this.settings);
     const plugins = [...this.plugins.values()].filter((p) => p.enabled).map((p) => p.id);
     const usable = skills.filter((s) => s.enabled && s.hasSkillMd);
     const profile = this.settings.agentProfiles.find((p) => p.id === profileId);
@@ -764,7 +763,9 @@ class MockBackend {
       layer("skills", "스킬", "스킬 이름만 알리고 본문은 필요할 때 조회", "on-demand",
         usable.length ? `Skills (read: sietch-bridge skill read <slug>): ${usable.map((s) => s.slug).join(", ")}` : "", harness.includeSkills, true),
       layer("swarm", "서브에이전트", "작업을 나눠 맡기는 스웜 명령", "fresh",
-        "Subagents: sietch-bridge swarm profiles | spawn --prompt \"...\" | status | wait | stop <workerId>", harness.includeSwarm, true),
+        delegation === "off" ? "" : delegation === "orchestrator"
+          ? "Cross-provider worker profiles are available via sietch-bridge swarm profiles | spawn | status | wait | stop. Follow your role or custom instructions for delegation policy."
+          : "Optional cross-provider workers are available via sietch-bridge swarm profiles | spawn | status | wait | stop.", delegation !== "off", true),
       layer("custom", "추가 지침", "모든 에이전트에 공통으로 더할 작업 지침", "changed", this.settings.customHarnessPrompt ?? "", true, true),
       layer("profile", "프로필 지침", "선택한 프로필의 역할 지침", "changed", profile?.systemPrompt ?? ""),
       layer("blind", "블라인드 모드", "캔버스 미디어와 프롬프트 숨김", "always",
@@ -1388,13 +1389,13 @@ class MockBackend {
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
     createSpace: async (title, customDir) => {
       const id = uid("space");
-      const spaceDir = customDir ?? `${this.settings.spacesRoot}\\${title.replace(/[\\/:*?"<>|]/g, "_")}-${id.slice(-4)}`;
+      const spaceDir = customDir ?? `${this.settings.spacesRoot}/${title.replace(/[\\/:*?"<>|]/g, "_")}-${id.slice(-4)}`;
       const b: SpaceBoard = {
         id,
         title,
         spaceDir,
-        scratchDir: `${spaceDir}\\scratch`,
-        assetsDir: `${spaceDir}\\assets`,
+        scratchDir: `${spaceDir}/scratch`,
+        assetsDir: `${spaceDir}/assets`,
         seq: 0,
         artifacts: [],
         notes: [],
@@ -1759,11 +1760,11 @@ class MockBackend {
         log.commands.push(command);
         emit({ kind: "command_end", runId, ...command });
         // Images the run looks at on the way. The last one is gone from the disk by the time it is shown.
-        const frames = ["check-1.png", "check-2.png"].map((name) => `${b.scratchDir}\\${name}`);
+        const frames = ["check-1.png", "check-2.png"].map((name) => `${b.scratchDir}/${name}`);
         for (const [i, path] of frames.entries()) this.media.set(path, placeholderSvg(`확인 ${i + 1}`, "1:1").url);
         // One of each step kind, a failure and an empty thought, as real runs send them.
         const steps: [string, number, string][] = [
-          ["Read D:\\Projects\\Spaces\\lookbook\\scratch\\palette.json", 0, '{ "tone": "warm" }'],
+          ["Read /Users/creator/Sietch/Spaces/lookbook/scratch/palette.json", 0, '{ "tone": "warm" }'],
           ["Edit scratch/compose.py", 0, "1 file changed"],
           [`Read ${frames[0]}`, 0, "image/svg+xml"],
           ["python scratch/preview.py", 0, `saved ${frames[1]}\nsaved scratch/deleted.png`],
@@ -1839,7 +1840,7 @@ class MockBackend {
       const b = this.board(spaceDir);
       if (!/^image\/(png|jpeg|webp|gif)$/.test(mimeType)) throw new Error("지원하지 않는 이미지 형식입니다");
       const relativePath = `${uid("pasted")}.${mimeType.slice(6).replace("jpeg", "jpg")}`;
-      const filePath = `${b.scratchDir}\\${relativePath}`;
+      const filePath = `${b.scratchDir}/${relativePath}`;
       this.media.set(filePath, `data:${mimeType};base64,${bytesBase64}`);
       const entry: WorkspaceFileEntry = {
         scope: "scratch", filePath, name: filename || relativePath, relativePath, mimeType, isMedia: true,

@@ -6,8 +6,8 @@ A panel-only plugin that runs a live WebGL2/GLSL ES 3.00 effect on the selected 
 
 1. Select an image on the Canvas. Without one the panel renders a neutral procedural gradient. Images are scaled down to 2048 px on the longest side.
 2. Move the sliders. Double-click a slider row to restore its default.
-3. Edit the shader in the **GLSL 코드** drawer, or let an agent edit `<spaceDir>/docs/shader-probe/main.frag.glsl` (also reachable at `PUT /docs/shader-probe/main.frag.glsl`). The panel recompiles on every change. After a compile error the last valid shader keeps running.
-4. **캔버스에 커밋** saves the visible frame as a new artifact linked to its source image. **패널에서 열기** in the artifact viewer restores the document, uniforms, time and source.
+3. Edit the shader in the GLSL code drawer (`GLSL 코드`), or let an agent edit `<spaceDir>/docs/shader-probe/main.frag.glsl` (also reachable at `PUT /docs/shader-probe/main.frag.glsl`). The panel recompiles on every change. After a compile error the last valid shader keeps running.
+4. Commit to Canvas (`캔버스에 커밋`) saves the visible frame as a new artifact linked to its source image. Open in panel (`패널에서 열기`) in the artifact viewer restores the document, uniforms, time and source.
 
 The recipe records the document path and revision, not the shader text. Reopening uses the current document. Feedback history is not stored either, so a restored frame converges on the original look instead of matching it pixel for pixel.
 
