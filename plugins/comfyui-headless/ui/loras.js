@@ -53,6 +53,8 @@ const ERRORS = [
   [/Civitai transfer failed/i, "Civitai에서 받지 못했습니다. 주소와 API 키를 확인하세요"],
   [/Unsupported LoRA extension|No downloadable model/i, "받을 수 있는 LoRA 파일이 없습니다"],
   [/ComfyUI directory/i, "플러그인 설정에서 ComfyUI 폴더를 지정하세요"],
+  [/Unsupported preview format/i, "지원하지 않는 이미지 형식입니다"],
+  [/Preview too large/i, "이미지 용량이 너무 큽니다"],
 ];
 const errorText = (e) => ERRORS.find(([pattern]) => pattern.test(e.message))?.[1] ?? e.message;
 
@@ -170,7 +172,26 @@ function pump() {
       });
   }
 }
-const previewKey = (kind, item) => [kind, item.name ?? item.id, item.modified].join("|");
+const previewKey = (kind, item) =>
+  [kind, item.name ?? item.id, item.modified, item.previewModified ?? ""].join("|");
+function forgetPreview(kind, id = "") {
+  const prefix = id ? [kind, id, ""].join("|") : kind + "|";
+  for (const key of [...previews.keys()]) {
+    if (key.startsWith(prefix)) previews.delete(key);
+  }
+}
+function rememberPreview(kind, item, url) {
+  forgetPreview(kind, item.name ?? item.id);
+  previews.set(previewKey(kind, item), { url, promise: Promise.resolve(url) });
+  if (previews.size > MAX_PREVIEWS) previews.delete(previews.keys().next().value);
+}
+function syncLibraryItem(updated) {
+  const idx = library.findIndex((l) => pathKey(l.name) === pathKey(updated.name));
+  if (idx >= 0) {
+    library[idx] = { ...library[idx], ...updated };
+    if (tab === "library") render(true);
+  }
+}
 function preview(kind, item) {
   const key = previewKey(kind, item);
   let entry = previews.get(key);
@@ -561,6 +582,7 @@ for (const dialog of document.querySelectorAll("dialog")) {
   dialog.addEventListener("close", () => {
     closeOptions();
     guards.delete(dialog);
+    drawThumbActions = () => {};
   });
 }
 function guardEdits(dialog, isDirty, state) {
@@ -941,6 +963,150 @@ function openLora(item) {
   );
   const withButton = (input, node) => box("row", comboShellIfNeeded(input), node);
 
+  // Thumbnail controls
+  let thumbBusy = false;
+  let art = artwork("lora", item);
+  const overlayLabel = el("span");
+  const thumbPicker = el("button", null, "thumbPicker");
+  thumbPicker.type = "button";
+  thumbPicker.append(art, box("thumbOverlay", overlayLabel));
+  const fileInput = el("input");
+  fileInput.type = "file";
+  fileInput.accept = "image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,image/*";
+  fileInput.hidden = true;
+  const pickFile = button("", () => !thumbBusy && fileInput.click());
+  const useCard = button("선택 카드", () => {
+    const card = selectedCard();
+    if (!card) return setState(state, "캔버스에서 이미지 카드를 선택하세요", true);
+    runThumbTask(useCard, "이미지 읽는 중…", async () => {
+      const dataUrl = await cardImage(card);
+      await savePreview(dataUrl);
+    });
+  });
+  const clearThumb = button(
+    "제거",
+    () =>
+      runThumbTask(clearThumb, "썸네일 제거 중…", async () => {
+        const { item: saved } = await action("set_lora_preview", {
+          name: item.name,
+          clearPreview: true,
+        });
+        item = { ...item, ...saved, civitai: saved.civitai?.url ? saved.civitai : item.civitai };
+        forgetPreview("lora", item.name);
+        syncLibraryItem(item);
+        refreshArt(null);
+        setState(state, "썸네일을 제거했습니다");
+      }),
+    { cls: "quiet" },
+  );
+  const drawThumbControls = () => {
+    const card = selectedCard();
+    const has = !!item.hasPreview;
+    pickFile.textContent = has ? "썸네일 변경" : "썸네일 추가";
+    pickFile.disabled = thumbBusy;
+    thumbPicker.disabled = thumbBusy;
+    thumbPicker.title = has
+      ? "클릭하거나 이미지를 드래그해 썸네일 변경"
+      : "클릭하거나 이미지를 드래그해 썸네일 추가";
+    thumbPicker.setAttribute("aria-label", thumbPicker.title);
+    if (!thumbPicker.classList.contains("dragging")) {
+      overlayLabel.textContent = has ? "변경" : "추가";
+    }
+    useCard.disabled = thumbBusy || !card;
+    useCard.title = card
+      ? `선택한 캔버스 카드 사용${card.label ? `: ${card.label}` : ""}`
+      : "캔버스에서 이미지 카드를 선택하세요";
+    clearThumb.hidden = !has;
+    clearThumb.disabled = thumbBusy;
+  };
+  const refreshArt = (dataUrl) => {
+    const next = artwork("lora", item);
+    if (dataUrl !== undefined) showImage(next, dataUrl);
+    art.replaceWith(next);
+    art = next;
+    drawThumbControls();
+  };
+  const savePreview = async (dataUrl) => {
+    const had = !!item.hasPreview;
+    const { item: saved } = await action("set_lora_preview", {
+      name: item.name,
+      previewBase64: dataUrl,
+    });
+    item = { ...item, ...saved, civitai: saved.civitai?.url ? saved.civitai : item.civitai };
+    rememberPreview("lora", item, dataUrl);
+    syncLibraryItem(item);
+    refreshArt(dataUrl);
+    setState(state, had ? "썸네일을 변경했습니다" : "썸네일을 추가했습니다");
+  };
+  const runThumbTask = async (node, label, task) => {
+    if (thumbBusy) return;
+    thumbBusy = true;
+    drawThumbControls();
+    try {
+      await attempt(node, state, label, task);
+    } finally {
+      thumbBusy = false;
+      drawThumbControls();
+    }
+  };
+  const uploadPreviewFile = (blob) =>
+    runThumbTask(pickFile, "썸네일 저장 중…", async () => {
+      const dataUrl = await encodePreviewBlob(blob);
+      await savePreview(dataUrl);
+    });
+  thumbPicker.onclick = () => !thumbBusy && fileInput.click();
+  fileInput.onchange = () => {
+    const picked = fileInput.files?.[0];
+    fileInput.value = "";
+    if (picked) uploadPreviewFile(picked);
+  };
+  const hasFileTransfer = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+  let dragDepth = 0;
+  dialog.ondragenter = (e) => {
+    if (thumbBusy || !hasFileTransfer(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    thumbPicker.classList.add("dragging");
+    overlayLabel.textContent = "놓아서 적용";
+  };
+  dialog.ondragover = (e) => {
+    if (thumbBusy || !hasFileTransfer(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+  dialog.ondragleave = (e) => {
+    if (!hasFileTransfer(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      thumbPicker.classList.remove("dragging");
+      drawThumbControls();
+    }
+  };
+  dialog.ondrop = (e) => {
+    if (!hasFileTransfer(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    thumbPicker.classList.remove("dragging");
+    drawThumbControls();
+    if (thumbBusy) return;
+    const files = [...(e.dataTransfer?.files || [])];
+    const picked = files.find((f) => f.type.startsWith("image/")) || files[0];
+    if (picked) uploadPreviewFile(picked);
+  };
+  dialog.onpaste = (e) => {
+    if (thumbBusy) return;
+    const files = [...(e.clipboardData?.items || [])]
+      .filter((entry) => entry.kind === "file" && entry.type.startsWith("image/"))
+      .map((entry) => entry.getAsFile())
+      .filter(Boolean);
+    if (!files.length) return;
+    e.preventDefault();
+    uploadPreviewFile(files[0]);
+  };
+  drawThumbActions = () => {
+    if (dialog.open && thumbPicker.isConnected) drawThumbControls();
+  };
+
   editPanel.append(section(null,
     box("fields", field("제목", title), field("베이스 모델", base),
       field("트리거워드", words, true), field("메모", notes, true)),
@@ -953,12 +1119,23 @@ function openLora(item) {
   ));
   drawWords();
   drawFile();
+  drawThumbControls();
   heading = fillDialog(
     dialog,
     "loraTitle",
     item.title,
     [
-      box("summary", artwork("lora", item), box("", badges, file, link, fetchInfo)),
+      box(
+        "summary",
+        thumbPicker,
+        box(
+          "",
+          badges,
+          file,
+          box("wrap", link, fetchInfo),
+          box("wrap thumbActions", pickFile, useCard, clearThumb, fileInput),
+        ),
+      ),
       box("quickControls", strength, include),
       section(["트리거워드", ...wordActions], wordChips),
       editPanel,
@@ -1036,21 +1213,36 @@ function stackDraft() {
   };
 }
 /** Longest edge 768px, which stays far below the plugin's preview limit. */
+async function encodePreviewBlob(blob) {
+  if (!blob) throw Error("이미지를 읽지 못했습니다");
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(blob);
+  } catch {
+    throw Error("지원하지 않는 이미지 형식입니다");
+  }
+  try {
+    const scale = Math.min(1, 768 / Math.max(bitmap.width, bitmap.height));
+    const canvas = el("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const draw = canvas.getContext("2d");
+    draw.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const webp = canvas.toDataURL("image/webp", 0.88);
+    if (webp.startsWith("data:image/webp;")) return webp;
+    // JPEG has no alpha and would turn transparent areas black.
+    draw.globalCompositeOperation = "destination-over";
+    draw.fillStyle = "#fff";
+    draw.fillRect(0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.85);
+  } finally {
+    bitmap.close();
+  }
+}
 async function cardImage({ mediaUrl }) {
   const response = await fetch(mediaUrl);
   if (!response.ok) throw Error("선택한 이미지를 읽지 못했습니다");
-  const bitmap = await createImageBitmap(await response.blob());
-  const scale = Math.min(1, 768 / Math.max(bitmap.width, bitmap.height));
-  const canvas = el("canvas");
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-  const draw = canvas.getContext("2d");
-  // JPEG has no alpha and would turn transparent areas black.
-  draw.fillStyle = "#fff";
-  draw.fillRect(0, 0, canvas.width, canvas.height);
-  draw.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close();
-  return canvas.toDataURL("image/jpeg", 0.85);
+  return encodePreviewBlob(await response.blob());
 }
 const selectedCard = () => {
   const card = context?.selection?.[0];
@@ -1525,9 +1717,16 @@ if (channel)
 window.addEventListener("storage", (e) => {
   if (context && e.key === stackKey()) setStack(readStored(e.key));
 });
-function onProgress({ stage, jobId, percent }) {
-  if (stage === "loras_changed" || stage === "lora_recipes_changed") reloadSoon();
-  else if (stage === "civitai_download" && Number.isFinite(percent)) downloads.get(jobId)?.(percent);
+function onProgress({ stage, jobId, percent, message }) {
+  if (stage === "loras_changed") {
+    forgetPreview("lora", message || "");
+    reloadSoon();
+  } else if (stage === "lora_recipes_changed") {
+    forgetPreview("recipe", message || "");
+    reloadSoon();
+  } else if (stage === "civitai_download" && Number.isFinite(percent)) {
+    downloads.get(jobId)?.(percent);
+  }
 }
 window.addEventListener("message", ({ source, origin, data }) => {
   if (source !== window.parent || !data) return;

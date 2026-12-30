@@ -2133,6 +2133,7 @@ fn manager_keys_and_actions() -> Result<()> {
         "lora_manager_info",
         "list_lora_library",
         "update_lora_metadata",
+        "set_lora_preview",
         "manage_lora",
         "civitai_lookup",
         "civitai_download",
@@ -2192,6 +2193,75 @@ fn manager_library_and_edit() -> Result<()> {
     assert_eq!(m["sha256"], "ABCD");
     assert_eq!(m["preview_url"], "old");
     assert_eq!(m["civitai"]["unknown"], true);
+    Ok(())
+}
+#[test]
+fn manager_set_and_clear_preview() -> Result<()> {
+    let (_tmp, c, root) = manager_fixture()?;
+    let run = |action, p| catalog::query(&c, action, &p);
+
+    // Add thumbnail to a LoRA without metadata.json or existing preview.
+    let added = run(
+        "set_lora_preview",
+        json!({"name":"root.pt","previewBase64":"data:image/webp;base64,YWJj"}),
+    )?;
+    assert_eq!(added["ok"], true);
+    assert_eq!(added["item"]["hasPreview"], true);
+    assert!(added["item"]["previewModified"].as_u64().unwrap() > 0);
+    assert!(root.join("root.webp").is_file());
+    assert!(!root.join("root.metadata.json").exists());
+    assert_eq!(
+        run("lora_preview", json!({"name":"root.pt"}))?["dataUrl"],
+        "data:image/webp;base64,YWJj"
+    );
+
+    // Replace existing preview sidecars on a LoRA with metadata.json.
+    fs::write(root.join("Anima/foo.png"), "stale-png")?;
+    fs::write(root.join("Anima/foo.preview.jpeg"), "stale-preview-jpeg")?;
+    let replaced = run(
+        "set_lora_preview",
+        json!({"name":"Anima/foo.safetensors","previewBase64":"data:image/jpeg;base64,AQID"}),
+    )?;
+    assert_eq!(replaced["item"]["hasPreview"], true);
+    assert!(root.join("Anima/foo.jpg").is_file());
+    for stale in ["preview.png", "png", "preview.jpeg"] {
+        assert!(!root.join(format!("Anima/foo.{stale}")).exists());
+    }
+    assert_eq!(
+        run("lora_preview", json!({"name":"Anima/foo.safetensors"}))?["dataUrl"],
+        "data:image/jpeg;base64,AQID"
+    );
+    let m: V = serde_json::from_slice(&fs::read(root.join("Anima/foo.metadata.json"))?)?;
+    assert_eq!(m["custom"], 123);
+    assert!(m["preview_url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/Anima/foo.jpg"));
+
+    // Clear thumbnail removes sidecars and clears preview_url in metadata.json.
+    let cleared = run(
+        "set_lora_preview",
+        json!({"name":"Anima/foo.safetensors","clearPreview":true,"previewBase64":null}),
+    )?;
+    assert_eq!(cleared["item"]["hasPreview"], false);
+    assert_eq!(cleared["item"]["previewModified"], 0);
+    assert!(!root.join("Anima/foo.jpg").exists());
+    assert!(run("lora_preview", json!({"name":"Anima/foo.safetensors"}))?["dataUrl"].is_null());
+    let m: V = serde_json::from_slice(&fs::read(root.join("Anima/foo.metadata.json"))?)?;
+    assert!(m["preview_url"].is_null());
+    assert_eq!(m["custom"], 123);
+
+    // Invalid requests are rejected without modifying files.
+    for bad in [
+        json!({"name":"root.pt"}),
+        json!({"name":"root.pt","previewBase64":"data:image/svg+xml;base64,YWJj"}),
+        json!({"name":"root.pt","previewBase64":"A".repeat(5_592_408)}),
+        json!({"name":"../root.pt","previewBase64":"data:image/png;base64,YWJj"}),
+        json!({"name":"missing.safetensors","previewBase64":"data:image/png;base64,YWJj"}),
+    ] {
+        assert!(run("set_lora_preview", bad).is_err());
+    }
+    assert!(root.join("root.webp").is_file());
     Ok(())
 }
 #[test]
