@@ -68,7 +68,7 @@ impl Policy {
     pub const fn of(provider: AgentProvider) -> Self {
         let (thread_idle, process_idle, max_idle) = match provider {
             AgentProvider::Codex => (Some(Duration::from_secs(180)), 600, 2),
-            AgentProvider::Antigravity => (None, 300, 2),
+            AgentProvider::Antigravity | AgentProvider::Acp => (None, 300, 2),
             AgentProvider::Claude => (None, 300, 3),
         };
         Self {
@@ -490,6 +490,9 @@ impl Backend {
         let old = self.settings.config()?;
         self.settings.update(update)?;
         let new = self.settings.config()?;
+        if old.custom_acp_providers != new.custom_acp_providers {
+            self.pool.invalidate_provider(AgentProvider::Acp).await;
+        }
         let isolation_changed = old.harness.isolate_cli != new.harness.isolate_cli;
         for (provider, old, new) in [
             (AgentProvider::Codex, old.codex_path, new.codex_path),

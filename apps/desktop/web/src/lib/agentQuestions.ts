@@ -2,7 +2,7 @@ import type { AgentProvider, AgentQuestion } from "../types";
 
 /** Every provider here takes a message while it works. Any other one waits for the run to end. */
 export const canSteer = (provider: AgentProvider) =>
-  provider === "claude" || provider === "codex" || provider === "antigravity";
+  provider === "claude" || provider === "codex" || provider === "antigravity" || provider === "acp";
 
 export interface QuestionsItem {
   type: "questions";

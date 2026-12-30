@@ -9,6 +9,7 @@ use tokio::{
 pub fn pick_title_model(provider: AgentProvider, settings: &AppSettings) -> Option<String> {
     use AgentProvider::*;
     let (models, terms) = match provider {
+        Acp => return None,
         Claude => (&settings.claude_models, &["haiku"][..]),
         Codex => (&settings.codex_models, &["luna", "mini"][..]),
         Antigravity => (&settings.agy_models, &["helium", "flash"][..]),
@@ -58,7 +59,7 @@ pub async fn generate(
     response_snippet: Option<&str>,
 ) -> Result<String> {
     use AgentProvider::*;
-    if !app.settings.config()?.harness.auto_ai_title {
+    if provider == Acp || !app.settings.config()?.harness.auto_ai_title {
         let text = prompt
             .split_whitespace()
             .filter(|w| !w.starts_with(['@', '/']) && !w.contains("://") && !w.starts_with("www."))
@@ -94,6 +95,7 @@ pub async fn generate(
         "Claude title generation requires a CLI that preserves empty arguments"
     );
     let mut cmd = match provider {
+        Acp => unreachable!(),
         Claude => settings::claude_command(&cfg.claude_path),
         Codex => settings::command(&cfg.codex_path),
         Antigravity => {
@@ -133,6 +135,7 @@ pub async fn generate(
             "--ephemeral",
             "--skip-git-repo-check",
         ]),
+        Acp => unreachable!(),
         Antigravity => cmd.args(["--mode", "plan", "--disable-slash-commands", "--no-server"]),
     };
     if let Some(m) = model {

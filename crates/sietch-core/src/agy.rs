@@ -327,6 +327,7 @@ struct Applied {
 
 /// A resident `agy acp --stdio` process.
 struct Server {
+    provider: AgentProvider,
     id: String,
     account: String,
     child: Child,
@@ -350,7 +351,7 @@ impl ResidentSlot for Server {
         &self.id
     }
     fn provider(&self) -> AgentProvider {
-        AgentProvider::Antigravity
+        self.provider
     }
     fn account_id(&self) -> &str {
         &self.account
@@ -386,21 +387,29 @@ impl Server {
         account: &ProviderAccount,
         cwd: &str,
         full_access: bool,
+        spec: Option<&AcpProviderSpec>,
     ) -> Result<Self> {
         let id = store::id();
-        let mut cmd = Command::new(path);
+        let mut cmd = if spec.is_some() {
+            settings::cli_command(path.into())
+        } else {
+            Command::new(path)
+        };
         account.apply(&mut cmd)?;
-        cmd.args(["acp", "--stdio"]);
-        account.apply_agy_acp(&mut cmd)?;
-        if full_access {
-            cmd.arg("--dangerously-skip-permissions");
+        if let Some(spec) = spec {
+            cmd.args(&spec.args);
+        } else {
+            cmd.args(["acp", "--stdio"]);
+            account.apply_agy_acp(&mut cmd)?;
+            if full_access {
+                cmd.arg("--dangerously-skip-permissions");
+            }
         }
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         #[cfg(unix)]
         cmd.process_group(0);
-        let mut child = cmd
-            .current_dir(cwd)
+        cmd.current_dir(cwd)
             .env(
                 "PATH",
                 crate::helper::prepend_bin_to_path(app.settings.dir()),
@@ -420,9 +429,14 @@ impl Server {
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("Cannot launch Antigravity CLI (agy)")?;
+            .stderr(Stdio::piped());
+        if let Some(spec) = spec {
+            cmd.envs(&spec.env);
+        }
+        let mut child = cmd.spawn().with_context(|| {
+            spec.map(|s| format!("Cannot launch ACP provider {}", s.id))
+                .unwrap_or_else(|| "Cannot launch Antigravity CLI (agy)".into())
+        })?;
         let mut pipe = child.stderr.take().unwrap();
         let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
         let tail = stderr.clone();
@@ -439,6 +453,7 @@ impl Server {
             }
         });
         Ok(Self {
+            provider: account.provider,
             id,
             account: account.id.clone(),
             stdin: child.stdin.take(),
@@ -460,7 +475,14 @@ impl Server {
     async fn write(&mut self, v: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&v)?;
         bytes.push(b'\n');
-        let stdin = self.stdin.as_mut().context("Antigravity ACP is closed")?;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .context(if self.provider == AgentProvider::Acp {
+                "ACP is closed"
+            } else {
+                "Antigravity ACP is closed"
+            })?;
         stdin.write_all(&bytes).await?;
         stdin.flush().await?;
         Ok(())
@@ -481,6 +503,9 @@ impl Server {
                 return serde_json::from_str(&line.replace(&self.token, "[redacted]"))
                     .context("Invalid ACP response");
             }
+        }
+        if self.provider == AgentProvider::Acp {
+            bail!("ACP closed during {method}")
         }
         bail!("Antigravity ACP closed during {method}")
     }
@@ -556,12 +581,17 @@ struct Client<'a> {
     titles: HashMap<String, ToolCall>,
 }
 
-fn check(reply: Value) -> Result<Value> {
+fn check(provider: AgentProvider, reply: Value) -> Result<Value> {
+    let generic = provider == AgentProvider::Acp;
     if let Some(e) = reply.get("error").filter(|v| !v.is_null()) {
         if e["code"] == -32000 {
             bail!(runs::ProviderFailure(
                 AgentErrorKind::Auth,
-                "Antigravity login required. Run 'agy login' in a terminal.".into()
+                if generic {
+                    "ACP provider login required.".into()
+                } else {
+                    "Antigravity login required. Run 'agy login' in a terminal.".into()
+                }
             ))
         }
         if e["code"] == 429 || e["data"]["status"] == "RESOURCE_EXHAUSTED" {
@@ -569,12 +599,17 @@ fn check(reply: Value) -> Result<Value> {
                 AgentErrorKind::Quota,
                 e["message"]
                     .as_str()
-                    .unwrap_or("Antigravity quota exceeded")
+                    .unwrap_or(if generic {
+                        "ACP provider quota exceeded"
+                    } else {
+                        "Antigravity quota exceeded"
+                    })
                     .into()
             ))
         }
         bail!(
-            "Antigravity: {}",
+            "{}: {}",
+            if generic { "ACP" } else { "Antigravity" },
             e["message"].as_str().unwrap_or("ACP request failed")
         )
     }
@@ -609,7 +644,14 @@ impl Client<'_> {
                     self.dir,
                     self.parents.clone(),
                     "이미지 생성 중…".into(),
-                    Some("AGY 내장 이미지 생성".into()),
+                    Some(
+                        if self.server.provider == AgentProvider::Acp {
+                            "ACP 이미지 생성"
+                        } else {
+                            "AGY 내장 이미지 생성"
+                        }
+                        .into(),
+                    ),
                     Some(ArtifactStage::Draft),
                 );
             }
@@ -628,6 +670,10 @@ impl Client<'_> {
             if is_reply(&msg, id) {
                 return Ok(msg);
             }
+            // ACP load replays the transcript already displayed by the desktop.
+            if method == "session/load" && msg["method"] == "session/update" {
+                continue;
+            }
             self.handle(&msg).await?;
         }
     }
@@ -639,7 +685,7 @@ impl Client<'_> {
                 "clientInfo": {"name": "sietch", "version": "0.2.0"},
                 "clientCapabilities": {}
             });
-            let result = check(self.call("initialize", params).await?)?;
+            let result = check(self.server.provider, self.call("initialize", params).await?)?;
             self.server.supports_system_prompt_append = supports_system_prompt_append(&result);
             self.server.initialized = true;
         }
@@ -663,10 +709,15 @@ impl Client<'_> {
         let mut resumed = None;
         if let Some(sid) = thread {
             let params = session_params(cwd, Some(sid), append);
-            let reply = self.call("session/resume", params).await?;
+            let method = if self.server.provider == AgentProvider::Acp {
+                "session/load"
+            } else {
+                "session/resume"
+            };
+            let reply = self.call(method, params).await?;
             if reply["error"].is_null() {
                 resumed = Some(
-                    check(reply)?["sessionId"]
+                    check(self.server.provider, reply)?["sessionId"]
                         .as_str()
                         .unwrap_or(sid)
                         .to_owned(),
@@ -676,13 +727,21 @@ impl Client<'_> {
         let continued = resumed.is_some();
         anyhow::ensure!(
             !require_resume || continued,
-            "Cannot resume Antigravity session"
+            "Cannot resume {} session",
+            if self.server.provider == AgentProvider::Acp {
+                "ACP"
+            } else {
+                "Antigravity"
+            }
         );
         let sid = match resumed {
             Some(sid) => sid,
             None => {
                 let params = session_params(cwd, None, append);
-                check(self.call("session/new", params).await?)?["sessionId"]
+                check(
+                    self.server.provider,
+                    self.call("session/new", params).await?,
+                )?["sessionId"]
                     .as_str()
                     .context("Missing ACP sessionId")?
                     .to_owned()
@@ -705,11 +764,16 @@ impl Client<'_> {
             }
             let params = json!({"sessionId":sid,"configId":key,"value":value});
             let reply = self.call("session/set_config_option", params).await?;
+            if self.server.provider == AgentProvider::Acp
+                && matches!(reply["error"]["code"].as_i64(), Some(-32601 | -32602))
+            {
+                continue;
+            }
             if key != "thought_level"
                 || reply["error"]["code"] == -32000
                 || reply["error"].is_null()
             {
-                check(reply)?;
+                check(self.server.provider, reply)?;
             }
             let applied = &mut self.server.applied;
             let value = Some(value.to_owned());
@@ -754,12 +818,12 @@ impl Client<'_> {
                 msg = self.server.read("session/prompt") => msg?,
             };
             if is_reply(&msg, id) {
-                return check(msg).map(Some);
+                return check(self.server.provider, msg).map(Some);
             }
             // ACP settles superseded prompts independently. Authentication loss is session-wide.
             if msg["method"].is_null() && msg["id"].as_u64().is_some_and(|old| old < id) {
                 if msg["error"]["code"] == -32000 || msg["error"]["data"]["fatal"] == true {
-                    check(msg)?;
+                    check(self.server.provider, msg)?;
                 }
                 continue;
             }
@@ -812,17 +876,44 @@ pub(crate) async fn execute(
 ) -> Result<(Option<String>, Option<RunLogUsage>)> {
     use AgentAccessMode::{AcceptEdits, Auto, FullAccess, Plan};
     let cfg = app.settings.config()?;
-    let mode = options.access_mode.unwrap_or(cfg.agy_access_mode);
+    let provider = account.provider;
+    let spec = if provider == AgentProvider::Acp {
+        Some(acp_registry::selected(
+            &cfg,
+            options
+                .acp_provider_id
+                .as_deref()
+                .unwrap_or(&cfg.acp_provider_id),
+        )?)
+    } else {
+        None
+    };
+    let (default_mode, default_model, default_effort) = if let Some(spec) = &spec {
+        let model = if spec.id == cfg.acp_provider_id && !cfg.acp_model.trim().is_empty() {
+            cfg.acp_model.as_str()
+        } else {
+            spec.default_model.as_deref().unwrap_or_default()
+        };
+        (cfg.acp_access_mode, model, &cfg.acp_reasoning_effort)
+    } else {
+        (
+            cfg.agy_access_mode,
+            cfg.agy_model.as_str(),
+            &cfg.agy_reasoning_effort,
+        )
+    };
+    let label = spec.as_ref().map_or("Antigravity", |s| s.name.as_str());
+    let mode = options.access_mode.unwrap_or(default_mode);
     let model = options
         .model
         .as_deref()
         .filter(|m| !m.trim().is_empty())
-        .unwrap_or(&cfg.agy_model)
+        .unwrap_or(default_model)
         .trim();
     let effort = options
         .reasoning_effort
         .as_deref()
-        .unwrap_or(&cfg.agy_reasoning_effort)
+        .unwrap_or(default_effort)
         .trim();
     let wire = match mode {
         AgentAccessMode::Default => "default",
@@ -830,22 +921,27 @@ pub(crate) async fn execute(
         AcceptEdits => "accept-edits",
         Auto | FullAccess => "auto",
     };
-    let path = settings::resolve_agy(&cfg.agy_path);
+    let (path, identity) = if let Some(spec) = &spec {
+        use sha2::{Digest, Sha256};
+        let path = acp_registry::resolve(&spec.command)
+            .with_context(|| format!("ACP executable not found: {}", spec.command))?;
+        let digest = Sha256::digest(serde_json::to_vec(spec)?);
+        (path, format!("acp:{}:{}", spec.id, STANDARD.encode(digest)))
+    } else {
+        (settings::resolve_agy(&cfg.agy_path), "agy".into())
+    };
     let full_access = mode == FullAccess;
     let key = SlotKey {
         account_id: account.id.clone(),
         fingerprint: format!(
-            "agy:{}:full={full_access}:cwd={}:blind={}:creator={}",
+            "{identity}:{}:full={full_access}:cwd={}:blind={}:creator={}",
             path.display(),
             b.space_dir,
             u8::from(options.blind_mode),
             u8::from(options.creator_mode)
         ),
     };
-    let mut lease = match app
-        .pool
-        .acquire(AgentProvider::Antigravity, &key, thread.as_deref())?
-    {
+    let mut lease = match app.pool.acquire(provider, &key, thread.as_deref())? {
         Acquired::Reused(lease) => lease,
         Acquired::Vacant(ticket) => ticket.fill(Box::new(Server::spawn(
             app,
@@ -853,11 +949,10 @@ pub(crate) async fn execute(
             account,
             &b.space_dir,
             full_access,
+            spec.as_ref(),
         )?)),
     };
-    let server = lease
-        .downcast::<Server>()
-        .context("Invalid Antigravity slot")?;
+    let server = lease.downcast::<Server>().context("Invalid ACP slot")?;
     // Earlier turns' diagnostics must not be blamed for a failure of this one.
     server.stderr.lock().unwrap().clear();
     let guard = app.bind_slot(server.id.clone(), run.to_owned(), b.space_dir.clone());
@@ -908,11 +1003,12 @@ pub(crate) async fn execute(
         }
         anyhow::ensure!(
             resumed && thread.as_ref() == Some(&sid),
-            "Cannot resume Antigravity session"
+            "Cannot resume {label} session"
         );
         client.configure(&sid, wire, model, effort).await?;
         client.usage = None;
         let reply = check(
+            provider,
             client
                 .call(
                     "session/prompt",
@@ -922,7 +1018,7 @@ pub(crate) async fn execute(
         )?;
         anyhow::ensure!(
             reply["stopReason"].as_str().is_none_or(|s| s == "end_turn"),
-            "Antigravity compaction interrupted"
+            "{label} compaction interrupted"
         );
         let mut usage = client.usage.take();
         record_usage(&mut usage, &reply);
@@ -941,7 +1037,7 @@ pub(crate) async fn execute(
             .load_session(thread.as_deref(), false, append.as_deref())
             .await?;
         if thread.is_some() && !resumed {
-            app.emit_event(AgentEvent::Thinking{run_id:run.into(),text:"이전 Antigravity 세션을 이어받지 못해 새 세션으로 전환하고 대화 요약을 전달했습니다.".into(),delta:None});
+            app.emit_event(AgentEvent::Thinking{run_id:run.into(),text:format!("이전 {label} 세션을 이어받지 못해 새 세션으로 전환하고 대화 요약을 전달했습니다."),delta:None});
         }
         let previous = if resumed {
             app.attached
@@ -988,7 +1084,7 @@ pub(crate) async fn execute(
             resumed,
             &previous,
             options.handoff_context.as_deref(),
-            AgentProvider::Antigravity,
+            provider,
             &mut snapshot,
             harness,
         );
@@ -1042,7 +1138,10 @@ pub(crate) async fn execute(
             if let Some(counts) = &mut usage {
                 counts.context_tokens.get_or_insert(counts.total_tokens);
                 counts.context_window.get_or_insert_with(|| {
-                    codex::estimate_context_window("antigravity", Some(model))
+                    codex::estimate_context_window(
+                        if spec.is_some() { "acp" } else { "antigravity" },
+                        Some(model),
+                    )
                 });
             }
             app.announced.lock().unwrap().insert(sid.clone(), snapshot);

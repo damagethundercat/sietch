@@ -979,7 +979,7 @@ impl Backend {
                     )
                     .await
                 }
-                AgentProvider::Antigravity => {
+                AgentProvider::Antigravity | AgentProvider::Acp => {
                     agy::execute(
                         self,
                         &run,
@@ -1044,13 +1044,15 @@ impl Backend {
              "기존 OAuth 인증을 사용하고 외부 MCP, 스킬, 훅과 CLAUDE.md를 제한합니다. 내장 기능은 유지됩니다."),
             (AgentProvider::Antigravity, "ACP 부분 격리",
              "빈 mcpServers 목록을 전달합니다. CLI 자체 설정은 유지됩니다."),
+            (AgentProvider::Acp, "ACP 프로바이더 (빈 mcpServers 전달)",
+             "CLI 자체 설정은 유지됩니다."),
         ].into_iter().map(|(provider,summary,details)| {
-            let agy = provider == AgentProvider::Antigravity;
+            let acp = matches!(provider, AgentProvider::Antigravity | AgentProvider::Acp);
             ProviderIsolationStatus {
                 provider,
-                isolated: iso && !agy,
-                summary: if iso || agy { summary } else { "격리 꺼짐" }.into(),
-                details: vec![if iso || agy { details } else { "외부 CLI의 기존 설정을 사용합니다." }.into()],
+                isolated: iso && !acp,
+                summary: if iso || acp { summary } else { "격리 꺼짐" }.into(),
+                details: vec![if iso || acp { details } else { "외부 CLI의 기존 설정을 사용합니다." }.into()],
             }
         }).collect();
         Ok(HarnessPreview {
@@ -1450,6 +1452,9 @@ impl Backend {
             .find(|p| Some(&p.id) == options.profile_id.as_ref());
         if let Some(p) = profile {
             options.provider = Some(p.provider);
+            if p.provider == AgentProvider::Acp && p.acp_provider_id.is_some() {
+                options.acp_provider_id = p.acp_provider_id.clone();
+            }
             if options
                 .model
                 .as_deref()
@@ -1472,10 +1477,20 @@ impl Backend {
             options.references = selection_references(&b, &s);
         }
         let provider = options.provider.unwrap_or_default();
+        options.acp_provider_id = if provider == AgentProvider::Acp {
+            let id = options
+                .acp_provider_id
+                .as_deref()
+                .unwrap_or(&cfg.acp_provider_id);
+            Some(crate::acp_registry::selected(&cfg, id)?.id)
+        } else {
+            None
+        };
         let mut mode = options.access_mode.unwrap_or(match provider {
             AgentProvider::Codex => cfg.codex_access_mode,
             AgentProvider::Claude => cfg.claude_access_mode,
             AgentProvider::Antigravity => cfg.agy_access_mode,
+            AgentProvider::Acp => cfg.acp_access_mode,
         });
         // Resolve after profile overrides so a worker cannot restore a stronger mode.
         if let Some(parent) = &options.parent_run_id {
@@ -1518,6 +1533,7 @@ impl Backend {
         let runner = self.runners.subscribe();
         self.begin_run(
             RunLogEntry {
+                acp_provider_id: options.acp_provider_id.clone(),
                 blind_mode: options.blind_mode,
                 creator_mode: options.creator_mode,
                 parent_run_id: options.parent_run_id.clone(),
@@ -1630,7 +1646,7 @@ impl Backend {
                         )
                         .await
                     }
-                    AgentProvider::Antigravity => {
+                    AgentProvider::Antigravity | AgentProvider::Acp => {
                         agy::execute(
                             &app,
                             &run_id,

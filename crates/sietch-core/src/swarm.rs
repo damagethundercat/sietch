@@ -34,7 +34,7 @@ fn capability(provider: AgentProvider, mode: AgentAccessMode) -> Capability {
         Auto => match provider {
             AgentProvider::Codex => Capability::WorkspaceAuto,
             AgentProvider::Claude => Capability::ClaudeAuto,
-            AgentProvider::Antigravity => Capability::Full,
+            AgentProvider::Antigravity | AgentProvider::Acp => Capability::Full,
         },
         FullAccess => Capability::Full,
     }
@@ -174,6 +174,7 @@ async fn spawn(
                 parent_run_id: Some(parent.clone()),
                 root_run_id: Some(p.root_run_id.clone().unwrap_or_else(|| parent.clone())),
                 provider: Some(p.provider),
+                acp_provider_id: p.acp_provider_id.clone(),
                 model: p.model.clone(),
                 reasoning_effort: p.reasoning_effort.clone(),
                 access_mode: p.access_mode,
@@ -205,6 +206,7 @@ async fn spawn(
             .ok_or_else(|| failure(StatusCode::NOT_FOUND, "Unknown profile"))?;
         opts.profile_id = Some(p.id.clone());
         opts.provider = Some(p.provider);
+        opts.acp_provider_id = p.acp_provider_id.clone();
         opts.model = Some(p.model.clone());
         opts.fast_mode = p.fast_mode;
         opts.role = p.role.clone();
@@ -415,14 +417,14 @@ fn child_mode_never_exceeds_either_ceiling() {
     use AgentAccessMode::*;
     use AgentProvider::*;
     let modes = [Plan, Default, AcceptEdits, Auto, FullAccess];
-    for provider in [Codex, Claude, Antigravity] {
+    for provider in [Codex, Claude, Antigravity, Acp] {
         for mode in modes {
             let parent = RunLogEntry {
                 provider,
                 access_mode: Some(mode),
                 ..RunLogEntry::default()
             };
-            for worker in [Codex, Claude, Antigravity] {
+            for worker in [Codex, Claude, Antigravity, Acp] {
                 for requested in modes {
                     let effective = clamp(&parent, worker, requested);
                     assert!(capability(worker, effective) <= capability(provider, mode));
@@ -440,6 +442,7 @@ fn child_mode_never_exceeds_either_ceiling() {
         ..RunLogEntry::default()
     };
     assert_eq!(clamp(&parent, Antigravity, FullAccess), AcceptEdits);
+    assert_eq!(clamp(&parent, Acp, Auto), AcceptEdits);
     assert_eq!(clamp(&parent, Codex, FullAccess), Auto);
 }
 

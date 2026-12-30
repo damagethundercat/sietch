@@ -5375,7 +5375,7 @@ fn account_migration_and_crud() {
     let cfg = s.config().unwrap();
     assert!(cfg.auto_failover && cfg.agent_profiles.is_empty());
     assert_eq!(cfg.codex_model, "legacy");
-    assert_eq!(cfg.accounts.len(), 3);
+    assert_eq!(cfg.accounts.len(), 4);
     assert!(cfg
         .accounts
         .iter()
@@ -5396,7 +5396,7 @@ fn account_migration_and_crud() {
             .iter()
             .filter(|a| a.is_default == Some(true))
             .count(),
-        3
+        4
     );
     s.remove_account(&a.id).unwrap();
     assert!(!dir.exists());
@@ -6581,7 +6581,7 @@ async fn harness_preview_and_turn_deltas() {
     assert_eq!(p.layers.len(), 8);
     assert_eq!(
         p.isolation.iter().map(|i| i.isolated).collect::<Vec<_>>(),
-        [true, true, false]
+        [true, true, false, false]
     );
     assert_eq!(p.fresh_chars, p.rendered_fresh.chars().count());
     assert!((450..=700).contains(&p.fresh_chars));

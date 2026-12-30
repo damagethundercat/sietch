@@ -579,7 +579,8 @@ export function useDock(spaceDir: string | undefined, toast: (msg: string, kind?
     return byRecency(session.sessions).find((s) => s.id !== except && !shown.has(s.id))?.id;
   }
   async function createSession(from?: string) {
-    const id = await session.create(session.get(from ?? "")?.provider ?? session.provider);
+    const { provider, acpProviderId } = session.get(from ?? "") ?? session;
+    const id = await session.create(provider, acpProviderId);
     if (!id) toast("대화 기록을 불러오는 중입니다. 잠시 후 다시 시도하세요");
     return id && dirRef.current === spaceDir ? id : null;
   }
