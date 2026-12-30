@@ -4019,6 +4019,8 @@ async fn panel_plugins_are_discoverable() {
     .unwrap();
     let path = helper::prepend_bin_to_path(tmp.path());
     let bin = tmp.path().join("bin");
+    // Exercise the scripts even when Cargo has built the native helper.
+    helper::materialize(&bin, None).unwrap();
     assert_eq!(std::env::split_paths(&path).next().unwrap(), bin);
     assert!(bin.join("sietch-bridge").is_file());
     #[cfg(windows)]
@@ -4939,7 +4941,7 @@ async fn helper_routes_and_error_bodies() {
     std::fs::create_dir(&bin).unwrap();
     #[cfg(windows)]
     std::fs::write(bin.join("sietch-bridge.ps1"), "stale").unwrap();
-    helper::prepend_bin_to_path(tmp.path());
+    helper::materialize(&bin, None).unwrap();
     assert!(!bin.join("sietch-bridge.ps1").exists());
     let router=Router::new().fallback(|uri:Uri,method:Method,headers:HeaderMap,body:String|async move{
  let status=match uri.path(){"/generate"=>StatusCode::CONFLICT,"/plugins/foo/test"=>StatusCode::BAD_REQUEST,_=>StatusCode::OK};
