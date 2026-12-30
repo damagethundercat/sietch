@@ -1,4 +1,6 @@
 use crate::*;
+use sha2::{Digest, Sha256};
+mod contributions;
 use anyhow::{anyhow, ensure, Context, Result};
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,14 @@ struct Registration {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
+    #[serde(skip)]
+    manifest_hash: [u8; 32],
+    #[serde(default)]
+    activation: PluginActivation,
+    #[serde(default)]
+    card_actions: Vec<PluginCardActionSpec>,
+    #[serde(default)]
+    themes: Vec<PluginThemeSpec>,
     #[serde(default)]
     panels: Vec<Panel>,
     #[serde(default)]
@@ -84,7 +94,7 @@ fn current_platform() -> &'static str {
     std::env::consts::OS
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Panel {
     id: String,
@@ -197,7 +207,10 @@ impl Manifest {
         } else {
             dir.join("plugin.json")
         };
-        let m: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let bytes = fs::read(path)?;
+        let mut m: Self = serde_json::from_slice(&bytes)?;
+        m.manifest_hash = Sha256::digest(&bytes).into();
+        m.prepare_contributions()?;
         widget_specs(&m.id, &m.widgets)?;
         panel_specs(&m.id, &m.panels)?;
         ensure!(
@@ -397,7 +410,51 @@ enum Dispatch {
     Generate(Arc<Execution>, ProgressContext),
     Cancel(Arc<Execution>),
 }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Description {
+    panels: Option<Vec<Panel>>,
+    resource_group: Option<String>,
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    generators: Vec<PluginGeneratorSpec>,
+    #[serde(default)]
+    actions: Vec<PluginActionSpec>,
+    settings_schema: Option<Vec<PluginFieldSchema>>,
+    #[serde(default, skip_serializing)]
+    doctor: Vec<PluginDoctorCheck>,
+    healthy: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+struct CacheKey {
+    manifest_hash: [u8; 32],
+    command_modified: SystemTime,
+    command_len: u64,
+    config_hash: [u8; 32],
+}
+impl Manifest {
+    fn cache_key(&self, info: &PluginInfo) -> Option<CacheKey> {
+        if self.activation == PluginActivation::Eager || self.idle_timeout_secs == Some(0) {
+            return None;
+        }
+        let meta = fs::metadata(Path::new(&info.path).join(self.command().ok()?)).ok()?;
+        Some(CacheKey {
+            manifest_hash: self.manifest_hash,
+            command_modified: meta.modified().ok()?,
+            command_len: meta.len(),
+            config_hash: Sha256::digest(serde_json::to_vec(&info.config).ok()?).into(),
+        })
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct CachedDescription<T = Description> {
+    key: CacheKey,
+    description: T,
+}
+
 struct Runtime {
+    cache_key: Option<CacheKey>,
     activity: Mutex<Activity>,
     rpc: Arc<Rpc>,
     send: mpsc::Sender<Vec<u8>>,
@@ -493,7 +550,7 @@ fn bridge_plugin_json(info: &PluginInfo, full: bool) -> Value {
         .actions
         .iter()
         .map(|a| {
-            let mut action = json!({"id":a.id,"label":a.label,"description":a.description});
+            let mut action = json!({"id":a.id,"label":a.label,"description":a.description,"readOnly":a.read_only,"touchesMedia":a.touches_media});
             if let Some(group) = &a.resource_group {
                 action["resourceGroup"] = json!(group);
             }
@@ -821,7 +878,7 @@ impl Discovery {
         }
         for p in active {
             for a in &p.actions {
-                let mut op = json!({"id":format!("{}.{}",p.id,a.id),"kind":"action","pluginId":p.id,"endpoint":format!("/plugins/{}/{}",p.id,a.id)});
+                let mut op = json!({"id":format!("{}.{}",p.id,a.id),"kind":"action","pluginId":p.id,"readOnly":a.read_only,"touchesMedia":a.touches_media,"endpoint":format!("/plugins/{}/{}",p.id,a.id)});
                 if !a.description.is_empty() {
                     op["description"] = json!(a.description);
                 }
@@ -1104,7 +1161,13 @@ impl PluginManager {
     fn changed(&self) {
         (self.change)(self.list())
     }
-    fn spawn(&self, m: &Manifest, dir: &Path, logs: Logs) -> Result<Arc<Runtime>> {
+    fn spawn(
+        &self,
+        m: &Manifest,
+        dir: &Path,
+        logs: Logs,
+        cache_key: Option<CacheKey>,
+    ) -> Result<Arc<Runtime>> {
         let mut cmd = Command::new(dir.join(m.command()?));
         cmd.args(&m.backend.args)
             .envs(&m.backend.env)
@@ -1130,6 +1193,7 @@ impl PluginManager {
             ..Default::default()
         });
         let runtime = Arc::new(Runtime {
+            cache_key,
             activity: Mutex::new(Activity {
                 active: 0,
                 last_activity: Instant::now(),
@@ -1248,7 +1312,29 @@ impl PluginManager {
             Default::default()
         }
     }
-    async fn describe(runtime: &Arc<Runtime>, info: &mut PluginInfo, m: &Manifest) -> Result<()> {
+    fn cache_path(&self, id: &str) -> PathBuf {
+        self.path
+            .with_file_name("plugin-cache")
+            .join(format!("{id}.json"))
+    }
+    fn restore_cache(&self, info: &mut PluginInfo, m: &Manifest, key: &CacheKey) -> Result<()> {
+        let cached: CachedDescription =
+            serde_json::from_slice(&fs::read(self.cache_path(&info.id))?)?;
+        ensure!(
+            &cached.key == key && cached.description.healthy,
+            "Stale plugin discovery"
+        );
+        Self::apply_description(info, m, cached.description)?;
+        info.doctor.clear();
+        info.status = PluginStatus::Idle;
+        Ok(())
+    }
+    async fn describe(
+        &self,
+        runtime: &Arc<Runtime>,
+        info: &mut PluginInfo,
+        m: &Manifest,
+    ) -> Result<()> {
         let mut description = timeout(
             Duration::from_secs(20),
             runtime.call(
@@ -1278,22 +1364,33 @@ impl PluginManager {
                 spec["generatorId"] = json!(generator);
             }
         }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Description {
-            panels: Option<Vec<Panel>>,
-            resource_group: Option<String>,
-            idle_timeout_secs: Option<u64>,
-            #[serde(default)]
-            generators: Vec<PluginGeneratorSpec>,
-            #[serde(default)]
-            actions: Vec<PluginActionSpec>,
-            settings_schema: Option<Vec<PluginFieldSchema>>,
-            #[serde(default)]
-            doctor: Vec<PluginDoctorCheck>,
-            healthy: bool,
-        }
         let desc: Description = serde_json::from_value(description)?;
+        // A refreshed description still belongs to the executable and manifest
+        // used at spawn, even if either was replaced while the process ran.
+        let cache = runtime.cache_key.and_then(|key| {
+            serde_json::to_vec(&CachedDescription {
+                key,
+                description: &desc,
+            })
+            .ok()
+        });
+        Self::apply_description(info, m, desc)?;
+        runtime.activity.lock().unwrap().last_activity = Instant::now();
+        if let Some(bytes) = cache {
+            let path = self.cache_path(&info.id);
+            if let Err(e) = fs::create_dir_all(path.parent().unwrap())
+                .map_err(anyhow::Error::from)
+                .and_then(|_| store::atomic(&path, &bytes))
+            {
+                log(
+                    &runtime.rpc.logs,
+                    format!("Cannot cache plugin discovery: {e}"),
+                );
+            }
+        }
+        Ok(())
+    }
+    fn apply_description(info: &mut PluginInfo, m: &Manifest, desc: Description) -> Result<()> {
         let mut ids = std::collections::HashSet::new();
         for id in desc.actions.iter().map(|a| &a.id) {
             ensure!(
@@ -1303,12 +1400,27 @@ impl PluginManager {
         }
         ids.clear();
         for g in &desc.generators {
+            ensure!(
+                !g.generator_id.is_empty()
+                    && !g.generator_id.contains([':', '/', '\\'])
+                    && g.plugin_id == info.id
+                    && g.model_id == format!("{}:{}", info.id, g.generator_id),
+                "Invalid generator identity"
+            );
             ensure!(ids.insert(&g.generator_id), "Duplicate generator ID");
+        }
+        let panels = panel_specs(&info.id, desc.panels.as_deref().unwrap_or(&m.panels))?;
+        for a in &m.card_actions {
+            if let Some(id) = &a.panel_id {
+                ensure!(
+                    panels.iter().any(|p| &p.panel_id == id),
+                    "Unknown card action panel"
+                );
+            }
         }
         info.resource_group = desc.resource_group.or(info.resource_group.take());
         info.idle_timeout_secs = desc.idle_timeout_secs.or(info.idle_timeout_secs);
-        runtime.activity.lock().unwrap().last_activity = Instant::now();
-        info.panels = panel_specs(&info.id, desc.panels.as_deref().unwrap_or(&m.panels))?;
+        info.panels = panels;
         info.generators = desc.generators;
         info.actions = desc.actions;
         info.doctor = desc.doctor;
@@ -1319,7 +1431,7 @@ impl PluginManager {
         info.status = PluginStatus::Running;
         Ok(())
     }
-    async fn activate(&self, r: Registration) -> PluginInfo {
+    async fn activate(&self, r: Registration, startup: bool) -> PluginInfo {
         let logs = self.detach(&r.id).await;
         let reload_seq = {
             let mut seqs = self.reload_seqs.lock().unwrap();
@@ -1342,6 +1454,9 @@ impl PluginManager {
             let m = Manifest::read(dir)?;
             ensure!(m.id == r.id, "Manifest id changed");
             ui_only = m.backend.kind == "ui-only";
+            info.activation = m.activation;
+            info.card_actions = m.card_actions.clone();
+            info.themes = m.themes.clone();
             info.resource_group = m.resource_group.clone();
             info.idle_timeout_secs = m.idle_timeout_secs;
             info.panels = panel_specs(&m.id, &m.panels)?;
@@ -1371,9 +1486,15 @@ impl PluginManager {
                 }];
                 return Ok(());
             }
+            let cache_key = m.cache_key(&info);
+            if startup
+                && cache_key.is_some_and(|key| self.restore_cache(&mut info, &m, &key).is_ok())
+            {
+                return Ok(());
+            }
             let runtime = {
                 let mut entries = self.entries.lock().unwrap();
-                let runtime = self.spawn(&m, dir, logs.clone())?;
+                let runtime = self.spawn(&m, dir, logs.clone(), cache_key)?;
                 entries.insert(
                     r.id.clone(),
                     Entry {
@@ -1385,7 +1506,7 @@ impl PluginManager {
                 );
                 runtime
             };
-            Self::describe(&runtime, &mut info, &m).await?;
+            self.describe(&runtime, &mut info, &m).await?;
             Ok(())
         }
         .await;
@@ -1427,7 +1548,7 @@ impl PluginManager {
                     let manager = self.clone();
                     tasks.spawn(async move {
                         // Reload under the plugin lock to avoid resurrecting a removed registration.
-                        if let Err(e) = manager.reload(&r.id).await {
+                        if let Err(e) = manager.update(&r.id, None, None, true).await {
                             eprintln!("Plugin startup: {e}");
                         }
                     });
@@ -1461,7 +1582,7 @@ impl PluginManager {
             self.save(&items)?;
             r
         };
-        Ok(self.activate(r).await)
+        Ok(self.activate(r, false).await)
     }
     pub async fn remove(&self, id: &str) -> Result<()> {
         let _lock = gate(&self.plugin_locks, id).lock_owned().await;
@@ -1482,6 +1603,7 @@ impl PluginManager {
         id: &str,
         enabled: Option<bool>,
         config: Option<Value>,
+        startup: bool,
     ) -> Result<PluginInfo> {
         let _lock = gate(&self.plugin_locks, id).lock_owned().await;
         let item = {
@@ -1505,13 +1627,13 @@ impl PluginManager {
             }
             item
         };
-        Ok(self.activate(item).await)
+        Ok(self.activate(item, startup).await)
     }
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<PluginInfo> {
-        self.update(id, Some(enabled), None).await
+        self.update(id, Some(enabled), None, false).await
     }
     pub async fn reload(&self, id: &str) -> Result<PluginInfo> {
-        self.update(id, None, None).await
+        self.update(id, None, None, false).await
     }
     pub async fn diagnose(&self, id: &str) -> Result<PluginInfo> {
         let lock = gate(&self.plugin_locks, id).lock_owned().await;
@@ -1532,7 +1654,7 @@ impl PluginManager {
         info.settings_schema = m.settings_schema.clone();
         info.resource_group = m.resource_group.clone();
         info.idle_timeout_secs = m.idle_timeout_secs;
-        Self::describe(runtime, &mut info, &m).await?;
+        self.describe(runtime, &mut info, &m).await?;
         {
             let mut entries = self.entries.lock().unwrap();
             let entry = entries
@@ -1550,7 +1672,7 @@ impl PluginManager {
         Ok(info)
     }
     pub async fn update_config(&self, id: &str, config: Value) -> Result<PluginInfo> {
-        self.update(id, None, Some(config)).await
+        self.update(id, None, Some(config), false).await
     }
     pub fn logs(&self, id: &str) -> Result<Vec<String>> {
         let logs = self
@@ -1646,7 +1768,7 @@ impl PluginManager {
                 .into_iter()
                 .find(|r| r.id == id)
                 .context("Unknown plugin")?;
-            self.activate(r).await;
+            self.activate(r, false).await;
         }
         let (runtime, info) = self.running(id)?;
         runtime.activity.lock().unwrap().active += 1;
@@ -1720,6 +1842,22 @@ impl PluginManager {
             .insert(group.into(), id.into());
         Ok(guard)
     }
+    pub(crate) async fn wake_for_options(&self, operation: &str) -> Result<()> {
+        if let Some((id, _)) = operation.split_once([':', '.']) {
+            if self.discovery().contracts.contains_key(operation)
+                && self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_some_and(|entry| entry.info.status == PluginStatus::Idle)
+            {
+                self.ensure_running(id).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run_action(
         &self,
         id: &str,
@@ -1727,12 +1865,36 @@ impl PluginManager {
         params: Value,
         space_dir: Option<String>,
     ) -> Result<Value> {
+        self.run_checked_action(id, action, params, space_dir, |_| true)
+            .await?
+            .context("Action denied")
+    }
+
+    // None indicates a policy denial. Check again after waking so a stale
+    // discovery snapshot cannot authorize a changed backend operation.
+    pub(crate) async fn run_checked_action(
+        &self,
+        id: &str,
+        action: &str,
+        params: Value,
+        space_dir: Option<String>,
+        permits: impl Fn(Option<&PluginActionSpec>) -> bool,
+    ) -> Result<Option<Value>> {
+        {
+            let entries = self.entries.lock().unwrap();
+            let spec = entries
+                .get(id)
+                .and_then(|e| e.info.actions.iter().find(|a| a.id == action));
+            if !permits(spec) {
+                return Ok(None);
+            }
+        }
         let (job, info) = self.ensure_running(id).await?;
-        let spec = info
-            .actions
-            .iter()
-            .find(|a| a.id == action)
-            .context("Unknown plugin action")?;
+        let spec = info.actions.iter().find(|a| a.id == action);
+        if !permits(spec) {
+            return Ok(None);
+        }
+        let spec = spec.context("Unknown plugin action")?;
         let group = spec.resource_group.clone();
         let manager = self.clone();
         let id = id.to_owned();
@@ -1752,7 +1914,7 @@ impl PluginManager {
             if let Some(dir) = space_dir {
                 manager.record_usage(&dir, &format!("{id}.{action}"));
             }
-            Ok(result)
+            Ok(Some(result))
         })
         .await?
     }

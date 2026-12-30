@@ -1070,6 +1070,7 @@ const CREATOR_GUIDE: &str = r#"
 Sietch Creator Mode
 Run sietch-bridge creator runtime to inspect installed paths, slots and SDK. Create personal plugins in customPluginsDir/<plugin-id>. Start with plugin.json v2:
 {"protocolVersion":2,"id":"clock","name":"Clock","version":"1.0","backend":{"type":"ui-only"},"panels":[{"id":"view","title":"Clock","entry":"ui/view.html"}],"widgets":[{"id":"time","title":"Time","entry":"ui/time.html","slot":"topbar-right","width":80,"popover":{"entry":"ui/detail.html","width":320,"height":240}}]}
+plugin.json v2 also supports cardActions (action, panel or prompt) and themes (allowlisted CSS tokens), even in ui-only plugins.
 Keep only needed panels or widgets. Use topbar-left or topbar-right. Popover is optional. For backend calls use {"type":"stdio-jsonrpc","command":"./backend"} and implement plugin.describe.
 Load /plugin-sdk/v2/sietch-panel.css and /plugin-sdk/v2/sietch-panel.js. Use Mixdog Graphite variables --color-fg, --color-fg-muted, --color-base, --color-line-2, --color-accent. Set const sietch = SietchPanel.connect(). Use sietch.resizeWidget(px), sietch.togglePopover() and sietch.action(name, params).
 After every change run sietch-bridge creator install <path> for new plugins or sietch-bridge creator reload <id> for edits. Check status and sietch-bridge creator logs <id> for errors. Use sietch-bridge creator enable <id> [--disable] to change availability. Optionally open panels with sietch-bridge panel-open <plugin:panel>.
@@ -1325,7 +1326,7 @@ pub(crate) async fn stop(child: &mut Child) {
 
 pub(crate) fn mode_prompt(mode: AgentAccessMode, input: String) -> String {
     if mode == AgentAccessMode::Plan {
-        format!("Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan. Read-only sietch-bridge commands: {}.\n{input}", bridge_policy::verbs(true).collect::<Vec<_>>().join(", "))
+        format!("Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan. Read-only sietch-bridge commands: {}. Use action only for tools declaring readOnly: true.\n{input}", bridge_policy::verbs(true).collect::<Vec<_>>().join(", "))
     } else {
         input
     }

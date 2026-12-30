@@ -898,6 +898,7 @@ fn agy_permission_matrix() {
         agy::permission(mode, &p)["outcome"]["optionId"] == "allow"
     };
     assert!(allowed(Plan, "sietch-bridge guide x"));
+    assert!(allowed(Plan, "sietch-bridge action demo.inspect"));
     assert!(!allowed(Plan, "sietch-bridge generate --prompt x"));
     assert!(allowed(Default, "sietch-bridge generate --prompt x"));
     for suffix in [
@@ -2174,6 +2175,9 @@ fn plugin_stdio_child() {
                         {"key":"long","label":"Long","kind":"select","options":[{"value":"x".repeat(241),"label":"X"}]},
                         {"key":"file","label":"File","kind":"select","options":[{"value":"/a","label":"A"}]}
                     ]},{"generatorId":"offline","label":"Unavailable","available":false}],"actions":[{"id":"echo","label":"Echo","description":"echo","resourceGroup":std::env::var("SIETCH_TEST_GROUP").ok(),"paramsSchema":[{"key":"message","kind":"text","label":"Message"}]}]});
+                if let Ok(data) = std::fs::read("action-specs.json") {
+                    description["actions"] = serde_json::from_slice(&data).unwrap();
+                }
                 describe_count += 1;
                 description["doctor"][0]["detail"] =
                     json!(format!("{}:{describe_count}", std::process::id()));
@@ -2353,7 +2357,7 @@ async fn plugin_registry_and_lifecycle() {
     fresh.stop_all().await;
     assert_eq!(fresh.list()[0].status, PluginStatus::Stopped);
     fresh.start_all().await;
-    assert_eq!(fresh.list()[0].status, PluginStatus::Running);
+    assert_eq!(fresh.list()[0].status, PluginStatus::Idle);
     fresh
         .run_action(MOCK, "echo", json!({"op":"logs"}), None)
         .await
@@ -3068,6 +3072,8 @@ async fn plugin_tool_discovery() {
                 assert_eq!(v.as_array().unwrap().len(), 2);
                 assert_eq!(v[0]["id"], "mock_1-a:draw");
                 assert_eq!(v[1]["endpoint"], "/plugins/mock_1-a/echo");
+                assert_eq!(v[1]["readOnly"], false);
+                assert_eq!(v[1]["touchesMedia"], true);
                 assert!(!body.contains("label") && !body.contains("params"));
             }
             "tools/mock_1-a:draw" => {
@@ -8135,5 +8141,223 @@ async fn bridge_plan_containment_and_placement() {
             .iter()
             .all(|&(a, b, c, d)| x + w <= a || a + c <= x || y + h <= b || b + d <= y));
         rects.push((x, y, w, h));
+    }
+}
+
+#[tokio::test]
+async fn plugin_action_permissions_follow_run_and_live_description() {
+    let (tmp, store, board, _) = fixture();
+    let dir = tmp.path();
+    let app = Backend::start(store, Settings::new(dir.into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    mock_manifest(dir);
+    let specs = dir.join("action-specs.json");
+    std::fs::write(
+        &specs,
+        json!([
+            {"id":"safe","label":"Safe","description":"","readOnly":true,"touchesMedia":false},
+            {"id":"legacy","label":"Legacy","description":""},
+            {"id":"view","label":"View","description":"","readOnly":true,"touchesMedia":true},
+            {"id":"write","label":"Write","description":"","readOnly":false,"touchesMedia":false}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    app.plugins.install(dir).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |run: &str, action: &str, query: bool| {
+        let mut request = client
+            .post(format!("{}/plugins/{MOCK}/{action}", app.url))
+            .bearer_auth(&app.token);
+        if query {
+            request = request.query(&[("runId", run)]);
+        }
+        request
+            .json(&json!({"runId":if query {"ignored"} else {run}}))
+            .send()
+    };
+    for (run, plan, blind) in [
+        ("plan", true, false),
+        ("blind", false, true),
+        ("both", true, true),
+    ] {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: run.into(),
+                space_dir: board.space_dir.clone(),
+                access_mode: plan.then_some(AgentAccessMode::Plan),
+                blind_mode: blind,
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+        for (action, allowed) in [
+            ("safe", true),
+            ("view", !blind),
+            ("write", !plan),
+            ("legacy", false),
+            ("unknown", false),
+        ] {
+            for query in [false, true] {
+                assert_eq!(
+                    post(run, action, query).await.unwrap().status(),
+                    if allowed { 200 } else { 403 },
+                    "{run} {action} {query}"
+                );
+            }
+        }
+    }
+    app.plugins.stop_all().await;
+    std::fs::write(
+        specs,
+        json!([{"id":"safe","label":"Changed","description":""}]).to_string(),
+    )
+    .unwrap();
+    app.plugins.start_all().await;
+    assert_eq!(app.plugins.info(MOCK).unwrap().status, PluginStatus::Idle);
+    assert_eq!(post("plan", "safe", true).await.unwrap().status(), 403);
+    app.plugins.stop_all().await;
+}
+
+#[tokio::test]
+async fn plugin_discovery_cache_startup_and_wake() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut manifest = mock_manifest(dir);
+    let host = test_manager(dir);
+    let live = host.install(dir).await.unwrap();
+    let cache = dir.join(format!("plugin-cache/{MOCK}.json"));
+    let raw = std::fs::read_to_string(&cache).unwrap();
+    assert!(!raw.contains("doctor") && !raw.contains(&live.doctor[0].detail));
+    host.stop_all().await;
+    let host = test_manager(dir);
+    host.start_all().await;
+    let idle = host.info(MOCK).unwrap();
+    assert_eq!(idle.status, PluginStatus::Idle);
+    assert!(idle.healthy && idle.doctor.is_empty() && host.logs(MOCK).unwrap().is_empty());
+    assert_eq!(idle.actions[0].id, "echo");
+    assert_eq!(idle.generators[0].generator_id, "draw");
+    assert_eq!(
+        host.run_action(MOCK, "echo", json!({}), None)
+            .await
+            .unwrap()["action"],
+        "echo"
+    );
+    assert_eq!(host.info(MOCK).unwrap().status, PluginStatus::Running);
+    host.stop_all().await;
+    host.start_all().await;
+    host.wake_for_options(&format!("{MOCK}:draw"))
+        .await
+        .unwrap();
+    assert_eq!(host.info(MOCK).unwrap().status, PluginStatus::Running);
+    host.stop_all().await;
+    host.start_all().await;
+    assert!(!host.diagnose(MOCK).await.unwrap().doctor.is_empty());
+    host.stop_all().await;
+
+    let registry = dir.join("plugins.json");
+    let mut items: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    items[0]["config"] = json!({"key":"private-test-value"});
+    std::fs::write(registry, items.to_string()).unwrap();
+    host.start_all().await;
+    assert_eq!(host.info(MOCK).unwrap().status, PluginStatus::Running);
+    assert!(!std::fs::read_to_string(&cache)
+        .unwrap()
+        .contains("private-test-value"));
+    host.stop_all().await;
+    let mut stale: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    stale["key"]["command_len"] = json!(0);
+    std::fs::write(&cache, stale.to_string()).unwrap();
+    host.start_all().await;
+    assert_eq!(host.info(MOCK).unwrap().status, PluginStatus::Running);
+    host.stop_all().await;
+    for (key, value) in [
+        ("version", json!("2")),
+        ("activation", json!("eager")),
+        ("idleTimeoutSecs", json!(0)),
+    ] {
+        manifest["activation"] = json!("on-demand");
+        manifest[key] = value;
+        std::fs::write(dir.join("sietch-plugin.json"), manifest.to_string()).unwrap();
+        for pass in 0..2 {
+            host.start_all().await;
+            let expected = if pass == 1 && key == "version" {
+                PluginStatus::Idle
+            } else {
+                PluginStatus::Running
+            };
+            assert_eq!(
+                host.info(MOCK).unwrap().status,
+                expected,
+                "{key} pass {pass}"
+            );
+            host.stop_all().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn plugin_card_actions_and_theme_manifest_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let host = test_manager(dir);
+    let manifest = json!({"id":"demo","name":"Demo","version":"1","protocolVersion":2,"backend":{"type":"ui-only"},
+        "panels":[{"id":"fx","title":"FX","entry":"fx.html"}],
+        "cardActions":[
+            {"id":"run","label":"Run","backendAction":"echo","targets":[]},
+            {"id":"open","label":"Open","mode":"panel","panelId":"fx","icon":"wand","targets":["image","video"],"multiSelect":true},
+            {"id":"ask","label":"Ask","mode":"prompt","promptTemplate":"Explain"}],
+        "themes":[{"id":"night","label":"Night","hint":"Dark","tokens":{"--color-deep":"#123","--mx-shadow":"0 2px 4px rgba(0,0,0,.5)"},
+            "preview":{"bg":"#000","tile":"#aaa","rim":"rgb(0 0 0 / 30%)","ink":"#fff"}}]});
+    let write = |m: &Value| std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+    write(&manifest);
+    let info = host.install(dir).await.unwrap();
+    assert_eq!(info.status, PluginStatus::Running);
+    assert_eq!(info.card_actions[0].id, "card-action:demo:run");
+    assert_eq!(info.card_actions[0].targets, [PluginCardTarget::Any]);
+    assert_eq!(info.card_actions[0].mode, PluginCardActionMode::Action);
+    assert_eq!(info.themes[0].id, "plugin:demo:night");
+    assert_eq!(info.themes[0].base, PluginThemeBase::Dark);
+    for (pointer, bad) in [
+        ("/cardActions/0/backendAction", json!(" ")),
+        ("/cardActions/1/panelId", Value::Null),
+        ("/cardActions/1/panelId", json!("missing")),
+        ("/cardActions/1/id", json!("run")),
+        ("/cardActions/1/icon", json!("unsafe icon")),
+        ("/cardActions/2/promptTemplate", json!("x".repeat(2001))),
+        ("/themes/0/tokens", json!({"--unknown":"red"})),
+        ("/themes/0/preview/bg", json!("url(x)")),
+        ("/themes/0/label", json!(" ")),
+        ("/themes/0/hint", json!("x".repeat(101))),
+        ("/themes", json!(vec![manifest["themes"][0].clone(); 9])),
+        (
+            "/cardActions",
+            json!(vec![manifest["cardActions"][0].clone(); 17]),
+        ),
+    ] {
+        let mut m = manifest.clone();
+        *m.pointer_mut(pointer).unwrap() = bad;
+        write(&m);
+        assert!(host.install(dir).await.is_err(), "{pointer}");
+    }
+    for bad in [
+        "red; background: url(x)",
+        "UrL(x)",
+        "EXPRESSION(x)",
+        "/*x*/",
+        "@import",
+        "javascript:x",
+        "{x}",
+        "red\n",
+        "a\0b",
+        &"x".repeat(121),
+    ] {
+        let mut m = manifest.clone();
+        m["themes"][0]["tokens"]["--color-deep"] = json!(bad);
+        write(&m);
+        assert!(host.install(dir).await.is_err(), "{bad:?}");
     }
 }

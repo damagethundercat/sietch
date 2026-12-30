@@ -4,9 +4,11 @@ import { WorkspaceDock, useDock, isInstanceId, isPanel, panelTitle, TILE_HEADER_
 import { onSelectionChanged, onSpaceChanged, onFocusArtifact } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Plus, Settings, Moon, Sun, Sparkles, Droplets } from "lucide-react";
+import { Layers, Loader2, Activity, PanelLeft, FolderKanban, ArrowDownLeft, Plus, Settings, Moon, Sun, Sparkles, Droplets, Palette } from "lucide-react";
 import { isCancelError, isCancelling, trackGenerationEnd, trackGenerationStart, useActivityRunning } from "./lib/activity";
-import { cycleTheme, THEMES, useTheme } from "./lib/theme";
+import { baseTheme, cycleTheme, setPluginThemes, themeCycle, usePluginThemes, useTheme } from "./lib/theme";
+import { collectPluginThemes, isPluginThemeId } from "./lib/pluginThemes";
+import { cardActionPanel, cardActionParams, fillPrompt, type CardItem } from "./lib/pluginCardActions";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { TopbarWidgets } from "./components/TopbarWidgets";
 import { PluginPanelFrame, type OpenDocRequest } from "./components/PluginPanelFrame";
@@ -24,7 +26,7 @@ import { moveSpace, updateSpaceGroups, useQuotaPosition, UI_SCALES, readUiScale,
 import { SpaceSidebar, type SidebarEdit } from "./components/SpaceSidebar";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { SettingsModal, type Category } from "./components/SettingsModal";
-import type { PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
+import type { PluginCardActionSpec, PluginInfo, SettingsUpdate, AppSettings, CanvasArtifact, SelectionSnapshot, SpaceBoard, SpaceSummary } from "./types";
 
 const LS_LAST_SPACE = "sietch.lastSpaceDir";
 const query = new URLSearchParams(window.location.search);
@@ -49,6 +51,13 @@ if (MAC_TITLEBAR) document.documentElement.dataset.macTitlebar = "true";
 const DEFAULT_SPACE_TITLE = "첫 번째 Sietch";
 const EMPTY_SEL: SelectionSnapshot = { artifactIds: [], noteIds: [] };
 const THEME_ICONS = { dark: Moon, light: Sun, "glass-anime": Sparkles, "liquid-glass": Droplets } as const;
+
+interface Prefill {
+  spaceDir: string;
+  text: string;
+  /** Canvas items to attach. */
+  itemIds: string[];
+}
 
 interface Toast {
   id: number;
@@ -130,13 +139,17 @@ export default function App() {
 
   const [plugins, setPluginList] = useState<PluginInfo[]>([]);
   const [panelsReady, setPanelsReady] = useState(false);
+  const latestPlugins = useRef<PluginInfo[]>([]);
+  /** Lists announced while plugins still start may be partial. They never retire the selected theme. */
+  const pluginsLoaded = useRef(false);
   const setPlugins = useCallback((list: PluginInfo[]) => {
     panelSpecs.clear();
     for (const plugin of list) if (plugin.enabled && plugin.supported) {
       for (const panel of plugin.panels) panelSpecs.set(panel.id, panel);
     }
+    latestPlugins.current = list;
+    setPluginThemes(collectPluginThemes(list), pluginsLoaded.current);
     setPluginList(list);
-
   }, []);
   useEffect(() => {
     let live = true;
@@ -149,7 +162,8 @@ export default function App() {
       const before = revision;
       const list = await api.listPlugins();
       if (!live) return;
-      if (before === revision) setPlugins(list);
+      pluginsLoaded.current = true;
+      setPlugins(before === revision ? list : latestPlugins.current);
       setPanelsReady(true);
     }).catch(err => { if (live) toast(errorText(err), "error"); });
     return () => { live = false; void listener.then(stop => stop?.()); };
@@ -523,20 +537,36 @@ export default function App() {
 
   // ------------------------------------------------------------------ agent / canvas bridges
 
-  const focusAgent = (target?: string) => {
+  /** Text waiting for a chat tile that is still opening, by tile. */
+  const prefills = useRef(new Map<string, Prefill>());
+  const flushPrefill = (id: string) => {
+    const waiting = prefills.current.get(id);
+    const handle = agentRefs.current.get(id);
+    if (!waiting || !handle) return;
+    prefills.current.delete(id);
+    if (waiting.spaceDir === boardRef.current?.spaceDir) handle.prefill(waiting.text, waiting.itemIds);
+  };
+  /** `prefill` goes into the composer and is never sent on its own. */
+  const focusAgent = (target?: string, prefill?: Prefill) => {
     if (popout === "canvas") {
       if (!isTauri || typeof BroadcastChannel === "undefined") return;
       const bus = new BroadcastChannel("sietch.focus-agent");
-      bus.postMessage(spaceDir);
+      bus.postMessage({ spaceDir, prefill });
       bus.close();
       return;
     }
     const id = target ?? (dock.visible.includes(session.id) ? session.id : dock.visible.find(isAgentId) ?? session.id);
     if (!dock.focus(id)) {
       if (spaceDir) void api.openPanelWindow({ panelId: id, title: panelTitle(id), spaceDir }).catch((e) => toast(errorText(e), "error"));
+      if (prefill && typeof BroadcastChannel !== "undefined") {
+        const bus = new BroadcastChannel("sietch.prefill-agent");
+        bus.postMessage({ id, prefill });
+        bus.close();
+      }
       return;
     }
-    requestAnimationFrame(() => agentRefs.current.get(id)?.focus());
+    if (prefill) prefills.current.set(id, prefill);
+    requestAnimationFrame(() => (prefill ? flushPrefill(id) : agentRefs.current.get(id)?.focus()));
   };
   const focusRef = useRef(focusAgent);
   focusRef.current = focusAgent;
@@ -544,7 +574,20 @@ export default function App() {
     if (popout || !isTauri || typeof BroadcastChannel === "undefined") return;
     const bus = new BroadcastChannel("sietch.focus-agent");
     bus.onmessage = (e) => {
-      if (e.data === boardRef.current?.spaceDir) focusRef.current();
+      if (e.data?.spaceDir === boardRef.current?.spaceDir) focusRef.current(undefined, e.data.prefill);
+    };
+    return () => bus.close();
+  }, []);
+  // A chat in its own window has its own composer.
+  const flushRef = useRef(flushPrefill);
+  flushRef.current = flushPrefill;
+  useEffect(() => {
+    if (!agentPopout || typeof BroadcastChannel === "undefined") return;
+    const bus = new BroadcastChannel("sietch.prefill-agent");
+    bus.onmessage = (e: MessageEvent<{ id: string; prefill: Prefill }>) => {
+      if (e.data.id !== agentPopout) return;
+      prefills.current.set(agentPopout, e.data.prefill);
+      flushRef.current(agentPopout);
     };
     return () => bus.close();
   }, []);
@@ -591,6 +634,28 @@ export default function App() {
       void off.then((f) => f());
     };
   }, []);
+
+  const runCardAction = async (action: PluginCardActionSpec, items: CardItem[]) => {
+    if (!spaceDir) return;
+    if (action.mode === "prompt") {
+      const text = fillPrompt(action.promptTemplate ?? action.label, items);
+      return focusAgent(undefined, { spaceDir, text, itemIds: items.map((i) => i.id) });
+    }
+    if (action.mode === "panel") {
+      const panel = panelSpecs.get(cardActionPanel(action) ?? "");
+      if (!panel) return toast(`${action.label}: 패널을 찾지 못했습니다`, "error");
+      // Only the main window owns a dock.
+      if (popout) return void api.openPanelWindow({ panelId: panel.id, title: panel.title, spaceDir }).catch((e) => toast(errorText(e), "error"));
+      return openRequestedPanel(panel.id);
+    }
+    try {
+      toast(`${action.label} 실행 중…`);
+      await api.runPluginAction(action.pluginId, action.backendAction ?? action.actionId, cardActionParams(action, items, spaceDir), spaceDir);
+      toast(`${action.label} 완료`);
+    } catch (err) {
+      toast(`${action.label} 실패: ${errorText(err)}`, "error");
+    }
+  };
 
   const [openDoc, setOpenDoc] = useState<{ tileId: string; spaceDir: string; request: OpenDocRequest } | null>(null);
   const clearOpenDoc = useCallback((request: OpenDocRequest) => setOpenDoc(cur => (cur?.request === request ? null : cur)), []);
@@ -687,10 +752,11 @@ export default function App() {
     setSidebarOpen(!sidebarOpen || i !== drawer);
   };
   const showCaption = isTauri && !IS_MAC;
-  const { theme } = useTheme();
-  const themeIndex = THEMES.findIndex((t) => t.id === theme);
-  const nextTheme = THEMES[(themeIndex + 1) % THEMES.length];
-  const ThemeIcon = THEME_ICONS[theme];
+  const themeState = useTheme();
+  const { current: currentTheme, next: nextTheme } = themeCycle(themeState.theme, usePluginThemes());
+  const ThemeIcon = isPluginThemeId(themeState.theme) ? Palette : THEME_ICONS[themeState.theme];
+  /** Terminals, panels and widgets branch on built-in themes only. Plugin colors reach them as variables. */
+  const theme = baseTheme(themeState);
   const quotaPosition = useQuotaPosition();
   const generating = useActivityRunning();
   const quota = <QuotaRings settings={settings} position={quotaPosition} />;
@@ -747,6 +813,8 @@ export default function App() {
       shortcutsEnabled={(!!popout || (dock.isTileVisible("canvas") && !dock.overview && (!dock.scratchpad.open || dock.scratchpad.activeId === "canvas"))) && !modalOpen && !naming}
       onImport={(at) => void importViaPicker(at)}
       onFocusAgent={() => focusAgent()}
+      plugins={plugins}
+      onCardAction={(action, items) => void runCardAction(action, items)}
       onOpenMask={(id) => {
         setLightboxFor(null);
         setMaskFor(id);
@@ -781,8 +849,10 @@ export default function App() {
       }}
       sessionId={id}
       ref={(handle) => {
-        if (handle) agentRefs.current.set(id, handle);
-        else agentRefs.current.delete(id);
+        if (handle) {
+          agentRefs.current.set(id, handle);
+          if (prefills.current.has(id)) requestAnimationFrame(() => flushPrefill(id));
+        } else agentRefs.current.delete(id);
       }}
       session={session}
       settings={settings}
@@ -939,11 +1009,11 @@ export default function App() {
               {quotaPosition === "rail" && quota}
               <button
                 className="rail-btn theme-btn"
-                title={`테마: ${THEMES[themeIndex].label} · 클릭하면 ${nextTheme.label}`}
-                aria-label={`테마 전환 (현재 ${THEMES[themeIndex].label}, 다음 ${nextTheme.label})`}
+                title={`테마: ${currentTheme.label} · 클릭하면 ${nextTheme.label}`}
+                aria-label={`테마 전환 (현재 ${currentTheme.label}, 다음 ${nextTheme.label})`}
                 onClick={cycleTheme}
               >
-                <ThemeIcon key={theme} size={18} className="pop-in" />
+                <ThemeIcon key={themeState.theme} size={18} className="pop-in" />
               </button>
               <button className="rail-btn" title="설정" onClick={openSettings}>
                 <Settings size={20} />

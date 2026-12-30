@@ -105,6 +105,8 @@ export interface PluginGeneratorSpec {
 
 export interface PluginActionSpec {
   resourceGroup?: string;
+  readOnly?: boolean;
+  touchesMedia?: boolean;
   id: string;
   label: string;
   description: string;
@@ -146,9 +148,48 @@ export interface PluginWidgetSpec {
   width?: number;
   popover?: PluginWidgetPopover;
 }
+export type PluginActivation = "on-demand" | "eager";
+export type PluginCardTarget = "image" | "video" | "audio" | "mask" | "note" | "section" | "any";
+export type PluginCardActionMode = "action" | "panel" | "prompt";
+export interface PluginCardActionSpec {
+  /** `card-action:<pluginId>:<actionId>` */
+  id: string;
+  pluginId: string;
+  actionId: string;
+  label: string;
+  icon?: string;
+  targets: PluginCardTarget[];
+  multiSelect?: boolean;
+  mode: PluginCardActionMode;
+  backendAction?: string;
+  panelId?: string;
+  promptTemplate?: string;
+  params?: Record<string, unknown>;
+}
+export type PluginThemeBase = "dark" | "light";
+export interface PluginThemePreview {
+  bg: string;
+  tile: string;
+  rim: string;
+  ink: string;
+}
+export interface PluginThemeSpec {
+  /** `plugin:<pluginId>:<themeId>` */
+  id: string;
+  pluginId: string;
+  themeId: string;
+  label: string;
+  hint?: string;
+  base: PluginThemeBase;
+  tokens: Record<string, string>;
+  preview?: PluginThemePreview;
+}
 export interface PluginInfo {
+  activation?: PluginActivation;
   panels: PluginPanelSpec[];
   widgets?: PluginWidgetSpec[];
+  cardActions?: PluginCardActionSpec[];
+  themes?: PluginThemeSpec[];
   /** Grows with every reload, so open panels and widgets know to load again. */
   reloadSeq?: number;
   resourceGroup?: string;
@@ -247,7 +288,8 @@ export interface RunLogCommand {
   output?: string;
 }
 
-export type AppTheme = "dark" | "light" | "glass-anime" | "liquid-glass";
+export type BuiltinTheme = "dark" | "light" | "glass-anime" | "liquid-glass";
+export type AppTheme = BuiltinTheme | `plugin:${string}:${string}`;
 
 export interface RunLogUsage {
   inputTokens: number;

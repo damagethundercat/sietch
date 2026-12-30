@@ -7,6 +7,9 @@
   "platforms": ["windows", "macos", "linux"],
   "capabilities": ["panel"],
   "backend": { "type": "ui-only" },
+  "cardActions": [
+    {"id":"open-fx","label":"Shader Probe FX로 열기","icon":"sparkles","targets":["image"],"mode":"panel","panelId":"fx"}
+  ],
   "panels": [
     {"id":"fx","title":"Shader Probe FX","entry":"ui/index.html","minWidth":360,"minHeight":280}
   ]

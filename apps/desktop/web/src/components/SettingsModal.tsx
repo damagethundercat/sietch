@@ -9,8 +9,9 @@ import { HarnessSettings } from "./HarnessSettings";
 import { PluginsSettings } from "./PluginsSettings";
 import { SkillsSettings } from "./SkillsSettings";
 import { ProviderLogo, providerNames } from "./ProviderLogo";
-import type { PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
-import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, useTheme } from "../lib/theme";
+import type { PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, BuiltinTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
+import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, usePluginThemes, useTheme } from "../lib/theme";
+import { isPluginThemeId, themeSwatch } from "../lib/pluginThemes";
 import { compactTokens, defaultContextWindow, pct, refreshUsage, resetClock, resetCountdown, useUsage } from "../lib/usage";
 import { QuotaWindowToggle } from "./QuotaRings";
 import { UI_SCALES, setUiScale, useUiScale, setQuotaPosition, setToggle, useQuotaPosition, useToggle, type TogglePref } from "../lib/prefs";
@@ -422,7 +423,7 @@ export function SettingsModal({ plugins, spaceDir, initialCategory = "일반", i
   );
 }
 
-const SWATCH: Record<AppTheme, { bg: string; tile: string; rim: string; ink: string; glass?: boolean }> = {
+const SWATCH: Record<BuiltinTheme, { bg: string; tile: string; rim: string; ink: string; glass?: boolean }> = {
   dark: { bg: "#18181b", tile: "#111113", rim: "rgba(255,255,255,0.1)", ink: "rgba(233,233,233,0.5)" },
   light: { bg: "#e8e8ec", tile: "#f8f8fa", rim: "rgba(0,0,0,0.1)", ink: "rgba(24,24,27,0.35)" },
   "glass-anime": { bg: "", tile: "rgba(17,17,21,0.6)", rim: "rgba(255,255,255,0.2)", ink: "rgba(244,244,246,0.6)", glass: true },
@@ -432,6 +433,7 @@ const IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 
 function Appearance({ onToast }: { onToast: Props["onToast"] }) {
   const { theme, customWallpaper, glassBlur, glassOpacity } = useTheme();
+  const pluginThemes = usePluginThemes();
   const scale = useUiScale();
   const glass = isGlassTheme(theme);
   const fileName = customWallpaper.split(/[\\/]/).pop();
@@ -461,8 +463,10 @@ function Appearance({ onToast }: { onToast: Props["onToast"] }) {
         </div>
       </div>
       <div role="radiogroup" aria-label="테마" className="grid grid-cols-2 gap-2 p-3 @[560px]:grid-cols-4">
-        {THEMES.map(({ id, label, hint }) => {
-          const sw = SWATCH[id];
+        {[
+          ...THEMES.map((t) => ({ ...t, sw: SWATCH[t.id] })),
+          ...pluginThemes.map((t) => ({ id: t.id as AppTheme, label: t.label, hint: t.hint, sw: { ...themeSwatch(t, SWATCH[t.base]), glass: false } })),
+        ].map(({ id, label, hint, sw }) => {
           const bg = sw.glass
             ? `${toCssUrl(id === theme && customWallpaper ? mediaSrc(customWallpaper) : bundledWallpaper(id))} center / cover, ${id === "liquid-glass" ? "#0d1324" : "#0c0c11"}`
             : sw.bg;
@@ -483,8 +487,11 @@ function Appearance({ onToast }: { onToast: Props["onToast"] }) {
               </span>
               <span className="flex items-start justify-between gap-1.5 px-1">
                 <span className="min-w-0">
-                  <span className="block text-[12.5px] leading-snug font-medium text-fg">{label}</span>
-                  <span className="mt-0.5 block text-[11.5px] leading-snug whitespace-normal text-fg-muted">{hint}</span>
+                  <span className="block text-[12.5px] leading-snug font-medium [overflow-wrap:anywhere] whitespace-normal text-fg">{label}</span>
+                  {hint && <span className="mt-0.5 block text-[11.5px] leading-snug whitespace-normal text-fg-muted">{hint}</span>}
+                  {isPluginThemeId(id) && (
+                    <span className="mt-1 inline-block rounded-[4px] border-[0.5px] border-line-2 px-1 text-[10.5px] leading-[15px] text-fg-muted">플러그인</span>
+                  )}
                 </span>
                 {theme === id && <Check size={14} className="mt-px shrink-0 text-accent" />}
               </span>
