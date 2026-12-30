@@ -5,6 +5,9 @@ use std::{io::Read, time::Duration};
 /// Commands start at a two-space indent; continuation lines are indented deeper.
 const COMMANDS: &str = "\
   context [--all] [--full]  (--all summarizes the board, --full includes raw recipes)
+  graph [--scope summary|selection|section|lineage|all] [--section ID] [--root ID]
+        [--depth N] [--kind image|video|audio|mask] [--stage draft|final] [--limit N] [--cursor C]
+  inspect <id> [id2 ...]  (up to 10 IDs)
   creator runtime | logs <plugin-id> | install <path> | reload <plugin-id> | enable <plugin-id> [--disable]
   panel-open <plugin:panel>
   tools [id]
@@ -162,6 +165,22 @@ const fn spec(
 
 fn lookup(command: &str) -> Option<Spec> {
     Some(match command {
+        "graph" => spec(
+            &[],
+            0,
+            &[
+                ("scope", "scope", Text),
+                ("section", "sectionId", Text),
+                ("root", "rootId", Text),
+                ("depth", "depth", Int),
+                ("kind", "mediaKind", Text),
+                ("stage", "stage", Stage),
+                ("limit", "limit", Int),
+                ("cursor", "cursor", Text),
+            ],
+            &[],
+        ),
+        "inspect" => spec(&[], 0, &[], &["ids"]),
         "context" => spec(
             &[],
             0,
@@ -460,6 +479,19 @@ pub fn parse(args: &[String], run_id: Option<&str>, stdin: &mut dyn Read) -> Res
             !literal && (known || !spec.verbatim())
         });
         let Some(flag) = flag else {
+            if command == "inspect" {
+                if arg.trim().is_empty() || arg.contains(',') || (!literal && arg.starts_with("--"))
+                {
+                    return Err("Expected one item ID per argument".into());
+                }
+                if let Value::Array(ids) = data.entry("ids").or_insert_with(|| json!([])) {
+                    if ids.len() == 10 {
+                        return Err("Expected at most 10 IDs".into());
+                    }
+                    ids.push(json!(arg));
+                }
+                continue;
+            }
             let name = names.next().ok_or("Unexpected argument")?;
             claim(name, format!("<{name}>"))?;
             data.insert((*name).into(), json!(arg));
@@ -562,7 +594,7 @@ fn build(
             get = true;
             format!("/skills/{}", take("slug"))
         }
-        "context" | "swarm status" | "swarm profiles" => {
+        "context" | "graph" | "inspect" | "swarm status" | "swarm profiles" => {
             get = true;
             format!("/{}", command.replace(' ', "/"))
         }
@@ -632,10 +664,53 @@ fn build(
         if command == "context" && data.contains_key("full") {
             query.push("full=1".to_owned());
         }
-        if let (Some(run), "context" | "swarm status") = (run_id, command) {
+        if command == "graph" {
+            let scope = data
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("summary");
+            let required = match scope {
+                "section" => Some(("sectionId", "--section")),
+                "lineage" => Some(("rootId", "--root")),
+                "summary" | "all" | "selection" => None,
+                _ => return Err("Invalid graph scope".into()),
+            };
+            if let Some((key, flag)) = required {
+                if data
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_none_or(|v| v.trim().is_empty())
+                {
+                    return Err(format!("Missing {flag} for scope {scope}"));
+                }
+            }
+            if let Some(kind) = data.get("mediaKind").and_then(Value::as_str) {
+                if !matches!(kind, "image" | "video" | "audio" | "mask") {
+                    return Err("Invalid media kind".into());
+                }
+            }
+            for key in [
+                "scope",
+                "sectionId",
+                "rootId",
+                "depth",
+                "mediaKind",
+                "stage",
+                "cursor",
+            ] {
+                if let Some(value) = data.get(key) {
+                    let val = match value {
+                        Value::String(s) => encode(s),
+                        n => n.to_string(),
+                    };
+                    query.push(format!("{key}={val}"));
+                }
+            }
+        }
+        if let (Some(run), "context" | "graph" | "inspect" | "swarm status") = (run_id, command) {
             query.push(format!("runId={}", encode(run)));
         }
-        if let Some(Value::Array(ids)) = data.get("workerIds") {
+        if let Some(Value::Array(ids)) = data.get("workerIds").or_else(|| data.get("ids")) {
             let ids: Vec<_> = ids.iter().filter_map(Value::as_str).collect();
             query.push(format!("ids={}", encode(&ids.join(","))));
         }
@@ -864,6 +939,7 @@ mod tests {
     fn help_lists_every_flag() {
         for command in [
             "context",
+            "graph",
             "guide",
             "options",
             "generate",
@@ -977,9 +1053,54 @@ mod tests {
     }
 
     #[test]
+    fn canvas_queries() {
+        let args = [
+            "graph",
+            "--scope",
+            "selection",
+            "--section",
+            "a b",
+            "--root",
+            "a&b",
+            "--depth",
+            "2",
+            "--kind",
+            "video",
+            "--stage",
+            "draft",
+            "--cursor",
+            "3",
+            "--limit",
+            "4",
+        ];
+        assert_eq!(call(&args).unwrap().route, "/graph?scope=selection&sectionId=a%20b&rootId=a%26b&depth=2&mediaKind=video&stage=draft&cursor=3&runId=run&limit=4");
+        assert!(help(&strings(&["inspect", "--help"]))
+            .unwrap()
+            .contains("10 IDs"));
+        assert!(help(&strings(&["--help"]))
+            .unwrap()
+            .contains("graph [--scope"));
+        for args in [
+            &["inspect"][..],
+            &["inspect", "a,b"],
+            &[
+                "inspect", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11",
+            ],
+            &["graph", "--scope", "section"],
+            &["graph", "--scope", "lineage"],
+            &["graph", "--kind", "other"],
+            &["graph", "--depth", "x"],
+        ] {
+            assert!(call(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn get_routes() {
         for (args, route) in [
             (&["context"][..], "/context?runId=run"),
+            (&["graph"], "/graph?runId=run"),
+            (&["inspect", "a", "b c"], "/inspect?runId=run&ids=a%2Cb%20c"),
             (&["context", "--all"], "/context?all=1&runId=run"),
             (
                 &["context", "--all", "--full"],

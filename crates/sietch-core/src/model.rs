@@ -824,6 +824,8 @@ pub struct RunLogEntry {
     pub prompt: String,
     pub selected_artifact_ids: Vec<String>,
     pub selected_note_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_section_ids: Vec<String>,
     pub status: String,
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

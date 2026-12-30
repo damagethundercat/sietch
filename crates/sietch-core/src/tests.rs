@@ -8848,3 +8848,120 @@ async fn stage_three_live_hooks() {
         json!({"hook":"onSelectionChange","spaceDir":d,"artifactIds":["19"],"sectionIds":["s"],"noteIds":["n"]})
     );
 }
+
+#[tokio::test]
+async fn canvas_queries_bind_runs_and_protect_media() {
+    let (tmp, store, board, _) = fixture();
+    let a = store
+        .commit(
+            &board.space_dir,
+            "private.png".into(),
+            std::fs::read(Path::new(&board.scratch_dir).join("sample.png")).unwrap(),
+            Import {
+                label: Some("private".into()),
+                recipe: Some(ArtifactRecipe {
+                    prompt: Some("private prompt".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let seq = store.board(&board.space_dir).unwrap().seq;
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    for (id, blind) in [("visible", false), ("hidden", true)] {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: id.into(),
+                space_dir: board.space_dir.clone(),
+                blind_mode: blind,
+                selected_artifact_ids: vec![a.id.clone()],
+                selected_section_ids: vec!["pinned".into()],
+                access_mode: Some(AgentAccessMode::Plan),
+                status: "running".into(),
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+    }
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |path: &str| {
+        client
+            .get(format!("{}/{}", app.url, path))
+            .bearer_auth(&app.token)
+    };
+    let ctx = get("context?runId=visible")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(ctx["selection"]["sectionIds"], json!(["pinned"]));
+    let _slot = app.bind_slot("slot".into(), "hidden".into(), board.space_dir.clone());
+    for path in [
+        "graph?scope=selection&limit=1&depth=0&cursor=0&mediaKind=image".to_string(),
+        format!("inspect?ids={},absent", a.id),
+    ] {
+        assert_eq!(
+            get(&format!("{path}&runId=gone"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let path = format!("{path}&runId=visible");
+        let data = get(&path)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(data["seq"], seq);
+        assert_eq!(data["items"][0]["label"], "private");
+        let hidden = get(&path)
+            .header("X-Sietch-Slot", "slot")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(hidden["items"][0], json!({"id":a.id,"redacted":true}));
+        assert!(!hidden.to_string().contains("private"));
+        if path.starts_with("graph") {
+            assert_eq!(hidden["blindMode"], true);
+            assert_eq!(data["items"][0]["aspect"], "2:1");
+        } else {
+            assert_eq!(data["missing"], json!(["absent"]));
+            assert_eq!(data["items"][0]["recipe"]["prompt"], "private prompt");
+        }
+    }
+    for path in [
+        "inspect?ids=1,2,3,4,5,6,7,8,9,10,11",
+        "graph?scope=section",
+        "graph?scope=lineage",
+        "graph?scope=bad",
+        "graph?cursor=bad",
+    ] {
+        assert_eq!(
+            get(&format!("{path}&runId=visible"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400,
+            "{path}"
+        );
+    }
+}
