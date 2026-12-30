@@ -672,7 +672,10 @@ fn access_modes_and_prompt() {
         );
         let prompt = codex::mode_prompt(mode, "context".into());
         if mode == Plan {
-            assert_eq!(prompt, "Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan.\ncontext");
+            assert!(prompt.starts_with("Mode: Plan only.") && prompt.ends_with("\ncontext"));
+            for verb in bridge_policy::verbs(true) {
+                assert!(prompt.contains(verb));
+            }
         } else {
             assert_eq!(prompt, "context");
         }
@@ -2558,7 +2561,7 @@ async fn plugin_bridge_generation_and_prompt() {
     assert!(err.to_string().contains("inactive plugin generator"));
     let echo = post(
         "plugins/mock_1-a/echo",
-        json!({"runId":"run","params":{"value":5}}),
+        json!({"runId":"run","params":{"value":5,"nested":[{"base64":"A".repeat(17000)}]}}),
     )
     .await
     .unwrap()
@@ -2568,6 +2571,10 @@ async fn plugin_bridge_generation_and_prompt() {
     assert!(echo.get("config").is_none());
     assert_eq!(echo["spaceDir"], *d);
     assert_eq!(echo["params"]["value"], 5);
+    assert_eq!(
+        echo["params"]["nested"][0]["base64"]["encodedLength"],
+        17000
+    );
     assert!(app
         .plugins
         .prompt_summary_for_space(d)
@@ -2645,6 +2652,47 @@ async fn plugin_bridge_generation_and_prompt() {
     .unwrap();
     assert_eq!(bare["recipe"]["method"], "Mock Draw");
     assert!(bare["recipe"].get("summary").is_none_or(Value::is_null));
+    app.runs
+        .lock()
+        .unwrap()
+        .get_mut("run")
+        .unwrap()
+        .log
+        .blind_mode = true;
+    for (route, body) in [
+        (
+            "generate",
+            json!({"runId":"run","modelId":"mock_1-a:draw","parentIds":[video.id,image.id,mask.id],"prompt":"secret","params":{"caption":"secret"}}),
+        ),
+        (
+            "commit?runId=run",
+            json!({"path":"scratch/sample.png","prompt":"secret","summary":"secret","command":"secret","metadata":{"nested":[{"positive":"secret"}]}}),
+        ),
+    ] {
+        let card = post(route, body)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        for key in ["filename", "filePath", "label"] {
+            assert_eq!(card[key], "", "{route} {key}");
+        }
+        assert!(card["thumbPath"].is_null());
+        for key in ["prompt", "summary", "command"] {
+            assert!(card["recipe"][key].is_null());
+        }
+        assert!(!card.to_string().contains("secret"));
+        assert!(app
+            .store
+            .board(d)
+            .unwrap()
+            .artifacts
+            .iter()
+            .any(|a| a.id == card["id"] && !a.file_path.is_empty()));
+    }
     app.plugins.stop_all().await;
 }
 
@@ -2772,7 +2820,8 @@ async fn plugin_space_pruning_and_promotion() {
         .unwrap()
         .starts_with("Tools: a:draw, b:draw, c:draw, d:draw, a.echo, b.echo (+2 more)"));
     host.record_usage("one", "a:draw");
-    let summary = host.prompt_summary_for_space("one").unwrap();
+    let mut frozen = None;
+    let summary = host.thread_summary("one", &mut frozen).unwrap();
     assert!(summary.contains("Tools: a:draw (+7 more)"));
     assert!(!summary.contains("b:draw"));
     assert!(host
@@ -2788,6 +2837,7 @@ async fn plugin_space_pruning_and_promotion() {
             .unwrap()
             .contains(&format!("{id}.echo")));
     }
+    assert_eq!(host.thread_summary("one", &mut frozen).unwrap(), summary);
     assert!(host
         .prompt_summary_for_space("one")
         .unwrap()
@@ -3003,6 +3053,7 @@ async fn plugin_tool_discovery() {
         assert_eq!(response.status(), 200);
         let body = response.text().await.unwrap();
         for private in [
+            "\"doctor\"",
             "private-install-sentinel",
             "secret-sentinel",
             "\"settingsSchema\"",
@@ -3392,7 +3443,7 @@ async fn local_only_persists_and_blocks_external_requests() {
             .err()
             .unwrap()
             .to_string(),
-        "로컬 전용 Space에서는 클라우드 모델을 사용할 수 없습니다"
+        "Cloud models are unavailable in local-only Spaces."
     );
     assert_eq!(
         app.run(
@@ -3404,7 +3455,7 @@ async fn local_only_persists_and_blocks_external_requests() {
         )
         .unwrap_err()
         .to_string(),
-        "로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다"
+        "External agents are unavailable in local-only Spaces."
     );
     assert!(!app.store.set_local_only(d, false).unwrap().local_only);
 }
@@ -3888,7 +3939,17 @@ async fn panel_plugins_are_discoverable() {
         200
     );
     assert_eq!(rx.try_recv().unwrap().panel_id, "two");
-    let slot = app.bind_slot("s".into(), "slot-run".into(), "slot-space".into());
+    let (cancel, _slot_rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "slot-run".into(),
+            space_dir: b.space_dir.clone(),
+            ..Default::default()
+        },
+        cancel,
+    )
+    .unwrap();
+    let slot = app.bind_slot("s".into(), "slot-run".into(), b.space_dir.clone());
     let res = client
         .post(format!("{}/panels/open", app.url))
         .bearer_auth(&app.token)
@@ -3901,7 +3962,7 @@ async fn panel_plugins_are_discoverable() {
     drop(slot);
     let event = rx.try_recv().unwrap();
     assert_eq!(event.run_id.as_deref(), Some("slot-run"));
-    assert_eq!(event.space_dir, "slot-space");
+    assert_eq!(event.space_dir, b.space_dir);
     let (cancel, _rx) = tokio::sync::oneshot::channel();
     app.begin_run(
         RunLogEntry {
@@ -4814,8 +4875,8 @@ async fn sharp_drop_clears_thread_state() {
             }),
         });
         assert_eq!(
-            app.announced.lock().unwrap().contains_key("sid"),
-            run == "before"
+            app.announced.lock().unwrap()["sid"].after_compaction,
+            run == "after"
         );
         assert_eq!(
             app.attached.lock().unwrap().contains_key("sid"),
@@ -5362,6 +5423,8 @@ fn profiles_and_role_context() {
 #[test]
 fn typed_agent_errors() {
     use AgentErrorKind::*;
+    let typed = anyhow::Error::new(runs::ProviderFailure(Quota, "localized message".into()));
+    assert_eq!(runs::provider_error_kind(&typed.context("wrapped")), Quota);
     for (msg, kind) in [
         ("Your workspace is out of credits", Quota),
         ("429", Quota),
@@ -5565,12 +5628,40 @@ fn agy_account_acp_flags_follow_subcommand() {
     );
 }
 
+fn enable_swarm(settings: &Settings) {
+    settings
+        .update(serde_json::from_value(json!({"harness":{"delegation":"available"}})).unwrap())
+        .unwrap();
+}
+#[tokio::test]
+async fn swarm_disabled_by_default() {
+    let (tmp, store, _, _) = fixture();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    for route in ["profiles", "spawn", "status", "wait", "stop"] {
+        let url = format!("{}/swarm/{route}", app.url);
+        let req = if matches!(route, "profiles" | "status") {
+            client.get(url)
+        } else {
+            client.post(url).json(&json!({}))
+        };
+        let response = req.bearer_auth(&app.token).send().await.unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"],
+            "Swarm delegation is disabled in Harness settings"
+        );
+    }
+}
 #[tokio::test]
 async fn swarm_limits_and_cascading_cancel() {
     let (tmp, store, b, _) = fixture();
     let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
         .await
         .unwrap();
+    enable_swarm(&app.settings);
     let begin = |id: &str, parent: Option<&str>| {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.begin_run(
@@ -5597,7 +5688,7 @@ async fn swarm_limits_and_cascading_cancel() {
             .json(&data)
             .send()
     };
-    for (parent, code) in [("lead", 429), ("worker0", 403), ("unknown", 404)] {
+    for (parent, code) in [("lead", 429), ("worker0", 403), ("unknown", 403)] {
         let response = post("spawn", json!({"runId":parent,"prompt":"test"}))
             .await
             .unwrap();
@@ -5608,7 +5699,7 @@ async fn swarm_limits_and_cascading_cancel() {
         assert_eq!(
             post(
                 op,
-                json!({"runId":"other","workerId":"worker0","workerIds":["worker0"]})
+                json!({"runId":"worker1","workerId":"worker0","workerIds":["worker0"]})
             )
             .await
             .unwrap()
@@ -5645,13 +5736,15 @@ async fn swarm_limits_and_cascading_cancel() {
 async fn swarm_fake_cli_lead_waits_for_both_workers() {
     let (tmp, store, b, _) = fixture();
     let settings = Settings::new(tmp.path().into());
+    enable_swarm(&settings);
+    settings.upsert_profile(serde_json::from_value(json!({"id":"power","name":"Power","provider":"codex","model":"","accessMode":"full-access","reasoningEffort":"high"})).unwrap()).unwrap();
     #[cfg(windows)]
     let (name, script) = (
         "swarm.cmd",
         r#"@echo off
 findstr /C:"You are a delegated subagent" >nul
 if not errorlevel 1 goto worker
-call sietch-bridge swarm spawn --prompt first >nul || exit /b 1
+call sietch-bridge swarm spawn --prompt first --profile power >nul || exit /b 1
 call sietch-bridge swarm spawn --prompt second >nul || exit /b 1
 call sietch-bridge swarm wait --timeout 15 >"%~dp0result.json" || exit /b 1
 goto done
@@ -5670,7 +5763,7 @@ set -e
 if grep 'You are a delegated subagent' >/dev/null; then
  echo '{"type":"item.completed","item":{"type":"agent_message","text":"verified"}}'
 else
- sietch-bridge swarm spawn --prompt first >/dev/null
+ sietch-bridge swarm spawn --prompt first --profile power >/dev/null
  sietch-bridge swarm spawn --prompt second >/dev/null
  sietch-bridge swarm wait --timeout 15 >"$(dirname "$0")/result.json"
 fi
@@ -5708,6 +5801,7 @@ echo '{"type":"turn.completed"}'
             Default::default(),
             AgentRunOptions {
                 blind_mode: true,
+                access_mode: Some(AgentAccessMode::Default),
                 ..Default::default()
             },
         )
@@ -5742,6 +5836,12 @@ echo '{"type":"turn.completed"}'
                 .unwrap()
                 .blind_mode
         );
+        assert_eq!(
+            runs::get(&b.space_dir, w["runId"].as_str().unwrap())
+                .unwrap()
+                .access_mode,
+            Some(AgentAccessMode::Default)
+        );
         assert_eq!(w["status"], "done");
         assert_eq!(w["responseText"], "verified");
     }
@@ -5754,7 +5854,14 @@ echo '{"type":"turn.completed"}'
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(status["workers"], result["workers"]);
+    assert_eq!(status["workers"].as_array().unwrap().len(), workers.len());
+    for (poll, result) in status["workers"].as_array().unwrap().iter().zip(workers) {
+        assert!(poll.get("responseText").is_none());
+        assert_eq!(poll["id"], result["runId"]);
+        assert_eq!(poll["logPath"], result["logPath"]);
+        assert!(Path::new(result["logPath"].as_str().unwrap()).is_file());
+        assert!(poll["elapsedMs"].is_number());
+    }
 }
 
 #[test]
@@ -6156,7 +6263,13 @@ async fn session_slot_rebinds_runs() {
     drop(first);
     assert_eq!(context(Some("s")).await.1["spaceDir"], second.space_dir);
     assert_eq!(context(None).await.1["spaceDir"], b.space_dir);
-    assert_eq!(context(Some("other")).await.1["spaceDir"], b.space_dir);
+    assert_eq!(context(Some("other")).await.0, 403);
+    assert_eq!(
+        call("GET", "/context?runId=missing", None, Value::Null)
+            .await
+            .0,
+        403
+    );
 
     let root = app.settings.dir().join("skills");
     skills::save(
@@ -6229,6 +6342,7 @@ async fn session_slot_rebinds_runs() {
     assert!(untouched.artifacts.is_empty() && untouched.notes.is_empty());
     assert!(untouched.sections.is_empty());
 
+    enable_swarm(&app.settings);
     let (_, status) = call("GET", "/swarm/status?runId=turn1", Some("s"), Value::Null).await;
     assert_eq!(status["workers"][0]["runId"], "worker2");
     // Resident processes may send no runId at all.
@@ -6241,8 +6355,8 @@ async fn session_slot_rebinds_runs() {
     assert_eq!(context(Some("s")).await.1["spaceDir"], second.space_dir);
     drop(again);
     assert!(app.slots.lock().unwrap().is_empty());
-    assert_eq!(context(Some("s")).await.1["spaceDir"], b.space_dir);
-    assert_eq!(stop("worker2").await.0, 400);
+    assert_eq!(context(Some("s")).await.0, 403);
+    assert_eq!(stop("worker2").await.0, 403);
 }
 mod codex_server;
 
@@ -6259,7 +6373,8 @@ fn skills_progressive_prompt() {
         "---\ndescription: Short\n---\nPrivate body",
     )
     .unwrap();
-    let ctx = |prompt: &str, resume| {
+    let mut snapshot = codex::Announcement::default();
+    let ctx = |prompt: &str, resume, snapshot: &mut codex::Announcement| {
         codex::context(
             &b,
             &Default::default(),
@@ -6275,26 +6390,30 @@ fn skills_progressive_prompt() {
             None,
             None,
             AgentProvider::Codex,
-            &mut Default::default(),
+            snapshot,
         )
         .0
     };
-    let fresh = ctx("go", false);
+    let fresh = ctx("go", false, &mut snapshot);
     assert!(fresh.contains("- paint: Short") && fresh.contains("sietch-bridge skill list"));
     assert!(!fresh.contains("Private body"));
     for prompt in [
         "go",
         "foo/paint https://test/paint /paint/file /painted /missing",
     ] {
-        let warm = ctx(prompt, true);
+        let warm = ctx(prompt, true, &mut snapshot);
         assert!(
             !warm.contains("Available skills")
                 && !warm.contains("Invoked skills")
                 && !warm.contains("Private body")
         );
     }
+    snapshot.compact();
+    let restored = ctx("go", true, &mut snapshot);
+    assert!(restored.contains("- paint: Short") && restored.contains("sietch-bridge --help"));
+    assert_eq!(ctx("go", true, &mut snapshot), "go");
     for resume in [true, false] {
-        let msg = ctx("/paint\u{B85C} /paint, /PAINT!", resume);
+        let msg = ctx("/paint\u{B85C} /paint, /PAINT!", resume, &mut snapshot);
         assert!(msg.contains(&d.entry.path) && msg.contains("Invoked skills:"));
         assert_eq!(msg.matches("Private body").count(), 1);
     }
@@ -6917,6 +7036,7 @@ fn creator_guide_is_strictly_opt_in() {
     assert!(!prompt(false, false).contains("creator runtime"));
     assert_eq!(prompt(true, false), "hello");
     let guide = prompt(true, true);
+    assert_eq!(prompt(true, true), "hello");
     for phrase in [
         "creator runtime",
         "creator install",
@@ -7746,6 +7866,16 @@ async fn cloud_discovery_respects_keys_space_and_slot() {
     .unwrap();
     let tools = list().await;
     let summary = app.tool_context(&b.space_dir, None).1.unwrap();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "run".into(),
+            space_dir: local.space_dir.clone(),
+            ..Default::default()
+        },
+        tx,
+    )
+    .unwrap();
     let _guard = app.bind_slot("local".into(), "run".into(), local.space_dir.clone());
     for id in generate::CLOUD_MODELS {
         let tool = tools.iter().find(|t| t["id"] == id).unwrap();
@@ -7925,4 +8055,85 @@ fn arranged_coordinates_avoid_sections_notes_and_unselected_cards() {
     let updated = arrange(Some(new.id));
     assert_eq!((updated.x, updated.y), (new.x, new.y));
     assert_eq!(store.board(d).unwrap().sections.len(), 2);
+}
+
+#[tokio::test]
+async fn bridge_plan_containment_and_placement() {
+    let (tmp, store, b, _) = fixture();
+    let other = store
+        .open(&tmp.path().join("other"), Some("Other".into()))
+        .unwrap();
+    let outside = Path::new(&other.scratch_dir).join("out.png");
+    image::RgbImage::new(2, 2).save(&outside).unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.begin_run(
+        RunLogEntry {
+            run_id: "plan".into(),
+            space_dir: b.space_dir.clone(),
+            access_mode: Some(AgentAccessMode::Plan),
+            ..Default::default()
+        },
+        tx,
+    )
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |route: &str, body: Value| {
+        client
+            .post(format!("{}/{route}", app.url))
+            .bearer_auth(&app.token)
+            .json(&body)
+            .send()
+    };
+    for (route, mut body) in [
+        ("commit", json!({"path":"scratch/sample.png"})),
+        ("generate", json!({"prompt":"x"})),
+        ("note", json!({"text":"x"})),
+        ("sections", json!({"title":"x"})),
+        ("canvas/delete", json!({})),
+        ("canvas/move", json!({})),
+        ("plugins/mock/write", json!({})),
+        ("pending", json!({"label":"x"})),
+        ("pending/x/progress", json!({})),
+        ("swarm/spawn", json!({"prompt":"x"})),
+        ("swarm/stop", json!({"workerId":"x"})),
+    ] {
+        body["runId"] = json!("plan");
+        assert_eq!(post(route, body).await.unwrap().status(), 403, "{route}");
+    }
+    assert_eq!(
+        post("commit", json!({"spaceDir":b.space_dir,"path":outside}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        post("commit", json!({"runId":"missing","path":outside}))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let mut rects: Vec<(f64, f64, f64, f64)> = vec![];
+    for route in ["note", "note", "sections", "sections", "note"] {
+        let v = post(
+            route,
+            json!({"spaceDir":b.space_dir,"text":"x","title":"x"}),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+        let [x, y, w, h] = ["x", "y", "w", "h"].map(|k| v[k].as_f64().unwrap());
+        assert!(rects
+            .iter()
+            .all(|&(a, b, c, d)| x + w <= a || a + c <= x || y + h <= b || b + d <= y));
+        rects.push((x, y, w, h));
+    }
 }

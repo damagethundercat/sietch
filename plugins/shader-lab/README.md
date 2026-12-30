@@ -9,7 +9,7 @@ The tile is a viewer shared with the agent. It has no presets or editor.
 - Without a document it shows the selected Canvas image or video unchanged, or a short hint when nothing is selected. It never writes a document itself.
 - An agent writes `<spaceDir>/docs/shader-lab/main.glsl` (any `.glsl` or `.frag` outside `backup/` works, one complete shader per file). The tile switches to the document written last and recompiles on every change. After an error the last valid picture stays.
 - While a document runs, clearing the Canvas selection keeps the current source.
-- Hover to reach **캔버스에 담기** (PNG with recipe), **영상 클립 녹화** (video clip) and **전체화면**.
+- Hover to reach Add to Canvas (`캔버스에 담기`, PNG with recipe), Record clip (`영상 클립 녹화`) and Fullscreen (`전체화면`).
 - The picture starts below the floating titlebar, so nothing at its top edge is covered.
 
 ## Controls
@@ -17,10 +17,10 @@ The tile is a viewer shared with the agent. It has no presets or editor.
 Nothing appears unless the agent declares controls, either in the shader:
 
 ```glsl
-// @uniform float uGlow = 0.4 [0, 2] "글로우" step=0.05 group="Tone"
-// @uniform bool uInvert = false "반전"
-// @uniform vec2 uCenter = 0.5,0.5 [0, 1] "중심"
-// @uniform vec3 uTint = #5bb0ff "색조"
+// @uniform float uGlow = 0.4 [0, 2] "Glow" step=0.05 group="Tone"
+// @uniform bool uInvert = false "Invert"
+// @uniform vec2 uCenter = 0.5,0.5 [0, 1] "Center"
+// @uniform vec3 uTint = #5bb0ff "Tint"
 ```
 
 or in `docs/shader-lab/controls.json` as `{ "controls": [...] }`, using the schema in [Plugin Tile SDK](../../docs/PLUGIN_TILE_SDK.md#theme-sync-and-agent-declared-controls). That file replaces the annotations in the tray for every shader in the Space, and `[]` hides the tray. Annotated defaults still apply.
@@ -49,12 +49,12 @@ Recording needs the visible tile, so an agent declares the control and the user 
 
 ```json
 { "controls": [
-  { "id": "recordSeconds", "type": "range", "min": 1, "max": 30, "step": 1, "default": 5, "unit": "s", "label": "길이" },
-  { "id": "record", "type": "action", "label": "영상 녹화" }
+  { "id": "recordSeconds", "type": "range", "min": 1, "max": 30, "step": 1, "default": 5, "unit": "s", "label": "Length" },
+  { "id": "record", "type": "action", "label": "Record" }
 ] }
 ```
 
-2. Ask the user to press **영상 녹화**, or the record button in the corner. The clip appears on the Canvas with the method `shader-lab:record`.
+2. Ask the user to press **Record**, or the record button in the corner. The clip appears on the Canvas with the method `shader-lab:record`.
 3. Use its artifact id in `docs/motion-timeline/motion.json`, as `{"id":"look","type":"video","artifactId":"<id>","start":0,"duration":5,"fit":"cover"}`. See [Video tracks](../motion-timeline/README.md#video-tracks).
 
 Do not port the shader to Python or build sprite sheets to move a look into the timeline.

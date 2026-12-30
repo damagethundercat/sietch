@@ -12,6 +12,15 @@ export interface CompactionState {
   activitySinceCompaction: boolean;
 }
 
+/** Share of the model's context window that the hard cap never exceeds. */
+const WINDOW_RATIO = 0.85;
+
+/** The configured cap, lowered to fit the window when the run reported one. */
+export function effectiveHardCap(hardCapTokens: number, contextWindow?: number): number {
+  return contextWindow && Number.isFinite(contextWindow) && contextWindow > 0
+    ? Math.min(hardCapTokens, Math.floor(contextWindow * WINDOW_RATIO)) : hardCapTokens;
+}
+
 interface Snapshot {
   provider: AgentProvider;
   threadId?: string;
@@ -28,7 +37,7 @@ export function decideCompaction(s: Snapshot, now: number, config: ContextGuardC
   if (!config.enabled) return { reason: "disabled" };
   if (!s.threadId || s.running || s.queued || s.inFlight) return { reason: "unavailable" };
   const tokens = s.contextUsage ?? s.usage?.contextTokens ?? s.usage?.inputTokens;
-  const threshold = trigger === "idle" ? config.minIdleTokens : config.hardCapTokens;
+  const threshold = trigger === "idle" ? config.minIdleTokens : effectiveHardCap(config.hardCapTokens, s.usage?.contextWindow);
   if (tokens == null || !Number.isFinite(tokens) || tokens < threshold) return { reason: "tokens" };
   const idleMs = now - s.activityAt;
   if (!Number.isFinite(idleMs) || idleMs < 0) return { reason: "invalid-activity" };

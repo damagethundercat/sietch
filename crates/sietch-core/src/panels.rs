@@ -369,19 +369,19 @@ fn bad(e: anyhow::Error) -> (Code, String) {
 async fn doc_list(
     State(a): State<App>,
     Route(p): Route<String>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Query(mut t): Query<Target>,
 ) -> Result<Json<Vec<String>>, (Code, String)> {
-    t.bind(&a, &headers);
+    t.bind(bound);
     a.list_plugin_docs(&t.dir(&a), &p).map(Json).map_err(bad)
 }
 async fn doc_read(
     State(a): State<App>,
     Route((p, path)): Route<(String, String)>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Query(mut t): Query<Target>,
 ) -> Result<Json<Option<PluginDocSnapshot>>, (Code, String)> {
-    t.bind(&a, &headers);
+    t.bind(bound);
     a.read_plugin_doc(&t.dir(&a), &p, &path)
         .map(Json)
         .map_err(bad)
@@ -397,10 +397,10 @@ struct WriteDoc {
 async fn doc_write(
     State(a): State<App>,
     Route((p, path)): Route<(String, String)>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut w): Json<WriteDoc>,
 ) -> Result<Json<PluginDocSnapshot>, (Code, String)> {
-    w.target.bind(&a, &headers);
+    w.target.authorize_write(&a, bound)?;
     a.write_plugin_doc(
         &w.target.dir(&a),
         &p,
@@ -606,10 +606,10 @@ async fn commit(
 async fn diagnostics(
     State(a): State<App>,
     Route((p, panel)): Route<(String, String)>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Query(mut t): Query<Target>,
 ) -> Result<Json<PanelDiagnosticsReport>, Code> {
-    t.bind(&a, &headers);
+    t.bind(bound);
     a.panels
         .diagnostics
         .lock()
@@ -667,10 +667,10 @@ impl Drop for Pending<'_> {
 async fn request_snapshot(
     State(a): State<App>,
     Route((plugin, panel)): Route<(String, String)>,
-    headers: HeaderMap,
+    axum::Extension(bound): axum::Extension<Target>,
     Json(mut t): Json<Target>,
 ) -> Result<Json<Value>, Code> {
-    t.bind(&a, &headers);
+    t.bind(bound);
     let space = t.dir(&a);
     let key = (space.clone(), plugin.clone(), panel.clone());
     let request_id = id();

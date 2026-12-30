@@ -487,7 +487,7 @@ fn bridge_plugin_json(info: &PluginInfo, full: bool) -> Value {
         return json!({"id":info.id,"name":info.name,"version":info.version,"description":info.description,
         "enabled":info.enabled,"supported":info.supported,"status":info.status,"healthy":info.healthy,
         "platforms":info.platforms,"capabilities":info.capabilities,"resourceGroup":info.resource_group,
-        "idleTimeoutSecs":info.idle_timeout_secs,"actions":info.actions,"generators":info.generators,"doctor":info.doctor});
+        "idleTimeoutSecs":info.idle_timeout_secs,"actions":info.actions,"generators":info.generators});
     }
     let actions: Vec<_> = info
         .actions
@@ -566,6 +566,13 @@ fn parameter(f: &PluginFieldSchema) -> Value {
         }
     }
     v
+}
+
+#[derive(Clone)]
+pub(crate) struct PromptSummary {
+    ids: Vec<String>,
+    panel_ids: Vec<String>,
+    text: Option<String>,
 }
 
 #[derive(Default)]
@@ -1933,7 +1940,28 @@ impl PluginManager {
         self.prompt_summary_for_space("")
     }
     pub fn prompt_summary_for_space(&self, space_dir: &str) -> Option<String> {
+        self.thread_summary(space_dir, &mut None)
+    }
+    pub(crate) fn thread_summary(
+        &self,
+        space_dir: &str,
+        cached: &mut Option<PromptSummary>,
+    ) -> Option<String> {
         let discovery = self.discovery();
+        if let Some(last) = cached {
+            if last.ids == discovery.ids && last.panel_ids == discovery.panel_ids {
+                return last.text.clone();
+            }
+        }
+        let text = self.format_summary(space_dir, &discovery);
+        *cached = Some(PromptSummary {
+            ids: discovery.ids.clone(),
+            panel_ids: discovery.panel_ids.clone(),
+            text: text.clone(),
+        });
+        text
+    }
+    fn format_summary(&self, space_dir: &str, discovery: &Discovery) -> Option<String> {
         let ids = &discovery.ids;
         let panels = &discovery.panel_ids;
         let panel_summary = (!panels.is_empty()).then(|| {

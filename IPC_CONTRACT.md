@@ -320,7 +320,7 @@ export interface ProviderAccountUsage extends ProviderUsage {
 }
 
 export interface AgentProfile {
-  notes?: string;            // Worker selection guidance exposed by GET /swarm/profiles and the lead harness
+  notes?: string;            // Worker selection guidance exposed on demand by GET /swarm/profiles
   id: string;
   name: string;
   role?: string;
@@ -516,9 +516,26 @@ export interface ContextGuardConfig {
   cooldownMinutes: number; // 10
 }
 
+export type DelegationMode = "off" | "available" | "orchestrator";
+export interface HarnessConfig {
+  isolateCli: boolean;
+  includeBridgeGuide: boolean;
+  includePlugins: boolean;
+  includeSkills: boolean;
+  delegation: DelegationMode;
+  includeSwarm: boolean; // Legacy mirror of delegation !== "off"
+  corePromptOverride: string;
+  autoAiTitle: boolean;
+}
+
+// Fresh settings default to "off". Legacy settings without delegation migrate
+// to "available" only with configured profiles and includeSwarm !== false.
+// A legacy patch with only includeSwarm selects "available" (true) or "off" (false).
+// Explicit delegation wins over includeSwarm.
 export interface AppSettings {
+  harness: HarnessConfig;
   contextGuard: ContextGuardConfig;
-  spacesRoot: string;        // Default: D:\Projects\Spaces (win) or ~/Projects/Spaces (mac/linux)
+  spacesRoot: string;        // Default ~/Documents/Sietch on Windows/macOS when Documents exists, otherwise ~/Sietch/Spaces
   agyPath: string;           // Empty resolves PATH, then %LOCALAPPDATA%/agy/bin on Windows
   agyModel: string;          // Base slug from agy models
   agyReasoningEffort: string; // Default "medium", empty for models without thought levels
@@ -553,6 +570,7 @@ export interface AppSettings {
 }
 
 export interface SettingsUpdate {
+  harness?: HarnessConfig | { includeSwarm: boolean };
   contextGuard?: ContextGuardConfig;
   spacesRoot?: string;
   agyPath?: string;
@@ -885,7 +903,10 @@ Capabilities in `apps/desktop/src-tauri/capabilities/default.json` cover `["main
 ## Local HTTP Bridge (for Agent / Codex shell tools)
 
 Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
-- `X-Sietch-Slot: <slotId>` (optional request header, from `$SIETCH_SESSION_SLOT`) identifies a resident CLI process that serves many turns, so its `SIETCH_RUN_ID` may be stale. While the backend has the slot bound to a run, the binding's `runId` and `spaceDir` override those in the body or query on every endpoint that accepts them, including `/docs`, `/panels` and `/swarm`. An unknown or unbound slot is ignored and the request's own values apply.
+- `X-Sietch-Slot: <slotId>` (optional request header, from `$SIETCH_SESSION_SLOT`) identifies a resident CLI process that serves many turns, so its `SIETCH_RUN_ID` may be stale. While the backend has the slot bound to a run, the binding's `runId` and `spaceDir` override those in the body or query on every endpoint that accepts them, including `/docs`, `/panels` and `/swarm`. An unknown or unbound slot returns HTTP 403. An explicit unresolved run on `/context` or a canvas write also returns 403. With neither identifier, legacy active-Space calls remain supported.
+- Plan runs cannot mutate the canvas, publish pending/progress events, run plugin actions, write documents, open panels, change Creator plugins or spawn/stop workers. Plugin actions are treated as mutating because the action schema provides no read-only guarantee. Worker modes are capped after profile resolution and the effective mode is recorded in the run log.
+- In blind mode, `/context`, `/commit` and `/generate` redact artifact names, paths, labels, recipe prompts, summaries, commands and nested prompt fields from responses. The stored board and desktop events retain the original artifact.
+- Agent commit paths must resolve to files inside the target Space, including after symlink resolution. Notes and empty sections without coordinates use non-overlapping placement inside the board update.
 - `GET /context` returns space paths, title, selection, selected artifacts and notes, counts and allAvailable. An active runId pins the selection to run start. Add ?all=1 or ?all=true to include the full board in board.
 - `POST /pending` (`{ spaceDir?, runId?, label, method?, parentIds?, stage? }`) -> `{ pendingId }` (emits `artifact_pending`)
 - `POST /pending/{pendingId}/progress` (`{ spaceDir?, runId?, percent?, stage?, message?, previewPath? }`) -> `{ ok: true }` (emits `artifact_pending_progress`; `previewPath`, if supplied, must resolve inside `<spaceDir>`)
@@ -906,17 +927,19 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - `POST /canvas/delete` (`{ runId?, spaceDir?, artifactIds?, noteIds?, sectionIds? }`) -> `{ ok: true, deletedArtifacts, deletedNotes, deletedSections, seq }`. Requires at least one ID. One board update removes selected items and clears dangling parent and mask links. Deleted artifacts also lose their unshared assets and thumbnails.
 - `POST /canvas/move` (`{ runId?, spaceDir?, artifacts?: MoveSpec[], notes?: MoveSpec[], sections?: MoveSpec[] }`) -> `{ ok: true, seq }` (batch moves/resizes canvas cards, notes, and sections so agents can organize boards).
 - **Lightweight Swarm (Paseo-style subagents, max depth 1, max 4 concurrent per parent run)**:
-  - `GET /swarm/profiles` -> `{ profiles: { id, name, role?, provider, model, reasoningEffort, accessMode }[] }` (omits `systemPrompt` and private paths).
-  - `POST /swarm/spawn` (`{ runId, profileId?, profile?, title?, prompt, artifactIds?, noteIds? }`) -> `{ runId: string, parentRunId: string, title: string, role?: string, profileId?: string, provider: AgentProvider, model?: string, status: "running" }`. Rejects nested subagents (`parentRunId` already set) with `403`, and >4 concurrent active workers under the same parent with `429`. Cancelling a parent run automatically cascades cancellation to all active child workers.
-  - `GET /swarm/status?runId=<parentRunId>&ids=<comma-separated>` -> `{ workers: { runId, parentRunId, title, role?, provider, model?, status, responseText?, error?, committedArtifactIds, commandCount, startedAt, finishedAt? }[] }`.
+  - All Swarm endpoints return HTTP 403 with `{"error":"Swarm delegation is disabled in Harness settings"}` in `off` mode. With profiles configured, `available` and `orchestrator` add brief discovery guidance to lead turns. The latter defers delegation policy to role or custom instructions. Neither injects profiles into the system prefix.
+  - `GET /swarm/profiles` -> `{ profiles: { id, name, role?, notes?, provider, model, reasoningEffort, accessMode }[] }` (omits `systemPrompt` and private paths).
+  - `POST /swarm/spawn` (`{ runId, profileId?, profile?, title?, prompt, artifactIds?, noteIds? }`) -> `{ runId: string, parentRunId: string, logPath: string, title: string, role?: string, profileId?: string, provider: AgentProvider, model?: string, status: "running" }`. Rejects nested subagents (`parentRunId` already set) with `403`, and >4 concurrent active workers under the same parent with `429`. Cancelling a parent run automatically cascades cancellation to all active child workers.
+  - `GET /swarm/status?runId=<parentRunId>&ids=<comma-separated>` -> `{ workers: { id, runId, parentRunId, title?, profileId?, provider, model?, status, elapsedMs, error?, logPath }[] }`.
   - `POST /swarm/wait` (`{ runId, workerIds?: string[], timeoutSecs?: number }`) -> `{ timedOut: boolean, workers: [...] }` (waits until all targeted workers of `runId` reach a terminal status, the timeout expires — default 300s, clamped to 1..=600s — or the parent run is cancelled).
+  - Status polls omit response text. Each wait result includes the status fields plus `responseText`, `role?`, `committedArtifactIds`, `commandCount`, `startedAt` and `finishedAt?`. `id` and `runId` both identify the worker. `logPath` points to the full run JSON. Output prefers the final assistant message and retains the last 4,000 Unicode characters with a truncation notice when needed.
   - `POST /swarm/stop` (`{ runId, workerId: string }`) -> `{ ok: true, workerId }` (verifies `workerId` belongs to `runId` before cancelling).
 - **Agent CLI helper (`sietch-bridge`)**: Sietch materializes a lightweight cross-platform helper in `~/.sietch/bin/` and prepends it to `PATH` for agent child processes, exposing `sietch-bridge context [--all] | tools [id] | guide <operationId> [--key K] | options <operationId> <fieldKey> [--q Q] [--limit N] | generate --prompt P ... | action <pluginId> <action> [--params-json JSON] | open-panel <pluginId> [panelId] | pending ... | progress <pendingId> ... | commit <path> ... | note <text> | section --title T [--artifact ID]... [--arrange] [--cols N] [--gap N] | delete [--artifact ID]... [--note ID]... [--section ID]... | layout (--moves-json JSON | --moves-file PATH) | swarm profiles | swarm spawn --prompt P [--profile NAME_OR_ID] [--title T] [--artifact ID] | swarm status [--id ID] | swarm wait [--id ID] [--timeout SEC] | swarm stop <workerId>` using `$SIETCH_API_URL`, `$SIETCH_API_TOKEN`, optional `$SIETCH_RUN_ID` and optional `$SIETCH_SESSION_SLOT` (sent as `X-Sietch-Slot`) without printing the token.
   - `layout --moves-file PATH` accepts a UTF-8 JSON object (optional BOM) containing at least one of the `artifacts`, `notes` or `sections` arrays.
   - The helper is the native `crates/sietch-bridge` binary when `sietch-bridge(.exe)` sits next to the running app executable, so release builds must build it too (`cargo build --release -p sietch-desktop -p sietch-bridge`). On Windows an extensionless `sh` shim runs the same `.exe` from Git Bash. Without that binary, Sietch installs the slower PowerShell (Windows) or Python (macOS/Unix) script with the same commands.
   - It prints the response body on 2xx. Otherwise it prints `HTTP <code> <reason>` and the body to stderr and exits 1. It only connects to loopback `http://` URLs, ignores proxies and never follows redirects. Timeouts: 660s for `swarm wait`, 600s for `generate` and `action`, 60s for the rest.
 - `GET /tools/{operationId}/options/{fieldKey}?q=&limit=` searches cached values, labels and hints by case-insensitive substring. Returns `{ operationId, field, query?, limit, items: [{ value, label, hint? }], total, returned, truncated }` with limit default 20, clamped to 1..=200. Unknown or inactive operations and unknown fields return 404.
-- `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas, options and doctor checks. Both views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`.
+- `GET /plugins` and `GET /plugins/{pluginId}` return compact registered plugin metadata (404 for unknown IDs). `?full=true` adds complete operation schemas and options. Plugin and tool discovery always omit `doctor`. Both plugin views omit `config`, `path` and `settingsSchema`. Tauri `list_plugins` retains full `PluginInfo`. HTTP plugin actions replace large binary fields (over 16 KiB encoded or 16,384 bytes in arrays) with omission metadata. Tauri `plugin_action` preserves the payload.
 - Successful actions and imported generations update `<settings_dir>/plugin_usage.json` atomically as `spaceDir -> operationId -> lastUsedUnixSecs`. Legacy plugin-only keys remain readable but do not rank individual operations. Prompts show up to three recent active operations or six cold-start IDs (generators first). Resumed Codex threads receive updates only on a new discovery revision.
 - `POST /plugins/{pluginId}/{action}` (`{ spaceDir?, runId?, params? }`) -> `unknown` (executes a plugin action, stripping top-level management fields from object replies)
 
@@ -934,7 +957,7 @@ All Creator endpoints require the bridge Bearer token and an active Creator run.
 | POST `/creator/plugins/{pluginId}/reload` | `reload <plugin-id>` | Re-read manifest and reactivate |
 | POST `/creator/plugins/{pluginId}/enable` | `enable <plugin-id> [--disable]` | `{enabled: boolean}` sets availability |
 
-Mutations return `PluginInfo` with `config` omitted and broadcast `sietch:plugins-changed`. Check `status` and `error` for activation failures. Runtime also omits config. Open a panel with `sietch-bridge panel-open <plugin:panel>`.
+Mutations return `PluginInfo` with `config` and `doctor` omitted and broadcast `sietch:plugins-changed`. Check `status` and `error` for activation failures. Runtime also omits config. Open a panel with `sietch-bridge panel-open <plugin:panel>`.
 
 Local installs accept `plugin.json` v2 and existing `sietch-plugin.json` manifests (preferred when both exist). Protocol versions 1 and 2 use the same backend transport. Optional manifest `widgets` entries have a unique plugin-local `id` using ASCII letters, digits, hyphens or underscores, a nonblank `title`, a safe relative `entry`, and optional `slot` (default `topbar-right`), `width` (clamped to 28?360 px) and `popover` with its own safe relative entry and optional width (180?520 px) and height (120?560 px). The host derives the full widget ID and omits empty widget lists. Per-plugin `reloadSeq` starts at 1 and increases on each activation including reloads and reinstalls.
 

@@ -24,32 +24,14 @@ use tokio::{
 #[cfg(test)]
 mod tests;
 
-const CANCELLED: &str = "취소되었습니다";
+fn cancelled_error() -> runs::ProviderFailure {
+    runs::ProviderFailure(AgentErrorKind::Cancelled, "Run cancelled".into())
+}
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 const STDERR_LIMIT: usize = 4096;
 
-pub(crate) fn bridge_command(command: &str, plan: bool) -> bool {
-    if command
-        .chars()
-        .any(|c| c.is_control() || ";|&$<>%()^!`".contains(c))
-    {
-        return false;
-    }
-    let mut words = command.split_ascii_whitespace();
-    if words.next() != Some("sietch-bridge") {
-        return false;
-    }
-    match words.next() {
-        Some("context" | "tools" | "guide" | "options") => true,
-        Some(
-            "generate" | "pending" | "progress" | "commit" | "action" | "open-panel" | "note"
-            | "section" | "layout",
-        ) => !plan,
-        _ => false,
-    }
-}
 pub(crate) fn permission(mode: AgentAccessMode, p: &Value) -> Value {
     use AgentAccessMode::{AcceptEdits, Auto, FullAccess, Plan};
     let kind = p["toolCall"]["kind"].as_str().unwrap_or_default();
@@ -67,7 +49,7 @@ pub(crate) fn permission(mode: AgentAccessMode, p: &Value) -> Value {
                 .or_else(|| raw.get("CommandLine"))
                 .or_else(|| call.get("command"))
                 .and_then(Value::as_str);
-            cmd.is_some_and(|c| bridge_command(c, mode == Plan))
+            cmd.is_some_and(|c| bridge_policy::allows(c, mode == Plan))
         }
         AcceptEdits => matches!(kind, "edit" | "read" | "search"),
         AgentAccessMode::Default | Plan => matches!(kind, "read" | "search"),
@@ -355,6 +337,7 @@ struct Server {
     initialized: bool,
     supports_system_prompt_append: bool,
     loaded_session: Option<String>,
+    native_layers: Vec<HarnessLayer>,
     applied: Applied,
     broken: bool,
     token: String,
@@ -465,6 +448,7 @@ impl Server {
             initialized: false,
             supports_system_prompt_append: false,
             loaded_session: None,
+            native_layers: Vec::new(),
             applied: Applied::default(),
             broken: false,
             token: app.token.clone(),
@@ -575,7 +559,19 @@ struct Client<'a> {
 fn check(reply: Value) -> Result<Value> {
     if let Some(e) = reply.get("error").filter(|v| !v.is_null()) {
         if e["code"] == -32000 {
-            bail!("Antigravity 로그인이 필요합니다. 터미널에서 'agy login'을 실행하세요.")
+            bail!(runs::ProviderFailure(
+                AgentErrorKind::Auth,
+                "Antigravity login required. Run 'agy login' in a terminal.".into()
+            ))
+        }
+        if e["code"] == 429 || e["data"]["status"] == "RESOURCE_EXHAUSTED" {
+            bail!(runs::ProviderFailure(
+                AgentErrorKind::Quota,
+                e["message"]
+                    .as_str()
+                    .unwrap_or("Antigravity quota exceeded")
+                    .into()
+            ))
         }
         bail!(
             "Antigravity: {}",
@@ -744,7 +740,7 @@ impl Client<'_> {
                 biased;
                 _ = &mut *cancel => {
                     let settled = timeout(CANCEL_TIMEOUT, self.server.cancel_prompt(id, sid)).await;
-                    anyhow::ensure!(matches!(settled, Ok(Ok(()))), CANCELLED);
+                    anyhow::ensure!(matches!(settled, Ok(Ok(()))), cancelled_error());
                     return Ok(None);
                 }
                 Some(payload) = steer_rx.recv() => {
@@ -900,11 +896,16 @@ pub(crate) async fn execute(
     };
     if compact {
         client.initialize().await?;
-        let append = (loading && client.server.supports_system_prompt_append)
-            .then(|| codex::render(&system_layers(), false, &mut Default::default()));
+        let appended = (loading && client.server.supports_system_prompt_append).then(system_layers);
+        let append = appended
+            .as_ref()
+            .map(|layers| codex::render(layers, false, &mut Default::default()));
         let (sid, resumed) = client
             .load_session(thread.as_deref(), true, append.as_deref())
             .await?;
+        if loading {
+            client.server.native_layers = appended.unwrap_or_default();
+        }
         anyhow::ensure!(
             resumed && thread.as_ref() == Some(&sid),
             "Cannot resume Antigravity session"
@@ -959,14 +960,21 @@ pub(crate) async fn execute(
             app.settings.dir(),
             &b.space_dir,
             Some(&user_prompt),
-            resumed,
+            resumed && !snapshot.after_compaction,
             summary.as_deref(),
             system_prompt,
             options.blind_mode,
         );
-        if let Some(appended) = appended {
-            codex::render(&appended, false, &mut snapshot);
-            layers.retain(|layer| !codex::static_layer(layer));
+        if loading {
+            client.server.native_layers = appended.unwrap_or_default();
+        }
+        if (loading || snapshot.after_compaction) && !client.server.native_layers.is_empty() {
+            // Seed only what this ACP session actually received. A later edit to
+            // custom or role instructions must still reach the warm session.
+            codex::render(&client.server.native_layers, false, &mut snapshot);
+            layers.retain(|layer| {
+                !codex::static_layer(layer) || (resumed && layer.delivery == "changed")
+            });
         }
         let harness = codex::render(&layers, resumed, &mut snapshot);
         let (input, images) = codex::context_with_harness(
@@ -1019,7 +1027,7 @@ pub(crate) async fn execute(
             .finish_prompt(request, &sid, &mut steer_rx, rx)
             .await
             .map(|reply| reply.map(|reply| (sid, snapshot, reply))),
-        Err(error) => Err(error.unwrap_or_else(|| anyhow::anyhow!(CANCELLED))),
+        Err(error) => Err(error.unwrap_or_else(|| anyhow::anyhow!(cancelled_error()))),
     };
     if let Some(active) = app.runs.lock().unwrap().get_mut(run) {
         active.steer_tx = None;
@@ -1029,7 +1037,7 @@ pub(crate) async fn execute(
     let error = match outcome {
         Ok(reply) => {
             app.pool.release(lease).await;
-            let (sid, snapshot, reply) = reply.context(CANCELLED)?;
+            let (sid, snapshot, reply) = reply.with_context(cancelled_error)?;
             record_usage(&mut usage, &reply);
             if let Some(counts) = &mut usage {
                 counts.context_tokens.get_or_insert(counts.total_tokens);
@@ -1043,7 +1051,9 @@ pub(crate) async fn execute(
         Err(error) => error,
     };
     server.broken = true;
-    let cancelled = error.to_string() == CANCELLED;
+    let cancelled = error
+        .downcast_ref::<runs::ProviderFailure>()
+        .is_some_and(|e| e.0 == AgentErrorKind::Cancelled);
     if !cancelled {
         // Lets a process that just died flush its last words.
         let _ = timeout(Duration::from_millis(200), &mut server.drain).await;
@@ -1054,7 +1064,8 @@ pub(crate) async fn execute(
     if cancelled || detail.trim().is_empty() {
         Err(error)
     } else {
-        Err(anyhow::anyhow!("{error}: {}", detail.trim()))
+        let message = format!("{error}: {}", detail.trim());
+        Err(error.context(message))
     }
 }
 

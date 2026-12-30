@@ -173,8 +173,8 @@ pub(super) fn describe(b: Option<&str>, f: Option<&str>) -> V {
         "generators":generators,
         "doctor":[
             {"name":"Blender","ok":b.is_some(),
-             "detail":b.unwrap_or("Blender를 설치하거나 blenderPath를 지정하세요. 프리뷰 전용 모드입니다.")},
-            {"name":"FFmpeg","ok":f.is_some(),"detail":f.unwrap_or("Blender 내장 인코더 사용")}
+             "detail":b.unwrap_or("Not found. Install Blender or set blenderPath. Preview only until then.")},
+            {"name":"FFmpeg","ok":f.is_some(),"detail":f.unwrap_or("Using Blender's built-in encoder")}
         ],
         "actions":[
             {"id":"sync_scene","label":"장면 동기화","resourceGroup":"gpu-vram",
@@ -452,7 +452,7 @@ fn execute(
         "MP4 requires even dimensions"
     );
     let blender = detect(c, "blender")
-        .context("Blender를 설치하거나 blenderPath를 지정하세요.")?
+        .context("Blender not found. Install it or set blenderPath.")?
         .0;
     let ffmpeg = if video { detect(c, "ffmpeg") } else { None };
     let result = out.join(if video { "turntable.mp4" } else { "still.png" });
@@ -529,7 +529,7 @@ fn execute(
         metadata["fps"] = json!(fps);
     }
     Ok(
-        json!({"path":result,"method":format!("blender-stage:{}",request.unwrap().generator_id),"mediaKind":if video{"video"}else{"image"},"mimeType":if video{"video/mp4"}else{"image/png"},"label":if video{"Blender 턴테이블"}else{"Blender 스틸"},"metadata":metadata}),
+        json!({"path":result,"method":format!("blender-stage:{}",request.unwrap().generator_id),"mediaKind":if video{"video"}else{"image"},"mimeType":if video{"video/mp4"}else{"image/png"},"label":if video{"Blender turntable"}else{"Blender still"},"metadata":metadata}),
     )
 }
 

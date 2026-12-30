@@ -6,6 +6,8 @@ use std::{
 };
 
 const MAX_LINE: u64 = 64 * 1024;
+/// Keeps a runaway endpoint from exhausting memory.
+const MAX_BODY: u64 = 32 * 1024 * 1024;
 
 pub struct Request<'a> {
     pub base: &'a str,
@@ -24,6 +26,10 @@ pub struct Response {
 
 fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidData, message)
+}
+
+fn too_large(max: u64) -> Error {
+    invalid(&format!("Bridge response exceeds the {max} byte limit"))
 }
 
 /// Splits `http://<loopback>[:port][/prefix]` into authority, port and prefix.
@@ -136,7 +142,7 @@ pub fn send(req: &Request) -> io::Result<Response> {
     message.extend(req.body.iter().flatten());
     let sent = stream.write_all(&message);
     // A server may answer and close before reading the whole body.
-    match (read_response(&mut BufReader::new(stream)), sent) {
+    match (read_response(&mut BufReader::new(stream), MAX_BODY), sent) {
         (Err(_), Err(e)) => Err(e),
         (result, _) => result,
     }
@@ -154,14 +160,17 @@ fn line(r: &mut impl BufRead) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn exact(r: &mut impl BufRead, len: u64, body: &mut Vec<u8>) -> io::Result<()> {
+fn exact(r: &mut impl BufRead, len: u64, body: &mut Vec<u8>, max: u64) -> io::Result<()> {
+    if len > max.saturating_sub(body.len() as u64) {
+        return Err(too_large(max));
+    }
     if r.take(len).read_to_end(body)? as u64 != len {
         return Err(invalid("Truncated bridge response"));
     }
     Ok(())
 }
 
-pub fn read_response(r: &mut impl BufRead) -> io::Result<Response> {
+fn read_response(r: &mut impl BufRead, max: u64) -> io::Result<Response> {
     loop {
         let status = line(r)?;
         let mut parts = status.splitn(3, ' ');
@@ -206,15 +215,18 @@ pub fn read_response(r: &mut impl BufRead) -> io::Result<Response> {
                     while !line(r)?.is_empty() {}
                     break;
                 }
-                exact(r, size, &mut body)?;
+                exact(r, size, &mut body, max)?;
                 if !line(r)?.is_empty() {
                     return Err(invalid("Invalid chunk"));
                 }
             }
         } else if let Some(len) = length {
-            exact(r, len, &mut body)?;
+            exact(r, len, &mut body, max)?;
         } else {
-            r.read_to_end(&mut body)?;
+            r.take(max + 1).read_to_end(&mut body)?;
+            if body.len() as u64 > max {
+                return Err(too_large(max));
+            }
         }
         return Ok(Response { code, reason, body });
     }
@@ -225,7 +237,7 @@ mod tests {
     use super::*;
 
     fn read(raw: &str) -> io::Result<Response> {
-        read_response(&mut raw.as_bytes())
+        read_response(&mut raw.as_bytes(), MAX_BODY)
     }
 
     #[test]
@@ -242,6 +254,23 @@ mod tests {
         }
         let res = read("HTTP/1.1 204\r\n\r\n").unwrap();
         assert_eq!((res.code, res.body.len()), (204, 0));
+    }
+
+    #[test]
+    fn body_limit() {
+        for raw in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\nhello",
+        ] {
+            let res = read_response(&mut raw.as_bytes(), 5).unwrap();
+            assert_eq!(res.body, b"hello");
+            let error = read_response(&mut raw.as_bytes(), 4).unwrap_err();
+            assert!(error.to_string().contains("limit"), "{error}");
+        }
+        // Rejected from the declared size alone, before any body arrives.
+        let error = read("HTTP/1.1 200 OK\r\nContent-Length: 33554433\r\n\r\n").unwrap_err();
+        assert!(error.to_string().contains("33554432"), "{error}");
     }
 
     #[test]

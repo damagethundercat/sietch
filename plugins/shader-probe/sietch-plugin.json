@@ -3,7 +3,7 @@
   "id": "shader-probe",
   "name": "Shader Probe FX",
   "version": "0.1.0",
-  "description": "선택한 이미지에 GLSL 효과를 실시간으로 적용하는 패널",
+  "description": "Live GLSL effects on the selected Canvas image",
   "platforms": ["windows", "macos", "linux"],
   "capabilities": ["panel"],
   "backend": { "type": "ui-only" },

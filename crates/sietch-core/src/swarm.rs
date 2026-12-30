@@ -1,7 +1,7 @@
 use crate::{bridge::Backend, *};
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
@@ -14,13 +14,78 @@ type App = Arc<Backend>;
 type Failure = (StatusCode, Json<Value>);
 type Reply = Result<Json<Value>, Failure>;
 
-pub(crate) fn routes() -> Router<App> {
+// Default permits bridge writes but no automatic filesystem edits. Codex Auto
+// approves commands in the workspace. Claude Auto has no workspace sandbox.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Capability {
+    Plan,
+    Bridge,
+    Edit,
+    WorkspaceAuto,
+    ClaudeAuto,
+    Full,
+}
+fn capability(provider: AgentProvider, mode: AgentAccessMode) -> Capability {
+    use AgentAccessMode::*;
+    match mode {
+        Plan => Capability::Plan,
+        Default => Capability::Bridge,
+        AcceptEdits => Capability::Edit,
+        Auto => match provider {
+            AgentProvider::Codex => Capability::WorkspaceAuto,
+            AgentProvider::Claude => Capability::ClaudeAuto,
+            AgentProvider::Antigravity => Capability::Full,
+        },
+        FullAccess => Capability::Full,
+    }
+}
+pub(crate) fn clamp(
+    parent: &RunLogEntry,
+    provider: AgentProvider,
+    requested: AgentAccessMode,
+) -> AgentAccessMode {
+    use AgentAccessMode::*;
+    let ceiling = capability(parent.provider, parent.access_mode.unwrap_or(Plan));
+    [FullAccess, Auto, AcceptEdits, Default, Plan]
+        .into_iter()
+        .find(|&m| {
+            capability(provider, m) <= ceiling
+                && capability(provider, m) <= capability(provider, requested)
+                && !(m == FullAccess && requested == Auto)
+        })
+        .unwrap_or(Plan)
+}
+fn allow_write(app: &App, id: &str) -> Result<(), Failure> {
+    let runs = app.runs.lock().unwrap();
+    let run = runs
+        .get(id)
+        .ok_or_else(|| failure(StatusCode::FORBIDDEN, "Inactive parent"))?;
+    if run.log.access_mode == Some(AgentAccessMode::Plan) {
+        return Err(failure(StatusCode::FORBIDDEN, "Plan mode is read-only"));
+    }
+    Ok(())
+}
+async fn require_enabled(
+    State(app): State<App>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, Failure> {
+    if app.settings.config().map_err(bad)?.harness.delegation == settings::DelegationMode::Off {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "Swarm delegation is disabled in Harness settings",
+        ));
+    }
+    Ok(next.run(request).await)
+}
+pub(crate) fn routes(app: App) -> Router<App> {
     Router::new()
         .route("/swarm/profiles", get(profiles))
         .route("/swarm/spawn", post(spawn))
         .route("/swarm/status", get(status))
         .route("/swarm/wait", post(wait))
         .route("/swarm/stop", post(stop))
+        .route_layer(axum::middleware::from_fn_with_state(app, require_enabled))
 }
 pub(crate) struct Worker {
     pub id: String,
@@ -57,12 +122,6 @@ fn bad(e: anyhow::Error) -> Failure {
         &msg,
     )
 }
-/// Active slot binding first, then the caller's `runId`.
-fn bind(app: &App, headers: &HeaderMap, run_id: &mut String) {
-    if let Some(slot) = app.resolve_slot(headers) {
-        *run_id = slot.run_id;
-    }
-}
 fn compact(mut v: Value) -> Value {
     v.as_object_mut().unwrap().retain(|_, x| !x.is_null());
     v
@@ -92,8 +151,13 @@ struct Spawn {
     artifact_ids: Vec<String>,
     note_ids: Vec<String>,
 }
-async fn spawn(State(app): State<App>, headers: HeaderMap, Json(mut body): Json<Spawn>) -> Reply {
-    bind(&app, &headers, &mut body.run_id);
+async fn spawn(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<bridge::Target>,
+    Json(mut body): Json<Spawn>,
+) -> Reply {
+    bound.bind_run(&mut body.run_id);
+    allow_write(&app, &body.run_id)?;
     let prompt = body.prompt.trim();
     if prompt.is_empty() {
         return Err(failure(StatusCode::BAD_REQUEST, "Missing prompt"));
@@ -170,22 +234,54 @@ async fn spawn(State(app): State<App>, headers: HeaderMap, Json(mut body): Json<
         note_ids: body.note_ids,
     };
     let id = app
-        .run(dir, prompt.into(), None, selection, opts.clone())
+        .run(dir.clone(), prompt.into(), None, selection, opts.clone())
         .map_err(bad)?;
     Ok(Json(compact(json!({
-        "runId": id, "parentRunId": parent, "title": opts.title, "role": opts.role,
+        "runId": id, "parentRunId": parent, "logPath": runs::path(&dir, &id), "title": opts.title, "role": opts.role,
         "profileId": opts.profile_id, "provider": opts.provider, "model": opts.model, "status": "running"
     }))))
 }
-pub(crate) fn summary(l: &RunLogEntry, token: &str) -> Value {
+fn metadata(l: &RunLogEntry, token: &str) -> Value {
     let redact = |s: &str| s.replace(token, "[redacted]");
+    let end = l
+        .finished_at
+        .as_deref()
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+        .unwrap_or_else(|| chrono::Utc::now().fixed_offset());
+    let elapsed = chrono::DateTime::parse_from_rfc3339(&l.started_at)
+        .map(|start| (end - start).num_milliseconds().max(0))
+        .unwrap_or_default();
     compact(json!({
-        "runId": l.run_id, "parentRunId": l.parent_run_id, "title": l.title.as_deref().map(redact),
-        "role": l.role.as_deref().map(redact), "provider": l.provider, "model": l.model,
-        "status": l.status, "responseText": redact(&l.response_text).chars().take(4000).collect::<String>(),
-        "error": l.error.as_deref().map(redact), "committedArtifactIds": l.committed_artifact_ids,
-        "commandCount": l.commands.len(), "startedAt": l.started_at, "finishedAt": l.finished_at
+        "id": l.run_id, "runId": l.run_id, "parentRunId": l.parent_run_id,
+        "title": l.title.as_deref().map(redact), "profileId": l.profile_id,
+        "provider": l.provider, "model": l.model, "status": l.status,
+        "error": l.error.as_deref().map(redact), "elapsedMs": elapsed,
+        "logPath": runs::path(&l.space_dir, &l.run_id)
     }))
+}
+pub(crate) fn summary(l: &RunLogEntry, token: &str, final_message: Option<&str>) -> Value {
+    let mut result = metadata(l, token);
+    let text = final_message
+        .unwrap_or(&l.response_text)
+        .replace(token, "[redacted]");
+    let output = match text.char_indices().rev().nth(3999) {
+        Some((i, _)) if i > 0 => format!(
+            "[truncated earlier output; full run log: {}]\n{}",
+            result["logPath"].as_str().unwrap(),
+            &text[i..]
+        ),
+        _ => text,
+    };
+    let details = compact(json!({
+        "role": l.role.as_deref().map(|s| s.replace(token, "[redacted]")),
+        "responseText": output, "committedArtifactIds": l.committed_artifact_ids,
+        "commandCount": l.commands.len(), "startedAt": l.started_at, "finishedAt": l.finished_at
+    }));
+    result
+        .as_object_mut()
+        .unwrap()
+        .extend(details.as_object().unwrap().clone());
+    result
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -199,7 +295,11 @@ fn targets(app: &App, parent: &str, ids: &[String], strict: bool) -> Result<Vec<
     if parent.trim().is_empty() {
         return Err(failure(StatusCode::BAD_REQUEST, "Missing runId"));
     }
+    let active = app.runs.lock().unwrap().contains_key(parent);
     let map = app.workers.lock().unwrap();
+    if !active && !map.contains_key(parent) {
+        return Err(failure(StatusCode::FORBIDDEN, "Inactive parent"));
+    }
     let workers = map.get(parent).map(Vec::as_slice).unwrap_or_default();
     if strict && ids.iter().any(|id| !workers.iter().any(|w| w.id == *id)) {
         return Err(failure(StatusCode::NOT_FOUND, "Unknown worker"));
@@ -210,7 +310,7 @@ fn targets(app: &App, parent: &str, ids: &[String], strict: bool) -> Result<Vec<
         .map(|w| w.id.clone())
         .collect())
 }
-fn snapshot(app: &App, parent: &str, ids: &[String]) -> (bool, Vec<Value>) {
+fn snapshot(app: &App, parent: &str, ids: &[String], output: bool) -> (bool, Vec<Value>) {
     let runs = app.runs.lock().unwrap();
     let map = app.workers.lock().unwrap();
     let mut done = true;
@@ -223,16 +323,44 @@ fn snapshot(app: &App, parent: &str, ids: &[String]) -> (bool, Vec<Value>) {
             if w.snapshot["status"] == "running" {
                 done = false;
                 if let Some(active) = runs.get(&w.id) {
-                    return summary(&active.log, &app.token);
+                    return if output {
+                        summary(&active.log, &app.token, None)
+                    } else {
+                        metadata(&active.log, &app.token)
+                    };
                 }
             }
-            w.snapshot.clone()
+            if output {
+                w.snapshot.clone()
+            } else {
+                [
+                    "id",
+                    "runId",
+                    "parentRunId",
+                    "title",
+                    "profileId",
+                    "provider",
+                    "model",
+                    "status",
+                    "elapsedMs",
+                    "error",
+                    "logPath",
+                ]
+                .into_iter()
+                .filter_map(|k| w.snapshot.get(k).map(|v| (k.to_owned(), v.clone())))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+            }
         })
         .collect();
     (done || !runs.contains_key(parent), workers)
 }
-async fn status(State(app): State<App>, headers: HeaderMap, Query(mut q): Query<Targets>) -> Reply {
-    bind(&app, &headers, &mut q.run_id);
+async fn status(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<bridge::Target>,
+    Query(mut q): Query<Targets>,
+) -> Reply {
+    bound.bind_run(&mut q.run_id);
     let ids = q
         .ids
         .split(',')
@@ -241,16 +369,22 @@ async fn status(State(app): State<App>, headers: HeaderMap, Query(mut q): Query<
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let ids = targets(&app, &q.run_id, &ids, false)?;
-    Ok(Json(json!({"workers":snapshot(&app,&q.run_id,&ids).1})))
+    Ok(Json(
+        json!({"workers":snapshot(&app,&q.run_id,&ids,false).1}),
+    ))
 }
-async fn wait(State(app): State<App>, headers: HeaderMap, Json(mut q): Json<Targets>) -> Reply {
-    bind(&app, &headers, &mut q.run_id);
+async fn wait(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<bridge::Target>,
+    Json(mut q): Json<Targets>,
+) -> Reply {
+    bound.bind_run(&mut q.run_id);
     let ids = targets(&app, &q.run_id, &q.worker_ids, true)?;
     let deadline =
         Instant::now() + Duration::from_secs(q.timeout_secs.unwrap_or(300).clamp(1, 600) as u64);
     loop {
         let notified = app.swarm_notify.notified();
-        let (done, workers) = snapshot(&app, &q.run_id, &ids);
+        let (done, workers) = snapshot(&app, &q.run_id, &ids, true);
         if done || Instant::now() >= deadline {
             return Ok(Json(json!({"timedOut":!done,"workers":workers})));
         }
@@ -264,9 +398,68 @@ struct Stop {
     run_id: String,
     worker_id: String,
 }
-async fn stop(State(app): State<App>, headers: HeaderMap, Json(mut q): Json<Stop>) -> Reply {
-    bind(&app, &headers, &mut q.run_id);
+async fn stop(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<bridge::Target>,
+    Json(mut q): Json<Stop>,
+) -> Reply {
+    bound.bind_run(&mut q.run_id);
+    allow_write(&app, &q.run_id)?;
     targets(&app, &q.run_id, std::slice::from_ref(&q.worker_id), true)?;
     app.cancel(&q.worker_id);
     Ok(Json(json!({"ok":true,"workerId":q.worker_id})))
+}
+
+#[test]
+fn child_mode_never_exceeds_either_ceiling() {
+    use AgentAccessMode::*;
+    use AgentProvider::*;
+    let modes = [Plan, Default, AcceptEdits, Auto, FullAccess];
+    for provider in [Codex, Claude, Antigravity] {
+        for mode in modes {
+            let parent = RunLogEntry {
+                provider,
+                access_mode: Some(mode),
+                ..RunLogEntry::default()
+            };
+            for worker in [Codex, Claude, Antigravity] {
+                for requested in modes {
+                    let effective = clamp(&parent, worker, requested);
+                    assert!(capability(worker, effective) <= capability(provider, mode));
+                    assert!(capability(worker, effective) <= capability(worker, requested));
+                    if provider == worker && requested == mode {
+                        assert_eq!(effective, mode);
+                    }
+                }
+            }
+        }
+    }
+    let parent = RunLogEntry {
+        provider: Codex,
+        access_mode: Some(Auto),
+        ..RunLogEntry::default()
+    };
+    assert_eq!(clamp(&parent, Antigravity, FullAccess), AcceptEdits);
+    assert_eq!(clamp(&parent, Codex, FullAccess), Auto);
+}
+
+#[test]
+fn worker_output_prefers_final_message_or_unicode_tail() {
+    let log = RunLogEntry {
+        run_id: "worker".into(),
+        space_dir: "space".into(),
+        response_text: format!("{}verified", "한".repeat(4100)),
+        ..Default::default()
+    };
+    let result = summary(&log, "secret", Some("final secret"));
+    assert_eq!(result["responseText"], "final [redacted]");
+    let result = summary(&log, "secret", None);
+    let (marker, tail) = result["responseText"]
+        .as_str()
+        .unwrap()
+        .split_once('\n')
+        .unwrap();
+    assert!(marker.contains(result["logPath"].as_str().unwrap()));
+    assert_eq!(tail.chars().count(), 4000);
+    assert!(tail.ends_with("verified"));
 }

@@ -85,6 +85,12 @@
   --mx-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
+/* macOS app only. The native traffic lights span x 16..68 and y 15..27 at any UI scale. */
+:root[data-mac-titlebar="true"] {
+  --titlebar-height: calc(42px / var(--ui-zoom, 1));
+  --titlebar-inset: calc(86px / var(--ui-zoom, 1));
+}
+
 @theme {
   --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -331,6 +337,11 @@
   flex-shrink: 0;
   background: var(--mx-window-band);
   user-select: none;
+}
+/* Headers of full-window modals lie under the traffic lights too. */
+:root[data-mac-titlebar="true"] .modal-titlebar {
+  height: var(--titlebar-height);
+  padding-left: var(--titlebar-inset);
 }
 .caption-btn {
   display: inline-flex;

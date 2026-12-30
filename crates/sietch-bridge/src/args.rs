@@ -1,24 +1,26 @@
 //! Maps the command line onto a bridge request.
 use serde_json::{json, Map, Value};
-use std::time::Duration;
+use std::{io::Read, time::Duration};
 
-pub const USAGE: &str = "\
-Usage: sietch-bridge <command>
+/// Commands start at a two-space indent; continuation lines are indented deeper.
+const COMMANDS: &str = "\
   context [--all] [--full]  (--all summarizes the board, --full includes raw recipes)
   creator runtime | logs <plugin-id> | install <path> | reload <plugin-id> | enable <plugin-id> [--disable]
   panel-open <plugin:panel>
   tools [id]
   guide <id> [--key K]
   options <id> <field> [--q Q] [--limit N]
-  generate --prompt P [--model M] [--aspect A] [--size S] [--stage draft|final] [--summary S]
-           [--guide-rev R] [--parent ID]... [--ref-file PATH]... [--section ID] [--params-json JSON]
-  action <plugin> <action> [--params-json JSON]
+  generate (--prompt P | --prompt-file PATH) [--model M] [--aspect A] [--size S] [--stage draft|final] [--summary S]
+           [--guide-rev R] [--parent ID]... [--ref-file PATH]... [--section ID]
+           [--params-json OBJECT | --params-file PATH]
+  action <plugin> <action> [--params-json OBJECT | --params-file PATH]
   open-panel <pluginId> [panelId]
   pending --label L [--method M] [--parent ID]... [--stage draft|final]
   progress <pendingId> [--percent N] [--stage S] [--message M] [--preview P]
-  commit <path> [--pending P] [--label L] [--method M] [--summary S] [--prompt P]
-         [--parent ID]... [--section ID] [--stage draft|final] [--params-json OBJECT]
-  note <text>
+  commit <path> [--pending P] [--label L] [--method M] [--summary S]
+         [--prompt P | --prompt-file PATH] [--parent ID]... [--section ID] [--stage draft|final]
+         [--params-json OBJECT | --params-file PATH]
+  note (<text> | --text T | --text-file PATH)
   section --title T [--artifact ID]... [--id ID] [--x N] [--y N] [--w N] [--h N]
           [--padding N] [--color C] [--arrange] [--cols N] [--gap N]
   delete [--artifact ID]... [--note ID]... [--section ID]...
@@ -26,10 +28,80 @@ Usage: sietch-bridge <command>
   skill list
   skill read <slug>
   swarm profiles
-  swarm spawn --prompt P [--profile P] [--title T] [--artifact ID]... [--note ID]...
+  swarm spawn (--prompt P | --prompt-file PATH) [--profile P] [--title T] [--artifact ID]... [--note ID]...
   swarm status [--id ID]...
   swarm wait [--id ID]... [--timeout N]
-  swarm stop <workerId>";
+  swarm stop <workerId>
+";
+
+const NOTES: &str = "
+Input files:
+  --params-file, --prompt-file, --text-file and --moves-file read UTF-8 (a BOM is stripped).
+  Use - as PATH to read stdin; only one option per call can. Prefer files over long inline text.
+Output:
+  Responses over 12 KiB are saved to scratch/bridge-outputs/ and a JSON stub with the path is
+  printed. Add --raw after the command to print the full response instead.
+Errors:
+  stderr gets {\"error\":{\"code\",\"message\",\"hint\"}}. Exit codes: 1 request failed, 2 invalid arguments,
+  3 unauthorized or forbidden, 4 conflict or guide required, 5 not found, 6 transport or timeout.
+  -h, --help works after any command.";
+
+/// Usage for the longest known prefix of `words`, or for every command.
+fn usage(words: &[&str]) -> String {
+    for n in (1..=words.len()).rev() {
+        let head = format!("  {}", words[..n].join(" "));
+        let mut text = String::new();
+        let mut keep = false;
+        for line in COMMANDS.lines() {
+            if !line.starts_with("   ") {
+                keep = line
+                    .strip_prefix(&head)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+            }
+            if keep {
+                text += line;
+                text.push('\n');
+            }
+        }
+        if !text.is_empty() {
+            return format!("Usage: sietch-bridge <command> [--raw]\n{text}{NOTES}");
+        }
+    }
+    format!("Usage: sietch-bridge <command> [--raw]\n{COMMANDS}{NOTES}")
+}
+
+fn is_group(command: &str) -> bool {
+    matches!(command, "swarm" | "skill" | "creator")
+}
+
+/// Returns help when `-h` or `--help` appears where an option could, at any depth.
+/// Runs before parsing so that help never fails validation or waits on stdin.
+pub fn help(args: &[String]) -> Option<String> {
+    let mut words: Vec<&str> = vec![];
+    let mut spec = None;
+    let mut args = args.iter().map(String::as_str).peekable();
+    if args.next_if_eq(&"help").is_some() {
+        return Some(usage(&args.collect::<Vec<_>>()));
+    }
+    while let Some(arg) = args.next() {
+        match arg {
+            "-h" | "--help" => return Some(usage(&words)),
+            "--raw" => continue,
+            "--" => return None,
+            _ => {}
+        }
+        if words.is_empty() || (words.len() == 1 && is_group(words[0])) {
+            words.push(arg);
+            spec = lookup(&words.join(" "));
+        } else if let (Some(spec), Some(name)) = (&spec, arg.strip_prefix("--")) {
+            // The next argument is this option's value, even if it looks like a flag.
+            if spec.flags.iter().any(|f| f.0 == name && f.2 != Switch) {
+                args.next();
+            }
+        }
+    }
+    None
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Call {
@@ -37,6 +109,8 @@ pub struct Call {
     /// `None` sends a GET, `Some` a JSON POST.
     pub body: Option<Value>,
     pub timeout: Duration,
+    /// Print the full response instead of offloading a large one.
+    pub raw: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -49,6 +123,9 @@ enum Kind {
     Number,
     Json,
     List,
+    /// Path of a UTF-8 file, or `-` for stdin, holding the text or JSON.
+    TextFile,
+    JsonFile,
 }
 use Kind::*;
 
@@ -62,6 +139,12 @@ struct Spec {
     flags: &'static [Flag],
     /// Keys that must be supplied and not empty.
     required: &'static [&'static str],
+}
+impl Spec {
+    /// Commands taking free text keep unknown dashed arguments such as `note "--- todo"` verbatim.
+    fn verbatim(&self) -> bool {
+        self.flags.is_empty() || self.names == ["text"]
+    }
 }
 const fn spec(
     names: &'static [&'static str],
@@ -103,6 +186,7 @@ fn lookup(command: &str) -> Option<Spec> {
             0,
             &[
                 ("prompt", "prompt", Text),
+                ("prompt-file", "prompt", TextFile),
                 ("model", "modelId", Text),
                 ("aspect", "aspectRatio", Text),
                 ("size", "imageSize", Text),
@@ -113,13 +197,17 @@ fn lookup(command: &str) -> Option<Spec> {
                 ("ref-file", "refFiles", List),
                 ("section", "sectionId", Text),
                 ("params-json", "params", Json),
+                ("params-file", "params", JsonFile),
             ],
             &["prompt"],
         ),
         "action" => spec(
             &["plugin", "action"],
             0,
-            &[("params-json", "params", Json)],
+            &[
+                ("params-json", "params", Json),
+                ("params-file", "params", JsonFile),
+            ],
             &["plugin", "action"],
         ),
         "open-panel" => spec(&["pluginId", "panelId"], 1, &[], &["pluginId"]),
@@ -150,18 +238,25 @@ fn lookup(command: &str) -> Option<Spec> {
             0,
             &[
                 ("params-json", "params", Json),
+                ("params-file", "params", JsonFile),
                 ("pending", "pendingId", Text),
                 ("label", "label", Text),
                 ("method", "method", Text),
                 ("summary", "summary", Text),
                 ("prompt", "prompt", Text),
+                ("prompt-file", "prompt", TextFile),
                 ("parent", "parentIds", List),
                 ("section", "sectionId", Text),
                 ("stage", "stage", Stage),
             ],
             &["path"],
         ),
-        "note" => spec(&["text"], 0, &[], &[]),
+        "note" => spec(
+            &["text"],
+            1,
+            &[("text", "text", Text), ("text-file", "text", TextFile)],
+            &["text"],
+        ),
         "section" => spec(
             &[],
             0,
@@ -194,7 +289,10 @@ fn lookup(command: &str) -> Option<Spec> {
         "layout" => spec(
             &[],
             0,
-            &[("moves-json", "moves", Json), ("moves-file", "moves", Json)],
+            &[
+                ("moves-json", "moves", Json),
+                ("moves-file", "moves", JsonFile),
+            ],
             &["moves"],
         ),
         "skill list" => spec(&[], 0, &[], &[]),
@@ -205,6 +303,7 @@ fn lookup(command: &str) -> Option<Spec> {
             0,
             &[
                 ("prompt", "prompt", Text),
+                ("prompt-file", "prompt", TextFile),
                 ("profile", "profile", Text),
                 ("title", "title", Text),
                 ("artifact", "artifactIds", List),
@@ -224,10 +323,44 @@ fn lookup(command: &str) -> Option<Spec> {
     })
 }
 
-fn insert(data: &mut Map<String, Value>, flag: &Flag, raw: String) -> Result<(), String> {
+/// Describes an I/O error in English; OS messages follow the system locale.
+pub fn describe(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => format!("{} (os error {code})", e.kind()),
+        None => e.to_string(),
+    }
+}
+
+/// Reads an input file as UTF-8 without its BOM, treating `-` as stdin.
+fn read_input(name: &str, path: &str, stdin: &mut dyn Read) -> Result<String, String> {
+    let mut text = String::new();
+    let read = if path == "-" {
+        stdin.read_to_string(&mut text)
+    } else {
+        std::fs::File::open(path).and_then(|mut f| f.read_to_string(&mut text))
+    };
+    read.map_err(|e| {
+        let source = if path == "-" { "stdin" } else { path };
+        let reason = if e.kind() == std::io::ErrorKind::InvalidData {
+            "it is not valid UTF-8; save it as UTF-8".into()
+        } else {
+            describe(&e)
+        };
+        format!("Cannot read --{name} from {source}: {reason}")
+    })?;
+    Ok(text.trim_start_matches('\u{feff}').to_owned())
+}
+
+fn insert(
+    data: &mut Map<String, Value>,
+    flag: &Flag,
+    raw: String,
+    stdin: &mut dyn Read,
+) -> Result<(), String> {
     let &(name, key, kind) = flag;
     let value = match kind {
         Text => json!(raw),
+        TextFile => json!(read_input(name, &raw, stdin)?),
         Stage if matches!(raw.as_str(), "draft" | "final") => json!(raw),
         Stage => return Err("Invalid stage: expected draft or final".into()),
         Int => json!(raw
@@ -240,13 +373,9 @@ fn insert(data: &mut Map<String, Value>, flag: &Flag, raw: String) -> Result<(),
             .ok()
             .filter(|n| n.is_finite())
             .ok_or_else(|| format!("Expected a number for --{name}"))?),
-        Json => {
-            if key == "moves" && data.contains_key(key) {
-                return Err("Specify only one moves source".into());
-            }
-            let raw = if name == "moves-file" {
-                std::fs::read_to_string(raw)
-                    .map_err(|e| format!("Cannot read --moves-file: {e}"))?
+        Json | JsonFile => {
+            let raw = if kind == JsonFile {
+                read_input(name, &raw, stdin)?
             } else {
                 raw
             };
@@ -282,14 +411,23 @@ fn encode(s: &str) -> String {
     out
 }
 
-pub fn parse(args: &[String], run_id: Option<&str>) -> Result<Call, String> {
-    let mut args = args.iter().cloned();
-    let mut command = args.next().ok_or("Missing command")?;
-    if matches!(command.as_str(), "swarm" | "skill" | "creator") {
+/// Next argument that is not `--raw`.
+fn word(args: &mut impl Iterator<Item = String>, raw: &mut bool) -> Option<String> {
+    args.find(|a| {
+        let is_raw = a == "--raw";
+        *raw |= is_raw;
+        !is_raw
+    })
+}
+
+pub fn parse(args: &[String], run_id: Option<&str>, stdin: &mut dyn Read) -> Result<Call, String> {
+    let mut args = args.iter().cloned().peekable();
+    let mut print_raw = false;
+    let mut command = word(&mut args, &mut print_raw).ok_or("Missing command")?;
+    if is_group(&command) {
         command = format!(
             "{command} {}",
-            args.next()
-                .ok_or_else(|| format!("Missing {command} command"))?
+            word(&mut args, &mut print_raw).ok_or_else(|| format!("Missing {command} command"))?
         );
     }
     let spec = lookup(&command).ok_or_else(|| format!("Unknown command: {command}"))?;
@@ -297,13 +435,33 @@ pub fn parse(args: &[String], run_id: Option<&str>) -> Result<Call, String> {
     let mut data = Map::new();
     let mut names = spec.names.iter();
     let mut literal = false;
+    let mut stdin_used = false;
+    // How each single-value key was supplied, to reject `--prompt` with `--prompt-file`.
+    let mut sources: Vec<(&str, String)> = vec![];
+    let mut claim = |key: &'static str, source: String| {
+        if let Some((_, first)) = sources.iter().find(|(k, s)| *k == key && *s != source) {
+            return Err(format!("Use either {first} or {source}, not both"));
+        }
+        sources.push((key, source));
+        Ok(())
+    };
     while let Some(arg) = args.next() {
-        // Commands without flags take dashed text such as `note "--- todo"` verbatim.
-        let flag = (!literal && !spec.flags.is_empty())
-            .then(|| arg.strip_prefix("--"))
-            .flatten();
+        if !literal && arg == "--raw" {
+            print_raw = true;
+            continue;
+        }
+        let flag = arg.strip_prefix("--").filter(|flag| {
+            let name = flag.split('=').next().unwrap_or("");
+            let known = if flag.is_empty() {
+                args.peek().is_some()
+            } else {
+                spec.flags.iter().any(|f| f.0 == name)
+            };
+            !literal && (known || !spec.verbatim())
+        });
         let Some(flag) = flag else {
             let name = names.next().ok_or("Unexpected argument")?;
+            claim(name, format!("<{name}>"))?;
             data.insert((*name).into(), json!(arg));
             continue;
         };
@@ -330,7 +488,16 @@ pub fn parse(args: &[String], run_id: Option<&str>) -> Result<Call, String> {
         let value = inline
             .or_else(|| args.next())
             .ok_or_else(|| format!("Missing value for --{name}"))?;
-        insert(&mut data, known, value)?;
+        claim(known.1, format!("--{name}"))?;
+        if matches!(known.2, TextFile | JsonFile) && value == "-" {
+            if stdin_used {
+                return Err(format!(
+                    "Only one option can read stdin; give --{name} a file path"
+                ));
+            }
+            stdin_used = true;
+        }
+        insert(&mut data, known, value, stdin)?;
     }
     if names.len() > spec.optional {
         return Err(format!("Missing argument: {}", names.next().unwrap()));
@@ -346,7 +513,9 @@ pub fn parse(args: &[String], run_id: Option<&str>) -> Result<Call, String> {
             return Err(format!("Missing argument: {key}"));
         }
     }
-    build(&command, data, run_id)
+    let mut call = build(&command, data, run_id)?;
+    call.raw = print_raw;
+    Ok(call)
 }
 
 fn build(
@@ -496,6 +665,7 @@ fn build(
         route,
         body,
         timeout,
+        raw: false,
     })
 }
 
@@ -503,9 +673,222 @@ fn build(
 mod tests {
     use super::*;
 
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
     fn call(args: &[&str]) -> Result<Call, String> {
-        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
-        parse(&args, Some("run"))
+        piped(args, "")
+    }
+    fn piped(args: &[&str], stdin: &str) -> Result<Call, String> {
+        parse(&strings(args), Some("run"), &mut stdin.as_bytes())
+    }
+    fn temp(name: &str, content: impl AsRef<[u8]>) -> String {
+        let path =
+            std::env::temp_dir().join(format!("sietch-bridge-{}-{name}", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// Commands accepting each file option, with their other required arguments.
+    const FILE_FLAGS: &[(&[&str], &str, &str, &str)] = &[
+        (&["generate"], "--prompt-file", "--prompt", "prompt"),
+        (&["swarm", "spawn"], "--prompt-file", "--prompt", "prompt"),
+        (&["commit", "p"], "--prompt-file", "--prompt", "prompt"),
+        (&["note"], "--text-file", "--text", "text"),
+        (
+            &["generate", "--prompt", "p"],
+            "--params-file",
+            "--params-json",
+            "params",
+        ),
+        (
+            &["action", "a", "b"],
+            "--params-file",
+            "--params-json",
+            "params",
+        ),
+        (&["commit", "p"], "--params-file", "--params-json", "params"),
+    ];
+
+    #[test]
+    fn input_files() {
+        for (i, (base, file_flag, inline_flag, key)) in FILE_FLAGS.iter().enumerate() {
+            let content = "{\"말\": \"한글·영상 'q' $x\"}\n";
+            let expected = if *key == "params" {
+                serde_json::from_str(content).unwrap()
+            } else {
+                json!(content)
+            };
+            let with = |extra: &[&str], stdin: &str| piped(&[*base, extra].concat(), stdin);
+            let bom = format!("\u{feff}{content}");
+            let plain_path = temp(&format!("plain·{i}.txt"), content);
+            let bom_path = temp(&format!("bom·{i}.txt"), &bom);
+            for (path, stdin) in [
+                (&*plain_path, ""),
+                (&bom_path, ""),
+                ("-", content),
+                ("-", &bom),
+            ] {
+                let call = with(&[file_flag, path], stdin).unwrap();
+                assert_eq!(call.body.unwrap()[key], expected, "{base:?} {path}");
+            }
+            for conflict in [
+                [file_flag, &*plain_path, inline_flag, "{}"],
+                [inline_flag, "{}", file_flag, &plain_path],
+            ] {
+                let error = with(&conflict, "").unwrap_err();
+                assert!(
+                    error.contains(file_flag) && error.contains(inline_flag),
+                    "{error}"
+                );
+            }
+            std::fs::remove_file(plain_path).unwrap();
+            std::fs::remove_file(bom_path).unwrap();
+        }
+    }
+
+    #[test]
+    fn bad_input_files() {
+        let error = call(&["note", "--text-file", "no/such/file"]).unwrap_err();
+        assert!(error.contains("--text-file from no/such/file"), "{error}");
+        let path = temp("utf16.txt", [0xff, 0xfe, b'a', 0]);
+        let error = call(&["generate", "--prompt-file", &path]).unwrap_err();
+        std::fs::remove_file(path).unwrap();
+        assert!(error.contains("UTF-8"), "{error}");
+        let error = piped(&["generate", "--prompt-file", "-", "--params-file=-"], "{}");
+        assert!(error.unwrap_err().contains("Only one option"));
+        for (args, stdin) in [
+            (&["generate", "--prompt-file", "-"][..], ""),
+            (&["note", "--text-file", "-"], "\u{feff}"),
+            (&["action", "a", "b", "--params-file", "-"], "[]"),
+            (&["action", "a", "b", "--params-file", "-"], "{"),
+        ] {
+            assert!(piped(args, stdin).is_err(), "{args:?}");
+        }
+        let moves = piped(&["layout", "--moves-file", "-"], r#"{"notes":[]}"#).unwrap();
+        assert_eq!(moves.body.unwrap()["notes"], json!([]));
+    }
+
+    #[test]
+    fn note_text() {
+        for (args, text) in [
+            (&["note", "--text", "a"][..], "a"),
+            (&["note", "--text=--b"], "--b"),
+            (&["note", "--nope"], "--nope"),
+            (&["note", "--text is odd"], "--text is odd"),
+            (&["note", "--"], "--"),
+            (&["note", "--", "--raw"], "--raw"),
+            (&["note", "--", "--text"], "--text"),
+        ] {
+            let call = call(args).unwrap();
+            assert_eq!(call.body.unwrap()["text"], text);
+            assert!(!call.raw);
+        }
+        for args in [
+            &["note", "a", "--text", "b"][..],
+            &["note", "--text-file", "-", "a"],
+            &["note", "a", "b"],
+        ] {
+            assert!(call(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn raw_flag() {
+        for args in [
+            &["--raw", "tools", "x"][..],
+            &["tools", "--raw", "x"],
+            &["tools", "x", "--raw"],
+        ] {
+            let call = call(args).unwrap();
+            assert_eq!((&*call.route, call.raw), ("/tools/x", true));
+        }
+        assert!(call(&["swarm", "--raw", "status"]).unwrap().raw);
+        assert!(call(&["context", "--raw", "--all"]).unwrap().raw);
+        let value = call(&["generate", "--prompt", "--raw"]).unwrap();
+        assert!(!value.raw);
+        assert_eq!(value.body.unwrap()["prompt"], "--raw");
+    }
+
+    #[test]
+    fn nested_help() {
+        for (args, has, lacks) in [
+            (&["--help"][..], "swarm stop", "\0"),
+            (&["nope", "-h"], "swarm stop", "\0"),
+            (&["help"], "swarm stop", "\0"),
+            (&["help", "swarm", "spawn"], "swarm spawn", "swarm stop"),
+            (&["swarm", "--help"], "swarm stop", "generate"),
+            (&["swarm", "nope", "-h"], "swarm stop", "generate"),
+            (
+                &["swarm", "spawn", "--help"],
+                "swarm spawn (--prompt P | --prompt-file PATH)",
+                "swarm stop",
+            ),
+            (
+                &["swarm", "spawn", "--prompt", "p", "-h"],
+                "[--note",
+                "tools",
+            ),
+            (&["generate", "--help"], "--guide-rev R", "swarm"),
+            (
+                &["generate", "--prompt-file", "-", "--help"],
+                "--model",
+                "swarm",
+            ),
+            (&["creator", "logs", "-h"], "creator runtime", "swarm"),
+            (&["--raw", "tools", "x", "--help"], "tools [id]", "swarm"),
+            (&["note", "-h"], "--text-file PATH", "swarm"),
+        ] {
+            let text = help(&strings(args)).unwrap_or_else(|| panic!("{args:?}"));
+            assert!(text.contains(has) && !text.contains(lacks), "{text}");
+            for flag in [
+                "--params-file",
+                "--prompt-file",
+                "--text-file",
+                "--raw",
+                "stdin",
+            ] {
+                assert!(text.contains(flag), "{args:?} {flag}");
+            }
+        }
+        for args in [
+            &["tools"][..],
+            &["generate", "--prompt", "--help"],
+            &["note", "--", "-h"],
+        ] {
+            assert_eq!(help(&strings(args)), None);
+        }
+    }
+
+    #[test]
+    fn help_lists_every_flag() {
+        for command in [
+            "context",
+            "guide",
+            "options",
+            "generate",
+            "action",
+            "pending",
+            "progress",
+            "commit",
+            "note",
+            "section",
+            "delete",
+            "layout",
+            "swarm spawn",
+            "swarm status",
+            "swarm wait",
+        ] {
+            let text = usage(&command.split(' ').collect::<Vec<_>>());
+            let text = text.strip_suffix(NOTES).unwrap();
+            for flag in lookup(command).unwrap().flags {
+                assert!(
+                    text.contains(&format!("--{}", flag.0)),
+                    "{command} {}",
+                    flag.0
+                );
+            }
+        }
     }
 
     #[test]
@@ -836,9 +1219,7 @@ mod tests {
     #[test]
     fn run_id_is_optional() {
         for run in [None, Some("")] {
-            let parse = |args: &[&str]| {
-                parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), run).unwrap()
-            };
+            let parse = |args: &[&str]| parse(&strings(args), run, &mut std::io::empty()).unwrap();
             assert_eq!(parse(&["context"]).route, "/context");
             assert_eq!(parse(&["swarm", "status"]).route, "/swarm/status");
             assert_eq!(parse(&["note", "x"]).body, Some(json!({"text":"x"})));

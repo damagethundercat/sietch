@@ -172,7 +172,7 @@ export function MaskEditorModal({ artifact, spaceDir, onClose, onSaved, onToast 
   return (
     <ModalSurface aria-label="브러시 마스크" className="pop-in fixed inset-0 z-[60] flex flex-col bg-stage">
       {/* Toolbar */}
-      <div className="glass-panel flex h-[48px] shrink-0 whitespace-nowrap items-center gap-3 border-b border-line bg-band px-4">
+      <div className="modal-titlebar glass-panel flex h-[48px] shrink-0 whitespace-nowrap items-center gap-3 border-b border-line bg-band px-4">
         <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
           <Brush size={16} className="text-fg-muted" /> 브러시 마스크
         </div>

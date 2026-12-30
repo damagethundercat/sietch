@@ -58,13 +58,13 @@ export function PluginAvatar({ name, large = false }: { name: string; large?: bo
 }
 
 /** A small group of exclusive choices. */
-export function Segmented<T extends string>({ label, options, value, change, ref }: {
-  label: string; options: readonly (readonly [id: T, name: string])[]; value: T; change: (value: T) => void; ref?: Ref<HTMLDivElement>;
+export function Segmented<T extends string>({ label, options, value, change, disabled, ref }: {
+  label: string; options: readonly (readonly [id: T, name: string])[]; value: T; change: (value: T) => void; disabled?: boolean; ref?: Ref<HTMLDivElement>;
 }) {
   return <div ref={ref} role="group" aria-label={label} className="flex w-fit shrink-0 gap-0.5 rounded-[9px] border-[0.5px] border-line bg-band p-0.5">
     {options.map(([id, name]) =>
-      <button key={id} type="button" aria-pressed={value === id} onClick={() => change(id)}
-        className={"h-7 rounded-[7px] px-3 text-[12px] text-fg-muted transition-colors hover:text-fg aria-pressed:bg-tint/[0.09] aria-pressed:font-medium aria-pressed:text-fg " + quiet}>{name}</button>)}
+      <button key={id} type="button" aria-pressed={value === id} disabled={disabled} onClick={() => change(id)}
+        className={"h-7 rounded-[7px] px-3 text-[12px] text-fg-muted transition-colors hover:text-fg disabled:pointer-events-none disabled:opacity-50 aria-pressed:bg-tint/[0.09] aria-pressed:font-medium aria-pressed:text-fg " + quiet}>{name}</button>)}
   </div>;
 }
 

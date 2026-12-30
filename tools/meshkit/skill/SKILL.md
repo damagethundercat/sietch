@@ -20,7 +20,7 @@ Write single-file Rust scripts using `meshkit` for fast, type-checked procedural
    ```bash
    meshkit run scratch/prop.rs -- --glb scratch/prop.glb --sheet scratch/prop_4view.png
    ```
-   *(If `meshkit` is not on `PATH`, run `~/.sietch/bin/meshkit` or `D:\Projects\sietch\tools\meshkit\target\release\meshkit.exe`. First run on a new machine: `meshkit warm`.)*
+   *(If `meshkit` is not on `PATH`, run `~/.sietch/bin/meshkit` or build it with `cargo build --release --bin meshkit` in the meshkit package. First run on a new machine: `meshkit warm`.)*
 3. **Always inspect the 4-view PNG** (`3/4 HERO`, `FRONT +Z`, `RIGHT +X`, `TOP +Y`) and the JSON `SceneReport` (`triangles`, `size`, `grounded`, `warnings`).
 4. Iterate parameters/proportions in `scratch/prop.rs` and re-run (~1s) until silhouette, clearances, and grounding are right.
 5. Deliver outputs:
@@ -93,4 +93,4 @@ fn main() -> Result<()> {
 - Put key dimensions at the top of the script as `const` parameters so iterations are 1-line edits.
 - Keep separate materials as separate `scene.add(...)` parts (e.g. body, trim, fasteners, glass, emissive) so both the 4-view sheet and Blender materials read clearly.
 - Avoid dense meshes inside CSG booleans; keep boolean operands clean (32–64 radial segments) and use `.merge()` for non-intersecting sub-parts.
-- Reference full example: `D:\Projects\sietch\tools\meshkit\examples\desk_lamp.rs`.
+- Reference full example: `examples/desk_lamp.rs` in the meshkit package (`meshkit info` prints its path).

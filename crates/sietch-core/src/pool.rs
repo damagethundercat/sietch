@@ -354,6 +354,20 @@ impl SessionPool {
         join(tasks).await
     }
 
+    /// Drop stale process state before compacting a thread with different launch flags.
+    pub(crate) async fn retire_idle_thread(
+        self: &Arc<Self>,
+        provider: AgentProvider,
+        thread: &str,
+    ) {
+        let slots = self
+            .state
+            .lock()
+            .unwrap()
+            .take_idle(|i| i.provider == provider && i.slot.loaded_thread_id() == Some(thread));
+        join(self.close(slots)).await
+    }
+
     /// Shuts down the account's idle slots and taints the checked-out ones.
     pub async fn invalidate_account(self: &Arc<Self>, provider: AgentProvider, account_id: &str) {
         self.invalidate(provider, Some(account_id)).await

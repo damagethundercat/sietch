@@ -151,8 +151,11 @@ fn generate(mut r: Request, cancel: &AtomicBool, epoch: usize) -> Result<V> {
             "H3 dry run passed",
             None,
         );
-        bail!("H3 설정 검증 완료 · Dry run passed. Disable dryRun to render an MP4. Checkpoint {} · {}",
-            report["resolved"]["checkpoint"], report["report"]);
+        bail!(
+            "Dry run passed. Disable dryRun to render an MP4. Checkpoint {} · {}",
+            report["resolved"]["checkpoint"],
+            report["report"]
+        );
     }
     if batch > 1 {
         let files = sdcpp::batch_files(&r.output_dir)?;

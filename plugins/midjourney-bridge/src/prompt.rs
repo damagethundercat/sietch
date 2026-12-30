@@ -72,9 +72,9 @@ pub fn describe(bridge: &Bridge, port: u16, token: Option<&str>, error: Option<S
     json!({
         "healthy":ready,"idleTimeoutSecs":0,"generators":[],
         "actions":[
-            {"id":"send_prompt","label":"프롬프트 전송","description":"Midjourney v9용 순수 시각 프롬프트를 Chrome 확장의 미니 바로 비차단 전송합니다. --ar, --v, --sref, --p 등 뒤쪽 파라미터는 붙이지 마세요(사용자가 Midjourney 웹 UI에서 직접 조작합니다). 생성 완료를 기다리지 않고 즉시 반환합니다.",
+            {"id":"send_prompt","label":"프롬프트 전송","description":"Queue visual prompts for Midjourney v9 in the Chrome extension's mini bar. The user sets parameters on the Midjourney site. Returns immediately without waiting for images.",
              "paramsSchema":[schema("prompt","프롬프트"),schema("prompts","여러 프롬프트 (JSON 문자열 배열 또는 줄바꿈 구분)"),schema("label","라벨"),schema("referencePaths","로컬 이미지 경로 (단일 경로 또는 JSON 배열)")]},
-            {"id":"clear_queue","label":"대기열 비우기","description":"전체 대기열을 비우거나 id로 한 항목을 삭제합니다.","paramsSchema":[schema("id","프롬프트 ID")]}
+            {"id":"clear_queue","label":"대기열 비우기","description":"Clear the whole queue, or remove one prompt by id.","paramsSchema":[schema("id","프롬프트 ID")]}
         ],
         "doctor":[
             {"name":"Bridge","ok":ready,"detail":format!("http://127.0.0.1:{port} — {}",error.as_deref().unwrap_or("수신 중"))},

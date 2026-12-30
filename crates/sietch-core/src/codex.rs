@@ -705,8 +705,20 @@ const GUIDE: &str = concat!(
 #[derive(Default, Clone)]
 pub(crate) struct Announcement {
     layers: std::collections::HashMap<String, u64>,
+    pub(crate) after_compaction: bool,
+    creator_sent: bool,
+    plugins: Option<plugins::PromptSummary>,
     artifacts: Option<u64>,
     notes: Option<u64>,
+}
+impl Announcement {
+    pub(crate) fn compact(&mut self) {
+        *self = Self {
+            after_compaction: true,
+            plugins: self.plugins.take(),
+            ..Self::default()
+        };
+    }
 }
 fn fingerprint(s: &str) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -804,29 +816,26 @@ pub(crate) fn harness_layers(
         "on-demand",
         skills,
     );
-    let mut swarm = String::new();
-    if !cfg.agent_profiles.is_empty() && !DELEGATED.try_with(|child| *child).unwrap_or(false) {
-        swarm.push_str(concat!(
-            "For multi-step, parallel, or specialized implementation or research tasks, delegate to configured workers via sietch-bridge swarm profiles | spawn | status | wait | stop. ",
-            "Do not use the CLI built-in invoke_subagent for worker tasks. Use the built-in image-generator only when explicitly requested or image generation is unavailable through the bridge.\n",
-            "Worker profiles (empty model uses provider default):\n"
-        ));
-        for p in &cfg.agent_profiles {
-            let mut worker = json!({"id":p.id,"name":p.name,"role":p.role,"provider":p.provider,"model":p.model});
-            if let Some(notes) = &p.notes {
-                worker["notes"] = json!(notes);
-            }
-            swarm.push_str(&format!("- {worker}\n"));
+    use settings::DelegationMode;
+    let swarm = if cfg.agent_profiles.is_empty()
+        || DELEGATED.try_with(|child| *child).unwrap_or(false)
+    {
+        ""
+    } else {
+        match h.delegation {
+            DelegationMode::Off => "",
+            DelegationMode::Available => "Optional cross-provider workers are available via sietch-bridge swarm profiles | spawn | status | wait | stop.",
+            DelegationMode::Orchestrator => "Cross-provider worker profiles are available via sietch-bridge swarm profiles | spawn | status | wait | stop. Follow your role or custom instructions for delegation policy.",
         }
-    }
+    };
     add(
         "swarm",
         "하위 에이전트",
         "프로필 기반 병렬 작업 안내",
-        h.include_swarm,
+        h.delegation != DelegationMode::Off,
         true,
         "changed",
-        swarm,
+        swarm.into(),
     );
     for (id, title, desc, header, text) in [
         (
@@ -870,13 +879,11 @@ pub(crate) fn harness_layers(
     layers
 }
 pub(crate) fn static_layer(layer: &HarnessLayer) -> bool {
-    matches!(
-        layer.id.as_str(),
-        "core" | "bridge" | "swarm" | "custom" | "profile"
-    )
+    matches!(layer.id.as_str(), "core" | "bridge" | "custom" | "profile")
 }
 
 pub(crate) fn render(layers: &[HarnessLayer], resuming: bool, last: &mut Announcement) -> String {
+    let fresh = !resuming || std::mem::take(&mut last.after_compaction);
     let mut out = String::new();
     for l in layers {
         let text = if l.enabled { l.content.as_str() } else { "" };
@@ -886,10 +893,10 @@ pub(crate) fn render(layers: &[HarnessLayer], resuming: bool, last: &mut Announc
             if resuming && previous == Some(hash) {
                 continue;
             }
-            if resuming && previous.is_some() && text.is_empty() {
+            if resuming && previous.is_some() && text.is_empty() && l.id != "swarm" {
                 out.push_str(&format!("Previous {} instructions cleared.\n", l.id));
             }
-        } else if resuming && l.delivery == "fresh" {
+        } else if !fresh && l.delivery == "fresh" {
             continue;
         }
         out.push_str(text);
@@ -1012,7 +1019,7 @@ impl Backend {
                 Some(&p.id) == profile_id.as_ref() && provider.is_none_or(|v| v == p.provider)
             })
             .and_then(|p| p.system_prompt.as_deref());
-        let summary = self.generator_summary(space);
+        let summary = self.generator_summary(space, &mut Announcement::default());
         let build = |resume| {
             harness_layers(
                 &cfg,
@@ -1092,7 +1099,7 @@ pub(crate) fn context(
         settings.dir(),
         &b.space_dir,
         Some(prompt),
-        resuming,
+        resuming && !snapshot.after_compaction,
         summary,
         system_prompt,
         blind_mode,
@@ -1208,7 +1215,8 @@ pub(crate) fn context_with_harness(
                 path.clone()
             }),
     );
-    if creator_mode {
+    if creator_mode && !snapshot.creator_sent {
+        snapshot.creator_sent = true;
         msg.push_str(CREATOR_GUIDE);
     }
     if !resuming && DELEGATED.try_with(|child| *child).unwrap_or(false) {
@@ -1317,7 +1325,7 @@ pub(crate) async fn stop(child: &mut Child) {
 
 pub(crate) fn mode_prompt(mode: AgentAccessMode, input: String) -> String {
     if mode == AgentAccessMode::Plan {
-        format!("Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan.\n{input}")
+        format!("Mode: Plan only. Do not modify files or run mutating commands; propose a clear step-by-step plan. Read-only sietch-bridge commands: {}.\n{input}", bridge_policy::verbs(true).collect::<Vec<_>>().join(", "))
     } else {
         input
     }
@@ -1386,8 +1394,8 @@ pub(crate) fn exec_args(
 }
 
 impl Backend {
-    fn generator_summary(&self, space: &str) -> Option<String> {
-        let plugins = self.plugins.prompt_summary_for_space(space);
+    fn generator_summary(&self, space: &str, last: &mut Announcement) -> Option<String> {
+        let plugins = self.plugins.thread_summary(space, &mut last.plugins);
         let models = self.cloud_models(space);
         if models.is_empty() {
             return plugins;
@@ -1404,10 +1412,11 @@ impl Backend {
         space: &str,
         thread: Option<&str>,
     ) -> (Announcement, Option<String>) {
-        let last = thread
+        let mut last = thread
             .and_then(|id| self.announced.lock().unwrap().get(id).cloned())
             .unwrap_or_default();
-        (last, self.generator_summary(space))
+        let summary = self.generator_summary(space, &mut last);
+        (last, summary)
     }
 
     pub fn run(
@@ -1421,7 +1430,7 @@ impl Backend {
         let b = self.store.board(&dir)?;
         anyhow::ensure!(
             !b.local_only,
-            "로컬 전용 Space에서는 외부 에이전트를 실행할 수 없습니다"
+            "External agents are unavailable in local-only Spaces."
         );
         if options.parent_run_id.is_none() {
             self.store.select(&dir, s.clone())?;
@@ -1457,6 +1466,22 @@ impl Backend {
             options.references = selection_references(&b, &s);
         }
         let provider = options.provider.unwrap_or_default();
+        let mut mode = options.access_mode.unwrap_or(match provider {
+            AgentProvider::Codex => cfg.codex_access_mode,
+            AgentProvider::Claude => cfg.claude_access_mode,
+            AgentProvider::Antigravity => cfg.agy_access_mode,
+        });
+        // Resolve after profile overrides so a worker cannot restore a stronger mode.
+        if let Some(parent) = &options.parent_run_id {
+            let runs = self.runs.lock().unwrap();
+            let log = &runs.get(parent).context("Inactive parent")?.log;
+            anyhow::ensure!(
+                log.access_mode != Some(AgentAccessMode::Plan),
+                "Plan mode is read-only"
+            );
+            mode = swarm::clamp(log, provider, mode);
+        }
+        options.access_mode = Some(mode);
         let requested = options
             .account_id
             .as_deref()
@@ -1620,9 +1645,7 @@ impl Backend {
                 let Err(e) = &outcome else {
                     break outcome;
                 };
-                if !failover
-                    || crate::runs::classify_error(&e.to_string(), false) != AgentErrorKind::Quota
-                {
+                if !failover || crate::runs::provider_error_kind(e) != AgentErrorKind::Quota {
                     break outcome;
                 }
                 let Some(next) = cfg
@@ -1675,7 +1698,7 @@ impl Backend {
                     usage,
                 },
                 Err(e) => Error {
-                    error_kind: None,
+                    error_kind: Some(runs::provider_error_kind(&e)),
                     run_id,
                     message: e.to_string().replace(&app.token, "[redacted]"),
                 },
