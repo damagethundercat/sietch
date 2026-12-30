@@ -69,8 +69,22 @@ pub struct HarnessConfig {
     #[serde(default)]
     pub auto_ai_title: bool,
 }
-// Standalone harness inputs are settings patches. Config handles the different
-// legacy on-disk default before forwarding to this deserializer.
+// Hidden legacy flags are accepted as unknown fields and never applied.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUpdate {
+    pub delegation: Option<DelegationMode>,
+    pub include_swarm: Option<bool>,
+    pub core_prompt_override: Option<String>,
+    pub auto_ai_title: Option<bool>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextGuardUpdate {
+    pub enabled: Option<bool>,
+}
+
 impl<'de> Deserialize<'de> for HarnessConfig {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
@@ -128,31 +142,14 @@ impl Default for ContextGuardConfig {
         }
     }
 }
-impl ContextGuardConfig {
-    fn normalized(mut self) -> Self {
-        self.idle_minutes = self.idle_minutes.clamp(1, 1439);
-        self.claude_idle_minutes = self.claude_idle_minutes.clamp(1, 1439);
-        self.max_idle_minutes = self
-            .max_idle_minutes
-            .clamp(1 + self.idle_minutes.max(self.claude_idle_minutes), 1440);
-        self.min_idle_tokens = self.min_idle_tokens.clamp(1, 10_000_000);
-        self.hard_cap_tokens = self.hard_cap_tokens.clamp(self.min_idle_tokens, 10_000_000);
-        self.cooldown_minutes = self.cooldown_minutes.clamp(1, 1440);
-        self
-    }
-}
 #[test]
-fn context_guard_defaults_and_bounds() {
+fn context_guard_defaults() {
     let c: Config = serde_json::from_str("{}").unwrap();
     let value = serde_json::to_value(c).unwrap();
     assert_eq!(
         value["contextGuard"],
         serde_json::json!({"enabled":true,"idleMinutes":30,"claudeIdleMinutes":45,"maxIdleMinutes":60,"minIdleTokens":150000,"hardCapTokens":400000,"cooldownMinutes":10})
     );
-    let c: ContextGuardConfig =
-        serde_json::from_str(r#"{"maxIdleMinutes":0,"hardCapTokens":0}"#).unwrap();
-    let c = c.normalized();
-    assert_eq!((c.max_idle_minutes, c.hard_cap_tokens), (46, 150000));
 }
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(remote = "Self", rename_all = "camelCase", default)]
@@ -320,7 +317,9 @@ impl Settings {
         let _guard = self.lock.lock().unwrap();
         let mut c = self.config()?;
         if let Some(g) = u.context_guard {
-            c.context_guard = g.normalized();
+            if let Some(enabled) = g.enabled {
+                c.context_guard.enabled = enabled;
+            }
         }
         if let Some(map) = u.context_window_overrides {
             let mut overrides = BTreeMap::new();
@@ -337,10 +336,21 @@ impl Settings {
             }
             c.context_window_overrides = overrides;
         }
-        if let Some(mut h) = u.harness {
-            h.core_prompt_override = h.core_prompt_override.trim().chars().take(8000).collect();
-            h.include_swarm = h.delegation != DelegationMode::Off;
-            c.harness = h;
+        if let Some(h) = u.harness {
+            use DelegationMode::{Available, Off};
+            if let Some(mode) = h.delegation.or_else(|| {
+                h.include_swarm
+                    .map(|enabled| if enabled { Available } else { Off })
+            }) {
+                c.harness.delegation = mode;
+                c.harness.include_swarm = mode != Off;
+            }
+            if let Some(prompt) = h.core_prompt_override {
+                c.harness.core_prompt_override = prompt.trim().chars().take(8000).collect();
+            }
+            if let Some(auto) = h.auto_ai_title {
+                c.harness.auto_ai_title = auto;
+            }
         }
         if let Some(prompt) = u.custom_harness_prompt {
             c.custom_harness_prompt = prompt.trim().chars().take(8000).collect();
@@ -1826,4 +1836,58 @@ fn delegation_migration_and_legacy_patches() {
             if enabled { Available } else { Off }
         );
     }
+}
+
+#[test]
+fn legacy_hidden_settings_reset_and_visible_patches_merge() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings::new(dir.path().into());
+    let path = dir.path().join("settings.json");
+    let legacy = json!({
+        "harness": {
+            "isolateCli": false, "includeBridgeGuide": false, "includePlugins": false,
+            "includeSkills": false, "corePromptOverride": "original", "autoAiTitle": true,
+            "delegation": "available"
+        },
+        "customHarnessPrompt": "workspace",
+        "contextGuard": {
+            "enabled": false, "idleMinutes": 1, "claudeIdleMinutes": 2, "maxIdleMinutes": 3,
+            "minIdleTokens": 4, "hardCapTokens": 5, "cooldownMinutes": 6
+        }
+    });
+    fs::write(&path, legacy.to_string()).unwrap();
+    let check = |c: &Config, enabled| {
+        let h = &c.harness;
+        assert!(h.isolate_cli && h.include_bridge_guide && h.include_plugins && h.include_skills);
+        assert!(h.auto_ai_title && h.include_swarm);
+        assert_eq!(c.custom_harness_prompt, "workspace");
+        assert_eq!(
+            json!(c.context_guard),
+            json!(ContextGuardConfig {
+                enabled,
+                ..Default::default()
+            })
+        );
+    };
+    let c = settings.config().unwrap();
+    check(&c, false);
+    assert_eq!(c.harness.core_prompt_override, "original");
+    assert_eq!(c.harness.delegation, DelegationMode::Available);
+    let patch = |v| settings.update(serde_json::from_value(v).unwrap()).unwrap();
+    let mut guard = legacy["contextGuard"].clone();
+    guard["enabled"] = json!(true);
+    patch(
+        json!({"harness":{"delegation":"orchestrator","isolateCli":false,
+        "includeBridgeGuide":false,"includePlugins":false,"includeSkills":false},
+        "contextGuard":guard}),
+    );
+    let saved: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    check(&saved, true);
+    assert_eq!(saved.harness.core_prompt_override, "original");
+    patch(json!({"harness":{"corePromptOverride":""}}));
+    let c = settings.config().unwrap();
+    check(&c, true);
+    assert_eq!(c.harness.delegation, DelegationMode::Orchestrator);
+    assert!(c.harness.core_prompt_override.is_empty());
 }

@@ -866,7 +866,7 @@ impl Store {
         })
     }
     pub fn note(&self, d: &str, m: Move, text: String) -> Result<CanvasNote> {
-        self.note_placed(d, false, m, text)
+        self.note_placed(d, false, m, text, None)
     }
     pub(crate) fn note_placed(
         &self,
@@ -874,8 +874,12 @@ impl Store {
         auto: bool,
         mut m: Move,
         text: String,
+        section: Option<&str>,
     ) -> Result<CanvasNote> {
         self.update(d, |b| {
+            if let Some(id) = section {
+                ensure!(b.sections.iter().any(|s| s.id == id), "Unknown section");
+            }
             if auto {
                 (m.x, m.y) = place(
                     b,
@@ -884,7 +888,7 @@ impl Store {
                     m.h.unwrap_or(160.),
                     None,
                     None,
-                    None,
+                    section,
                 )?;
             }
             let mut n = CanvasNote {

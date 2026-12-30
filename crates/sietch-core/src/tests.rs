@@ -3467,8 +3467,8 @@ async fn local_only_persists_and_blocks_external_requests() {
     );
     app.settings
         .update(SettingsUpdate {
-            harness: Some(settings::HarnessConfig {
-                auto_ai_title: true,
+            harness: Some(settings::HarnessUpdate {
+                auto_ai_title: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
@@ -6020,6 +6020,12 @@ fn harness_settings_roundtrip_and_compaction() {
     let cfg = s.config().unwrap();
     assert_eq!(cfg.context_window_overrides["m"], 10000);
     assert_eq!(cfg.agent_profiles[0].context_window, Some(10000000));
+    let mut cleared = cfg.agent_profiles[0].clone();
+    cleared.context_window = None;
+    s.upsert_profile(cleared).unwrap();
+    let saved = s.config().unwrap();
+    assert_eq!(saved.agent_profiles[0].context_window, None);
+    assert_eq!(saved.context_window_overrides["m"], 10000);
     assert_eq!(cfg.custom_harness_prompt, "w".repeat(8000));
     for (resume, summary, expected) in [
         (false, None, true),
@@ -6680,15 +6686,9 @@ async fn harness_preview_and_turn_deltas() {
     assert_eq!(updated.matches('한').count(), 8000);
     assert!(!updated.contains("Editor"));
     app.settings
-        .update(SettingsUpdate {
-            harness: Some(settings::HarnessConfig {
-                core_prompt_override: "  revised  ".into(),
-                include_bridge_guide: false,
-                isolate_cli: false,
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
+        .update(serde_json::from_value(json!({"harness": {
+            "corePromptOverride": "  revised  ", "includeBridgeGuide": false, "isolateCli": false
+        }})).unwrap())
         .unwrap();
     assert_eq!(
         turn(true, &empty, Some("Editor"), false),
@@ -6698,8 +6698,15 @@ async fn harness_preview_and_turn_deltas() {
     let blind = turn(true, &selected, None, true);
     assert!(blind.contains("BLIND MODE ACTIVE") && !blind.contains("\"label\""));
     assert!(turn(true, &selected, None, true).contains("BLIND MODE ACTIVE"));
-    assert!(preview(false).isolation.iter().all(|i| !i.isolated));
-    assert!(!preview(false).rendered_fresh.contains("--help"));
+    assert_eq!(
+        preview(false)
+            .isolation
+            .iter()
+            .map(|i| i.isolated)
+            .collect::<Vec<_>>(),
+        [true, true, false, false]
+    );
+    assert!(preview(false).rendered_fresh.contains("--help"));
 }
 
 #[test]
@@ -8846,5 +8853,322 @@ async fn stage_three_live_hooks() {
     assert_eq!(
         log[6],
         json!({"hook":"onSelectionChange","spaceDir":d,"artifactIds":["19"],"sectionIds":["s"],"noteIds":["n"]})
+    );
+}
+
+#[tokio::test]
+async fn canvas_queries_bind_runs_and_protect_media() {
+    let (tmp, store, board, _) = fixture();
+    let a = store
+        .commit(
+            &board.space_dir,
+            "private.png".into(),
+            std::fs::read(Path::new(&board.scratch_dir).join("sample.png")).unwrap(),
+            Import {
+                label: Some("private".into()),
+                recipe: Some(ArtifactRecipe {
+                    prompt: Some("private prompt".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let seq = store.board(&board.space_dir).unwrap().seq;
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    for (id, blind) in [("visible", false), ("hidden", true)] {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: id.into(),
+                space_dir: board.space_dir.clone(),
+                blind_mode: blind,
+                selected_artifact_ids: vec![a.id.clone()],
+                selected_section_ids: vec!["pinned".into()],
+                access_mode: Some(AgentAccessMode::Plan),
+                status: "running".into(),
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+    }
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |path: &str| {
+        client
+            .get(format!("{}/{}", app.url, path))
+            .bearer_auth(&app.token)
+    };
+    let ctx = get("context?runId=visible")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(ctx["selection"]["sectionIds"], json!(["pinned"]));
+    let _slot = app.bind_slot("slot".into(), "hidden".into(), board.space_dir.clone());
+    for path in [
+        "graph?scope=selection&limit=1&depth=0&cursor=0&mediaKind=image".to_string(),
+        format!("inspect?ids={},absent", a.id),
+    ] {
+        assert_eq!(
+            get(&format!("{path}&runId=gone"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let path = format!("{path}&runId=visible");
+        let data = get(&path)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(data["seq"], seq);
+        assert_eq!(data["items"][0]["label"], "private");
+        let hidden = get(&path)
+            .header("X-Sietch-Slot", "slot")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(hidden["items"][0], json!({"id":a.id,"redacted":true}));
+        assert!(!hidden.to_string().contains("private"));
+        if path.starts_with("graph") {
+            assert_eq!(hidden["blindMode"], true);
+            assert_eq!(data["items"][0]["aspect"], "2:1");
+        } else {
+            assert_eq!(data["missing"], json!(["absent"]));
+            assert_eq!(data["items"][0]["recipe"]["prompt"], "private prompt");
+        }
+    }
+    for path in [
+        "inspect?ids=1,2,3,4,5,6,7,8,9,10,11",
+        "graph?scope=section",
+        "graph?scope=lineage",
+        "graph?scope=bad",
+        "graph?cursor=bad",
+    ] {
+        assert_eq!(
+            get(&format!("{path}&runId=visible"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn claude_usage_requires_a_cached_cli_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = Settings::new(tmp.path().into());
+    let cfg = settings.config().unwrap();
+    let account = cfg.default_account(AgentProvider::Claude);
+    let usage = || settings.account_usage(&cfg, account);
+    assert_eq!(usage().status, "unavailable");
+    let snapshot = serde_json::from_value(json!({
+        "provider":"claude","status":"available","windows":[
+            {"id":"five_hour","label":"5h","usedPct":90,"remainingPct":10,
+             "resetsAt":"2000-01-01T00:00:00Z"},
+            {"id":"seven_day","label":"7d","usedPct":20,"remainingPct":80}
+        ]
+    }))
+    .unwrap();
+    settings.record_usage(account, &snapshot).unwrap();
+    let cached = usage();
+    assert_eq!(cached.status, "available");
+    assert_eq!(cached.windows[0].used_pct, 0.);
+    assert_eq!(cached.windows[0].remaining_pct, 100.);
+    assert!(cached.windows[0].resets_at.is_none());
+    assert_eq!(cached.windows[1].used_pct, 20.);
+}
+
+#[tokio::test]
+async fn ptc_http_canvas_policy_limits_and_output() {
+    let (tmp, store, b, _) = fixture();
+    let d = &b.space_dir;
+    let a = store
+        .commit(
+            d,
+            "private.png".into(),
+            std::fs::read(Path::new(&b.scratch_dir).join("sample.png")).unwrap(),
+            Import {
+                label: Some("private".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let app = Backend::start(store, Settings::new(tmp.path().into()), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    for (id, blind, mode) in [
+        ("plan", false, AgentAccessMode::Plan),
+        ("blind", true, AgentAccessMode::Default),
+        ("write", false, AgentAccessMode::Default),
+    ] {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.begin_run(
+            RunLogEntry {
+                run_id: id.into(),
+                space_dir: d.clone(),
+                blind_mode: blind,
+                access_mode: Some(mode),
+                status: "running".into(),
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+    }
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |run: &str, code: &str| {
+        client
+            .post(format!("{}/ptc/exec", app.url))
+            .bearer_auth(&app.token)
+            .json(&json!({"runId":run,"code":code,"maxGenerations":1}))
+    };
+    let exec = |run: &str, code: &str| {
+        let req = post(run, code);
+        async move {
+            let res = req
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert!(res.len() <= 9600);
+            serde_json::from_slice::<Value>(&res).unwrap()
+        }
+    };
+    for code in [" ", &"a".repeat(65537)] {
+        assert_eq!(post("write", code).send().await.unwrap().status(), 400);
+    }
+    assert_eq!(
+        post("missing", "return 1").send().await.unwrap().status(),
+        403
+    );
+    let v=exec("write",r#"
+        const items=sietch.canvas.graph({scope:"all"}).items.filter(i=>i.kind==="image" && i.aspect==="2:1");
+        sietch.canvas.arrange(items.map(i=>({id:i.id,x:123,y:456})));
+        print("moved",items.length);console.log("done"); return {count:items.length};
+    "#).await;
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["value"]["count"], 1, "{v}");
+    assert_eq!(v["stdout"], "moved 1\ndone\n");
+    assert_eq!(v["stats"]["calls"], 2);
+    assert_eq!(
+        v["stats"]["byTool"],
+        json!({"canvas.graph":1,"canvas.arrange":1})
+    );
+    let before = app.store.board(d).unwrap();
+    assert_eq!(before.artifacts[0].x, 123.);
+    let v=exec("plan","sietch.canvas.graph(); sietch.tools.list(); return typeof fetch + typeof process + typeof require;").await;
+    assert_eq!(v["value"], "undefinedundefinedundefined", "{v}");
+    for code in [
+        "sietch.canvas.note('x')",
+        "sietch.canvas.arrange([])",
+        "sietch.generate({prompt:'x'})",
+        "sietch.canvas.delete(['x'])",
+        "sietch.swarm.spawn({prompt:'x'})",
+    ] {
+        let v = exec("plan", code).await;
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("Plan"), "{v}");
+    }
+    assert_eq!(app.store.board(d).unwrap().seq, before.seq);
+    let v=exec("blind","const item=sietch.canvas.graph({scope:'all'}).items[0];return [item,sietch.canvas.inspect([item.id]).items[0]]").await;
+    for i in 0..2 {
+        assert_eq!(v["value"][i], json!({"id":a.id,"redacted":true}), "{v}");
+    }
+    let v = exec(
+        "write",
+        "try{sietch.generate({prompt:'test',model:'ptc-missing-model'})}catch(e){} sietch.generate({prompt:'never dispatch'})",
+    )
+    .await;
+    assert_eq!(v["stats"]["generations"], 1, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("maxGenerations"),
+        "{v}"
+    );
+    let _slot = app.bind_slot("ptc-slot".into(), "plan".into(), d.clone());
+    let denied = post("write", "sietch.canvas.note('denied',{runId:'write'})")
+        .header("X-Sietch-Slot", "ptc-slot")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        denied["error"].as_str().unwrap().contains("Plan"),
+        "{denied}"
+    );
+    assert_eq!(app.store.board(d).unwrap().seq, before.seq);
+    let v=exec("write",r#"
+        const s=sietch.canvas.section("PTC");
+        const n=sietch.canvas.note("body",{title:"title",sectionId:s.id});
+        const a=sietch.canvas.commit("scratch/sample.png",{label:"copy",sectionId:s.id,stage:"draft"});
+        const result=sietch.canvas.delete([n.id,s.id,a.id]);
+        return [n.text,result.deletedArtifacts,result.deletedNotes,result.deletedSections];
+    "#).await;
+    assert_eq!(v["value"], json!(["title\nbody", 1, 1, 1]), "{v}");
+    let v = exec(
+        "write",
+        "function recurse(){return recurse()} return recurse()",
+    )
+    .await;
+    assert_eq!(v["ok"], false, "{v}");
+    let v = client
+        .post(format!("{}/ptc/exec?runId=write", app.url))
+        .bearer_auth(&app.token)
+        .json(
+            &json!({"timeoutMs":1,"code":"for(let i=0;i<90000;i++){ JSON.stringify(Array(100).fill(i)); }"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(v["error"].as_str().unwrap().contains("deadline"), "{v}");
+    let v = exec("write", "while(true){}").await;
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["stats"]["durationMs"].as_u64().unwrap() < 1000, "{v}");
+    assert_eq!(exec("write", "return (").await["ok"], false);
+    let code = "print('abcdefgh'.repeat(3000)); return 'x'.repeat(12000)";
+    let v = exec("write", code).await;
+    assert_eq!(v["truncated"], true, "{v}");
+    let path = v["outputPath"].as_str().unwrap();
+    assert!(path.starts_with("scratch/ptc-outputs/ptc-"));
+    let full: Value =
+        serde_json::from_slice(&std::fs::read(Path::new(d).join(path)).unwrap()).unwrap();
+    assert_eq!(full["stdout"].as_str().unwrap().len(), 24001);
+    assert_eq!(full["value"], "x".repeat(12000));
+    let v = exec("blind", code).await;
+    assert_eq!(v["truncated"], true);
+    assert!(v.get("outputPath").is_none());
+    assert_eq!(
+        std::fs::read_dir(Path::new(d).join("scratch/ptc-outputs"))
+            .unwrap()
+            .count(),
+        1
     );
 }

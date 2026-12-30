@@ -791,6 +791,7 @@ export interface SettingsUpdate {
 }
 
 export interface SelectionSnapshot {
+  sectionIds?: string[];
   artifactIds: string[];     // Ordered selection (1, 2, 3...)
   noteIds: string[];
 }

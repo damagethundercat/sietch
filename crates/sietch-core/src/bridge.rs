@@ -150,6 +150,9 @@ impl Backend {
             .route("/plugins/{plugin_id}", get(plugin_detail))
             .route(ACTION_ROUTE, post(plugin_action))
             .route("/context", get(context))
+            .route("/ptc/exec", post(ptc::exec))
+            .route("/graph", get(canvas_graph))
+            .route("/inspect", get(canvas_inspect))
             .route("/skills", get(skill_list))
             .route("/skills/{slug}", get(skill_read))
             .route("/panels/open", post(open_panel))
@@ -372,7 +375,7 @@ async fn auth(
                 Some(r)
                     if r.log.access_mode == Some(AgentAccessMode::Plan)
                         && req.method() != axum::http::Method::GET
-                        && req.uri().path() != "/swarm/wait"
+                        && !matches!(req.uri().path(), "/swarm/wait" | "/ptc/exec")
                         && !action_route =>
                 {
                     return Err(StatusCode::FORBIDDEN)
@@ -401,8 +404,8 @@ fn bad(e: anyhow::Error) -> (StatusCode, String) {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Target {
-    space_dir: Option<String>,
-    run_id: Option<String>,
+    pub(crate) space_dir: Option<String>,
+    pub(crate) run_id: Option<String>,
 }
 impl Target {
     pub(crate) fn bind(&mut self, bound: Target) {
@@ -581,13 +584,20 @@ fn redact_artifact(artifact: &mut CanvasArtifact) {
     }
 }
 
-async fn context(
-    State(app): State<App>,
-    axum::Extension(bound): axum::Extension<Target>,
-    Query(mut q): Query<ContextQuery>,
-) -> Reply<Value> {
-    q.target.bind(bound);
-    let snapshot = q.target.run_id.as_ref().and_then(|id| {
+struct CanvasRead {
+    board: SpaceBoard,
+    selection: SelectionSnapshot,
+    references: Vec<RunReference>,
+    blind: bool,
+}
+
+fn canvas_read(
+    app: &Backend,
+    mut target: Target,
+    bound: Target,
+) -> Result<CanvasRead, (StatusCode, String)> {
+    target.bind(bound);
+    let snapshot = target.run_id.as_ref().and_then(|id| {
         let runs = app.runs.lock().unwrap();
         let log = &runs.get(id)?.log;
         Some((
@@ -595,7 +605,7 @@ async fn context(
             log.references.clone(),
             log.blind_mode,
             SelectionSnapshot {
-                section_ids: vec![],
+                section_ids: log.selected_section_ids.clone(),
                 artifact_ids: log.selected_artifact_ids.clone(),
                 note_ids: log.selected_note_ids.clone(),
             },
@@ -603,14 +613,62 @@ async fn context(
     });
     let (dir, references, blind_mode, s) = match snapshot {
         Some(pair) => pair,
-        None if q.target.run_id.is_some() => return Err(forbidden()),
+        None if target.run_id.is_some() => return Err(forbidden()),
         None => {
-            let dir = q.target.dir(&app);
+            let dir = target.dir(app);
             let selection = app.store.selection(&dir).map_err(bad)?;
             (dir, vec![], false, selection)
         }
     };
-    let mut b = app.store.board(&dir).map_err(bad)?;
+    let board = app.store.board(&dir).map_err(bad)?;
+    Ok(CanvasRead {
+        board,
+        selection: s,
+        references,
+        blind: blind_mode,
+    })
+}
+
+async fn canvas_graph(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(target): Query<Target>,
+    Query(query): Query<graph::GraphQuery>,
+) -> Reply<Value> {
+    let read = canvas_read(&app, target, bound)?;
+    graph::graph(&read.board, &read.selection, read.blind, query)
+        .map(Json)
+        .map_err(bad)
+}
+
+#[derive(Deserialize)]
+struct InspectQuery {
+    ids: String,
+}
+
+async fn canvas_inspect(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(target): Query<Target>,
+    Query(query): Query<InspectQuery>,
+) -> Reply<Value> {
+    let read = canvas_read(&app, target, bound)?;
+    graph::inspect(&read.board, read.blind, &query.ids)
+        .map(Json)
+        .map_err(bad)
+}
+
+async fn context(
+    State(app): State<App>,
+    axum::Extension(bound): axum::Extension<Target>,
+    Query(q): Query<ContextQuery>,
+) -> Reply<Value> {
+    let CanvasRead {
+        board: mut b,
+        selection: s,
+        references,
+        blind: blind_mode,
+    } = canvas_read(&app, q.target, bound)?;
     // Redact the local snapshot once for both selected and full-board views.
     if blind_mode {
         for artifact in &mut b.artifacts {
@@ -1024,6 +1082,8 @@ async fn batch_move(
 }
 #[derive(Deserialize)]
 struct Note {
+    #[serde(rename = "sectionId")]
+    section_id: Option<String>,
     #[serde(flatten)]
     target: Target,
     text: String,
@@ -1046,6 +1106,7 @@ async fn note(
                 ..Default::default()
             },
             n.text,
+            n.section_id.as_deref(),
         )
         .map(Json)
         .map_err(bad)
@@ -1337,6 +1398,17 @@ async fn generate(
         .section_id
         .clone()
         .filter(|_| g.options.target_x.is_none() && g.options.target_y.is_none());
+    // Dropping a timed-out PTC future must also release its pending card.
+    struct PendingGuard<'a>(&'a Backend, &'a str, &'a str);
+    impl Drop for PendingGuard<'_> {
+        fn drop(&mut self) {
+            self.0.finish_pending(self.1, self.2, None);
+        }
+    }
+    let guard = run
+        .as_deref()
+        .zip(pid.as_deref())
+        .map(|(r, p)| PendingGuard(&app, r, p));
     let request = app.generate_with_run(&dir, g.options, true, run.clone(), pid.clone(), blind);
     let result = match section {
         Some(id) => crate::store::GENERATION_SECTION.scope(id, request).await,
@@ -1344,16 +1416,14 @@ async fn generate(
     };
     match result {
         Ok(mut a) => {
-            app.notify(run, pid, &a);
+            app.notify(run.clone(), pid.clone(), &a);
             if blind {
                 redact_artifact(&mut a);
             }
             Ok(Json(a))
         }
         Err(e) => {
-            if let (Some(run), Some(pid)) = (run, pid) {
-                app.finish_pending(&run, &pid, None)
-            }
+            drop(guard);
             Err(bad(e).into_response())
         }
     }
@@ -1534,4 +1604,232 @@ fn commit_plugin_files(
         }
     }
     Ok(())
+}
+
+// Invoke the same handlers as HTTP, with the authenticated target pinned even
+// when the caller has no parent run. Never accept routing fields from JS.
+pub(crate) async fn ptc_call(
+    app: App,
+    target: Target,
+    tool: &str,
+    args: Value,
+) -> anyhow::Result<Value> {
+    use anyhow::{anyhow, ensure};
+    use axum::{extract::Path, Extension};
+    let state = State(app.clone());
+    let bound = Extension(target.clone());
+    let query = Query(target.clone());
+    let string = |i: usize| {
+        args[i]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("Expected string argument {}", i + 1))
+    };
+    let options = |i: usize| -> anyhow::Result<Value> {
+        let mut v = args[i].clone();
+        if v.is_null() {
+            v = json!({});
+        }
+        let obj = v
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("Expected options object"))?;
+        obj.insert("spaceDir".into(), json!(target.space_dir));
+        obj.insert("runId".into(), json!(target.run_id));
+        Ok(v)
+    };
+    let response = match tool {
+        "canvas.graph" => canvas_graph(
+            state,
+            bound,
+            query,
+            Query(serde_json::from_value(
+                args.get(0)
+                    .filter(|x| !x.is_null())
+                    .cloned()
+                    .unwrap_or(json!({})),
+            )?),
+        )
+        .await
+        .into_response(),
+        "canvas.inspect" => {
+            let ids: Vec<String> = serde_json::from_value(args[0].clone())?;
+            ensure!((1..=10).contains(&ids.len()), "Expected 1 to 10 IDs");
+            canvas_inspect(
+                state,
+                bound,
+                query,
+                Query(InspectQuery { ids: ids.join(",") }),
+            )
+            .await
+            .into_response()
+        }
+        "canvas.arrange" => {
+            let moves: Vec<Move> = serde_json::from_value(args[0].clone())?;
+            batch_move(
+                state,
+                bound,
+                Json(LayoutRequest {
+                    target,
+                    artifacts: moves.clone(),
+                    notes: moves.clone(),
+                    sections: moves,
+                }),
+            )
+            .await
+            .into_response()
+        }
+        "canvas.delete" => {
+            let ids: Vec<String> = serde_json::from_value(args[0].clone())?;
+            delete_canvas(
+                state,
+                bound,
+                Json(DeleteRequest {
+                    target,
+                    artifact_ids: ids.clone(),
+                    note_ids: ids.clone(),
+                    section_ids: ids,
+                }),
+            )
+            .await
+            .into_response()
+        }
+        "canvas.section" => {
+            let mut opts = options(1)?;
+            opts["title"] = json!(string(0)?);
+            section(state, bound, Json(serde_json::from_value(opts)?))
+                .await
+                .into_response()
+        }
+        "canvas.note" => {
+            let mut opts = options(1)?;
+            let text = string(0)?;
+            opts["text"] = json!(match opts["title"].as_str() {
+                Some(title) => format!("{title}\n{text}"),
+                None => text,
+            });
+            note(state, bound, Json(serde_json::from_value(opts)?))
+                .await
+                .into_response()
+        }
+        "canvas.commit" => {
+            let mut opts = options(1)?;
+            opts["path"] = json!(string(0)?);
+            opts["pendingId"] = Value::Null;
+            commit(state, bound, Json(serde_json::from_value(opts)?))
+                .await
+                .into_response()
+        }
+        "tools.list" => tool_list(state, bound, query).await.into_response(),
+        "tools.describe" => {
+            let id = string(0)?;
+            let guide = tool_guide(
+                state.clone(),
+                query.clone(),
+                bound.clone(),
+                Path(id.clone()),
+                Query(HashMap::new()),
+            )
+            .await
+            .ok();
+            let mut detail = ptc_json(
+                tool_detail(state, bound.clone(), query, Path(id.clone()))
+                    .await
+                    .into_response(),
+            )
+            .await;
+            if detail.is_err() {
+                detail = ptc_json(
+                    plugin_detail(
+                        State(app),
+                        Path(id),
+                        Query(PluginQuery { full: true }),
+                        bound,
+                        Query(target),
+                    )
+                    .await
+                    .into_response(),
+                )
+                .await;
+            }
+            let mut detail = detail?;
+            if let Some(Json(g)) = guide {
+                detail["guide"] = g["guide"].clone();
+            }
+            return Ok(detail);
+        }
+        "plugin.action" => plugin_action(
+            state,
+            Path((string(0)?, string(1)?)),
+            bound,
+            Json(ActionRequest {
+                target,
+                params: args.get(2).cloned(),
+            }),
+        )
+        .await
+        .into_response(),
+        "generate" => {
+            let mut opts = options(0)?;
+            for (key, field) in [
+                ("model", "modelId"),
+                ("aspect", "aspectRatio"),
+                ("resolution", "imageSize"),
+                ("refs", "parentIds"),
+                ("label", "summary"),
+            ] {
+                if let Some(v) = opts.as_object_mut().unwrap().remove(key) {
+                    opts[field] = v;
+                }
+            }
+            generate(state, bound, Json(serde_json::from_value(opts)?))
+                .await
+                .into_response()
+        }
+        _ => {
+            ensure!(
+                app.settings.config()?.harness.delegation != settings::DelegationMode::Off,
+                "Swarm delegation disabled"
+            );
+            ensure!(
+                target.run_id.is_some() || tool == "swarm.profiles",
+                "Missing parent run"
+            );
+            match tool {
+                "swarm.profiles" => swarm::profiles(state).await.into_response(),
+                "swarm.spawn" => {
+                    swarm::spawn(state, bound, Json(serde_json::from_value(options(0)?)?))
+                        .await
+                        .into_response()
+                }
+                "swarm.status" => swarm::status(
+                    state,
+                    bound,
+                    Query(serde_json::from_value(
+                        json!({"ids":args[0].as_str().unwrap_or_default()}),
+                    )?),
+                )
+                .await
+                .into_response(),
+                "swarm.wait" => swarm::wait(
+                    state,
+                    bound,
+                    Json(serde_json::from_value(json!({"workerIds":args[0]}))?),
+                )
+                .await
+                .into_response(),
+                _ => anyhow::bail!("Unknown tool"),
+            }
+        }
+    };
+    ptc_json(response).await
+}
+async fn ptc_json(response: Response) -> anyhow::Result<Value> {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    anyhow::ensure!(
+        status.is_success(),
+        "{status} {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    Ok(serde_json::from_slice(&bytes)?)
 }

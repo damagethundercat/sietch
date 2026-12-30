@@ -471,6 +471,7 @@ export interface RunLogEntry {
   prompt: string;
   selectedArtifactIds: string[];
   selectedNoteIds: string[];
+  selectedSectionIds?: string[];
   references?: RunReference[];
   status: "running" | "done" | "error" | "cancelled";
   startedAt: string;
@@ -618,6 +619,8 @@ export interface SpaceSummary {
   updatedAt: string;
 }
 
+// On load and update, all six ContextGuardConfig numeric fields reset to the
+// defaults below. Only enabled is configurable. Omitted patch fields are preserved.
 export interface ContextGuardConfig {
   enabled: boolean; // true
   idleMinutes: number; // 30
@@ -629,6 +632,8 @@ export interface ContextGuardConfig {
 }
 
 export type DelegationMode = "off" | "available" | "orchestrator";
+// isolateCli, includeBridgeGuide, includePlugins and includeSkills always resolve
+// to true, including when legacy settings or updates explicitly supply false.
 export interface HarnessConfig {
   isolateCli: boolean;
   includeBridgeGuide: boolean;
@@ -710,8 +715,8 @@ export interface SettingsUpdate {
   acpModel?: string;
   acpAccessMode?: AgentAccessMode;
   acpReasoningEffort?: string;
-  harness?: HarnessConfig | { includeSwarm: boolean };
-  contextGuard?: ContextGuardConfig;
+  harness?: Partial<HarnessConfig>; // Omitted fields stay unchanged. Use corePromptOverride: "" to clear.
+  contextGuard?: Partial<ContextGuardConfig>;
   spacesRoot?: string;
   agyPath?: string;
   agyModel?: string;
@@ -946,7 +951,7 @@ Multi-host events:
 26. **`get_run_log`** `({ spaceDir: string, runId: string })` -> `RunLogEntry`
 27. **`get_sessions`** `({ spaceDir: string })` -> `unknown | null` (persisted `<spaceDir>/sessions.json` chat sessions)
 28. **`save_sessions`** `({ spaceDir: string, data: unknown })` -> `void` (atomic write to `<spaceDir>/sessions.json`)
-29. **`get_provider_usage`** `()` -> `UsageSnapshot` (reads Codex rollout rate limits, official `agy usage --json`, and persisted Claude `rate_limit_event` snapshot)
+29. **`get_provider_usage`** `()` -> `UsageSnapshot` (reads Codex rollout rate limits, official `agy usage --json`, and the cached Claude CLI `rate_limit_event` snapshot. Claude usage is unavailable until a snapshot exists.)
 30. **`repair_thumbnail`** `({ spaceDir: string, artifactId: string })` -> `string | null` (removes corrupt cached thumb and regenerates from `assets/` original)
 31. **`list_plugins`** `()` -> `PluginInfo[]`
 32. **`install_plugin`** `({ path: string })` -> `PluginInfo` (validates `sietch-plugin.json` or `plugin.json`, registers path in `~/.sietch/plugins.json`, starts & describes plugin)
@@ -1051,6 +1056,19 @@ Endpoints on `127.0.0.1:0` with `Authorization: Bearer $SIETCH_API_TOKEN`:
 - Plan runs cannot mutate the canvas, publish pending/progress events, write documents, open panels, change Creator plugins or spawn/stop workers. Plan requires an explicit `readOnly: true` for the requested plugin action. Blind runs require `touchesMedia: false`. Both restrictions apply together. Missing or disallowed actions return HTTP 403 in restricted runs. The bridge checks the live description again after wake. Worker modes are capped after profile resolution and the effective mode is recorded in the run log.
 - In blind mode, `/context`, `/commit` and `/generate` redact artifact names, paths, labels, recipe prompts, summaries, commands and nested prompt fields from responses. The stored board and desktop events retain the original artifact.
 - Agent commit paths must resolve to files inside the target Space, including after symlink resolution. Notes and empty sections without coordinates use non-overlapping placement inside the board update.
+- `POST /ptc/exec` (CLI `sietch-bridge exec --code-file <js>`) runs a strict synchronous JavaScript function in a fresh Boa realm. Bearer authentication, slot and query binding take precedence over body targets. Request `{runId?,spaceDir?,code:string,timeoutMs?:number,maxGenerations?:number}`. Code must be nonblank and at most 65,536 UTF-8 bytes. Timeout defaults to 30,000 ms and clamps to 1,000?300,000 ms. The generation budget defaults to 8 and clamps to 1?32 attempts.
+  - HTTP 200 returns `{ok:boolean,stdout:string,value:JSON,error?:string,stats:{durationMs:number,calls:number,byTool:Record<string,number>,generations:number},truncated:boolean,outputPath?:string}`. Use `return` for a JSON value (undefined becomes null) and `print(...)` or `console.log(...)` for lines. Script errors set `ok:false`. Invalid requests and authentication use 400/401/403/422. Earlier successful calls remain effective after a later error.
+  - Inline JSON is at most 9,600 bytes. Larger results are atomically saved in full at the Space-relative `scratch/ptc-outputs/ptc-<id>.json` before shortening stdout/errors and replacing large values with `{_truncated:true,bytes:number}`. Blind mode omits the file and path. Absent error and path fields are omitted.
+  - `sietch.canvas.graph(opts?)` takes the /graph filters below. `canvas.inspect(ids)` takes 1?10 IDs. Under the same `sietch` namespace use `canvas.arrange([{id,x,y,w?,h?}])`, `canvas.section(title,{x?,y?,w?,h?,color?}?)`, `canvas.note(text,{title?,x?,y?,sectionId?}?)`, `canvas.commit(path,{label?,stage?,sectionId?,parentIds?,method?}?)` and `canvas.delete(ids)`. Notes use the title as the first line. Commits retain Space containment and bridge hooks.
+  - `sietch.tools.list()`, `sietch.tools.describe(id)`, `sietch.plugin.action(pluginId,action,params?)` and `sietch.generate({prompt,model?,aspect?,resolution?,refs?,refFiles?,label?,stage?,sectionId?,params?,guideRev?})` reuse bridge discovery, action checks and generation policy including localOnly and prompt guides. Each generation attempt consumes budget before dispatch. Excess attempts throw.
+  - `sietch.swarm.profiles()`, `sietch.swarm.spawn({profileId,prompt,role?,title?,accessMode?})`, `sietch.swarm.status(runId?)` and `sietch.swarm.wait(runIds,timeoutMs?)` require enabled delegation. Workers inherit the parent permission ceiling, depth limit and four-worker cap. Wait is bounded by remaining script time.
+  - Plan allows reads and declared readOnly actions only. Blind hides protected media before delivery to JS and blocks actions that touch media. The VM has standard ECMAScript builtins, no shell, filesystem, network or environment globals, a 100,000 loop iteration limit and recursion limit 128. The host checks live run membership and deadline at each call and between bytecode batches.
+- `GET /graph` (`canvas_graph`, native CLI `sietch-bridge graph`) and `GET /inspect` (`canvas_inspect`, native CLI `sietch-bridge inspect <id> [id2 ...]`) use the same read-only Bearer, slot, run and Space resolution as `/context`, including in Plan mode. A run pins artifact, note and section IDs at launch. Unknown runs return 403. Both endpoints return each blind-mode artifact as only `{id, redacted:true}`. Notes and sections remain readable.
+  - `/graph` accepts `scope=summary|selection|section|lineage|all` (default `summary`), `sectionId`, `rootId`, `depth` (default 1, capped at 6), `mediaKind=image|video|audio|mask`, `stage=draft|final`, `limit` (default 20, clamped to 1..=100) and `cursor` (opaque decimal offset). CLI flags use the same names prefixed by `--`, with `--section`, `--root` and `--kind` for the three camelCase keys.
+  - Summary lists directly selected artifacts and notes only, otherwise `items:[]`. Selection adds contents of selected sections and follows selected artifacts' ancestors and descendants. Lineage requires `rootId` and follows both directions from that artifact. Depth zero keeps roots. Section requires `sectionId`, which also filters all and selection. Membership requires full containment. The first containing section wins for display, and overlapping memberships count in each section. Media and stage filters exclude notes.
+  - Response `{seq,scope,blindMode?:true,counts:{artifacts,notes,sections,byKind:{image,video,audio,mask},byStage:{draft,final,none}},sections:[{id,title,x,y,w,h,artifactCount,noteCount}],total,items,nextCursor:string|null}`. Counts describe the whole board. Total counts matches before paging in board order, artifacts then notes. Reuse the cursor with the same query and restart if board revision `seq` changes.
+  - Artifact items contain `{id,kind,label,size?:[width,height],aspect?,section:string|null,sectionAmbiguous,parents,missingParentsCount?,children,masks,stage?,model?,method?,pluginId?,durationSecs?}`. Aspect is a reduced ratio. Multiple or partial overlaps mark membership ambiguous. Links contain surviving IDs, with deleted parents counted separately. Notes contain `{id,kind:"note",title,section,preview}` with a first-line title and up to 120 preview characters.
+  - `/inspect?ids=id1,id2` requires 1 to 10 comma-separated IDs (otherwise 400). Response `{seq,items,missing:string[]}` preserves request order. Items include full artifact records with the derived links, `filePath`, optional `annotation` and `recipe` (including available `prompt`, `params`, `metadata`), full notes with `text`, or full sections with `kind:"section"`.
 - `GET /context` returns space paths, title, selection, selected artifacts and notes, counts and allAvailable. An active runId pins the selection to run start. Add ?all=1 or ?all=true to include the full board in board.
 - `POST /pending` (`{ spaceDir?, runId?, label, method?, parentIds?, stage? }`) -> `{ pendingId }` (emits `artifact_pending`)
 - `POST /pending/{pendingId}/progress` (`{ spaceDir?, runId?, percent?, stage?, message?, previewPath? }`) -> `{ ok: true }` (emits `artifact_pending_progress`; `previewPath`, if supplied, must resolve inside `<spaceDir>`)

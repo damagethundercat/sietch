@@ -1,7 +1,7 @@
-import { access, accessOptions, agentOptions, effortLabels, effortTitle, hasFastMode, Menu, Picker, profileSettings, providerKey, providerModels, reasoningEfforts } from "./AgentControls";
+import { access, accessOptions, agentOptions, effortLabels, effortTitle, hasFastMode, Picker, profileSettings, providerModels, reasoningEfforts } from "./AgentControls";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  BookOpen, Bot, Check, ChevronDown, FileJson, Folder, FolderOpen, ImageUp, Images, Keyboard,
+  BookOpen, Bot, Check, ChevronDown, FolderOpen, ImageUp, Keyboard,
   Pencil, Plug, Plus, Puzzle, Radio, RefreshCw, RotateCcw, SlidersHorizontal, Trash2, X, Zap,
 } from "lucide-react";
 import { api, errorText, getActiveHostId, isTauri, localMediaSrc, pickFolder, pickMediaFiles } from "../api";
@@ -13,7 +13,7 @@ import { ProviderLogo, providerLabel, providerNames } from "./ProviderLogo";
 import type { HostEntry, AcpProviderSpec, PluginInfo, AgentProfile, AgentProvider, AppSettings, AppTheme, BuiltinTheme, ProviderAccount, ProviderAccountAuthStatus, ProviderAccountUsage, ProviderAuthStatus, SettingsUpdate, UsageWindow } from "../types";
 import { bundledWallpaper, GLASS_BLUR, GLASS_OPACITY, isGlassTheme, THEMES, toCssUrl, updateTheme, usePluginThemes, useTheme } from "../lib/theme";
 import { isPluginThemeId, themeSwatch } from "../lib/pluginThemes";
-import { compactTokens, defaultContextWindow, pct, refreshUsage, resetClock, resetCountdown, useUsage } from "../lib/usage";
+import { compactTokens, pct, refreshUsage, resetClock, resetCountdown, useUsage } from "../lib/usage";
 import { QuotaWindowToggle } from "./QuotaRings";
 import { UI_SCALES, setUiScale, useUiScale, setQuotaPosition, setToggle, useQuotaPosition, useToggle, type TogglePref } from "../lib/prefs";
 import { acpCommandLine, acpProvidersOf, DEFAULT_ACP_PROVIDER, defaultAcpProviderId, EMPTY_ACP_DRAFT, parseAcpDraft, shortVersion } from "../lib/acp";
@@ -41,11 +41,6 @@ const categories = [
   ["일반", SlidersHorizontal], ["프로바이더", Plug], ["에이전트", Bot], ["스킬", BookOpen], ["플러그인", Puzzle], ["원격 접속", Radio], ["단축키", Keyboard],
 ] as const;
 export type Category = (typeof categories)[number][0];
-const folders = [
-  [Images, "assets/", "캔버스에 추가한 이미지·영상·오디오"],
-  [Folder, "scratch/", "에이전트의 임시 작업 파일"],
-  [FileJson, "board.json", "로컬 보드의 배치와 메모"],
-] as const;
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
 const ALT = IS_MAC ? "Option" : "Alt";
 const MOD = IS_MAC ? "⌘" : "Ctrl";
@@ -300,15 +295,15 @@ export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initia
             {category === "일반" && <Appearance onToast={onToast} />}
             {category === "일반" && (
               <Card title="알림">
-                <ToggleRow pref="notifyOnComplete" title="작업 완료 알림" description="앱이 백그라운드에 있을 때 OS 알림 표시" />
-                <ToggleRow pref="notifySound" title="완료 알림음" description="작업 완료 시 은은한 알림음 재생" />
+                <ToggleRow pref="notifyOnComplete" title="작업 완료 알림" description="백그라운드에서 작업이 끝나면 알립니다" />
+                <ToggleRow pref="notifySound" title="완료 알림음" description="작업이 끝나면 소리로 알립니다" />
               </Card>
             )}
             {category === "일반" && <QuotaPlacement />}
             {settings && category === "일반" && (
               <>
                 <Card title="저장 공간">
-                  <PathRow title="Space 기본 폴더" description={isRemote ? "새 Space를 저장할 원격 호스트의 경로입니다." : "새 Space를 저장할 위치입니다."} value={root}
+                  <PathRow title="Space 기본 폴더" description={isRemote ? "새 Space를 저장할 원격 호스트 경로" : "새 Space를 저장할 위치"} value={root}
                     disabled={locked} dirty={!!root.trim() && root.trim() !== settings.spacesRoot}
                     onChange={setRootDraft} onSave={async () => {
                       if (await save({ spacesRoot: root.trim() }, "기본 폴더를 저장했습니다")) setRootDraft(undefined);
@@ -317,16 +312,6 @@ export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initia
                       <FolderOpen size={14} /> 찾아보기
                     </button>}
                   </PathRow>
-                </Card>
-                <Card title="작업 공간 구조">
-                  {folders.map(([Icon, name, description]) => (
-                    <div key={name} className={row + " @max-[340px]:flex-col @max-[340px]:items-start @max-[340px]:gap-1"}>
-                      <span className="flex items-center gap-2.5 font-mono text-[13px] text-fg">
-                        <Icon size={15} className="text-fg-muted" />{name}
-                      </span>
-                      <span className={muted}>{description}</span>
-                    </div>
-                  ))}
                 </Card>
               </>
             )}
@@ -384,7 +369,7 @@ export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initia
                     return { ...settings, acpProviders, acpAvailable: acpProviders.some((p) => p.available) };
                   }, undefined, "ACP 에이전트 상태를 확인하지 못했습니다")} />
                 <Card title="자동 이어달리기">
-                  <SwitchRow title="한도 도달 시 자동 전환" description="실행 중 크레딧·한도에 도달하면 같은 프로바이더의 다음 활성 계정으로 자동 이어달리기"
+                  <SwitchRow title="한도 도달 시 자동 전환" description="한도에 도달하면 같은 프로바이더의 다음 계정으로 전환합니다"
                     on={settings.autoFailover} disabled={locked} onClick={() => void save({ autoFailover: !settings.autoFailover })} />
                 </Card>
                 <Card title="이미지 API">
@@ -398,9 +383,7 @@ export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initia
                         if (await save({ [key]: value }, `${name} API 키를 ${value ? "저장" : "삭제"}했습니다`)) setEditing(null);
                       }} />
                   ))}
-                  <p className={muted + " px-4 py-2.5"}>
-                    키는 로컬 <code className="break-all">~/.sietch/secrets.json</code>에만 저장되며, 이미지 빠른 생성과 에이전트의 <code>/generate</code>에 사용됩니다.
-                  </p>
+                  <p className={muted + " px-4 py-2.5"}>로컬에만 저장되며 이미지 생성에 사용됩니다</p>
                 </Card>
               </>
             )}
@@ -409,7 +392,7 @@ export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initia
                 <Card title="프로필" action={<AddButton onClick={() => setEditing("profile:")}>프로필 추가</AddButton>}>
                   {editing === "profile:" && profileEditor()}
                   {!settings.agentProfiles.length && editing !== "profile:" && (
-                    <p className={muted + " px-4 py-3.5"}>프로필을 만들면 역할별 모델·권한·지침을 빠르게 전환하고 추후 스웜에 활용할 수 있습니다.</p>
+                    <p className={muted + " px-4 py-3.5"}>역할별 모델·권한·지침을 저장해 두고 전환합니다</p>
                   )}
                   {settings.agentProfiles.map((profile) => editing === "profile:" + profile.id ? profileEditor(profile) : (
                     <ProfileItem key={profile.id} profile={profile} settings={settings} disabled={locked}
@@ -418,10 +401,7 @@ export function SettingsModal({ remoteHost, onGoLocal, plugins, spaceDir, initia
                       onRemove={() => void mutate(() => api.deleteAgentProfile(profile.id), "프로필을 삭제했습니다")} />
                   ))}
                 </Card>
-                <HarnessSettings settings={settings} plugins={plugins} spaceDir={spaceDir} disabled={locked} save={save} onToast={onToast}>
-                  <ContextLimits settings={settings} disabled={locked}
-                    onSave={(contextWindowOverrides) => save({ contextWindowOverrides }, "컨텍스트 한도를 저장했습니다")} />
-                </HarnessSettings>
+                <HarnessSettings settings={settings} spaceDir={spaceDir} disabled={locked} save={save} onToast={onToast} />
               </>
             )}
             {category === "단축키" && shortcuts.map(([title, actions, note]) => (
@@ -542,10 +522,10 @@ function Appearance({ onToast }: { onToast: Props["onToast"] }) {
               </button>
             </div>
           </div>
-          <Slider title="글래스 블러" description="패널 뒤 배경을 흐리는 정도입니다." value={glassBlur}
+          <Slider title="글래스 블러" description="패널 뒤 배경을 흐리는 정도" value={glassBlur}
             min={GLASS_BLUR.min} max={GLASS_BLUR.max} step={1} format={(v) => `${v}px`}
             onChange={(v) => updateTheme({ glassBlur: v })} />
-          <Slider title="글래스 불투명도" description="높을수록 글자가 또렷하고 배경은 옅어집니다." value={glassOpacity}
+          <Slider title="글래스 불투명도" description="높을수록 글자가 또렷합니다" value={glassOpacity}
             min={GLASS_OPACITY.min} max={GLASS_OPACITY.max} step={0.01} format={(v) => pct(v * 100)}
             onChange={(v) => updateTheme({ glassOpacity: v })} />
         </>
@@ -671,7 +651,7 @@ function AcpProviders({ settings, disabled, adding, setAdding, save, onRefresh }
         );
       })}
       {!providers.length && <p className={muted + " px-4 py-3.5"}>감지된 정보가 없습니다. 상태를 새로고침하세요.</p>}
-      <p className={muted + " px-4 py-2.5"}>로그인과 사용량은 각 CLI에서 관리합니다. 커스텀 명령은 이 컴퓨터에서 그대로 실행되므로 신뢰하는 프로그램만 추가하세요.</p>
+      <p className={muted + " px-4 py-2.5"}>커스텀 명령은 그대로 실행되므로 신뢰하는 프로그램만 추가하세요</p>
     </Card>
   );
 }
@@ -831,99 +811,6 @@ function AccountForm({ disabled, commit, cancel }: { disabled: boolean; commit: 
   );
 }
 
-/** Tokens the backend accepts as a context limit, in K. */
-const LIMIT_K = { min: 10, max: 10_000 };
-/** `400` → 400,000 tokens. Null when it is not a usable limit. */
-function parseLimit(text: string): number | null {
-  const k = Number(text.trim());
-  return text.trim() && k >= LIMIT_K.min && k <= LIMIT_K.max ? Math.round(k * 1000) : null;
-}
-const limitDigits = (text: string) => text.replace(/[^\d.]/g, "").slice(0, 7);
-const KEY_MODELS = ["gemini-4-neon"];
-
-/** When a model counts as full. Models without a limit of their own follow what each run reports. */
-function ContextLimits({ settings, disabled, onSave }: {
-  settings: AppSettings; disabled: boolean; onSave: (overrides: Record<string, number>) => Promise<boolean>;
-}) {
-  const overrides = settings.contextWindowOverrides ?? {};
-  const [added, setAdded] = useState<string[]>([]);
-  const models = new Map((["codex", "claude", "antigravity"] as const).flatMap((provider) =>
-    settings[`${providerKey(provider)}Models`].map((m) => [m.slug, { name: m.displayName, provider }] as const)));
-  const shown = [...new Set([...KEY_MODELS, ...Object.keys(overrides), ...added])];
-  const rest = [...models].filter(([slug]) => slug && !shown.includes(slug));
-  const remove = async (slug: string) => {
-    const { [slug]: old, ...others } = overrides;
-    if (old === undefined || await onSave(others)) setAdded((prev) => prev.filter((s) => s !== slug));
-  };
-  return (
-    <div className="px-4 py-3.5">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className={label}>모델별 컨텍스트 한도</div>
-          <p className={muted}>컨텍스트 링의 기준이 되는 실사용 한도입니다. 프로필에 지정한 한도가 우선합니다.</p>
-        </div>
-        {rest.length > 0 && (
-          <Menu title="모델 추가" chevron={false} trigger={<><Plus size={13} />모델 추가</>}
-            className={`flex h-6 shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[12px] text-fg-soft hover:bg-hover hover:text-fg ${quiet}`}>
-            {rest.map(([slug, { name, provider }]) => (
-              <button key={slug} type="button" className="menu-item" onClick={() => setAdded((prev) => [...prev, slug])}>
-                <ProviderLogo provider={provider} size={13} /><span>{name}</span>
-              </button>
-            ))}
-          </Menu>
-        )}
-      </div>
-      <ul className="mt-2 divide-y-[0.5px] divide-line">
-        {shown.map((slug) => (
-          <LimitRow key={slug} slug={slug} name={models.get(slug)?.name ?? slug} value={overrides[slug]} disabled={disabled}
-            onSave={(tokens) => onSave({ ...overrides, [slug]: tokens })}
-            onRemove={overrides[slug] !== undefined || !KEY_MODELS.includes(slug) ? () => void remove(slug) : undefined} />
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-function LimitRow({ slug, name, value, disabled, onSave, onRemove }: {
-  slug: string; name: string; value?: number; disabled: boolean; onSave: (tokens: number) => Promise<boolean>; onRemove?: () => void;
-}) {
-  const [draft, setDraft] = useState<string>();
-  const fallback = defaultContextWindow(slug);
-  const current = value ?? fallback;
-  const text = draft ?? (value ? String(value / 1000) : "");
-  const next = parseLimit(text);
-  const dirty = draft !== undefined && next !== null && next !== value;
-  const commit = async (tokens: number) => {
-    if (!disabled && await onSave(tokens)) setDraft(undefined);
-  };
-  return (
-    <li data-limit={slug} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5">
-      <div className="min-w-0 flex-[1_1_130px]">
-        <div className="truncate text-[13px] text-fg" title={slug}>{name}</div>
-        <div className="text-[11.5px] leading-[17px] text-fg-muted tabular-nums">
-          {value ? `${value.toLocaleString("ko-KR")} · 사용자 설정` : fallback ? `${fallback.toLocaleString("ko-KR")} · 기본값` : "모델 보고값 사용"}
-        </div>
-      </div>
-      <form className="flex items-center gap-1" onSubmit={(event) => {
-        event.preventDefault();
-        if (dirty) void commit(next);
-      }}>
-        {[200, 400, 1000].map((k) => (
-          <button key={k} type="button" aria-pressed={current === k * 1000} disabled={disabled} className={`segment tabular-nums aria-pressed:border-line-3! ${quiet}`}
-            onClick={() => void commit(k * 1000)}>{k}K</button>
-        ))}
-        <input className={field + " ml-1 h-7! w-[64px] text-right tabular-nums"} inputMode="decimal" aria-label={`${name} 컨텍스트 한도 (K 토큰)`}
-          title={`${LIMIT_K.min}–${LIMIT_K.max.toLocaleString("ko-KR")}K`} aria-invalid={!!text && next === null}
-          placeholder={fallback ? String(fallback / 1000) : "직접"} value={text} onChange={(event) => setDraft(limitDigits(event.target.value))} />
-        <span className="text-[12px] text-fg-muted">K</span>
-        {dirty && <button className={`btn btn-primary ml-1 h-7 rounded-[7px] px-2 text-[12px] ${quiet}`} disabled={disabled}>저장</button>}
-        <button type="button" className={`icon-btn h-7! w-7! ${onRemove ? "" : "invisible"} ${quiet}`} disabled={disabled || !onRemove}
-          title="기본값으로 되돌리기" aria-label={`${name} 한도 해제`} onClick={() => { setDraft(undefined); onRemove?.(); }}><X size={13} /></button>
-      </form>
-    </li>
-  );
-}
-
 function ProfileItem({ profile, settings, disabled, onDefault, onEdit, onRemove }: {
   profile: AgentProfile; settings: AppSettings; disabled: boolean; onDefault: () => void; onEdit: () => void; onRemove: () => void;
 }) {
@@ -973,17 +860,14 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
   const { model, reasoningEffort, fastMode } = agentOptions(profileSettings(settings, draft), provider);
   const efforts = reasoningEfforts(settings, provider, model);
   const accounts = settings.accounts.filter((a) => a.provider === provider);
-  const [limit, setLimit] = useState(profile?.contextWindow ? String(profile.contextWindow / 1000) : "");
-  const contextWindow = parseLimit(limit);
-  const badLimit = !!limit && contextWindow === null;
-  const ready = !!draft.name.trim() && !badLimit && !disabled;
+  const ready = !!draft.name.trim() && !disabled;
   const cell = "flex min-w-0 items-center justify-between gap-3 text-[12.5px] text-fg-soft [&>.agent-picker]:min-w-0 [&>.agent-picker]:border-[0.5px] [&>.agent-picker]:border-line-2 [&>.agent-picker]:outline-none!";
   return (
     <form className="space-y-3 px-4 py-3.5" onSubmit={(event) => {
       event.preventDefault();
       if (ready) commit({
         ...draft, acpProviderId, model: draft.model.trim(), name: draft.name.trim(), role: draft.role?.trim() || undefined, reasoningEffort: reasoningEffort || "medium", fastMode,
-        systemPrompt: draft.systemPrompt?.trim() || undefined, notes: draft.notes?.trim() || undefined, contextWindow: contextWindow ?? undefined,
+        systemPrompt: draft.systemPrompt?.trim() || undefined, notes: draft.notes?.trim() || undefined,
       });
     }}>
       <div className="flex gap-2">
@@ -1027,11 +911,6 @@ function ProfileEditor({ profile, settings, disabled, commit, cancel }: {
               options={[{ value: "", label: "자동 (Failover)" }, ...accounts.map((a) => ({ value: a.id, label: a.label }))]} />
           </div>
         )}
-        <label className={cell}>컨텍스트 한도 (K 토큰)
-          <input className={field + " h-[26px]! w-[104px] text-right tabular-nums"} inputMode="decimal" placeholder="모델 기본값" value={limit}
-            aria-invalid={badLimit} title={badLimit ? `${LIMIT_K.min}–${LIMIT_K.max.toLocaleString("ko-KR")} 사이로 입력하세요` : "비워 두면 모델 기본값을 사용합니다"}
-            onChange={(event) => setLimit(limitDigits(event.target.value))} />
-        </label>
         {hasFastMode(provider) && (
           <button type="button" role="switch" aria-checked={!!fastMode} className={`${cell} h-[26px] rounded-[6px] text-left ${quiet}`} onClick={() => set({ fastMode: !fastMode })}>
             <span className="flex items-center gap-1.5"><Zap size={13} className="shrink-0 text-fg-muted" />빠른 모드 (Fast)</span>

@@ -672,7 +672,7 @@ export function AgentPanel({ panelButtons, onClearLocalOnly, ref, session, sessi
           )}
           {board?.localOnly && (
             <p className="px-3 py-2 text-xs leading-relaxed text-fg-soft" role="status">
-              로컬 전용 모드 — 외부 프론티어 모델 전송이 차단되었습니다. 캔버스에서 로컬 엔진과 프로파일로 직접 생성하세요.
+              로컬 전용 Space라 에이전트를 쓸 수 없습니다
               {panelButtons}
               {onClearLocalOnly && <button className="pill-btn mt-1" onClick={onClearLocalOnly}>해제</button>}
             </p>
