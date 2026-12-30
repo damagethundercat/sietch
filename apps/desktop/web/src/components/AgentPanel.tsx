@@ -5,7 +5,8 @@ import { AgentControls, agentOptions, Menu, profileSettings, profileUpdate, prov
 import { Minimize2, ArrowUp, Ban, Check, ChevronDown, ChevronRight, Film, GitBranch, Image as ImageIcon, ImageUp, Loader2, Music, Pencil, Play, Plus, Square, SquareArrowOutUpRight, StickyNote, TriangleAlert, X } from "lucide-react";
 import { Fragment, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { api, blobToBase64, errorText, mediaSrc } from "../api";
-import { artifactCaption, audioFormat, formatDuration } from "../lib/artifact";
+import { artifactCaption, audioFormat, formatDuration, useArtifactPreview } from "../lib/artifact";
+import { isArtifactDeleted } from "../lib/artifactSource";
 import { classifyStep, liveStep, summarizeSteps } from "../lib/commandLabel";
 import {
   canSteer, draftAnswer, EMPTY_QUESTION_DRAFT, formatAnswers, toggleCustom, toggleOption, type QuestionDraft, type QuestionsItem,
@@ -765,9 +766,12 @@ type StopWorker = AgentSession["cancelSubagent"];
 /** A reference in a sent message. Shows its item on the canvas, or previews a pasted file. */
 function SentRef({ r, className = "", board, onFocusArtifact, onPreviewFile }: ItemProps & { r: TurnRef; className?: string }) {
   const a = r.artifactId ? board?.artifacts.find((x) => x.id === r.artifactId) : undefined;
+  const deleted = !r.filePath && !!r.artifactId && isArtifactDeleted(r.artifactId, board);
   return (
     <button
-      className={`inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-tint/[0.08] pr-1.5 pl-0.5 text-[12px] leading-none text-fg-soft hover:bg-tint/[0.14] ${QUIET_FOCUS} ${className}`}
+      disabled={deleted}
+      title={deleted ? DELETED_TITLE : undefined}
+      className={`inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-tint/[0.08] pr-1.5 pl-0.5 text-[12px] leading-none text-fg-soft enabled:hover:bg-tint/[0.14] disabled:text-fg-muted ${QUIET_FOCUS} ${className}`}
       onClick={() => {
         if (r.filePath) onPreviewFile?.({ filePath: r.filePath, name: r.filePath.split(/[\\/]/).pop()!, mediaKind: "image" });
         else if (r.artifactId) onFocusArtifact(r.artifactId);
@@ -1225,10 +1229,31 @@ function StepRow({ item, board, onPreviewFile }: ItemProps & { item: Exclude<Ste
 }
 
 const CARD_H = 116;
+const DELETED_TITLE = "캔버스에서 삭제된 항목";
 
 /** An item the run put on the canvas, as a preview card in its own proportions. */
 function ArtifactChip({ a, board, onFocusArtifact }: ItemProps & { a: CanvasArtifact }) {
   const caption = artifactCaption(a);
+  const deleted = isArtifactDeleted(a.id, board);
+  const { kind } = useArtifactPreview(a, board?.spaceDir);
+  // A file that does not load, such as a video this webview cannot decode, may still be on the canvas.
+  if (deleted || kind === "missing") return (
+    <button
+      data-artifact-chip
+      data-missing
+      disabled={deleted}
+      title={deleted ? DELETED_TITLE : undefined}
+      className={`flex h-[52px] w-[240px] max-w-full shrink-0 items-center gap-2.5 rounded-[10px] border border-dashed border-line bg-band/50 px-2 text-left text-fg-muted transition-colors enabled:hover:border-line-3 ${QUIET_FOCUS}`}
+      onClick={() => onFocusArtifact(a.id)}
+      aria-label={`${deleted ? DELETED_TITLE : "캔버스에서 보기"} · ${caption}`}
+    >
+      <MediaThumb a={a} missing className="size-[36px] shrink-0 rounded-[7px]" iconSize={16} />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[12.5px] leading-[17px]">{caption}</span>
+        <span className="block truncate text-[11px] leading-[15px] text-fg-faint">{deleted ? "캔버스에서 삭제됨" : "미리보기를 불러올 수 없음"}</span>
+      </span>
+    </button>
+  );
   if (a.mediaKind === "audio") return (
     <button
       data-artifact-chip

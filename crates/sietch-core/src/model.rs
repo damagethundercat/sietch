@@ -274,6 +274,8 @@ pub struct Generate {
     pub image_size: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_files: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_x: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

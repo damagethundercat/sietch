@@ -84,6 +84,46 @@ pub(crate) fn cleanup_plugin_job(jobs: &Path, dir: &Path, outputs: &[PathBuf]) {
 }
 
 pub const GEMINI: &str = "gemini-nano-banana-3";
+pub(crate) const CLOUD_MODELS: [&str; 3] =
+    [GEMINI, "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"];
+
+impl Backend {
+    pub(crate) fn cloud_models(&self, space: &str) -> Vec<&'static str> {
+        if !self.store.board(space).is_ok_and(|b| !b.local_only) {
+            return Vec::new();
+        }
+        let google = self.settings.key(true).ok().flatten().is_some();
+        let openai = self.settings.key(false).ok().flatten().is_some();
+        CLOUD_MODELS
+            .into_iter()
+            .filter(|&id| if id == GEMINI { google } else { openai })
+            .collect()
+    }
+}
+
+fn local_reference(space: &str, rel: &str) -> Result<(String, &'static str, Vec<u8>)> {
+    use image::ImageFormat;
+    use std::io::Read;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let root = Path::new(space);
+    let path = store::contained_file(root, &root.join(rel))?;
+    let mut data = Vec::new();
+    fs::File::open(&path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= LIMIT, "Reference exceeds 16 MiB");
+    let format = image::guess_format(&data)?;
+    ensure!(
+        matches!(
+            format,
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+        ),
+        "Unsupported reference image"
+    );
+    image::ImageReader::with_format(std::io::Cursor::new(&data), format).into_dimensions()?;
+    Ok((path, format.to_mime_type(), data))
+}
+
 fn size(r: &str, s: &str) -> Result<String> {
     if r == "auto" {
         return Ok("auto".into());
@@ -138,15 +178,14 @@ impl Backend {
             .context("Unknown or inactive plugin generator")?;
         let board = self.store.board(d)?;
         let parents = g.parent_ids.unwrap_or_default();
+        let files = g.ref_files.unwrap_or_default();
+        let count = parents.len() + files.len();
         ensure!(
-            spec.supports_references || parents.is_empty(),
+            spec.supports_references || count == 0,
             "Generator does not accept reference inputs"
         );
         if let Some(max) = spec.max_references {
-            ensure!(
-                parents.len() <= max as usize,
-                "Too many references for generator"
-            );
+            ensure!(count <= max as usize, "Too many references for generator");
         }
         let mut references = Vec::new();
         for id in &parents {
@@ -168,6 +207,16 @@ impl Backend {
             };
             ensure!(accepted, "Generator does not accept reference kind: {kind}");
             references.push(json!({"id":a.id,"path":a.file_path,"mimeType":a.mime_type,"mediaKind":a.media_kind,"maskForId":a.mask_for_id}));
+        }
+        for file in files {
+            ensure!(
+                spec.accepted_reference_kinds.is_empty()
+                    || spec.accepted_reference_kinds.iter().any(|k| k == "image"),
+                "Generator does not accept reference kind: image"
+            );
+            let (path, mime, _) = local_reference(&board.space_dir, &file)?;
+            references
+                .push(json!({"id":store::id(),"path":path,"mimeType":mime,"mediaKind":"image"}));
         }
         let job_id = g.job_id.unwrap_or_else(store::id);
         ensure!(
@@ -289,14 +338,7 @@ impl Backend {
         let method = method(g.model_id.as_deref());
         let model = g.model_id.unwrap_or_else(|| GEMINI.into());
         let google = model == GEMINI;
-        ensure!(
-            google
-                || matches!(
-                    model.as_str(),
-                    "gpt-image-2.6-flare" | "gpt-image-2.6-sunburst"
-                ),
-            "Unknown model"
-        );
+        ensure!(CLOUD_MODELS.contains(&model.as_str()), "Unknown model");
         let key = self
             .settings
             .key(google)?
@@ -320,18 +362,29 @@ impl Backend {
                 !matches!(a.media_kind, MediaKind::Video | MediaKind::Audio),
                 "Image references required"
             );
-            refs.push((a, fs::read(&a.file_path)?))
+            refs.push((
+                a.filename.clone(),
+                a.mime_type.clone(),
+                fs::read(&a.file_path)?,
+            ))
+        }
+        for file in g.ref_files.unwrap_or_default() {
+            let (path, mime, data) = local_reference(&board.space_dir, &file)?;
+            let name = Path::new(&path)
+                .file_name()
+                .context("Missing filename")?
+                .to_string_lossy()
+                .into_owned();
+            refs.push((name, mime.into(), data));
         }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
             .build()?;
         let request = if google {
             let mut parts = vec![];
-            for (i, (a, data)) in refs.iter().enumerate() {
+            for (i, (_, mime, data)) in refs.iter().enumerate() {
                 parts.push(json!({"text":format!("[Reference Image {} (@{})]",i+1,i+1)}));
-                parts.push(
-                    json!({"inlineData":{"mimeType":a.mime_type,"data":STANDARD.encode(data)}}),
-                )
+                parts.push(json!({"inlineData":{"mimeType":mime,"data":STANDARD.encode(data)}}))
             }
             parts.push(json!({"text":g.prompt}));
             let mut config = json!({"imageSize":res});
@@ -347,13 +400,11 @@ impl Backend {
         } else {
             let mut form = Form::new().text("model", model.clone()).text("size", dims);
             let mut prompt = String::new();
-            for (i, (a, data)) in refs.into_iter().enumerate() {
+            for (i, (name, mime, data)) in refs.into_iter().enumerate() {
                 prompt.push_str(&format!("@{} = input image {}\n", i + 1, i + 1));
                 form = form.part(
                     "image[]",
-                    Part::bytes(data)
-                        .file_name(a.filename.clone())
-                        .mime_str(&a.mime_type)?,
+                    Part::bytes(data).file_name(name).mime_str(&mime)?,
                 )
             }
             prompt.push_str(&g.prompt);
